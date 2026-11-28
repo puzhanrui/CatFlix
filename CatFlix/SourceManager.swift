@@ -155,20 +155,29 @@ final class SourceManager: ObservableObject {
         }
     }
 
-    // 内置示例源。链接仅作格式演示，请到「播放源」里换成自己的地址。
+    // 内置苹果CMS v10 采集源（2026-11-28 实测可返回真实列表/详情/搜索数据）。
+    // 资源站域名可能随时变更失效，可在「播放源」里自行添加/删除/切换。
     static func presetSources() -> [MaoSource] {
-        return [
-            MaoSource(key: "preset_example_cms",
-                      name: "示例 · 苹果CMS接口",
-                      api: "https://example.com/api.php/provide/vod",
-                      searchable: 1,
-                      isPreset: true),
-            MaoSource(key: "preset_example_md5",
-                      name: "示例 · MD5 JS（需客户端脚本）",
-                      api: "https://9280.kstore.vip/cat/index.js.md5",
+        let presets: [(String, String)] = [
+            ("无尽资源", "https://api.wujinapi.com/api.php/provide/vod/"),
+            ("光速资源", "https://api.guangsuapi.com/api.php/provide/vod/"),
+            ("闪电资源", "http://sdzyapi.com/api.php/provide/vod/"),
+            ("金鹰资源", "http://jyzyapi.com/api.php/provide/vod/"),
+            ("红牛资源", "https://www.hongniuzy2.com/api.php/provide/vod/"),
+            ("豪华资源", "https://hhzyapi.com/api.php/provide/vod/"),
+            ("虎牙资源", "https://www.huyaapi.com/api.php/provide/vod/"),
+            ("极速资源", "https://jszyapi.com/api.php/provide/vod/"),
+            ("魔都资源", "https://caiji.moduapi.cc/api.php/provide/vod/"),
+            ("天涯资源", "https://tyyszyapi.com/api.php/provide/vod/"),
+            ("百度资源", "https://api.apibdzy.com/api.php/provide/vod/")
+        ]
+        return presets.enumerated().map { idx, item in
+            MaoSource(key: "preset_cms_\(idx)",
+                      name: item.0,
+                      api: item.1,
                       searchable: 1,
                       isPreset: true)
-        ]
+        }
     }
 }
 
