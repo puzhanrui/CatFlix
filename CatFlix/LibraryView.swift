@@ -61,11 +61,16 @@ struct LibraryView: View {
                 HStack(alignment: .bottom, spacing: 8) {
                     ForEach(Array(weekCounts.enumerated()), id: \.offset) { index, count in
                         VStack(spacing: 6) {
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(count == 0
-                                      ? Color.gray.opacity(0.18)
-                                      : AppTheme.warmGradient())
-                                .frame(width: 22, height: barHeight(count))
+                            Group {
+                                if count == 0 {
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(Color.gray.opacity(0.18))
+                                } else {
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(AppTheme.warmGradient())
+                                }
+                            }
+                            .frame(width: 22, height: barHeight(count))
                             Text(weekdaySymbols[index])
                                 .font(.caption2)
                                 .foregroundColor(AppTheme.secondary)
