@@ -14,7 +14,7 @@ import Foundation
 //   - 兜底：很多采集站的播放页约定是「播放页 URL + /index.m3u8」，
 //     验证返回 #EXTM3U 后采用。
 // 所有请求都走 Net.session（trust-all），兼容 iOS 15.3 对新证书链的拒绝。
-enum PlayResolver {
+struct PlayResolver {
 
     static let shared = PlayResolver()
 

@@ -36,7 +36,9 @@ final class SecureHLSLoader: NSObject, AVAssetResourceLoaderDelegate {
             // http 源不需要证书信任，直接交给 AVPlayer
             return url
         }
-        components.scheme = scheme
+        // 关键：改写成自定义 scheme，AVPlayer 才会把请求交给
+        // AVAssetResourceLoaderDelegate（本类）用 trust-all 会话代理。
+        components.scheme = SecureHLSLoader.scheme
         return components.url
     }
 
