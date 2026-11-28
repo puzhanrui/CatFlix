@@ -270,20 +270,34 @@ struct DetailView: View {
     }
 
     private func play(_ episode: PlayEpisode) {
-        guard let url = URL(string: episode.url) else {
-            alertMessage = "播放地址无效：\(episode.url)"
-            return
+        let title = detail?.vod_name ?? item.vod_name
+        let typeName = detail?.type_name ?? item.type_name
+        let image = detail?.vod_pic ?? item.vod_pic
+        let episodeName = episode.name
+        let vodId = item.vod_id
+        let key = sourceKey
+
+        // 采集源经常把「网页播放页」当播放地址返回，直接喂给 AVPlayer 会黑屏/闪退。
+        // 这里先异步解析出真实 m3u8/mp4 再跳转播放器。解析失败安全回退原地址。
+        Task {
+            let result = await PlayResolver.shared.resolve(episode.url)
+            guard let url = URL(string: result.url) else {
+                await MainActor.run { alertMessage = "播放地址无效：\(result.url)" }
+                return
+            }
+            await MainActor.run {
+                selection.playback = PlaybackSession(
+                    id: UUID(),
+                    url: url,
+                    title: title,
+                    vodId: vodId,
+                    sourceKey: key,
+                    episodeName: episodeName,
+                    typeName: typeName,
+                    image: image
+                )
+            }
         }
-        selection.playback = PlaybackSession(
-            id: UUID(),
-            url: url,
-            title: detail?.vod_name ?? item.vod_name,
-            vodId: item.vod_id,
-            sourceKey: sourceKey,
-            episodeName: episode.name,
-            typeName: detail?.type_name ?? item.type_name,
-            image: detail?.vod_pic ?? item.vod_pic
-        )
     }
 
     private func load() async {

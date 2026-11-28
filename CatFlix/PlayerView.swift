@@ -2,6 +2,8 @@ import SwiftUI
 import AVKit
 
 // 系统播放器：mp4 / m3u8 等原生格式，支持画中画与系统控制。
+// 对 https 媒体走 SecureHLSLoader（自定义 scheme + trust-all 代理），
+// 解决 iOS 15.3 不信任新证书链导致黑屏 / --:-- / 闪退的问题。
 struct PlayerView: UIViewControllerRepresentable {
     let url: URL
     let title: String
@@ -13,13 +15,27 @@ struct PlayerView: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
-        let player = AVPlayer(url: url)
+
+        // https 媒体改写为自定义 scheme，交给 SecureHLSLoader 用 trust-all 会话加载；
+        // http 媒体无需证书信任，保持原样。
+        let asset: AVURLAsset
+        if let rewritten = SecureHLSLoader.rewriteForPlayer(url.absoluteString),
+           rewritten.scheme == SecureHLSLoader.scheme {
+            asset = AVURLAsset(url: rewritten)
+            asset.resourceLoader.setDelegate(SecureHLSLoader.shared, queue: .global(qos: .userInitiated))
+        } else {
+            asset = AVURLAsset(url: url)
+        }
+
+        let item = AVPlayerItem(asset: asset)
+        let player = AVPlayer(playerItem: item)
         controller.player = player
         controller.title = title
         controller.allowsPictureInPicturePlayback = true
         controller.videoGravity = .resizeAspect
 
         let onProgress = context.coordinator.onProgress
+        context.coordinator.player = player
         context.coordinator.timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(value: 1, timescale: 1),
             queue: .main
@@ -39,15 +55,18 @@ struct PlayerView: UIViewControllerRepresentable {
 
     static func dismantleUIViewController(_ uiViewController: AVPlayerViewController,
                                           coordinator: Coordinator) {
-        if let observer = coordinator.timeObserver, let player = uiViewController.player {
+        if let observer = coordinator.timeObserver, let player = coordinator.player {
             player.removeTimeObserver(observer)
         }
-        uiViewController.player?.pause()
+        coordinator.player?.pause()
+        coordinator.player = nil
+        uiViewController.player = nil
     }
 
     final class Coordinator {
         let onProgress: (Double) -> Void
         var timeObserver: Any?
+        weak var player: AVPlayer?
 
         init(onProgress: @escaping (Double) -> Void) {
             self.onProgress = onProgress
