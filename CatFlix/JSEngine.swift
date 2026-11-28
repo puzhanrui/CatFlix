@@ -163,13 +163,16 @@ final class JSSpiderEngine {
         let sem = DispatchSemaphore(value: 0)
         var result: [String: Any] = ["body": "", "code": 0, "headers": [:]]
         guard let u = URL(string: url) else { sem.signal(); return bridge(result) }
-        var r = URLRequest(url: u)
+
+        // 使用 NSMutableURLRequest（Objective-C 属性）而不是 Swift URLRequest 结构体，
+        // 避免引入 iOS 16 才有的 Swift Foundation 符号（URLRequest.httpMethod 等）。
+        let r = NSMutableURLRequest(url: u)
         r.httpMethod = method
         r.timeoutInterval = 30
         for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
         if let bd = bodyData { r.httpBody = bd }
 
-        let task = URLSession.shared.dataTask(with: r) { data, resp, _ in
+        let task = URLSession.shared.dataTask(with: r as URLRequest) { data, resp, _ in
             var code = 0
             var hdrs: [String: String] = [:]
             if let http = resp as? HTTPURLResponse {
