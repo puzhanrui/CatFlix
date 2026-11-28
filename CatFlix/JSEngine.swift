@@ -5,11 +5,13 @@ import CryptoKit
 enum SpiderError: LocalizedError {
     case loadFailed(String)
     case callFailed(String)
+    case serverScript(String)
 
     var errorDescription: String? {
         switch self {
         case .loadFailed(let m): return "加载爬虫失败：\(m)"
         case .callFailed(let m): return "调用爬虫失败：\(m)"
+        case .serverScript(let m): return "该脚本不是客户端爬虫：\(m)"
         }
     }
 }
@@ -55,6 +57,20 @@ final class JSSpiderEngine {
                !fn.isUndefined, !fn.isNull {
                 methods.insert(name)
             }
+        }
+
+        // 诊断：脚本导出了对象，却没有任何 spider 接口，且带 start/stop —— 典型的 Node 服务端程序
+        // （如 kstore 那种把整个后端打包成 index.js 的源），手机 JS 引擎无法当爬虫执行。
+        if methods.isEmpty {
+            let hasStart = spider.objectForKeyedSubscript("start")?.isObject ?? false
+            let hasStop = spider.objectForKeyedSubscript("stop")?.isObject ?? false
+            if hasStart && hasStop {
+                throw SpiderError.serverScript(
+                    "这是 Node.js 服务端程序（导出 start/stop），不是 CatVod 爬虫脚本。" +
+                    "它需要部署在服务器上运行，无法在 App 内执行。请换用正规 spider 脚本（含 homeContent/searchContent）。"
+                )
+            }
+            throw SpiderError.loadFailed("脚本未导出任何 spider 接口（homeContent/searchContent/detailContent/playerContent）")
         }
     }
 
@@ -107,6 +123,22 @@ final class JSSpiderEngine {
             return Insecure.MD5.hash(data: d).map { String(format: "%02x", $0) }.joined()
         }
         context.setObject(md5fn, forKeyedSubscript: "md5" as NSString)
+
+        // console.log -> print（不少脚本用 console.log 调试）
+        let console = JSValue(newObjectIn: context)
+        console?.setObject(printFn, forKeyedSubscript: "log" as NSString)
+        context.setObject(console, forKeyedSubscript: "console" as NSString)
+
+        // 同步版 setTimeout / clearTimeout：爬虫接口需同步返回结果，
+        // 这里立即执行回调（忽略延时）以保证脚本流程不被打断。
+        let setTimeoutFn: @convention(block) (JSValue, Double) -> JSValue = { [weak self] fn, _ in
+            if fn.isObject { _ = fn.call(withArguments: []) }
+            return JSValue(nullIn: self?.context)
+        }
+        context.setObject(setTimeoutFn, forKeyedSubscript: "setTimeout" as NSString)
+        let noop: @convention(block) (JSValue) -> Void = { _ in }
+        context.setObject(noop, forKeyedSubscript: "clearTimeout" as NSString)
+        context.setObject(noop, forKeyedSubscript: "clearInterval" as NSString)
     }
 
     private func nativeRequest(url: String, opts: JSValue) -> JSValue {
