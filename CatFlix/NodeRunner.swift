@@ -107,9 +107,17 @@ final class NodeRunner {
     // 把 App bundle 里的 nodejs-project 拷贝到可写沙盒。
     // 只在首次或版本变化时覆盖（用 md5 标记判断），避免每次启动都拷 6MB。
     private func deployRuntime() -> Bool {
-        guard let bundleRoot = Bundle.main.resourceURL?
-                .appendingPathComponent("nodejs-project") else { return false }
+        guard let bundle = Bundle.main.resourceURL else { return false }
         let fm = FileManager.default
+
+        // XcodeGen 可能把资源保留成 nodejs-project/source/index.js，
+        // 也可能平铺成 bundle 根目录的 index.js，两种都兼容。
+        let candidates = [
+            bundle.appendingPathComponent("nodejs-project/source/index.js"),
+            bundle.appendingPathComponent("source/index.js"),
+            bundle.appendingPathComponent("index.js")
+        ]
+        let bundledEntry = candidates.first { fm.fileExists(atPath: $0.path) }
 
         do {
             try fm.createDirectory(atPath: nodeHome, withIntermediateDirectories: true)
@@ -117,15 +125,23 @@ final class NodeRunner {
             // 猫源 index.js：优先用沙盒里已下载的新版本，否则用内置版
             let dstEntry = URL(fileURLWithPath: entryPath)
             if !fm.fileExists(atPath: entryPath) {
-                let src = bundleRoot.appendingPathComponent("source/index.js")
+                guard let src = bundledEntry else {
+                    print("[NodeRunner] bundle 内找不到猫源 index.js，候选: \(candidates.map { $0.path })")
+                    return false
+                }
                 try fm.copyItem(at: src, to: dstEntry)
             }
 
-            // 守护模块（worker 运行时等）——若将来启用 worker 隔离才需要，先一并拷入
+            // 守护模块（worker 隔离才需要，非必需）：平铺或子目录都尝试拷入
             let libDst = (nodeHome as NSString).appendingPathComponent("lib")
             if !fm.fileExists(atPath: libDst) {
-                try fm.copyItem(at: bundleRoot.appendingPathComponent("lib"),
-                                to: URL(fileURLWithPath: libDst))
+                let libSources = [
+                    bundle.appendingPathComponent("nodejs-project/lib"),
+                    bundle.appendingPathComponent("lib")
+                ]
+                if let libSrc = libSources.first(where: { fm.fileExists(atPath: $0.path) }) {
+                    try? fm.copyItem(at: libSrc, to: URL(fileURLWithPath: libDst))
+                }
             }
 
             // 猫源要写 .cache 到 __dirname/../.cache，确保上级目录可写
