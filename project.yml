@@ -24,3 +24,4 @@ targets:
       - path: CatFlix
         excludes:
           - Info.plist
+          - "*.md"
