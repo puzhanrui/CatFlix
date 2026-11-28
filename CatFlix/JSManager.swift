@@ -33,7 +33,7 @@ final class JSManager {
         guard let url = URL(string: jsUrl) else {
             throw SpiderError.loadFailed("非法的猫源地址：\(jsUrl)")
         }
-        let (data, response) = try await URLSession.shared.data(from: url)
+        let (data, response) = try await Net.session.data(from: url)
         if let http = response as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {
             throw SpiderError.loadFailed("下载 JS 失败（HTTP \(http.statusCode)）：\(jsUrl)")
@@ -68,7 +68,7 @@ final class JSManager {
         guard let url = URL(string: api) else {
             throw SpiderError.loadFailed("非法的 MD5 地址：\(api)")
         }
-        let (data, response) = try await URLSession.shared.data(from: url)
+        let (data, response) = try await Net.session.data(from: url)
         if let http = response as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {
             throw SpiderError.loadFailed("读取 MD5 失败（HTTP \(http.statusCode)）")

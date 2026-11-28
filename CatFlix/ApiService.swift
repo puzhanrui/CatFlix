@@ -18,7 +18,7 @@ final class ApiService {
         }
         components.queryItems = items
         guard let url = components.url else { throw URLError(.badURL) }
-        let (data, _) = try await URLSession.shared.data(from: url)
+        let (data, _) = try await Net.session.data(from: url)
         let response = try JSONDecoder().decode(VodListResponse.self, from: data)
         return (response.list, response.class)
     }
@@ -35,7 +35,7 @@ final class ApiService {
             URLQueryItem(name: "ids", value: id)
         ]
         guard let url = components.url else { throw URLError(.badURL) }
-        let (data, _) = try await URLSession.shared.data(from: url)
+        let (data, _) = try await Net.session.data(from: url)
         let response = try JSONDecoder().decode(VodDetailResponse.self, from: data)
         return response.list.first
     }
@@ -53,7 +53,7 @@ final class ApiService {
             URLQueryItem(name: "pg", value: "\(page)")
         ]
         guard let url = components.url else { throw URLError(.badURL) }
-        let (data, _) = try await URLSession.shared.data(from: url)
+        let (data, _) = try await Net.session.data(from: url)
         let response = try JSONDecoder().decode(VodListResponse.self, from: data)
         return response.list
     }

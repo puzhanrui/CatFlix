@@ -172,7 +172,7 @@ final class JSSpiderEngine {
         for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
         if let bd = bodyData { r.httpBody = bd }
 
-        let task = URLSession.shared.dataTask(with: r as URLRequest) { data, resp, _ in
+        let task = Net.session.dataTask(with: r as URLRequest) { data, resp, _ in
             var code = 0
             var hdrs: [String: String] = [:]
             if let http = resp as? HTTPURLResponse {

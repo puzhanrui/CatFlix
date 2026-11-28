@@ -1,0 +1,34 @@
+import Foundation
+import Security
+
+// 统一网络会话：信任所有证书。
+// 猫源服务器常用自签名或新签发的证书链，iOS 15.3 等老系统的根证书库较旧，
+// 系统默认 URLSession.shared 会直接报 "SSL 错误"（NSURLErrorSecureConnectionFailed）。
+// 这里在 TLS 挑战阶段放行 serverTrust，使 App 能连上任意 HTTPS 猫源。
+final class TrustAllDelegate: NSObject, URLSessionDelegate {
+    static let shared = TrustAllDelegate()
+
+    func urlSession(_ session: URLSession,
+                    didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            // 放行证书信任，让老系统也能连新证书链的源站。
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+}
+
+enum Net {
+    // 注意：不能复用 URLSession.shared（它用的是系统默认 delegate，会拒绝证书）。
+    static let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 60
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg, delegate: TrustAllDelegate.shared, delegateQueue: nil)
+    }()
+}

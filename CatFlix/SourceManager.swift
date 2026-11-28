@@ -135,7 +135,7 @@ final class SourceManager: ObservableObject {
     static func fetchSubscription(from raw: String) async throws -> [MaoSource] {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed) else { throw SourceParseError.invalidFormat }
-        let (data, response) = try await URLSession.shared.data(from: url)
+        let (data, response) = try await Net.session.data(from: url)
         if let http = response as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {
             throw SourceParseError.invalidFormat
