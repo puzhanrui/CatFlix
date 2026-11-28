@@ -63,6 +63,9 @@ final class NodeRunner {
             setenv("NODE_ENV", "production", 1)
             // 关掉猫源面向 Dart/终端的花哨日志，减少内存与输出开销
             setenv("NODE_NO_WARNINGS", "1", 1)
+            // 猫源用 process.cwd() 读写部分数据，iOS 默认 cwd 是只读的 "/"，
+            // 先切到可写沙盒目录，避免写缓存失败导致启动异常。
+            self.nodeHome.withCString { chdir($0) }
 
             // node_start 签名与 main(int argc, char *argv[]) 一致：
             // argv[0] 是程序名，argv[1] 是脚本路径，数组以 nil 结尾。
@@ -144,9 +147,13 @@ final class NodeRunner {
                 }
             }
 
-            // 猫源要写 .cache 到 __dirname/../.cache，确保上级目录可写
-            let cache = (nodeHome as NSString).appendingPathComponent(".cache")
-            try fm.createDirectory(atPath: cache, withIntermediateDirectories: true)
+            // 猫源要写 .cache 到 __dirname/../.cache（__dirname = nodeHome），
+            // 即 Application Support/.cache，同时兼容 nodeHome/.cache。
+            let parent = (nodeHome as NSString).deletingLastPathComponent
+            try fm.createDirectory(atPath: (parent as NSString).appendingPathComponent(".cache"),
+                                   withIntermediateDirectories: true)
+            try fm.createDirectory(atPath: (nodeHome as NSString).appendingPathComponent(".cache"),
+                                   withIntermediateDirectories: true)
 
             return fm.fileExists(atPath: entryPath)
         } catch {
