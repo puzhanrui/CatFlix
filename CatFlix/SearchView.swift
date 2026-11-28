@@ -2,6 +2,9 @@ import SwiftUI
 
 struct SearchView: View {
     @EnvironmentObject var sourceManager: SourceManager
+    @EnvironmentObject var selection: SelectionManager
+    @Environment(\.presentationMode) private var presentationMode
+
     @State private var query = ""
     @State private var results: [VideoItem] = []
     @State private var isLoading = false
@@ -9,67 +12,153 @@ struct SearchView: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        NavigationView {
-            VStack {
-                if results.isEmpty && !isLoading {
-                    if didSearch {
-                        Text(errorMessage ?? "没有找到结果").foregroundColor(.secondary).padding()
-                    } else if sourceManager.active == nil {
-                        Text("请先在「源管理」中添加猫源").foregroundColor(.secondary).padding()
-                    } else {
-                        Text("输入关键词搜索 \(sourceManager.active?.name ?? "")")
-                            .foregroundColor(.secondary).padding()
+        ZStack(alignment: .top) {
+            AppTheme.pageBackground
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                searchBar
+                content
+            }
+        }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                presentationMode.wrappedValue.dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(AppTheme.ink)
+                    .frame(width: 40, height: 44)
+                    .background(AppTheme.cardFill)
+                    .clipShape(Circle())
+            }
+            .buttonStyle(PlainButtonStyle())
+
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundColor(AppTheme.secondary)
+                TextField("搜索片名、演员、年份", text: $query)
+                    .textFieldStyle(PlainTextFieldStyle())
+                    .submitLabel(.search)
+                    .onSubmit { runSearch() }
+
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        results = []
+                        didSearch = false
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundColor(AppTheme.secondary)
                     }
-                } else {
-                    List {
-                        ForEach(results) { item in
-                            NavigationLink(destination: DetailView(item: item)) {
-                                HStack {
-                                    AsyncImage(url: URL(string: item.vod_pic)) { phase in
-                                        if case .success(let img) = phase {
-                                            img.resizable().scaledToFill()
-                                        } else {
-                                            Color(.systemGray4)
-                                        }
-                                    }
-                                    .frame(width: 50, height: 70)
-                                    .clipped()
-                                    .cornerRadius(4)
-                                    VStack(alignment: .leading) {
-                                        Text(item.vod_name).font(.subheadline)
-                                        if let remarks = item.vod_remarks, !remarks.isEmpty {
-                                            Text(remarks).font(.caption2).foregroundColor(.secondary)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    .buttonStyle(PlainButtonStyle())
                 }
             }
-            .navigationTitle("搜索")
-            .searchable(text: $query, prompt: "搜索影视名称")
-            .onSubmit(of: .search) { runSearch() }
-            .overlay(isLoading ? ProgressView().scaleEffect(1.5) : nil)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(AppTheme.cardFill)
+            .cornerRadius(22)
+
+            Button(action: runSearch) {
+                Text("搜索")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(AppTheme.coolGradient())
+                    .cornerRadius(20)
+            }
+            .buttonStyle(PlainButtonStyle())
         }
-        .navigationViewStyle(.stack)
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if isLoading {
+            ProgressView("正在搜索…")
+                .foregroundColor(AppTheme.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 120)
+        } else if results.isEmpty {
+            if didSearch {
+                EmptyStateView(systemImage: "magnifyingglass",
+                               title: "没有找到结果",
+                               message: errorMessage ?? "换个关键词试试，或者切换其他猫源。",
+                               buttonTitle: "重试") { runSearch() }
+            } else {
+                VStack(spacing: 12) {
+                    Image(systemName: "magnifyingglass.circle")
+                        .font(.system(size: 36, weight: .light))
+                        .foregroundColor(AppTheme.accent)
+                    Text("想看什么，搜一下")
+                        .font(.headline)
+                        .foregroundColor(AppTheme.ink)
+                    Text("当前源：\(sourceManager.active?.name ?? "未设置")")
+                        .font(.caption)
+                        .foregroundColor(AppTheme.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 120)
+            }
+        } else {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("找到 \(results.count) 部作品")
+                        .font(.caption)
+                        .foregroundColor(AppTheme.secondary)
+                        .padding(.horizontal, 18)
+
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 100, maximum: 132), spacing: 16)],
+                        spacing: 20
+                    ) {
+                        ForEach(results) { item in
+                            Button {
+                                selection.selectedItem = item
+                            } label: {
+                                PosterCard(item: item, width: 108)
+                            }
+                            .buttonStyle(PlainButtonStyle())
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                }
+                .padding(.bottom, 30)
+            }
+        }
     }
 
     private func runSearch() {
-        let keyword = query.trimmingCharacters(in: .whitespaces)
-        guard !keyword.isEmpty, let source = sourceManager.active else { return }
+        let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return }
+        guard let source = sourceManager.active else {
+            errorMessage = "请先添加猫源"
+            didSearch = true
+            return
+        }
+
         isLoading = true
         didSearch = true
-        results = []
         errorMessage = nil
+        results = []
+
         Task {
             do {
                 let items = try await ApiService.search(source: source, keyword: keyword)
-                await MainActor.run { results = items; isLoading = false }
+                await MainActor.run {
+                    results = items
+                    isLoading = false
+                }
             } catch {
                 await MainActor.run {
                     isLoading = false
-                    errorMessage = "搜索失败：\(error.localizedDescription)"
+                    errorMessage = error.localizedDescription
                 }
             }
         }

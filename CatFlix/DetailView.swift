@@ -1,137 +1,322 @@
 import SwiftUI
-import AVKit
 
 struct DetailView: View {
     let item: VideoItem
+
     @EnvironmentObject var sourceManager: SourceManager
+    @EnvironmentObject var library: LibraryStore
+    @EnvironmentObject var selection: SelectionManager
+    @Environment(\.presentationMode) private var presentationMode
+
     @State private var detail: VodDetail?
     @State private var groups: [PlayGroup] = []
+    @State private var selectedLine = 0
     @State private var isLoading = true
     @State private var errorMessage: String?
-    @State private var selectedEpisode: PlayEpisode?
-    @State private var showPlayer = false
+    @State private var alertMessage: String?
+
+    private var sourceKey: String { sourceManager.active?.key ?? "" }
 
     var body: some View {
-        ScrollView {
+        ZStack(alignment: .top) {
+            AppTheme.pageBackground
+                .ignoresSafeArea()
+
+            ScrollView(.vertical, showsIndicators: false) {
+                hero
+                info
+            }
+
+            topBar
+        }
+        .alert(item: Binding(
+            get: { alertMessage.map { AlertMessage(text: $0) } },
+            set: { _ in alertMessage = nil }
+        )) { message in
+            Alert(title: Text("提示"), message: Text(message.text), dismissButton: .default(Text("好的")))
+        }
+        .onAppear { Task { await load() } }
+    }
+
+    private struct AlertMessage: Identifiable {
+        let id = UUID()
+        let text: String
+    }
+
+    // MARK: - 顶部剧照
+
+    private var hero: some View {
+        ZStack(alignment: .bottomLeading) {
+            BackdropImage(url: detail?.vod_pic ?? item.vod_pic)
+                .frame(height: 500)
+
+            LinearGradient(
+                colors: [
+                    Color.black.opacity(0.30),
+                    Color.black.opacity(0.10),
+                    Color.black.opacity(0.88)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 500)
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text(detail?.vod_name ?? item.vod_name)
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .foregroundColor(.white)
+                    .lineLimit(2)
+
+                HStack(spacing: 8) {
+                    InfoTag(text: detail?.type_name ?? item.type_name ?? "影视", color: AppTheme.pink)
+                    InfoTag(text: detail?.vod_year ?? item.vod_year ?? "最新", color: AppTheme.blue)
+                    InfoTag(text: sourceManager.active?.name ?? "猫源", color: AppTheme.green)
+                }
+
+                if let content = detail?.vod_content, !content.isEmpty {
+                    Text(content)
+                        .font(.footnote)
+                        .foregroundColor(.white.opacity(0.78))
+                        .lineLimit(3)
+                }
+
+                HStack(spacing: 12) {
+                    Button {
+                        playFirstEpisode()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "play.fill")
+                            Text(firstEpisodeTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 12)
+                        .background(Capsule().fill(Color.white))
+                    }
+                    .buttonStyle(PlainButtonStyle())
+
+                    Button {
+                        library.toggleFavorite(item, sourceKey: sourceKey)
+                    } label: {
+                        Image(systemName: library.isFavorite(item, sourceKey: sourceKey)
+                              ? "heart.fill" : "heart")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundColor(library.isFavorite(item, sourceKey: sourceKey)
+                                             ? AppTheme.pink : .white)
+                            .frame(width: 44, height: 44)
+                            .background(Circle().fill(Color.white.opacity(0.20)))
+                    }
+                    .buttonStyle(PlainButtonStyle())
+
+                    Button {
+                        library.toggleWatchlist(item, sourceKey: sourceKey)
+                    } label: {
+                        Image(systemName: library.isInWatchlist(item, sourceKey: sourceKey)
+                              ? "bookmark.fill" : "bookmark")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundColor(library.isInWatchlist(item, sourceKey: sourceKey)
+                                             ? AppTheme.orange : .white)
+                            .frame(width: 44, height: 44)
+                            .background(Circle().fill(Color.white.opacity(0.20)))
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                }
+                .padding(.top, 4)
+            }
+            .padding(20)
+            .padding(.bottom, 8)
+        }
+    }
+
+    private var topBar: some View {
+        HStack {
+            Button {
+                presentationMode.wrappedValue.dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 40, height: 40)
+                    .background(Circle().fill(Color.black.opacity(0.35)))
+            }
+            .buttonStyle(PlainButtonStyle())
+
+            Spacer()
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 10)
+    }
+
+    // MARK: - 详情信息
+
+    private var info: some View {
+        VStack(alignment: .leading, spacing: 18) {
             if isLoading && detail == nil {
-                ProgressView().padding()
-            } else if let errorMessage = errorMessage, detail == nil {
-                Text(errorMessage).foregroundColor(.red).padding()
-            } else if let detail = detail {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(alignment: .top, spacing: 12) {
-                        AsyncImage(url: URL(string: detail.vod_pic)) { phase in
-                            if case .success(let img) = phase {
-                                img.resizable().scaledToFill()
-                            } else {
-                                Color(.systemGray4)
-                            }
+                ProgressView("正在加载详情…")
+                    .foregroundColor(AppTheme.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 60)
+            } else if let error = errorMessage, detail == nil {
+                EmptyStateView(systemImage: "exclamationmark.triangle",
+                               title: "详情加载失败",
+                               message: error,
+                               buttonTitle: "重试") { Task { await load() } }
+            } else {
+                if let director = detail?.vod_director, !director.isEmpty {
+                    SoftCard {
+                        HStack(alignment: .top, spacing: 12) {
+                            Text("导演").font(.caption).foregroundColor(AppTheme.secondary)
+                            Text(director)
+                                .font(.subheadline)
+                                .foregroundColor(AppTheme.ink)
+                            Spacer()
                         }
-                        .frame(width: 110, height: 160)
-                        .clipped()
-                        .cornerRadius(8)
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(detail.vod_name).font(.headline)
-                            if let year = detail.vod_year, !year.isEmpty {
-                                Text("年份：\(year)").font(.caption).foregroundColor(.secondary)
-                            }
-                            if let type = detail.type_name, !type.isEmpty {
-                                Text("类型：\(type)").font(.caption).foregroundColor(.secondary)
-                            }
-                        }
-                    }
-
-                    if let content = detail.vod_content, !content.isEmpty {
-                        Text(content).font(.footnote).foregroundColor(.secondary)
-                    }
-
-                    if !groups.isEmpty {
-                        ForEach(groups) { group in
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(group.name).font(.subheadline).bold()
-                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 72))], spacing: 8) {
-                                    ForEach(group.episodes) { ep in
-                                        Button(action: { play(ep) }) {
-                                            Text(ep.name)
-                                                .font(.caption)
-                                                .frame(maxWidth: .infinity)
-                                                .padding(.vertical, 6)
-                                                .background(Color(.systemGray5))
-                                                .cornerRadius(8)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        Text("该资源暂无播放地址").foregroundColor(.secondary).padding()
                     }
                 }
-                .padding()
+
+                if let actor = detail?.vod_actor, !actor.isEmpty {
+                    SoftCard {
+                        HStack(alignment: .top, spacing: 12) {
+                            Text("主演").font(.caption).foregroundColor(AppTheme.secondary)
+                            Text(actor)
+                                .font(.subheadline)
+                                .foregroundColor(AppTheme.ink)
+                                .lineLimit(3)
+                            Spacer()
+                        }
+                    }
+                }
+
+                episodeSection
             }
         }
-        .navigationTitle(item.vod_name)
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear { load() }
-        .fullScreenCover(isPresented: $showPlayer) {
-            playerSheet
-        }
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .padding(.bottom, 36)
     }
 
-    private var playerSheet: some View {
-        ZStack {
-            if let ep = selectedEpisode, let url = URL(string: ep.url) {
-                PlayerView(url: url)
-            }
-            VStack {
-                HStack {
-                    Spacer()
-                    Button(action: { showPlayer = false }) {
-                        Image(systemName: "xmark.circle.fill")
-                            .resizable()
-                            .frame(width: 36, height: 36)
-                            .foregroundColor(.white)
-                            .background(Color.black.opacity(0.4))
-                            .clipShape(Circle())
-                    }
-                    .padding()
-                }
+    private var episodeSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("选集播放")
+                    .font(.title3.weight(.bold))
+                    .foregroundColor(AppTheme.ink)
                 Spacer()
-            }
-        }
-        .background(Color.black)
-        .ignoresSafeArea()
-    }
-
-    private func play(_ ep: PlayEpisode) {
-        selectedEpisode = ep
-        showPlayer = true
-    }
-
-    private func load() {
-        guard let source = sourceManager.active else { return }
-        Task {
-            do {
-                if let d = try await ApiService.fetchDetail(source: source, id: item.vod_id) {
-                    let parsed = parsePlayUrl(d.vod_play_url ?? "")
-                    await MainActor.run {
-                        detail = d
-                        groups = parsed
-                        isLoading = false
-                    }
-                } else {
-                    await MainActor.run {
-                        isLoading = false
-                        errorMessage = "未获取到详情"
+                if groups.count > 1 {
+                    Menu {
+                        ForEach(groups.indices, id: \.self) { index in
+                            Button(groups[index].name) { selectedLine = index }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(groups[safe: selectedLine]?.name ?? "线路1")
+                            Image(systemName: "chevron.down")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(AppTheme.accent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(AppTheme.chipFill)
+                        .cornerRadius(16)
                     }
                 }
-            } catch {
-                await MainActor.run {
-                    isLoading = false
-                    errorMessage = "加载失败：\(error.localizedDescription)"
+            }
+
+            if let group = groups[safe: selectedLine], !group.episodes.isEmpty {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 64, maximum: 88), spacing: 10)],
+                    spacing: 10
+                ) {
+                    ForEach(group.episodes) { episode in
+                        Button { play(episode) } label: {
+                            Text(episode.name)
+                                .font(.caption.weight(.medium))
+                                .foregroundColor(AppTheme.ink)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(AppTheme.chipFill)
+                                .cornerRadius(12)
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                    }
+                }
+            } else {
+                SoftCard {
+                    EmptyStateView(systemImage: "rectangle.and.play.rectangle",
+                                   title: "暂无播放地址",
+                                   message: "该源没有返回可用线路，换一个猫源试试。")
                 }
             }
         }
+    }
+
+    // MARK: - 行为
+
+    private var firstEpisodeTitle: String {
+        if let group = groups[safe: selectedLine], let first = group.episodes.first {
+            return "开始播放 \(first.name)"
+        }
+        return "开始播放"
+    }
+
+    private func playFirstEpisode() {
+        guard let group = groups[safe: selectedLine], let first = group.episodes.first else {
+            alertMessage = "该资源暂无播放地址"
+            return
+        }
+        play(first)
+    }
+
+    private func play(_ episode: PlayEpisode) {
+        guard let url = URL(string: episode.url) else {
+            alertMessage = "播放地址无效：\(episode.url)"
+            return
+        }
+        selection.playback = PlaybackSession(
+            id: UUID(),
+            url: url,
+            title: detail?.vod_name ?? item.vod_name,
+            vodId: item.vod_id,
+            sourceKey: sourceKey,
+            episodeName: episode.name,
+            typeName: detail?.type_name ?? item.type_name,
+            image: detail?.vod_pic ?? item.vod_pic
+        )
+    }
+
+    private func load() async {
+        guard let source = sourceManager.active else {
+            await MainActor.run {
+                isLoading = false
+                errorMessage = "请先添加猫源"
+            }
+            return
+        }
+
+        do {
+            let (fetchedDetail, fetchedGroups) = try await ApiService.resolvePlayGroups(
+                source: source,
+                id: item.vod_id
+            )
+            await MainActor.run {
+                detail = fetchedDetail ?? detail
+                groups = fetchedGroups
+                if selectedLine >= groups.count { selectedLine = 0 }
+                isLoading = false
+            }
+        } catch {
+            await MainActor.run {
+                isLoading = false
+                if detail == nil { errorMessage = error.localizedDescription }
+            }
+        }
+    }
+}
+
+private extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
     }
 }

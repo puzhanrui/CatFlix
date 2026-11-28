@@ -57,4 +57,21 @@ final class ApiService {
         let response = try JSONDecoder().decode(VodListResponse.self, from: data)
         return response.list
     }
+
+    // 详情页：先取详情，优先解析 vod_play_url；JS 源为空时再调用 playerContent 兜底。
+    static func resolvePlayGroups(source: MaoSource, id: String) async throws
+        -> (detail: VodDetail?, groups: [PlayGroup]) {
+        let detail = try await fetchDetail(source: source, id: id)
+        var groups = parsePlayUrl(detail?.vod_play_url ?? "")
+
+        if groups.isEmpty && source.isJSSource {
+            if let url = try await JSManager.shared.playUrl(source: source, flag: "", id: id),
+               let playable = URL(string: url) {
+                groups = [PlayGroup(name: "线路1",
+                                    episodes: [PlayEpisode(name: "播放", url: playable.absoluteString)])]
+            }
+        }
+
+        return (detail, groups)
+    }
 }

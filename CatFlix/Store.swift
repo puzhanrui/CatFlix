@@ -1,0 +1,170 @@
+import Foundation
+import SwiftUI
+
+// MARK: - 收藏 / 待看 / 观看历史
+final class LibraryStore: ObservableObject {
+    static let shared = LibraryStore()
+
+    @Published var favorites: [LibraryEntry] = [] {
+        didSet { save() }
+    }
+    @Published var watchlist: [LibraryEntry] = [] {
+        didSet { save() }
+    }
+    @Published var history: [HistoryEntry] = [] {
+        didSet { save() }
+    }
+
+    private let favoritesKey = "rexcat_favorites"
+    private let watchlistKey = "rexcat_watchlist"
+    private let historyKey = "rexcat_history"
+    private var isRestoring = true
+
+    init() {
+        load()
+        isRestoring = false
+    }
+
+    func isFavorite(_ item: VideoItem, sourceKey: String) -> Bool {
+        favorites.contains { $0.vodId == item.vod_id && $0.sourceKey == sourceKey }
+    }
+
+    func isInWatchlist(_ item: VideoItem, sourceKey: String) -> Bool {
+        watchlist.contains { $0.vodId == item.vod_id && $0.sourceKey == sourceKey }
+    }
+
+    func entry(for item: VideoItem, sourceKey: String) -> LibraryEntry {
+        LibraryEntry(vodId: item.vod_id,
+                     sourceKey: sourceKey,
+                     title: item.vod_name,
+                     image: item.vod_pic,
+                     typeName: item.type_name,
+                     addedAt: Date())
+    }
+
+    func toggleFavorite(_ item: VideoItem, sourceKey: String) {
+        let target = entry(for: item, sourceKey: sourceKey)
+        if let index = favorites.firstIndex(where: { $0.id == target.id }) {
+            favorites.remove(at: index)
+        } else {
+            favorites.insert(target, at: 0)
+        }
+    }
+
+    func toggleWatchlist(_ item: VideoItem, sourceKey: String) {
+        let target = entry(for: item, sourceKey: sourceKey)
+        if let index = watchlist.firstIndex(where: { $0.id == target.id }) {
+            watchlist.remove(at: index)
+        } else {
+            watchlist.insert(target, at: 0)
+        }
+    }
+
+    func record(session: PlaybackSession) {
+        let existing = history.first { $0.vodId == session.vodId && $0.episodeURL == session.url.absoluteString }
+        let entry = HistoryEntry(id: existing?.id ?? UUID(),
+                                 sessionID: session.id,
+                                 vodId: session.vodId,
+                                 sourceKey: session.sourceKey,
+                                 title: session.title,
+                                 image: session.image,
+                                 episodeName: session.episodeName,
+                                 episodeURL: session.url.absoluteString,
+                                 typeName: session.typeName,
+                                 date: Date(),
+                                 progress: existing?.progress ?? 0)
+        history.removeAll { $0.id == entry.id }
+        history.insert(entry, at: 0)
+        if history.count > 200 {
+            history = Array(history.prefix(200))
+        }
+    }
+
+    func updateProgress(sessionID: UUID, progress: Double) {
+        guard let index = history.firstIndex(where: { $0.sessionID == sessionID }) else { return }
+        let clamped = min(max(progress, 0), 1)
+        history[index].progress = clamped
+    }
+
+    func clearHistory() {
+        history.removeAll()
+    }
+
+    private func load() {
+        favorites = loadArray(LibraryEntry.self, key: favoritesKey)
+        watchlist = loadArray(LibraryEntry.self, key: watchlistKey)
+        history = loadArray(HistoryEntry.self, key: historyKey)
+            .sorted { $0.date > $1.date }
+    }
+
+    private func loadArray<T: Decodable>(_ element: T.Type, key: String) -> [T] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let decoded = try? JSONDecoder().decode([T].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private func save() {
+        guard !isRestoring else { return }
+        if let data = try? JSONEncoder().encode(favorites) {
+            UserDefaults.standard.set(data, forKey: favoritesKey)
+        }
+        if let data = try? JSONEncoder().encode(watchlist) {
+            UserDefaults.standard.set(data, forKey: watchlistKey)
+        }
+        if let data = try? JSONEncoder().encode(history) {
+            UserDefaults.standard.set(data, forKey: historyKey)
+        }
+    }
+}
+
+// MARK: - 全局页面跳转 / 播放会话
+enum AppRoute: Identifiable {
+    case detail(VideoItem)
+    case search
+    case player(PlaybackSession)
+
+    var id: String {
+        switch self {
+        case .detail(let item): return "detail-\(item.vod_id)-\(item.vod_name)"
+        case .search: return "search"
+        case .player(let session): return "player-\(session.id.uuidString)"
+        }
+    }
+}
+
+final class SelectionManager: ObservableObject {
+    @Published var route: AppRoute?
+
+    // 保留语义化属性，内部统一收敛到一个 route，避免多个 fullScreenCover 互相覆盖。
+    var selectedItem: VideoItem? {
+        get {
+            if case .detail(let item)? = route { return item }
+            return nil
+        }
+        set { route = newValue.map { AppRoute.detail($0) } }
+    }
+
+    var showSearch: Bool {
+        get {
+            if case .search? = route { return true }
+            return false
+        }
+        set {
+            if newValue {
+                route = .search
+            } else if case .search? = route {
+                route = nil
+            }
+        }
+    }
+
+    var playback: PlaybackSession? {
+        get {
+            if case .player(let session)? = route { return session }
+            return nil
+        }
+        set { route = newValue.map { AppRoute.player($0) } }
+    }
+}

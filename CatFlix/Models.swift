@@ -32,6 +32,11 @@ struct VodClass: Codable, Identifiable, Hashable {
         type_id = flexString(c, .type_id)
         type_name = flexString(c, .type_name)
     }
+
+    init(type_id: String, type_name: String) {
+        self.type_id = type_id
+        self.type_name = type_name
+    }
 }
 
 // 猫源返回的 JSON 字段类型经常不稳定（vod_id 可能是数字、字段可能缺失），
@@ -73,6 +78,21 @@ struct VideoItem: Identifiable, Codable, Hashable {
         vod_remarks = flexOptional(c, .vod_remarks)
         type_name = flexOptional(c, .type_name)
         vod_year = flexOptional(c, .vod_year)
+    }
+
+    // 方便从收藏 / 历史记录还原成可跳转的条目
+    init(vod_id: String,
+         vod_name: String,
+         vod_pic: String,
+         vod_remarks: String? = nil,
+         type_name: String? = nil,
+         vod_year: String? = nil) {
+        self.vod_id = vod_id
+        self.vod_name = vod_name
+        self.vod_pic = vod_pic
+        self.vod_remarks = vod_remarks
+        self.type_name = type_name
+        self.vod_year = vod_year
     }
 }
 
@@ -188,4 +208,41 @@ func parsePlayUrl(_ raw: String) -> [PlayGroup] {
         }
     }
     return groups
+}
+
+// MARK: - 本地片单 / 历史 / 播放会话
+
+struct LibraryEntry: Codable, Identifiable, Hashable {
+    var id: String { "\(sourceKey)::\(vodId)" }
+    var vodId: String
+    var sourceKey: String
+    var title: String
+    var image: String
+    var typeName: String?
+    var addedAt: Date
+}
+
+struct HistoryEntry: Codable, Identifiable, Hashable {
+    var id: UUID
+    var sessionID: UUID
+    var vodId: String
+    var sourceKey: String
+    var title: String
+    var image: String
+    var episodeName: String
+    var episodeURL: String
+    var typeName: String?
+    var date: Date
+    var progress: Double
+}
+
+struct PlaybackSession: Identifiable {
+    let id: UUID
+    let url: URL
+    let title: String
+    let vodId: String
+    let sourceKey: String
+    let episodeName: String
+    let typeName: String?
+    let image: String
 }
