@@ -1,0 +1,186 @@
+import Foundation
+
+// 通过本地 HTTP 调用 Node 猫源（Fastify 服务端）的 spider 接口。
+//
+// Fastify 猫源把影视接口挂在 /spider/{siteKey}/{type} 前缀下，全部为 POST + JSON body：
+//   POST /spider/{key}/{type}/home
+//   POST /spider/{key}/{type}/category   { cateId/id/tid, page }
+//   POST /spider/{key}/{type}/detail     { id }
+//   POST /spider/{key}/{type}/search     { kw }
+//   POST /spider/{key}/{type}/play       { flag, id }
+// 站点清单来自 GET /config -> video.sites[]，每个 site.api 形如 /spider/xxx/3。
+//
+// 返回体就是标准猫影视 JSON（class/list/vod_* 字段），可直接映射到 CatFlix 模型。
+final class NodeCatClient {
+
+    static let shared = NodeCatClient()
+
+    private var baseURL: String { NodeRunner.shared.baseURL }
+
+    // MARK: - 站点清单
+
+    struct Site: Codable, Identifiable {
+        let key: String
+        let name: String
+        let type: Int
+        let api: String
+        let searchable: Int?
+        let filterable: Int?
+        var id: String { key }
+    }
+
+    private struct ConfigResponse: Codable {
+        let video: Video?
+        struct Video: Codable { let sites: [Site]? }
+    }
+
+    /// 拉取猫源内置的所有站点，转成 CatFlix 源列表。
+    func fetchSites() async throws -> [Site] {
+        guard await NodeRunner.shared.ensureStarted() else {
+            throw NodeError.notReady
+        }
+        let data = try await post("/config", body: [:], method: "GET")
+        let cfg = try JSONDecoder().decode(ConfigResponse.self, from: data)
+        let sites = (cfg.video?.sites ?? []).filter { $0.searchable != 0 }
+        return sites
+    }
+
+    // MARK: - 内容接口
+
+    func home(site: Site) async throws -> (items: [VideoItem], classes: [VodClass]?) {
+        let data = try await call(site, "home", [:])
+        return decodeList(data)
+    }
+
+    func category(site: Site, cateId: String, page: Int) async throws -> (items: [VideoItem], classes: [VodClass]?) {
+        let body: [String: Any] = ["cateId": cateId, "id": cateId, "tid": cateId, "page": page, "pg": page]
+        let data = try await call(site, "category", body)
+        return decodeList(data)
+    }
+
+    func search(site: Site, keyword: String) async throws -> [VideoItem] {
+        let data = try await call(site, "search", ["kw": keyword, "key": keyword])
+        return decodeList(data).items
+    }
+
+    func detail(site: Site, id: String) async throws -> VodDetail? {
+        let data = try await call(site, "detail", ["id": id, "ids": id])
+        let dec = JSONDecoder()
+        if let resp = try? dec.decode(VodDetailResponse.self, from: data) {
+            return resp.list.first
+        }
+        // 有些站点详情直接返回单个对象或 list 里字段不同，做宽容解析
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            var d = VodDetail(vod_id: id, vod_name: "", vod_pic: "")
+            d.vod_id = flex(obj["vod_id"]) ?? id
+            d.vod_name = flex(obj["vod_name"]) ?? ""
+            d.vod_pic = flex(obj["vod_pic"]) ?? ""
+            d.vod_content = flex(obj["vod_content"])
+            d.vod_play_url = flex(obj["vod_play_url"])
+            d.vod_director = flex(obj["vod_director"])
+            d.vod_actor = flex(obj["vod_actor"])
+            d.type_name = flex(obj["type_name"])
+            if !d.vod_name.isEmpty { return d }
+        }
+        return nil
+    }
+
+    /// 解析真实播放地址。猫源 play 接口返回 {url:"..."} 或 {playUrl:"..."}。
+    func playURL(site: Site, flag: String, id: String) async throws -> String? {
+        let data = try await call(site, "play", ["flag": flag, "id": id])
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for k in ["url", "playUrl", "jxUrl", "play_url"] {
+                if let s = flex(obj[k]), !s.isEmpty {
+                    // 猫影视常见前缀：jx|m3u8|mp4 等，取真正地址部分
+                    return cleanPlayURL(s)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func cleanPlayURL(_ raw: String) -> String {
+        var s = raw
+        // 去掉 "jx$$" / "$" 前缀标记
+        if let idx = s.range(of: "$$") { s = String(s[idx.upperBound...]) }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - 底层请求
+
+    private func call(_ site: Site, _ endpoint: String, _ body: [String: Any]) async throws -> Data {
+        guard await NodeRunner.shared.ensureStarted() else { throw NodeError.notReady }
+        let path = "\(site.api)/\(endpoint)"
+        return try await post(path, body: body, method: "POST")
+    }
+
+    private func post(_ path: String, body: [String: Any], method: String) async throws -> Data {
+        guard let url = URL(string: baseURL + path) else { throw NodeError.badURL }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = 40
+        if method == "POST" {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, resp) = try await Net.session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            let msg = String(data: data.prefix(300), encoding: .utf8) ?? ""
+            throw NodeError.http(http.statusCode, path, msg)
+        }
+        return data
+    }
+
+    // MARK: - 解析
+
+    private func decodeList(_ data: Data) -> (items: [VideoItem], classes: [VodClass]?) {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ([], nil)
+        }
+        var classes: [VodClass]?
+        if let cls = obj["class"] as? [[String: Any]] {
+            classes = cls.compactMap { c in
+                guard let tid = flex(c["type_id"]), let name = flex(c["type_name"]) else { return nil }
+                return VodClass(type_id: tid, type_name: name)
+            }
+        }
+        guard let list = obj["list"] as? [[String: Any]] else { return ([], classes) }
+        let items: [VideoItem] = list.compactMap { d in
+            guard let id = flex(d["vod_id"]) else { return nil }
+            return VideoItem(
+                vod_id: id,
+                vod_name: flex(d["vod_name"]) ?? "",
+                vod_pic: flex(d["vod_pic"]) ?? "",
+                vod_remarks: flex(d["vod_remarks"]),
+                type_name: flex(d["type_name"]),
+                vod_year: flex(d["vod_year"])
+            )
+        }
+        return (items, classes)
+    }
+
+    private func flex(_ value: Any?) -> String? {
+        guard let v = value else { return nil }
+        if let s = v as? String { return s.isEmpty ? nil : s }
+        if let i = v as? Int { return String(i) }
+        if let d = v as? Double {
+            let s = String(d)
+            return s.hasSuffix(".0") ? String(s.dropLast(2)) : s
+        }
+        return "\(v)"
+    }
+}
+
+enum NodeError: LocalizedError {
+    case notReady
+    case badURL
+    case http(Int, String, String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notReady: return "Node.js 猫源引擎尚未就绪（正在首次启动，请稍候重试）"
+        case .badURL: return "猫源接口地址无效"
+        case .http(let code, let path, let msg): return "猫源接口 \(path) 返回 \(code)：\(msg)"
+        }
+    }
+}

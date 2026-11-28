@@ -39,6 +39,37 @@ final class SourceManager: ObservableObject {
         } else {
             activeKey = sources.first?.key ?? ""
         }
+
+        // 异步加载 Node 猫源（Fastify 服务端型）的内置站点。
+        // 这类源必须靠内嵌 Node.js 运行时才能跑，站点清单来自 /config。
+        Task { await loadNodeSites() }
+    }
+
+    // 从 Node 猫源拉取站点列表并合并为预设源（缓存到 UserDefaults，离线也能显示）。
+    func loadNodeSites() async {
+        do {
+            let sites = try await NodeCatClient.shared.fetchSites()
+            guard !sites.isEmpty else { return }
+            let nodeSources = sites.map { site in
+                MaoSource(key: "node_\(site.key)",
+                          name: site.name,
+                          api: "node://\(site.key)|\(site.api)",
+                          searchable: Int(site.searchable ?? 1),
+                          isPreset: true)
+            }
+            await MainActor.run {
+                // 移除旧的 Node 预设再加入新的（保留用户自定义源）
+                var merged = self.sources.filter { !$0.key.hasPrefix("node_") }
+                merged = nodeSources + merged
+                self.sources = merged
+                // 首次加载默认选中第一个可用站点
+                if self.activeKey.isEmpty || self.activeKey.hasPrefix("node_") == false {
+                    self.activeKey = nodeSources.first?.key ?? self.activeKey
+                }
+            }
+        } catch {
+            print("[SourceManager] Node 站点加载失败: \(error.localizedDescription)")
+        }
     }
 
     private func loadUserSources() -> [MaoSource] {

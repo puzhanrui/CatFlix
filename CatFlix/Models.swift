@@ -15,6 +15,21 @@ struct MaoSource: Identifiable, Codable, Hashable {
         return a.hasSuffix(".js") || a.hasSuffix(".js.md5")
     }
 
+    // Node 猫源站点：api 形如 "node://<siteKey>|<spiderApiPath>"
+    // 走内嵌 Node.js 运行时 + 本地 HTTP 桥接（NodeCatClient）。
+    var isNodeSource: Bool { api.lowercased().hasPrefix("node://") }
+
+    // 解析 node:// 源，返回 (siteKey, spiderApiPath)
+    var nodeSite: (key: String, apiPath: String)? {
+        guard isNodeSource else { return nil }
+        let rest = String(api.dropFirst("node://".count))
+        let parts = rest.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+        let key = String(parts.first ?? "")
+        let path = parts.count > 1 ? String(parts[1]) : "/spider/\(key)/3"
+        guard !key.isEmpty else { return nil }
+        return (key, path)
+    }
+
     enum CodingKeys: String, CodingKey {
         case key, name, api, searchable
     }

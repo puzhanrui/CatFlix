@@ -20,8 +20,19 @@ targets:
       CODE_SIGNING_ALLOWED: NO
       CODE_SIGNING_REQUIRED: NO
       ENTITLEMENTS_REQUIRED: NO
+      ENABLE_BITCODE: NO
+      FRAMEWORK_SEARCH_PATHS:
+        - "$(PROJECT_DIR)/Vendor/NodeMobile.xcframework/ios-arm64"
+      LD_RUNPATH_SEARCH_PATHS:
+        - "$(inherited) @executable_path/Frameworks"
     sources:
       - path: CatFlix
         excludes:
           - Info.plist
           - "*.md"
+    resources:
+      - path: CatFlix/nodejs-project
+    dependencies:
+      - framework: Vendor/NodeMobile.xcframework/ios-arm64/NodeMobile.framework
+        embed: true
+        codeSign: false

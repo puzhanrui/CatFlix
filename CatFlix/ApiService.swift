@@ -5,6 +5,15 @@ final class ApiService {
 
     static func fetchList(source: MaoSource, typeId: String?, page: Int) async throws
         -> (items: [VideoItem], classes: [VodClass]?) {
+        if source.isNodeSource {
+            guard let ns = source.nodeSite else { return ([], nil) }
+            let site = NodeCatClient.Site(key: ns.key, name: source.name, type: 3,
+                                          api: ns.apiPath, searchable: 1, filterable: 1)
+            if let tid = typeId, !tid.isEmpty {
+                return try await NodeCatClient.shared.category(site: site, cateId: tid, page: page)
+            }
+            return try await NodeCatClient.shared.home(site: site)
+        }
         if source.isJSSource {
             return try await JSManager.shared.fetchHome(source: source, typeId: typeId, page: page)
         }
@@ -24,6 +33,11 @@ final class ApiService {
     }
 
     static func fetchDetail(source: MaoSource, id: String) async throws -> VodDetail? {
+        if source.isNodeSource, let ns = source.nodeSite {
+            let site = NodeCatClient.Site(key: ns.key, name: source.name, type: 3,
+                                          api: ns.apiPath, searchable: 1, filterable: 1)
+            return try await NodeCatClient.shared.detail(site: site, id: id)
+        }
         if source.isJSSource {
             return try await JSManager.shared.detail(source: source, id: id)
         }
@@ -41,6 +55,11 @@ final class ApiService {
     }
 
     static func search(source: MaoSource, keyword: String, page: Int = 1) async throws -> [VideoItem] {
+        if source.isNodeSource, let ns = source.nodeSite {
+            let site = NodeCatClient.Site(key: ns.key, name: source.name, type: 3,
+                                          api: ns.apiPath, searchable: 1, filterable: 1)
+            return try await NodeCatClient.shared.search(site: site, keyword: keyword)
+        }
         if source.isJSSource {
             return try await JSManager.shared.search(source: source, keyword: keyword)
         }
@@ -63,6 +82,17 @@ final class ApiService {
         -> (detail: VodDetail?, groups: [PlayGroup]) {
         let detail = try await fetchDetail(source: source, id: id)
         var groups = parsePlayUrl(detail?.vod_play_url ?? "")
+
+        // Node 猫源：用 /play 接口解析真实播放地址
+        if groups.isEmpty, source.isNodeSource, let ns = source.nodeSite {
+            let site = NodeCatClient.Site(key: ns.key, name: source.name, type: 3,
+                                          api: ns.apiPath, searchable: 1, filterable: 1)
+            if let url = try await NodeCatClient.shared.playURL(site: site, flag: "", id: id),
+               !url.isEmpty {
+                groups = [PlayGroup(name: "线路1",
+                                    episodes: [PlayEpisode(name: "播放", url: url)])]
+            }
+        }
 
         if groups.isEmpty && source.isJSSource {
             if let url = try await JSManager.shared.playUrl(source: source, flag: "", id: id),
