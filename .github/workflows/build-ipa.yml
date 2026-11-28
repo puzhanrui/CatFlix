@@ -1,0 +1,56 @@
+name: Build TrollStore IPA
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Build unsigned archive
+        run: |
+          xcodebuild \
+            -project CatFlix.xcodeproj \
+            -scheme CatFlix \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/build/CatFlix.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            ENTITLEMENTS_REQUIRED=NO \
+            clean archive
+
+      - name: Package unsigned IPA
+        run: |
+          APP="build/CatFlix.xcarchive/Products/Applications/CatFlix.app"
+          if [ ! -d "$APP" ]; then
+            echo "ERROR: app bundle not found at $APP"
+            exit 1
+          fi
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build
+          zip -qry CatFlix.ipa Payload
+          ls -lh CatFlix.ipa
+          shasum -a 256 CatFlix.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CatFlix-TrollStore-IPA
+          path: build/CatFlix.ipa
+          if-no-files-found: error
+          retention-days: 30

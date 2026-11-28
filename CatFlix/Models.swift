@@ -1,0 +1,191 @@
+import Foundation
+
+// 一个影视源（猫源）。JS 源（猫影视系 .js/.js.md5）或苹果CMS v10 HTTP 接口源。
+struct MaoSource: Identifiable, Codable, Hashable {
+    var key: String
+    var name: String
+    var api: String
+    var searchable: Int = 1
+    var isPreset: Bool = false
+    var id: String { key }
+
+    // 判断是 JS 爬虫源（猫影视/影视仓系 .js / .js.md5）还是苹果CMS HTTP 接口源
+    var isJSSource: Bool {
+        let a = api.lowercased()
+        return a.hasSuffix(".js") || a.hasSuffix(".js.md5")
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case key, name, api, searchable
+    }
+}
+
+struct VodClass: Codable, Identifiable, Hashable {
+    var type_id: String
+    var type_name: String
+    var id: String { type_id }
+
+    enum CodingKeys: String, CodingKey { case type_id, type_name }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        type_id = flexString(c, .type_id)
+        type_name = flexString(c, .type_name)
+    }
+}
+
+// 猫源返回的 JSON 字段类型经常不稳定（vod_id 可能是数字、字段可能缺失），
+// 统一用宽容解码，避免一行数据解析失败导致整页白屏。
+private func flexString<K: CodingKey>(_ c: KeyedDecodingContainer<K>, _ key: K) -> String {
+    if let s = try? c.decode(String.self, forKey: key) { return s }
+    if let i = try? c.decode(Int.self, forKey: key) { return String(i) }
+    if let d = try? c.decode(Double.self, forKey: key) {
+        let s = String(d)
+        return s.hasSuffix(".0") ? String(s.dropLast(2)) : s
+    }
+    if let b = try? c.decode(Bool.self, forKey: key) { return b ? "1" : "0" }
+    return ""
+}
+
+private func flexOptional<K: CodingKey>(_ c: KeyedDecodingContainer<K>, _ key: K) -> String? {
+    let s = flexString(c, key)
+    return s.isEmpty ? nil : s
+}
+
+struct VideoItem: Identifiable, Codable, Hashable {
+    var vod_id: String
+    var vod_name: String
+    var vod_pic: String
+    var vod_remarks: String?
+    var type_name: String?
+    var vod_year: String?
+    var id: String { vod_id }
+
+    enum CodingKeys: String, CodingKey {
+        case vod_id, vod_name, vod_pic, vod_remarks, type_name, vod_year
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        vod_id = flexString(c, .vod_id)
+        vod_name = flexString(c, .vod_name)
+        vod_pic = flexString(c, .vod_pic)
+        vod_remarks = flexOptional(c, .vod_remarks)
+        type_name = flexOptional(c, .type_name)
+        vod_year = flexOptional(c, .vod_year)
+    }
+}
+
+struct VodDetail: Codable, Identifiable {
+    var vod_id: String
+    var vod_name: String
+    var vod_pic: String
+    var vod_content: String?
+    var vod_play_url: String?
+    var vod_director: String?
+    var vod_actor: String?
+    var vod_year: String?
+    var type_name: String?
+    var id: String { vod_id }
+
+    enum CodingKeys: String, CodingKey {
+        case vod_id, vod_name, vod_pic, vod_content, vod_play_url
+        case vod_director, vod_actor, vod_year, type_name
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        vod_id = flexString(c, .vod_id)
+        vod_name = flexString(c, .vod_name)
+        vod_pic = flexString(c, .vod_pic)
+        vod_content = flexOptional(c, .vod_content)
+        vod_play_url = flexOptional(c, .vod_play_url)
+        vod_director = flexOptional(c, .vod_director)
+        vod_actor = flexOptional(c, .vod_actor)
+        vod_year = flexOptional(c, .vod_year)
+        type_name = flexOptional(c, .type_name)
+    }
+}
+
+struct PageInfo: Codable {
+    var page: Int?
+    var pagecount: Int?
+    var pagesize: Int?
+    var recordcount: Int?
+}
+
+struct VodListResponse: Codable {
+    var code: Int?
+    var msg: String?
+    var list: [VideoItem]
+    var `class`: [VodClass]?
+    var page: PageInfo?
+
+    enum CodingKeys: String, CodingKey {
+        case code, msg, list, page
+        case `class`
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        code = try? c.decode(Int.self, forKey: .code)
+        msg = try? c.decode(String.self, forKey: .msg)
+        list = (try? c.decode([VideoItem].self, forKey: .list)) ?? []
+        `class` = try? c.decode([VodClass].self, forKey: .class)
+        page = try? c.decode(PageInfo.self, forKey: .page)
+    }
+}
+
+struct VodDetailResponse: Codable {
+    var code: Int?
+    var list: [VodDetail]
+
+    enum CodingKeys: String, CodingKey { case code, list }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        code = try? c.decode(Int.self, forKey: .code)
+        list = (try? c.decode([VodDetail].self, forKey: .list)) ?? []
+    }
+}
+
+struct PlayEpisode: Identifiable, Hashable {
+    var name: String
+    var url: String
+    var id: String { url }
+}
+
+struct PlayGroup: Identifiable, Hashable {
+    var name: String
+    var episodes: [PlayEpisode]
+    var id: String { name }
+}
+
+// 解析 vod_play_url。
+// 格式： 线路1$url1#线路1$url2$$$线路2$url3
+// 用 $$$ 分隔不同播放线路，用 # 分隔同线路下的集数，每集为 "名字$地址"。
+func parsePlayUrl(_ raw: String) -> [PlayGroup] {
+    guard !raw.isEmpty else { return [] }
+    var groups: [PlayGroup] = []
+    let groupStrings = raw.components(separatedBy: "$$$")
+    for (index, group) in groupStrings.enumerated() {
+        let pieces = group.components(separatedBy: "#")
+        var episodes: [PlayEpisode] = []
+        for piece in pieces {
+            let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.components(separatedBy: "$")
+            if parts.count >= 2 {
+                let name = parts[0]
+                let url = parts.dropFirst().joined(separator: "$")
+                episodes.append(PlayEpisode(name: name, url: url))
+            } else if parts.count == 1, let only = parts.first, only.contains("://") {
+                episodes.append(PlayEpisode(name: "播放", url: only))
+            }
+        }
+        if !episodes.isEmpty {
+            groups.append(PlayGroup(name: "线路\(index + 1)", episodes: episodes))
+        }
+    }
+    return groups
+}
