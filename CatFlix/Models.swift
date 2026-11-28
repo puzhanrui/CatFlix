@@ -140,6 +140,22 @@ struct VodDetail: Codable, Identifiable {
         vod_year = flexOptional(c, .vod_year)
         type_name = flexOptional(c, .type_name)
     }
+
+    // 便捷成员构造（供 Node 猫源宽容解析使用）
+    init(vod_id: String, vod_name: String, vod_pic: String,
+         vod_content: String? = nil, vod_play_url: String? = nil,
+         vod_director: String? = nil, vod_actor: String? = nil,
+         vod_year: String? = nil, type_name: String? = nil) {
+        self.vod_id = vod_id
+        self.vod_name = vod_name
+        self.vod_pic = vod_pic
+        self.vod_content = vod_content
+        self.vod_play_url = vod_play_url
+        self.vod_director = vod_director
+        self.vod_actor = vod_actor
+        self.vod_year = vod_year
+        self.type_name = type_name
+    }
 }
 
 struct PageInfo: Codable {
