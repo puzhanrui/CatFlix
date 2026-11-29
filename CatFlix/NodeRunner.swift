@@ -77,9 +77,10 @@ final class NodeRunner {
         return (base as NSString).appendingPathComponent("nodejs")
     }
 
-    // 猫源脚本在沙盒中的绝对路径
+    // 引擎入口：engine-main.js 在主线程当"管家"，把猫源 index.js 放进 worker
+    // 隔离运行（移植自 MiraPlay / iOS Node 最佳实践）。这样猫源崩溃不会带走 App。
     private var entryPath: String {
-        (nodeHome as NSString).appendingPathComponent("index.js")
+        (nodeHome as NSString).appendingPathComponent("engine-main.js")
     }
 
     // MARK: - 启动
@@ -197,17 +198,33 @@ final class NodeRunner {
         do {
             try fm.createDirectory(atPath: nodeHome, withIntermediateDirectories: true)
 
-            // 猫源 index.js：优先用沙盒里已下载的新版本，否则用内置版
-            let dstEntry = URL(fileURLWithPath: entryPath)
-            if !fm.fileExists(atPath: entryPath) {
+            // 1) 猫源本体 index.js（worker 里加载的实际业务脚本）。
+            //    沙盒里已有则保留（可能被在线更新过），否则从 bundle 拷入。
+            let sourceEntryPath = (nodeHome as NSString).appendingPathComponent("index.js")
+            if !fm.fileExists(atPath: sourceEntryPath) {
                 guard let src = bundledEntry else {
                     print("[NodeRunner] bundle 内找不到猫源 index.js，候选: \(candidates.map { $0.path })")
                     return false
                 }
-                try fm.copyItem(at: src, to: dstEntry)
+                try fm.copyItem(at: src, to: URL(fileURLWithPath: sourceEntryPath))
             }
 
-            // 保护入口 engine-boot.js（MiraPlay 同款）：XcodeGen 的 folder 资源
+            // 2) 引擎入口 engine-main.js（worker 隔离 + 指数退避重启）。每次覆盖，
+            //    确保升级后的隔离逻辑生效。
+            let mainDst = URL(fileURLWithPath: entryPath)
+            let mainCandidates = [
+                bundle.appendingPathComponent("engine-main.js"),
+                bundle.appendingPathComponent("nodejs-project/engine-main.js")
+            ]
+            if let mainSrc = mainCandidates.first(where: { fm.fileExists(atPath: $0.path) }) {
+                if fm.fileExists(atPath: mainDst.path) { try? fm.removeItem(at: mainDst) }
+                try fm.copyItem(at: mainSrc, to: mainDst)
+                self.diag("已部署 engine-main.js 引擎入口")
+            } else {
+                self.diag("⚠️ bundle 内找不到 engine-main.js")
+            }
+
+            // 3) 保护入口 engine-boot.js（MiraPlay 同款）：XcodeGen 的 folder 资源
             // 常被平铺到 bundle 根目录，因此平铺与子目录两种路径都尝试。
             // 每次覆盖，确保升级后的保护逻辑生效。
             let bootDst = URL(fileURLWithPath: (nodeHome as NSString).appendingPathComponent("engine-boot.js"))

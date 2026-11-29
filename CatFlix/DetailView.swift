@@ -279,6 +279,10 @@ struct DetailView: View {
 
         // 采集源经常把「网页播放页」当播放地址返回，直接喂给 AVPlayer 会黑屏/闪退。
         // 这里先异步解析出真实 m3u8/mp4 再跳转播放器。解析失败安全回退原地址。
+        //
+        // 播放器改用 UIKit 直接 present（PlayerPresenter），不再走 SwiftUI 的
+        // fullScreenCover(item:) 替换，避免 iOS 15 上详情页→播放页的 present 冲突
+        // 导致的 objc_exception_throw 闪退。
         Task {
             let result = await PlayResolver.shared.resolve(episode.url)
             guard let url = URL(string: result.url) else {
@@ -286,7 +290,7 @@ struct DetailView: View {
                 return
             }
             await MainActor.run {
-                selection.playback = PlaybackSession(
+                let session = PlaybackSession(
                     id: UUID(),
                     url: url,
                     title: title,
@@ -296,6 +300,12 @@ struct DetailView: View {
                     typeName: typeName,
                     image: image
                 )
+                library.record(session: session)
+                PlayerPresenter.present(url: url, title: title) { progress in
+                    library.updateProgress(sessionID: session.id, progress: progress)
+                } onClose: {
+                    // 播放器关闭后无需额外处理；播放记录已在打开时写入。
+                }
             }
         }
     }

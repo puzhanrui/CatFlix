@@ -225,7 +225,7 @@ struct LibraryView: View {
 
                             Button {
                                 guard let url = URL(string: entry.episodeURL) else { return }
-                                selection.playback = PlaybackSession(
+                                let session = PlaybackSession(
                                     id: UUID(),
                                     url: url,
                                     title: entry.title,
@@ -235,6 +235,10 @@ struct LibraryView: View {
                                     typeName: entry.typeName,
                                     image: entry.image
                                 )
+                                library.record(session: session)
+                                PlayerPresenter.present(url: url, title: entry.title) { progress in
+                                    library.updateProgress(sessionID: session.id, progress: progress)
+                                } onClose: {}
                             } label: {
                                 Image(systemName: "play.circle.fill")
                                     .font(.title2)

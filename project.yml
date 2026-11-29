@@ -32,8 +32,9 @@ targets:
           - "*.md"
     resources:
       # 显式声明关键 Node 资源，避免 folder 类型在某些 XcodeGen 版本把子目录
-      # 文件平铺/漏打包。三个文件会被放到 bundle 根目录，NodeRunner 按此查找。
+      # 文件平铺/漏打包。这些文件会被放到 bundle 根目录，NodeRunner 按此查找。
       - path: CatFlix/nodejs-project/source/index.js
+      - path: CatFlix/nodejs-project/engine-main.js
       - path: CatFlix/nodejs-project/engine-boot.js
       - path: CatFlix/nodejs-project/sites.json
     dependencies:
