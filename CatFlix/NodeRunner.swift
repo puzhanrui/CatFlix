@@ -50,7 +50,16 @@ final class NodeRunner {
     }
 
     func diagnosticLog() -> String {
-        (try? String(contentsOf: diagnosticURL, encoding: .utf8)) ?? "（暂无诊断日志）"
+        var parts: [String] = []
+        if let swiftLog = try? String(contentsOf: diagnosticURL, encoding: .utf8) {
+            parts.append("=== Swift 引擎日志 ===\n" + swiftLog)
+        }
+        // Node worker 侧日志（engine-main.js 写入，记录 worker 启停/崩溃/退避重启）。
+        let engineURL = URL(fileURLWithPath: (nodeHome as NSString).appendingPathComponent("engine-diag.log"))
+        if let nodeLog = try? String(contentsOf: engineURL, encoding: .utf8) {
+            parts.append("=== Node 引擎日志 ===\n" + nodeLog)
+        }
+        return parts.isEmpty ? "（暂无诊断日志）" : parts.joined(separator: "\n\n")
     }
 
     private func diag(_ message: String) {
@@ -138,6 +147,8 @@ final class NodeRunner {
             let bootPath = (self.nodeHome as NSString).appendingPathComponent("engine-boot.js")
             setenv("NODE_OPTIONS", "--require=\(bootPath)", 1)
             self.diag("NODE_OPTIONS=--require=\(bootPath)")
+            // Node worker 侧诊断日志路径（engine-main.js 读取此变量）。
+            setenv("CATFLIX_DIAG", (self.nodeHome as NSString).appendingPathComponent("engine-diag.log"), 1)
             // 猫源用 process.cwd() 读写数据，iOS 默认 cwd 只读，先切到可写沙盒。
             self.nodeHome.withCString { chdir($0) }
 
