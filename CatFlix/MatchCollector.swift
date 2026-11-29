@@ -1,5 +1,45 @@
 import Foundation
 
+/// 进程内搜索失败冷却表：search 抛错（403 / 超时）的源，60 秒内不再进入搜索池。
+/// - 只被 MatchCollector 的搜索遍历使用，与详情 / 播放链路完全隔离；
+///   用户点某源播放时仍走该源 /detail /play，不受冷却影响。
+/// - 成功（含空结果）会清除失败记录；60 秒到点自动恢复，绝不永久拉黑。
+/// - NSLock 保护字典，保证 withTaskGroup 并发读写的线程安全。
+private final class SearchCooldown: @unchecked Sendable {
+    static let shared = SearchCooldown()
+
+    /// 冷却窗口（秒）：短时跳过，到点自动重试。
+    private let window: TimeInterval = 60
+    private let lock = NSLock()
+    private var failedAt: [String: Date] = [:]
+
+    /// 该源是否处于冷却期；已过期记录顺手清理，实现自动恢复。
+    func isCooling(_ key: String, now: Date = Date()) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let date = failedAt[key] else { return false }
+        if now.timeIntervalSince(date) >= window {
+            failedAt[key] = nil
+            return false
+        }
+        return true
+    }
+
+    /// search 抛错即视为失败（403 / 超时），记录失败时刻。
+    func markFailure(_ key: String, now: Date = Date()) {
+        lock.lock()
+        defer { lock.unlock() }
+        failedAt[key] = now
+    }
+
+    /// search 成功（含空结果）清除失败记录，与失败标记共同形成「连续失败」判定。
+    func clear(_ key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        failedAt[key] = nil
+    }
+}
+
 /// 匹配资源收集器（v16 / T01）。
 /// 只做「收集 / 去重 / 分组 / 排序 / 截断 / 超时 / 取消」，匹配算法复用
 /// PlayBridgeService 的 candidateTitles / matchScore / searchPool / tier，**不重写打分**。
@@ -8,16 +48,13 @@ final class MatchCollector {
 
     // MARK: - 集中常量（真机可按体感调，不散落硬编码）
 
-    /// 收集上限：控内存与列表长度（T1）。
-    static let defaultLimit = 24
-    /// 总硬超时（秒）：慢源拖累兜底，不会重现干转圈（T2）。
-    static let defaultTimeout: TimeInterval = 15
-    /// T3 快速充分：已完成 ≥12 对（前两批）。
-    private static let fastEnoughPairs = 12
-    /// T3 快速充分：已收集 ≥8 条。
-    private static let fastEnoughEntries = 8
-    /// T3 快速充分：不同来源 ≥3 个。
-    private static let fastEnoughGroups = 3
+    /// 收集上限：控内存与列表长度（T1）。40 条可容纳更多源，避免 24 条
+    /// 截断把靠后的源砍掉（用户核心诉求：一部片看到所有命中的源）。
+    static let defaultLimit = 40
+    /// 总硬超时（秒）：慢源拖累兜底，不再重现干转圈（T2）。
+    /// 不再设「完成 N 源且 M 条」的提前收口门槛——并发批为 12，低门槛
+    /// 等价于第一批就返回，剩余 80 个源永远搜不到。由 deadline + limit + 搜完收口。
+    static let defaultTimeout: TimeInterval = 12
 
     /// 批级任务结果：哨兵的 outcome 为 nil（批级 deadline 到点）。
     /// 用包装类型规避 Optional<Optional<...>> 的解包歧义。
@@ -33,8 +70,8 @@ final class MatchCollector {
     /// - Parameters:
     ///   - media: TMDB 展示条目（仅提取标题，不进播放链路）。
     ///   - sources: 全量猫源。
-    ///   - limit: 条目上限，默认 24。
-    ///   - timeout: 总超时秒数，默认 15。
+    ///   - limit: 条目上限，默认 40。
+    ///   - timeout: 总超时秒数，默认 12。
     ///   - preferOriginal: 原名候选提到最前（「用原名重试」）。
     ///   - progress: 每批后回调当前已收集条数，供页面「已找到 N 条」提示。
     /// - Returns: MatchCollection（值类型，已分组排序并截断）。
@@ -60,8 +97,13 @@ final class MatchCollector {
             }
         }
 
+        // 失败冷却：403 / 超时的源在 60 秒内跳过，避免每次都拖慢搜索；
+        // 冷却只作用于搜索池，用户点某源播放时仍走该源 /detail /play。
         let pool = bridge.searchPool(sources, onlyActive: false)
-        let targets = Array(pool.prefix(bridge.maxSources))
+            .filter { !SearchCooldown.shared.isCooling($0.key) }
+        // 全量遍历（上限 60 控内存/请求量），不再受 bridge.maxSources=12 限制；
+        // bridge() 的命中即停逻辑不受影响。
+        let targets = Array(pool.prefix(min(pool.count, 60)))
 
         // 展开 (标题 × 源) 任务对；可信源已在 pool 前部。
         var pairs: [(title: String, source: MaoSource)] = []
@@ -73,20 +115,14 @@ final class MatchCollector {
 
         // 去重：id = source.key::vod_id，同键只留 score 最高的一条。
         var bestByID: [String: MatchEntry] = [:]
-        var completedPairs = 0
         var hitDeadline = false
         var wasCancelled = false
 
         searchLoop: for batchStart in stride(from: 0, to: pairs.count, by: bridge.concurrencyLimit) {
-            // 每次批次边界检查取消 / 硬超时 / 上限 / T3。
+            // 每次批次边界只检查取消 / 硬超时 / 上限，不再有提前收口门槛。
             if Task.isCancelled { wasCancelled = true; break }
             if Date() >= deadline { hitDeadline = true; break }
             if bestByID.count >= limit { break }
-            if isFastEnough(completedPairs: completedPairs,
-                            entries: bestByID.count,
-                            groups: Set(bestByID.values.map(\.groupKey)).count) {
-                break
-            }
 
             let end = min(batchStart + bridge.concurrencyLimit, pairs.count)
             let batch = Array(pairs[batchStart..<end])
@@ -99,11 +135,23 @@ final class MatchCollector {
                         let title = pair.title
                         let source = pair.source
                         group.addTask {
-                            let items = (try? await ApiService.search(source: source, keyword: title)) ?? []
-                            let outcome = PlayBridgeService.SearchOutcome(
-                                title: title, source: source, items: items
-                            )
-                            return BatchResult(outcome: outcome)
+                            do {
+                                let items = try await ApiService.search(source: source, keyword: title)
+                                // 成功（含空结果）不算失败，撤销可能的旧冷却记录。
+                                SearchCooldown.shared.clear(source.key)
+                                return BatchResult(outcome: PlayBridgeService.SearchOutcome(
+                                    title: title, source: source, items: items
+                                ))
+                            } catch {
+                                // 抛错即视为失败（403 / 超时），进入 60 秒冷却；
+                                // 但批级 deadline 主动 cancelAll 造成的取消不算失败，避免误伤慢源。
+                                if !Task.isCancelled {
+                                    SearchCooldown.shared.markFailure(source.key)
+                                }
+                                return BatchResult(outcome: PlayBridgeService.SearchOutcome(
+                                    title: title, source: source, items: []
+                                ))
+                            }
                         }
                     }
                     // 哨兵：剩余 deadline 到点即返回 nil，触发提前收口。
@@ -126,8 +174,6 @@ final class MatchCollector {
                     }
                     return collected
                 }
-
-            completedPairs += batch.count
 
             // 打分 / 去重只在 group 外串行进行，绝不共享可变状态。
             for outcome in outcomes {
@@ -159,11 +205,6 @@ final class MatchCollector {
             if Task.isCancelled { wasCancelled = true; break }
             if Date() >= deadline { hitDeadline = true; break }
             if bestByID.count >= limit { break }
-            if isFastEnough(completedPairs: completedPairs,
-                            entries: bestByID.count,
-                            groups: Set(bestByID.values.map(\.groupKey)).count) {
-                break
-            }
         }
 
         // 全量排序：先排组（tier → 组最高分降序 → 标签升序），再排组内（分数降序 → 片名升序）。
@@ -224,15 +265,16 @@ final class MatchCollector {
     /// 纯关键词多源并发搜索（搜索页「猫源」标签专用，纯增量接口）。
     ///
     /// 与 collect(media:) 共享批并发 / 哨兵 deadline / 取消 / 上限策略，但不做 TMDB 打分：
-    /// 源站已按关键词过滤，这里只做「按片名 / vod_id 跨源去重 + 源优先排序」。
+    /// 源站已按关键词过滤，这里只做「同源按 source.key::vod_id 去重 + 源优先排序」。
+    /// 同名影片跨源全部保留（用户要求：一部片要显示所有能搜到它的猫源）。
     /// 只在订阅模式下遍历订阅 /config 返回的 searchable node 站点；JSCore 路线已废弃，
     /// .js 源不参与，因此不会再抛「加载爬虫失败：未找到导出的 spider」而整页无结果。
     ///
     /// - Parameters:
     ///   - keyword: 用户输入的搜索词。
     ///   - sources: 全量猫源（内部只取订阅 node 站点）。
-    ///   - limit: 结果上限，默认 24。
-    ///   - timeout: 总硬超时秒数，默认 15。
+    ///   - limit: 结果上限，默认 40。
+    ///   - timeout: 总硬超时秒数，默认 12。
     /// - Returns: 已去重、按源优先排序并截断的 MatchEntry 列表（携带命中源）。
     static func collect(keyword: String,
                         sources: [MaoSource],
@@ -250,29 +292,28 @@ final class MatchCollector {
 
         // searchPool 已过滤 searchable / 低质源；订阅模式下所有 node 源同 tier，
         // 内置白名单不再造成偏移，排序退化为 pool 位次 + 名称。
-        let pool = bridge.searchPool(sources, onlyActive: false).filter { $0.isNodeSource }
+        // 失败冷却的源（403 / 超时）暂时跳过，60 秒后自动恢复尝试。
+        let pool = bridge.searchPool(sources, onlyActive: false)
+            .filter { $0.isNodeSource }
+            .filter { !SearchCooldown.shared.isCooling($0.key) }
         guard !pool.isEmpty else { return [] }
 
-        // 记录 pool 位次：用于去重时确定性地「优先保留首个命中」。
+        // 记录 pool 位次：仅用于批次内 outcomes 的确定性排序（可信源在前）。
         var rankByKey: [String: Int] = [:]
         for (index, source) in pool.enumerated() where rankByKey[source.key] == nil {
             rankByKey[source.key] = index
         }
 
+        // 去重键 = MatchEntry.id（source.key::vod_id）：同一源内同 id 只留一条，
+        // 跨源同名 / 同 vod_id 全部保留，避免一部片只剩 1~2 个源。
         var keptByID: [String: MatchEntry] = [:]
-        var seenNames: Set<String> = []
-        var seenIDs: Set<String> = []
-        var completedPairs = 0
 
         searchLoop: for batchStart in stride(from: 0, to: pool.count, by: bridge.concurrencyLimit) {
+            // 只由取消 / deadline / limit / 搜完全部源收口；不做「首批拿到几条就返回」，
+            // 否则剩余源永远没机会命中（用户要求一部片显示所有能搜到的猫源）。
             if Task.isCancelled { break }
             if Date() >= deadline { break }
             if keptByID.count >= max(0, limit) { break }
-            if isFastEnough(completedPairs: completedPairs,
-                            entries: keptByID.count,
-                            groups: Set(keptByID.values.map(\.groupKey)).count) {
-                break
-            }
 
             let end = min(batchStart + bridge.concurrencyLimit, pool.count)
             let batch = Array(pool[batchStart..<end])
@@ -283,12 +324,22 @@ final class MatchCollector {
                 await withTaskGroup(of: BatchResult.self) { group in
                     for source in batch {
                         group.addTask {
-                            let items = (try? await ApiService.search(source: source,
-                                                                       keyword: trimmed)) ?? []
-                            let outcome = PlayBridgeService.SearchOutcome(
-                                title: trimmed, source: source, items: items
-                            )
-                            return BatchResult(outcome: outcome)
+                            do {
+                                let items = try await ApiService.search(source: source,
+                                                                       keyword: trimmed)
+                                SearchCooldown.shared.clear(source.key)
+                                return BatchResult(outcome: PlayBridgeService.SearchOutcome(
+                                    title: trimmed, source: source, items: items
+                                ))
+                            } catch {
+                                // 批级 deadline 主动取消不算失败，只有真实 403 / 超时才冷却。
+                                if !Task.isCancelled {
+                                    SearchCooldown.shared.markFailure(source.key)
+                                }
+                                return BatchResult(outcome: PlayBridgeService.SearchOutcome(
+                                    title: trimmed, source: source, items: []
+                                ))
+                            }
                         }
                     }
                     group.addTask {
@@ -308,10 +359,8 @@ final class MatchCollector {
                     return collected
                 }
 
-            completedPairs += batch.count
-
-            // task group 返回顺序不确定；先按 tier + pool 位次排好，再串行去重，
-            // 保证同名条目最终留下的是更靠前的源。
+            // task group 返回顺序不确定；先按 tier + pool 位次排好，再串行写入，
+            // 使达到 limit 截断时优先保留更靠前的源（跨源同名不会被互相去重）。
             let ordered = outcomes.compactMap { $0 }.sorted { lhs, rhs in
                 let lt = PlayBridgeService.tier(lhs.source)
                 let rt = PlayBridgeService.tier(rhs.source)
@@ -324,14 +373,7 @@ final class MatchCollector {
             for outcome in ordered {
                 for item in outcome.items where !item.vod_name.isEmpty {
                     let nameKey = item.vod_name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let idKey = item.vod_id.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !nameKey.isEmpty else { continue }
-                    // 同名或同 vod_id 只保留一条（跨源去重）。
-                    if seenNames.contains(nameKey) || (!idKey.isEmpty && seenIDs.contains(idKey)) {
-                        continue
-                    }
-                    seenNames.insert(nameKey)
-                    if !idKey.isEmpty { seenIDs.insert(idKey) }
 
                     // 订阅源同 tier 同 bonus，不再因内置白名单误降权。
                     let score = 100
@@ -344,6 +386,7 @@ final class MatchCollector {
                         sourceLabel: Self.label(from: outcome.source.name),
                         groupKey: outcome.source.key
                     )
+                    // entry.id = source.key::vod_id：同源同 id 覆盖，跨源不互相抵消。
                     keptByID[entry.id] = entry
                     if keptByID.count >= max(0, limit) { break searchLoop }
                 }
@@ -368,12 +411,5 @@ final class MatchCollector {
             character != "|" && character != ":" && character != "：" && !character.isWhitespace
         }
         return String(filtered.prefix(8))
-    }
-
-    /// T3 快速充分：覆盖足够对数 + 足够条数 + 足够来源数时立即返回。
-    private static func isFastEnough(completedPairs: Int, entries: Int, groups: Int) -> Bool {
-        completedPairs >= fastEnoughPairs
-            && entries >= fastEnoughEntries
-            && groups >= fastEnoughGroups
     }
 }

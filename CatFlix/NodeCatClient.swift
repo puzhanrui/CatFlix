@@ -66,7 +66,9 @@ final class NodeCatClient {
     }
 
     func search(site: Site, keyword: String) async throws -> [VideoItem] {
-        let data = try await call(site, "search", ["kw": keyword, "key": keyword])
+        // 只有搜索用短超时：403 / Cloudflare 挑战页等慢源不该占住批级窗口；
+        // 详情页与 /play 仍走 call() 默认的 8s，避免点源播放时概率性失败。
+        let data = try await call(site, "search", ["kw": keyword, "key": keyword], timeout: 5)
         return decodeList(data).items
     }
 
@@ -186,7 +188,10 @@ final class NodeCatClient {
 
     // MARK: - 底层请求
 
-    private func call(_ site: Site, _ endpoint: String, _ body: [String: Any]) async throws -> Data {
+    private func call(_ site: Site,
+                      _ endpoint: String,
+                      _ body: [String: Any],
+                      timeout: TimeInterval = 8) async throws -> Data {
         guard await NodeRunner.shared.ensureStarted() else {
             AppLogger.shared.log(.error, "引擎未就绪，无法请求 \(endpoint)",
                                  screen: "引擎", operation: endpoint)
@@ -194,7 +199,7 @@ final class NodeCatClient {
         }
         let path = "\(site.api)/\(endpoint)"
         do {
-            return try await post(path, body: body, method: "POST")
+            return try await post(path, body: body, method: "POST", timeout: timeout)
         } catch {
             AppLogger.shared.log(.error, "猫源 \(endpoint) 请求失败：\(error.localizedDescription)",
                                  screen: "猫源", operation: endpoint)
@@ -202,11 +207,15 @@ final class NodeCatClient {
         }
     }
 
-    private func post(_ path: String, body: [String: Any], method: String) async throws -> Data {
+    private func post(_ path: String,
+                      body: [String: Any],
+                      method: String,
+                      timeout: TimeInterval = 8) async throws -> Data {
         guard let url = URL(string: baseURL + path) else { throw NodeError.badURL }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.timeoutInterval = 8
+        // 默认 8s 供详情 / 播放 / 站点清单复用；搜索显式传 5s。
+        req.timeoutInterval = timeout
         if method == "POST" {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: body)

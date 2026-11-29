@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// 搜索页（S01）：默认 TMDB 搜索并进入 TMDB 详情；
-/// 「猫源」页签并发遍历订阅脚本 /config 返回的 node 站点，聚合结果后进入真实猫源条目详情。
+/// 搜索页（S01）：默认「猫源」页签，并发遍历订阅脚本 /config 返回的 node 站点，
+/// 聚合结果后进入真实猫源条目详情；「TMDB」页签可切到元数据搜索并进入 TMDB 详情。
 struct SearchView: View {
     @EnvironmentObject var sourceManager: SourceManager
     @EnvironmentObject var selection: SelectionManager
@@ -12,7 +12,7 @@ struct SearchView: View {
     }
 
     @State private var query = ""
-    @State private var scope: Scope = .tmdb
+    @State private var scope: Scope = .mao
     @State private var results: [TmdbMedia] = []
     /// 猫源结果必须携带命中源：DetailView 用 sourceManager.active 取源，
     /// 多源搜索后先切到命中源，才能用正确的源请求详情/播放。

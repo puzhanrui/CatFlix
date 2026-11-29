@@ -24,8 +24,9 @@ final class PlayBridgeService {
     ]
     let maxTitles = 4
     let maxSources = 12
-    /// 并发搜索上限：避免同时发起过多请求拉高内存峰值。
-    let concurrencyLimit = 6
+    /// 并发搜索上限：92 个源时 12 并发约 8 批（原 6 并发需 16 批），
+    /// 减少「每批等最慢源」的累计耗时；仍避免无限并发拉高内存峰值。
+    let concurrencyLimit = 12
 
     /// 单条搜索结果（task group 只返回纯值，不共享可变状态）。
     /// 所有字段均为值类型，标记 @unchecked Sendable 以适配 withTaskGroup 的子任务返回约束。
