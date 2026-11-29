@@ -221,6 +221,140 @@ final class MatchCollector {
         return collection
     }
 
+    /// 纯关键词多源并发搜索（搜索页「猫源」标签专用，纯增量接口）。
+    ///
+    /// 与 collect(media:) 共享批并发 / 哨兵 deadline / 取消 / 上限策略，但不做 TMDB 打分：
+    /// 源站已按关键词过滤，这里只做「按片名 / vod_id 跨源去重 + 可信源优先排序」。
+    /// 只遍历 searchable 的 node 站点，用户手动添加且编译失败的 .js 源不参与，
+    /// 因此不会再因单个坏源抛「加载爬虫失败：未找到导出的 spider」而整页无结果。
+    ///
+    /// - Parameters:
+    ///   - keyword: 用户输入的搜索词。
+    ///   - sources: 全量猫源（内部只取 node 站点）。
+    ///   - limit: 结果上限，默认 24。
+    ///   - timeout: 总硬超时秒数，默认 15。
+    /// - Returns: 已去重、按可信源优先排序并截断的 MatchEntry 列表（携带命中源）。
+    static func collect(keyword: String,
+                        sources: [MaoSource],
+                        limit: Int = defaultLimit,
+                        timeout: TimeInterval = defaultTimeout) async -> [MatchEntry] {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        let start = Date()
+        let deadline = start.addingTimeInterval(timeout)
+        let bridge = PlayBridgeService.shared
+
+        // searchPool 已过滤 searchable / 低质源，并按 tier 把可信 node 排在前面。
+        let pool = bridge.searchPool(sources, onlyActive: false).filter { $0.isNodeSource }
+        guard !pool.isEmpty else { return [] }
+
+        // 记录 pool 位次：用于去重时确定性地「优先保留可信源 / 首个命中」。
+        var rankByKey: [String: Int] = [:]
+        for (index, source) in pool.enumerated() where rankByKey[source.key] == nil {
+            rankByKey[source.key] = index
+        }
+
+        var keptByID: [String: MatchEntry] = [:]
+        var seenNames: Set<String> = []
+        var seenIDs: Set<String> = []
+        var completedPairs = 0
+
+        searchLoop: for batchStart in stride(from: 0, to: pool.count, by: bridge.concurrencyLimit) {
+            if Task.isCancelled { break }
+            if Date() >= deadline { break }
+            if keptByID.count >= max(0, limit) { break }
+            if isFastEnough(completedPairs: completedPairs,
+                            entries: keptByID.count,
+                            groups: Set(keptByID.values.map(\.groupKey)).count) {
+                break
+            }
+
+            let end = min(batchStart + bridge.concurrencyLimit, pool.count)
+            let batch = Array(pool[batchStart..<end])
+            let remaining = max(0, deadline.timeIntervalSinceNow)
+
+            // 与 collect(media:) 同款批级 deadline 竞速：慢源不会拖死整次搜索。
+            let outcomes: [PlayBridgeService.SearchOutcome?] =
+                await withTaskGroup(of: BatchResult.self) { group in
+                    for source in batch {
+                        group.addTask {
+                            let items = (try? await ApiService.search(source: source,
+                                                                       keyword: trimmed)) ?? []
+                            let outcome = PlayBridgeService.SearchOutcome(
+                                title: trimmed, source: source, items: items
+                            )
+                            return BatchResult(outcome: outcome)
+                        }
+                    }
+                    group.addTask {
+                        if remaining > 0 {
+                            try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                        }
+                        return BatchResult(outcome: nil)
+                    }
+                    var collected: [PlayBridgeService.SearchOutcome?] = []
+                    while let result = await group.next() {
+                        if result.outcome == nil {
+                            group.cancelAll()
+                            break
+                        }
+                        collected.append(result.outcome)
+                    }
+                    return collected
+                }
+
+            completedPairs += batch.count
+
+            // task group 返回顺序不确定；先按 tier + pool 位次排好，再串行去重，
+            // 保证同名条目最终留下的是可信源 / 更靠前的源。
+            let ordered = outcomes.compactMap { $0 }.sorted { lhs, rhs in
+                let lt = PlayBridgeService.tier(lhs.source)
+                let rt = PlayBridgeService.tier(rhs.source)
+                if lt != rt { return lt < rt }
+                let li = rankByKey[lhs.source.key] ?? Int.max
+                let ri = rankByKey[rhs.source.key] ?? Int.max
+                return li < ri
+            }
+
+            for outcome in ordered {
+                for item in outcome.items where !item.vod_name.isEmpty {
+                    let nameKey = item.vod_name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let idKey = item.vod_id.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !nameKey.isEmpty else { continue }
+                    // 同名或同 vod_id 只保留一条（跨源去重）。
+                    if seenNames.contains(nameKey) || (!idKey.isEmpty && seenIDs.contains(idKey)) {
+                        continue
+                    }
+                    seenNames.insert(nameKey)
+                    if !idKey.isEmpty { seenIDs.insert(idKey) }
+
+                    let score = 100
+                        + (PlayBridgeService.isPreferredNode(outcome.source) ? 10 : 0)
+                        + (outcome.source.isNodeSource ? 3 : 0)
+                    let entry = MatchEntry(
+                        source: outcome.source,
+                        item: item,
+                        score: score,
+                        sourceLabel: Self.label(from: outcome.source.name),
+                        groupKey: outcome.source.key
+                    )
+                    keptByID[entry.id] = entry
+                    if keptByID.count >= max(0, limit) { break searchLoop }
+                }
+            }
+        }
+
+        let ranked = keptByID.values.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            if lhs.item.vod_name != rhs.item.vod_name {
+                return lhs.item.vod_name < rhs.item.vod_name
+            }
+            return lhs.source.key < rhs.source.key
+        }
+        return Array(ranked.prefix(max(0, limit)))
+    }
+
     // MARK: - 工具
 
     /// 源标签：去 `|`、`:`、`：`、空白后取前 8 字（如「多多|4K」→「多多4K」）。

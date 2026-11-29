@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 搜索页（S01）：默认 TMDB 搜索并进入 TMDB 详情；
-/// 「猫源」页签保留为 P1 兜底（显式选择才触发猫源，启动期不触发）。
+/// 「猫源」页签并发遍历全部内置 node 站点，聚合结果后进入真实猫源条目详情。
 struct SearchView: View {
     @EnvironmentObject var sourceManager: SourceManager
     @EnvironmentObject var selection: SelectionManager
@@ -15,7 +15,10 @@ struct SearchView: View {
     @State private var query = ""
     @State private var scope: Scope = .tmdb
     @State private var results: [TmdbMedia] = []
-    @State private var maoResults: [VideoItem] = []
+    /// 猫源结果必须携带命中源：DetailView 用 sourceManager.active 取源，
+    /// 多源搜索后先切到命中源，才能用正确的源请求详情/播放。
+    @State private var maoResults: [MatchEntry] = []
+    @State private var searchTask: Task<Void, Never>?
     @State private var isLoading = false
     @State private var didSearch = false
     @State private var errorMessage: String?
@@ -30,6 +33,10 @@ struct SearchView: View {
                 scopePicker
                 content
             }
+        }
+        .onDisappear {
+            searchTask?.cancel()
+            searchTask = nil
         }
     }
 
@@ -119,7 +126,7 @@ struct SearchView: View {
                     Text("想看什么，搜一下")
                         .font(.headline)
                         .foregroundColor(AppTheme.ink)
-                    Text(scope == .tmdb ? "在 TMDB 海量影视里发现好剧" : "当前猫源：\(sourceManager.active?.name ?? "未设置")")
+                    Text(scope == .tmdb ? "在 TMDB 海量影视里发现好剧" : "将并发搜索全部内置猫源，结果来自当前可用站点")
                         .font(.caption)
                         .foregroundColor(AppTheme.secondary)
                 }
@@ -146,9 +153,9 @@ struct SearchView: View {
                                 .buttonStyle(PlainButtonStyle())
                             }
                         } else {
-                            ForEach(maoResults) { item in
-                                Button { openMaoDetail(item) } label: {
-                                    PosterCard(item: item, width: 108)
+                            ForEach(maoResults) { entry in
+                                Button { openMaoDetail(entry) } label: {
+                                    PosterCard(item: entry.item, width: 108)
                                 }
                                 .buttonStyle(PlainButtonStyle())
                             }
@@ -171,42 +178,55 @@ struct SearchView: View {
     }
 
     private func clearResults() {
+        searchTask?.cancel()
+        searchTask = nil
         results = []
         maoResults = []
         didSearch = false
         errorMessage = nil
+        isLoading = false
     }
 
     private func runSearch() {
         let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty else { return }
 
+        // 先取消上一次搜索，避免慢源回调覆盖新关键词的结果。
+        searchTask?.cancel()
         isLoading = true
         didSearch = true
         errorMessage = nil
         results = []
         maoResults = []
 
-        Task {
-            do {
-                if scope == .tmdb {
+        // 只捕获值类型快照（Bool / 数组），不把 View / @State 大对象带进异步闭包。
+        let isTmdbScope = scope == .tmdb
+        let allSources = sourceManager.sources
+
+        searchTask = Task {
+            if isTmdbScope {
+                do {
                     let items = try await TmdbService.shared.search(query: keyword)
+                    guard !Task.isCancelled else { return }
                     await MainActor.run { results = items; isLoading = false }
-                } else {
-                    guard let source = sourceManager.active else {
-                        await MainActor.run {
-                            isLoading = false
-                            errorMessage = "请先添加猫源"
-                        }
-                        return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run {
+                        isLoading = false
+                        errorMessage = error.localizedDescription
                     }
-                    let items = try await ApiService.search(source: source, keyword: keyword)
-                    await MainActor.run { maoResults = items; isLoading = false }
                 }
-            } catch {
+            } else {
+                // 猫源：并发遍历全部内置 node 站点，不再依赖当前激活的单个（可能是坏掉的）.js 源。
+                // collect(keyword:) 内部吞掉单源异常，超时/上限/去重全部沿用匹配资源页策略。
+                let hits = await MatchCollector.collect(keyword: keyword, sources: allSources)
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    maoResults = hits
                     isLoading = false
-                    errorMessage = error.localizedDescription
+                    if hits.isEmpty {
+                        errorMessage = "当前没有猫源搜到结果，可能是源站失效，试试换关键词或检查网络"
+                    }
                 }
             }
         }
@@ -221,11 +241,20 @@ struct SearchView: View {
         }
     }
 
-    private func openMaoDetail(_ item: VideoItem) {
-        let serial = selection.nextNavigationSerial()
+    /// 点猫源结果：结果可能来自非激活源，必须在提交详情前切到命中源，
+    /// 否则 DetailView 仍用旧的（可能失效的）active 源请求详情/播放。
+    /// 令牌 + 0.45s 延迟与 MatchResourcesView.play() 保持一致，header / 播放链路零改动。
+    private func openMaoDetail(_ entry: MatchEntry) {
+        let sm = sourceManager
+        let sel = selection
+        let item = entry.item
+        let sourceKey = entry.source.key
+        let serial = sel.nextNavigationSerial()
         presentationMode.wrappedValue.dismiss()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            selection.commit(.detail(item), for: serial)
+            guard serial == sel.navigationSerial else { return }
+            sm.setActive(sourceKey)
+            sel.commit(.detail(item), for: serial)
         }
     }
 }
