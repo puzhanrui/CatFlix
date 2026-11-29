@@ -212,33 +212,53 @@ enum PlayerPresenter {
         private func retryFallback() {
             guard usedProxy else { return }
             usedProxy = false
+            AppLogger.shared.log(.info, "直连回退：\(rawURL.absoluteString)，header 数=\(headers.count)",
+                                 screen: "播放器", operation: "retryFallback")
+            // 旧 item 上的 KVO / 通知必须失效并重新绑定，否则直连回退再次失败时无人感知。
+            statusObservation?.invalidate()
+            statusObservation = nil
+            if let token = failObserver {
+                NotificationCenter.default.removeObserver(token)
+                failObserver = nil
+            }
             let direct = Self.makeAsset(rawURL, proxy: false, headers: headers)
             player.replaceCurrentItem(with: AVPlayerItem(asset: direct))
+            observeError()
             player.play()
         }
 
         /// 直连分支用猫源返回的完整 header（含 Referer/Cookie），缺失项才用默认值兜底。
+        /// 代理分支沿用同一份过滤结果；分片 / KEY 的 header 由 HLSProxyServer
+        /// 通过 SecureHLSLoader.proxyRequest(for:) 显式注入，不依赖私有 key 透传。
         private static func makeAsset(_ url: URL, proxy: Bool, headers: [String: String]) -> AVURLAsset {
+            // S6：过滤非法键名与私有键，保留全部合法 CDN 头（Referer/Cookie/自定义验证头）。
+            let finalHeaders = filteredHeaders(url, headers)
             if proxy,
                let rewritten = SecureHLSLoader.rewriteForPlayer(url.absoluteString),
                rewritten.scheme == SecureHLSLoader.schemeHTTPS
                     || rewritten.scheme == SecureHLSLoader.schemeHTTP {
-                let asset = AVURLAsset(url: rewritten)
+                let asset = AVURLAsset(url: rewritten,
+                                       options: ["AVURLAssetHTTPHeaderFieldsKey": finalHeaders])
                 asset.resourceLoader.setDelegate(SecureHLSLoader.shared,
                                                  queue: .global(qos: .userInitiated))
                 return asset
             }
-            // S6：过滤非法键名与私有键，保留全部合法 CDN 头（Referer/Cookie/自定义验证头）。
-            var finalHeaders = headers.filter {
-                PlayerPresenter.isValidHeaderKey($0.key) && !PlayerPresenter.blockedHeaderKeys.contains($0.key.lowercased())
-            }
-            if Self.headerValue(finalHeaders, forKey: "User-Agent") == nil {
-                finalHeaders["User-Agent"] = Self.defaultUserAgent
-            }
-            if Self.headerValue(finalHeaders, forKey: "Referer") == nil {
-                finalHeaders["Referer"] = Self.referer(for: url, headers: headers)
-            }
             return AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": finalHeaders])
+        }
+
+        /// 过滤非法键名 / 私有键，并用 UA、Referer 兜底。header 内容与原 v12 行为一致。
+        private static func filteredHeaders(_ url: URL, _ headers: [String: String]) -> [String: String] {
+            var result = headers.filter {
+                PlayerPresenter.isValidHeaderKey($0.key)
+                    && !PlayerPresenter.blockedHeaderKeys.contains($0.key.lowercased())
+            }
+            if Self.headerValue(result, forKey: "User-Agent") == nil {
+                result["User-Agent"] = Self.defaultUserAgent
+            }
+            if Self.headerValue(result, forKey: "Referer") == nil {
+                result["Referer"] = Self.referer(for: url, headers: headers)
+            }
+            return result
         }
 
         // 控制器消失时调用一次。

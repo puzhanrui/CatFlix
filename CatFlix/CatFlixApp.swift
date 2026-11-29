@@ -9,6 +9,7 @@ struct CatFlixApp: App {
 
     @State private var showLogCenter = false
     @State private var showAbnormalAlert = false
+    @State private var didSchedulePrewarm = false
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
@@ -95,6 +96,10 @@ struct CatFlixApp: App {
     /// 空闲预热：首屏稳定后延迟 5s 预热（主理人拍板开启）。
     /// 绝不在 launch 期同步启动 Node（v11 教训）；内存水位由 engine-boot.js 与 Watchdog 保护。
     private func schedulePrewarm() {
+        // 首页 onAppear 会在模态关闭 / 场景恢复时重复触发；只排一次定时器，
+        // 避免空闲预热反复重启引擎（Jetsam 风险）。按需启动仍由 ensureStarted 保证。
+        guard !didSchedulePrewarm else { return }
+        didSchedulePrewarm = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) {
             Task {
                 await NodeRunner.shared.prewarmIfIdle()

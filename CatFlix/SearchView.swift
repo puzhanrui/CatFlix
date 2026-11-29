@@ -214,16 +214,18 @@ struct SearchView: View {
 
     // K7：先 dismiss 当前搜索模态，0.45s 后再设置单一 route，避免 present 冲突。
     private func openTmdbDetail(_ media: TmdbMedia) {
+        let serial = selection.nextNavigationSerial()
         presentationMode.wrappedValue.dismiss()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            selection.route = .tmdbDetail(media)
+            selection.commit(.tmdbDetail(media), for: serial)
         }
     }
 
     private func openMaoDetail(_ item: VideoItem) {
+        let serial = selection.nextNavigationSerial()
         presentationMode.wrappedValue.dismiss()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            selection.selectedItem = item
+            selection.commit(.detail(item), for: serial)
         }
     }
 }

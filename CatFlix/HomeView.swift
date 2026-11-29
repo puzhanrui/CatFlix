@@ -240,6 +240,8 @@ struct DiscoverView: View {
 
     private func openDetail(_ media: TmdbMedia) {
         // 单一 present 权威：详情只由 SelectionManager.route 驱动。
+        // 先作废其他页面挂起的延迟闭包，避免旧会话覆盖本次选择。
+        _ = selection.nextNavigationSerial()
         selection.route = .tmdbDetail(media)
     }
 

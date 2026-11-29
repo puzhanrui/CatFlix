@@ -106,9 +106,16 @@ final class NodeCatClient {
         }
         for k in ["url", "playUrl", "jxUrl", "play_url"] {
             if let s = flex(obj[k]), !s.isEmpty {
-                // 猫影视常见前缀：jx|m3u8|mp4 等，取真正地址部分
-                let result = PlayResult(url: cleanPlayURL(s), headers: parsePlayHeaders(obj["header"]))
-                AppLogger.shared.log(.info, "play 解析成功：header 数=\(result.headers.count)",
+                // 猫影视常见前缀：jx|m3u8|mp4 等，取真正地址部分。
+                // header 字段名各源不一（header / headers / playHeaders / data.header），
+                // 且可能是字典、数组或 "Referer=x&Cookie=y" 字符串，统一宽容解析。
+                var headers = parsePlayHeaders(obj["header"] ?? obj["headers"] ?? obj["playHeaders"])
+                if headers.isEmpty, let data = obj["data"] as? [String: Any] {
+                    headers = parsePlayHeaders(data["header"] ?? data["headers"])
+                }
+                let result = PlayResult(url: cleanPlayURL(s), headers: headers)
+                AppLogger.shared.log(.info,
+                                     "play 解析成功：header 数=\(result.headers.count) keys=\(result.headers.keys.sorted().joined(separator: ","))",
                                      screen: "猫源详情", operation: "playURL")
                 WatchdogSnapshot.shared.mark(.playParsed, operation: "play 解析成功")
                 return result
@@ -119,15 +126,54 @@ final class NodeCatClient {
         return nil
     }
 
-    /// 解析 /play 响应里的 header 对象：键名原样保留，值转字符串；缺失/异常返回空字典。
+    /// 解析 /play 响应里的 header：键名原样保留，值转字符串；缺失 / 异常返回空字典。
+    /// 兼容三种真实形态：字典、[{key,value}] 数组、"Referer=x&Cookie=y" 查询串（含 JSON 字符串）。
     private func parsePlayHeaders(_ value: Any?) -> [String: String] {
-        guard let dict = value as? [String: Any] else { return [:] }
+        guard let value = value else { return [:] }
         var result: [String: String] = [:]
-        for (key, raw) in dict {
-            if let text = flex(raw), !text.isEmpty {
-                result[key] = text
-            }
+
+        func put(_ rawKey: Any?, _ rawValue: Any?) {
+            guard let key = self.flex(rawKey), !key.isEmpty,
+                  let text = self.flex(rawValue), !text.isEmpty else { return }
+            result[key] = text
         }
+
+        if let dict = value as? [String: Any] {
+            for (key, raw) in dict {
+                if let nested = raw as? [String: Any],
+                   let inner = nested["value"] ?? nested["val"] {
+                    put(key, inner)
+                } else {
+                    put(key, raw)
+                }
+            }
+            return result
+        }
+
+        if let array = value as? [[String: Any]] {
+            for item in array {
+                put(item["key"] ?? item["name"] ?? item["k"],
+                    item["value"] ?? item["val"] ?? item["v"])
+            }
+            return result
+        }
+
+        if let text = flex(value), !text.isEmpty {
+            for pair in text.split(separator: "&") {
+                let parts = pair.split(separator: "=", maxSplits: 1,
+                                       omittingEmptySubsequences: false)
+                guard parts.count == 2 else { continue }
+                put(String(parts[0]).trimmingCharacters(in: .whitespaces),
+                    String(parts[1]).trimmingCharacters(in: .whitespaces))
+            }
+            if result.isEmpty,
+               let data = text.data(using: .utf8),
+               let nested = try? JSONSerialization.jsonObject(with: data) {
+                return parsePlayHeaders(nested)
+            }
+            return result
+        }
+
         return result
     }
 

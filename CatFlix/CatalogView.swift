@@ -208,9 +208,10 @@ struct CatalogView: View {
     // iOS 15 会抛 "Attempt to present ... which is already presenting" 直接闪退。
     // 因此先收起 sheet，等转场结束再进详情。
     private func openDetail(_ item: VideoItem) {
+        let serial = selection.nextNavigationSerial()
         presentationMode.wrappedValue.dismiss()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            selection.selectedItem = item
+            selection.commit(.detail(item), for: serial)
         }
     }
 }

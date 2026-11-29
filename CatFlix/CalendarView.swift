@@ -291,7 +291,10 @@ struct CalendarView: View {
         do {
             let items = try await ApiService.search(source: source, keyword: title)
             if let first = items.first {
-                await MainActor.run { selection.selectedItem = first }
+                await MainActor.run {
+                    _ = selection.nextNavigationSerial()
+                    selection.selectedItem = first
+                }
             } else {
                 await MainActor.run { errorMessage = "当前源里没搜到《\(title)》，可以换个源试试" }
             }

@@ -312,9 +312,10 @@ struct TmdbDetailView: View {
 
         let target = media
         let sel = selection
+        let serial = selection.nextNavigationSerial()
         presentationMode.wrappedValue.dismiss()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            sel.matchMedia = target
+            sel.commit(.matchResources(target), for: serial)
         }
     }
 

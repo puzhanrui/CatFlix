@@ -291,6 +291,8 @@ struct DetailView: View {
         let vodId = item.vod_id
         let key = sourceKey
         let lineName = groups[safe: selectedLine]?.name ?? ""
+        // 导航令牌：每次点播放都成为最新会话；同一详情页连点 A/B 时旧闭包会被作废。
+        let navSerial = selection.nextNavigationSerial()
 
         AppLogger.shared.log(.info, "点播放：\(title) / \(episodeName)",
                              screen: "猫源详情", operation: "play")
@@ -348,10 +350,16 @@ struct DetailView: View {
                     typeName: typeName,
                     image: image
                 )
-                library.record(session: session)
                 // P-04/P-05：播放前先让详情模态转场结束，再 UIKit 直 present，
                 // 避免 SwiftUI 模态与 UIKit present 叠加（历史崩点）。
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                    // 过期会话连历史记录都不能写，否则会留下用户没看过的片名。
+                    guard navSerial == selection.navigationSerial else {
+                        AppLogger.shared.log(.info, "丢弃过期播放：\(title)",
+                                             screen: "猫源详情", operation: "present")
+                        return
+                    }
+                    library.record(session: session)
                     AppLogger.shared.log(.info, "播放器 present：\(title)",
                                          screen: "猫源详情", operation: "present")
                     WatchdogSnapshot.shared.mark(.playerPresent, operation: "播放器 present：\(title)")

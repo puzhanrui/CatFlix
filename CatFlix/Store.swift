@@ -171,6 +171,26 @@ enum AppRoute: Identifiable {
 final class SelectionManager: ObservableObject {
     @Published var route: AppRoute?
 
+    /// 单调递增的导航令牌：所有「先 dismiss → 0.45s 后提交」的操作都先 +1，
+    /// 延迟闭包仅在令牌未变时提交，防止旧影片会话覆盖用户的新选择（片名串台）。
+    @Published private(set) var navigationSerial: UInt64 = 0
+
+    /// 发起一次新的延迟跳转，返回本次令牌。必须在 dismiss 之前调用。
+    func nextNavigationSerial() -> UInt64 {
+        navigationSerial += 1
+        return navigationSerial
+    }
+
+    /// 仅当令牌仍是最新时提交 route；过期提交直接丢弃并记录日志。
+    func commit(_ target: AppRoute?, for serial: UInt64) {
+        guard serial == navigationSerial else {
+            AppLogger.shared.log(.info, "丢弃过期跳转：serial=\(serial) 当前=\(navigationSerial)",
+                                 screen: "路由", operation: "commit")
+            return
+        }
+        route = target
+    }
+
     // 保留语义化属性，内部统一收敛到一个 route，避免多个 fullScreenCover 互相覆盖。
     var selectedItem: VideoItem? {
         get {

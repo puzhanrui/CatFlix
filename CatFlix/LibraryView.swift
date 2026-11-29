@@ -136,6 +136,7 @@ struct LibraryView: View {
                     HStack(spacing: 14) {
                         ForEach(entries) { entry in
                             Button {
+                                _ = selection.nextNavigationSerial()
                                 selection.selectedItem = entry.videoItem
                             } label: {
                                 PosterCard(item: entry.videoItem, width: 104)

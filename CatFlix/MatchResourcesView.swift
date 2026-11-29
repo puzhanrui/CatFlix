@@ -311,6 +311,7 @@ struct MatchResourcesView: View {
         let sm = sourceManager
         let item = entry.item
         let sourceKey = entry.source.key
+        let serial = selection.nextNavigationSerial()
 
         AppLogger.shared.log(.info, "匹配页点播放：\(item.vod_name) / \(entry.source.name)",
                              screen: "匹配资源", operation: "play")
@@ -319,8 +320,10 @@ struct MatchResourcesView: View {
 
         presentationMode.wrappedValue.dismiss()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            // 令牌过期说明用户已在别处发起新跳转：连 active 源都不要切换。
+            guard serial == sel.navigationSerial else { return }
             sm.setActive(sourceKey)
-            sel.selectedItem = item
+            sel.commit(.detail(item), for: serial)
         }
     }
 

@@ -10,10 +10,13 @@ import AVFoundation
 //   不信任 2026 年签发的证书链 → TLS 失败 → 黑屏 / --:--。
 //   同时硬编码的 Referer（douban.com）会被防盗链拒绝。
 //
-// 方案：把媒体 URL 改写成自定义 scheme，交给 AVAssetResourceLoaderDelegate
-//   拦截，内部用 trust-all 的 Net.session 请求真实地址，把 m3u8 里的
-//   http(s) 分片 / AES key / fMP4 init 全部改写成同样的 scheme，
-//   于是主列表、key、分片三类请求都带正确 Referer/UA 且绕过旧证书问题。
+// 方案（v17 返工）：主列表继续用自定义 scheme 交给 AVAssetResourceLoaderDelegate，
+//   内部用 trust-all 的 Net.session 抓取并改写内容；列表里的分片 / AES KEY /
+//   嵌套 m3u8 则改写成 http://127.0.0.1:<port>/__proxy__?u=<真实地址>，
+//   由 HLSProxyServer 用同一 trust-all 会话取字节并显式注入 header。
+//   分片使用标准 http scheme：系统 HLS 栈可直接请求（不会 -12881），
+//   同时不绕开 trust-all（不会因 iOS 15.3 旧根证书库而 TLS 失败）。
+//   代理未启动时降级为真实地址直连，并记录日志。
 final class SecureHLSLoader: NSObject, AVAssetResourceLoaderDelegate {
 
     static let shared = SecureHLSLoader()
@@ -82,15 +85,15 @@ final class SecureHLSLoader: NSObject, AVAssetResourceLoaderDelegate {
         return url
     }
 
-    /// 把任意绝对地址（http/https）编码成代理 scheme，供 m3u8 内容里的分片/key 使用。
-    private static func encodeForProxy(_ absolute: String) -> String {
-        if absolute.hasPrefix("https://") {
-            return schemeHTTPS + "://" + String(absolute.dropFirst("https://".count))
+    /// 把任意绝对地址（http/https）改写成标准 http 的本地代理地址。
+    /// 分片 / KEY 不能再用自定义 scheme（CoreMedia -12881）；也不能 302 回
+    /// 真实 https（会绕过 trust-all）。代理不可用时降级为真实地址直连。
+    private static func proxyAddress(_ absolute: String) -> String {
+        guard let url = URL(string: absolute),
+              let proxied = HLSProxyServer.shared.proxyURL(for: url) else {
+            return absolute
         }
-        if absolute.hasPrefix("http://") {
-            return schemeHTTP + "://" + String(absolute.dropFirst("http://".count))
-        }
-        return absolute
+        return proxied.absoluteString
     }
 
     private func realURL(from url: URL) -> URL? {
@@ -106,6 +109,18 @@ final class SecureHLSLoader: NSObject, AVAssetResourceLoaderDelegate {
         return components.url
     }
 
+    /// 供本地代理使用：完整 header 快照（与 v12 主列表透传语义一致，显式注入分片 / KEY）。
+    func proxyRequest(for url: URL) -> URLRequest {
+        request(for: url)
+    }
+
+    /// 供本地代理使用：嵌套 m3u8 里的子资源也要改写成代理地址。
+    func rewrittenPlaylist(_ data: Data, base: URL) -> Data {
+        guard var text = String(data: data, encoding: .utf8) else { return data }
+        text = rewritePlaylist(text, base: base)
+        return Data(text.utf8)
+    }
+
     // MARK: - AVAssetResourceLoaderDelegate
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
@@ -113,6 +128,7 @@ final class SecureHLSLoader: NSObject, AVAssetResourceLoaderDelegate {
         guard let requestURL = loadingRequest.request.url,
               let real = realURL(from: requestURL) else { return false }
 
+        // 自定义 scheme 只承载主列表；分片 / KEY 已在列表改写为本地 http 代理地址。
         let task = session.dataTask(with: request(for: real)) { data, response, error in
             if let error = error {
                 loadingRequest.finishLoading(with: error)
@@ -122,20 +138,27 @@ final class SecureHLSLoader: NSObject, AVAssetResourceLoaderDelegate {
                 loadingRequest.finishLoading(with: URLError(.zeroByteResource))
                 return
             }
+            if let http = response as? HTTPURLResponse,
+               !(200..<300).contains(http.statusCode) {
+                AppLogger.shared.log(.warn, "HLS 资源 HTTP \(http.statusCode)：\(real.lastPathComponent)",
+                                     screen: "播放器", operation: "resourceLoader")
+                loadingRequest.finishLoading(with: URLError(.badServerResponse))
+                return
+            }
 
             let mime = (response as? HTTPURLResponse)?.allHeaderFields["Content-Type"] as? String ?? ""
             let isPlaylist = mime.lowercased().contains("mpegurl")
                 || String(data: data.prefix(512), encoding: .utf8)?.contains("#EXTM3U") == true
 
             var payload = data
-            var contentType = mime.isEmpty ? "application/octet-stream" : mime
-
+            let contentType: String
             if isPlaylist, var text = String(data: data, encoding: .utf8) {
                 text = self.rewritePlaylist(text, base: real)
                 payload = Data(text.utf8)
                 contentType = "application/vnd.apple.mpegurl"
-            } else if real.pathExtension.lowercased() == "ts" {
-                contentType = "video/mp2t"
+            } else {
+                // 兜底：极端情况下自定义 scheme 指向非列表资源，按原始 MIME 回填。
+                contentType = mime.isEmpty ? "application/octet-stream" : mime
             }
 
             if let info = loadingRequest.contentInformationRequest {
@@ -144,12 +167,16 @@ final class SecureHLSLoader: NSObject, AVAssetResourceLoaderDelegate {
                 info.contentLength = Int64(payload.count)
             }
             if let dataRequest = loadingRequest.dataRequest {
-                // HLS 的分片/key 通常整段请求；按请求的 offset/length 精确回填，
-                // 兼容个别播放器带 range 的情况。
+                // 播放列表整段回填；range 请求按 offset/length 精确响应。
                 let offset = Int(dataRequest.requestedOffset)
                 let requested = Int(dataRequest.requestedLength)
                 let start = max(0, min(offset, payload.count))
-                let end = requested > 0 ? min(payload.count, start + requested) : payload.count
+                let end: Int
+                if requested > 0, requested < Int.max - start {
+                    end = min(payload.count, start + requested)
+                } else {
+                    end = payload.count
+                }
                 if start < end {
                     dataRequest.respond(with: payload.subdata(in: start..<end))
                 } else {
@@ -194,6 +221,11 @@ final class SecureHLSLoader: NSObject, AVAssetResourceLoaderDelegate {
     // MARK: - m3u8 内容重写
 
     private func rewritePlaylist(_ text: String, base: URL) -> String {
+        HLSProxyServer.shared.startIfNeeded()
+        if !HLSProxyServer.shared.isReady {
+            AppLogger.shared.log(.warn, "HLS 本地代理不可用，分片降级为真实地址直连",
+                                 screen: "播放器", operation: "rewritePlaylist")
+        }
         var out: [String] = []
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
             var line = String(rawLine)
@@ -224,12 +256,12 @@ final class SecureHLSLoader: NSObject, AVAssetResourceLoaderDelegate {
         absoluteAndEncode(raw, base: base)
     }
 
-    /// 相对路径按 base 拼成绝对，再把 http(s) 编码成代理 scheme。
+    /// 相对路径按 base 拼成绝对，再把 http(s) 改写成标准 http 的本地代理地址。
     private func absoluteAndEncode(_ raw: String, base: URL) -> String {
         guard let url = URL(string: raw, relativeTo: base) else { return raw }
-        let absolute = url.absoluteString
+        let absolute = url.absoluteURL.absoluteString
         if absolute.hasPrefix("https://") || absolute.hasPrefix("http://") {
-            return SecureHLSLoader.encodeForProxy(absolute)
+            return SecureHLSLoader.proxyAddress(absolute)
         }
         return raw
     }
