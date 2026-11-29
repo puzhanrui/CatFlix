@@ -5,7 +5,6 @@ import SwiftUI
 struct SearchView: View {
     @EnvironmentObject var sourceManager: SourceManager
     @EnvironmentObject var selection: SelectionManager
-    @Environment(\.presentationMode) private var presentationMode
 
     private enum Scope: String, CaseIterable, Equatable {
         case tmdb = "TMDB"
@@ -42,18 +41,6 @@ struct SearchView: View {
 
     private var searchBar: some View {
         HStack(spacing: 10) {
-            Button {
-                presentationMode.wrappedValue.dismiss()
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundColor(AppTheme.ink)
-                    .frame(width: 40, height: 44)
-                    .background(AppTheme.cardFill)
-                    .clipShape(Circle())
-            }
-            .buttonStyle(PlainButtonStyle())
-
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundColor(AppTheme.secondary)
@@ -108,7 +95,9 @@ struct SearchView: View {
     @ViewBuilder
     private var content: some View {
         if isLoading {
-            ProgressView("正在搜索…")
+            ProgressView(scope == .mao
+                         ? "正在搜索 \(sourceManager.sources.count) 个站点…"
+                         : "正在搜索…")
                 .foregroundColor(AppTheme.secondary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 120)
@@ -133,10 +122,18 @@ struct SearchView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 120)
             }
+        } else if scope == .mao {
+            // UI 改造第 2 批：猫源结果按源分组展示（进度 / 筛选 / 换平台由共享组件负责）。
+            // 点条目走第 1 批已改好的 openMaoDetail：切命中源 → 同步提交真实猫源详情。
+            MatchGroupedResultsView(
+                collection: MatchCollection(entries: maoResults),
+                onPick: { entry in openMaoDetail(entry) },
+                searchingSiteCount: sourceManager.sources.count
+            )
         } else {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("找到 \(resultCount) 部作品")
+                    Text("找到 \(results.count) 部作品")
                         .font(.caption)
                         .foregroundColor(AppTheme.secondary)
                         .padding(.horizontal, 18)
@@ -145,20 +142,11 @@ struct SearchView: View {
                         columns: [GridItem(.adaptive(minimum: 100, maximum: 132), spacing: 16)],
                         spacing: 20
                     ) {
-                        if scope == .tmdb {
-                            ForEach(results) { media in
-                                Button { openTmdbDetail(media) } label: {
-                                    PosterCard(tmdb: media, width: 108)
-                                }
-                                .buttonStyle(PlainButtonStyle())
+                        ForEach(results) { media in
+                            Button { openTmdbDetail(media) } label: {
+                                PosterCard(tmdb: media, width: 108)
                             }
-                        } else {
-                            ForEach(maoResults) { entry in
-                                Button { openMaoDetail(entry) } label: {
-                                    PosterCard(item: entry.item, width: 108)
-                                }
-                                .buttonStyle(PlainButtonStyle())
-                            }
+                            .buttonStyle(PlainButtonStyle())
                         }
                     }
                     .padding(.horizontal, 16)
@@ -171,10 +159,6 @@ struct SearchView: View {
 
     private var hasResults: Bool {
         scope == .tmdb ? !results.isEmpty : !maoResults.isEmpty
-    }
-
-    private var resultCount: Int {
-        scope == .tmdb ? results.count : maoResults.count
     }
 
     private func clearResults() {
@@ -236,29 +220,18 @@ struct SearchView: View {
         }
     }
 
-    // K7：先 dismiss 当前搜索模态，0.45s 后再设置单一 route，避免 present 冲突。
+    /// 搜索已内嵌为 tab，无需 dismiss，同步取令牌并提交单一模态路由。
     private func openTmdbDetail(_ media: TmdbMedia) {
         let serial = selection.nextNavigationSerial()
-        presentationMode.wrappedValue.dismiss()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            selection.commit(.tmdbDetail(media), for: serial)
-        }
+        selection.commit(.tmdbDetail(media), for: serial)
     }
 
     /// 点猫源结果：结果可能来自非激活源，必须在提交详情前切到命中源，
     /// 否则 DetailView 仍用旧的（可能失效的）active 源请求详情/播放。
-    /// 令牌 + 0.45s 延迟与 MatchResourcesView.play() 保持一致，header / 播放链路零改动。
+    /// 搜索已内嵌为 tab，同步取令牌 → 切源 → 提交，无需 dismiss / 延迟。
     private func openMaoDetail(_ entry: MatchEntry) {
-        let sm = sourceManager
-        let sel = selection
-        let item = entry.item
-        let sourceKey = entry.source.key
-        let serial = sel.nextNavigationSerial()
-        presentationMode.wrappedValue.dismiss()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            guard serial == sel.navigationSerial else { return }
-            sm.setActive(sourceKey)
-            sel.commit(.detail(item), for: serial)
-        }
+        let serial = selection.nextNavigationSerial()
+        sourceManager.setActive(entry.source.key)
+        selection.commit(.detail(entry.item), for: serial)
     }
 }

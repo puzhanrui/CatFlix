@@ -4,6 +4,8 @@ struct LibraryView: View {
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var selection: SelectionManager
 
+    @State private var showClearHistoryConfirm = false
+
     // v16：同一视图承载「收藏」与「历史」两个 Tab；旧调用 LibraryView() 仍编译。
     var mode: LibraryMode = .favorites
 
@@ -30,8 +32,9 @@ struct LibraryView: View {
                     collectionSection(title: "待看清单",
                                       entries: library.watchlist, icon: "bookmark.fill")
                 case .history:
+                    // 历史页合并原「资源」tab 的继续观看大图卡。
+                    HistoryContinueSection(last: library.history.first)
                     historySection
-                    genreCard
                 }
             }
             .padding(.bottom, 36)
@@ -150,55 +153,29 @@ struct LibraryView: View {
         }
     }
 
-    private var genreCard: some View {
-        SoftCard {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Text("类型分布")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(AppTheme.ink)
-                    Spacer()
-                    Text("来自观看历史")
-                        .font(.caption2)
-                        .foregroundColor(AppTheme.secondary)
-                }
-
-                if genreRows.isEmpty {
-                    Text("看完几部作品后，这里会显示你偏爱的类型。")
-                        .font(.footnote)
-                        .foregroundColor(AppTheme.secondary)
-                } else {
-                    ForEach(genreRows.prefix(4)) { row in
-                        VStack(spacing: 5) {
-                            HStack {
-                                Text(row.name)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundColor(AppTheme.ink)
-                                Spacer()
-                                Text("\(row.count)")
-                                    .font(.caption2)
-                                    .foregroundColor(AppTheme.secondary)
-                            }
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(Color.gray.opacity(0.14))
-                                    Capsule()
-                                        .fill(row.color)
-                                        .frame(width: max(12, geo.size.width * row.ratio))
-                                }
-                            }
-                            .frame(height: 8)
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, 16)
-    }
-
     private var historySection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SectionHeader(title: "观看历史", subtitle: "最近 \(min(library.history.count, 12)) 条")
+            HStack(spacing: 10) {
+                SectionHeader(title: "观看历史", subtitle: "最近 \(min(library.history.count, 12)) 条")
+                if !library.history.isEmpty {
+                    Button {
+                        showClearHistoryConfirm = true
+                    } label: {
+                        Text("清空")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(AppTheme.orange)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                }
+            }
+            .alert("清空观看历史？", isPresented: $showClearHistoryConfirm) {
+                Button("取消", role: .cancel) {}
+                Button("清空", role: .destructive) {
+                    library.clearHistory()
+                }
+            } message: {
+                Text("所有观看记录将被删除，此操作不可恢复。")
+            }
 
             if library.history.isEmpty {
                 SoftCard {
@@ -315,30 +292,6 @@ struct LibraryView: View {
         CGFloat(min(66, 10 + count * 14))
     }
 
-    private struct GenreRow: Identifiable {
-        let id = UUID()
-        let name: String
-        let count: Int
-        let ratio: CGFloat
-        let color: Color
-    }
-
-    private var genreRows: [GenreRow] {
-        var counts: [String: Int] = [:]
-        for entry in library.history {
-            let name = entry.typeName ?? "未分类"
-            counts[name, default: 0] += 1
-        }
-        let sorted = counts.sorted { $0.value > $1.value }.prefix(4)
-        let total = max(sorted.map(\.value).reduce(0, +), 1)
-        let palette: [Color] = [AppTheme.accent, AppTheme.pink, AppTheme.orange, AppTheme.blue]
-        return sorted.enumerated().map { index, pair in
-            GenreRow(name: pair.key,
-                     count: pair.value,
-                     ratio: CGFloat(pair.value) / CGFloat(total),
-                     color: palette[index % palette.count])
-        }
-    }
 }
 
 private extension LibraryEntry {

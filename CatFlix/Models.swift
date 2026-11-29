@@ -344,3 +344,35 @@ struct MatchCollection {
         }
     }
 }
+
+/// 匹配结果按源分组后的一个组（Identifiable），供分组列表与换平台弹窗共用。
+/// `title` 取组内首条的源名；groupKey 为空/异常时回退显示 key，保证标签不空白。
+struct MatchGroup: Identifiable, Hashable {
+    let key: String
+    let rows: [MatchEntry]
+
+    var id: String { key }
+    var title: String { rows.first?.source.name ?? key }
+}
+
+extension MatchCollection {
+    /// 便捷构造：把扁平 `[MatchEntry]` 归类为 MatchCollection。
+    /// 供搜索页把 `maoResults` 直接交给共享分组组件；`sourceCount` 按 groupKey 去重统计。
+    /// 不改变 `grouped()` 的既有语义：组顺序仍沿用 entries 已排好的次序（可信源在前）。
+    init(entries: [MatchEntry],
+         hint: String = "",
+         truncated: Bool = false,
+         duration: TimeInterval = 0) {
+        self.entries = entries
+        self.hint = hint
+        self.truncated = truncated
+        self.duration = duration
+        self.sourceCount = Set(entries.map { $0.groupKey }).count
+    }
+
+    /// 按 groupKey 归组为可 Identifiable 的 MatchGroup 数组，
+    /// 是 `grouped()` 的包装，供 ForEach / 换平台 sheet 直接使用。
+    func groupedModels() -> [MatchGroup] {
+        grouped().map { MatchGroup(key: $0.0, rows: $0.1) }
+    }
+}

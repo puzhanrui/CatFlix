@@ -207,6 +207,8 @@ struct PlayerHubView: View {
         }
     }
 
+    /// Deprecated（v25）：导航已移除「资源」tab，本页不再被引用；
+    /// 保留 sourceCard 仅为回退备用，勿在新代码中调用。
     private var sourceCard: some View {
         SoftCard {
             HStack(spacing: 14) {

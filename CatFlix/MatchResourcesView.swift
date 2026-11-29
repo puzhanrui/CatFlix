@@ -6,14 +6,6 @@ enum MatchLoadPhase: Equatable {
     case loaded
 }
 
-/// 分组展示模型：把 (groupKey, rows) 元组包成 Identifiable，
-/// 避免 ForEach 对元组元素使用 key path（\.0）带来的编译不确定性。
-private struct MatchGroup: Identifiable {
-    let key: String
-    let rows: [MatchEntry]
-    var id: String { key }
-}
-
 /// 加载态可观察容器（v16 / K-M11）：
 /// 延迟块与 Task 只捕获此类实例 + 环境对象引用，不捕获 View 的 @State 大对象，避免野指针式回调。
 final class MatchLoadState: ObservableObject {
@@ -25,6 +17,9 @@ final class MatchLoadState: ObservableObject {
 /// 匹配资源列表页（v16 / T02）。
 /// route 只携带 TmdbMedia，页内自行加载；单一 route 权威 + 先关再开；
 /// 点条目仅负责「切 active 源 → 进 .detail 真实猫源条目」，header 透传链路一行不改。
+///
+/// UI 改造第 2 批：结果区改用共享 `MatchGroupedResultsView`（进度 / 筛选 / 分组 / 换平台）；
+/// `startLoad` 与 `play(entry)` 的语义保持原样，播放链路零改动。
 struct MatchResourcesView: View {
     let media: TmdbMedia
 
@@ -35,7 +30,6 @@ struct MatchResourcesView: View {
     @StateObject private var loadState = MatchLoadState()
     @State private var loadTask: Task<Void, Never>?
     @State private var preferOriginal = false
-    @State private var filterGroupKey: String?
     @State private var showSources = false
 
     var body: some View {
@@ -118,7 +112,7 @@ struct MatchResourcesView: View {
     private var content: some View {
         if loadState.phase == .loading {
             loadingView
-        } else if visibleGroups.isEmpty {
+        } else if loadState.collection.entries.isEmpty {
             emptyView
         } else {
             resultView
@@ -133,8 +127,8 @@ struct MatchResourcesView: View {
             Text("正在多源匹配播放资源…")
                 .font(.subheadline.weight(.medium))
                 .foregroundColor(AppTheme.ink)
-            // Q6：只更新数字，不做逐条动画。
-            Text("已找到 \(loadState.foundCount) 条")
+            // Q6：只更新数字，不做逐条动画。进度文案接 collect(media:progress:) 的回调。
+            Text("正在搜索 \(sourceManager.sources.count) 个站点… 已找到 \(loadState.foundCount) 条")
                 .font(.caption)
                 .foregroundColor(AppTheme.secondary)
             Button("取消返回") { closePage() }
@@ -179,100 +173,16 @@ struct MatchResourcesView: View {
     }
 
     private var resultView: some View {
-        VStack(spacing: 12) {
-            filterBar
-            ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(alignment: .leading, spacing: 18) {
-                    ForEach(visibleGroups) { group in
-                        groupSection(key: group.key, rows: group.rows)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 36)
-            }
-        }
-    }
-
-    private var filterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                filterChip(title: "全部", count: loadState.collection.entries.count,
-                           key: nil)
-                ForEach(allGroups) { group in
-                    filterChip(title: group.rows.first?.sourceLabel ?? "源",
-                               count: group.rows.count,
-                               key: group.key)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 4)
-        }
-    }
-
-    private func filterChip(title: String, count: Int, key: String?) -> some View {
-        let selected = filterGroupKey == key
-        return Button {
-            filterGroupKey = key
-        } label: {
-            HStack(spacing: 5) {
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                Text("\(count)")
-                    .font(.caption2.weight(.bold))
-                    .foregroundColor(selected ? AppTheme.ink : AppTheme.secondary)
-            }
-            .foregroundColor(selected ? AppTheme.ink : AppTheme.secondary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(selected ? AppTheme.accent.opacity(0.18) : AppTheme.chipFill)
-            .clipShape(Capsule())
-            .overlay(
-                Capsule()
-                    .stroke(selected ? AppTheme.accent.opacity(0.5) : AppTheme.stroke,
-                            lineWidth: 0.8)
-            )
-        }
-        .buttonStyle(PlainButtonStyle())
-    }
-
-    private func groupSection(key: String, rows: [MatchEntry]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "externaldrive.fill")
-                    .font(.caption)
-                    .foregroundColor(AppTheme.accent)
-                Text(rows.first?.source.name ?? key)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundColor(AppTheme.ink)
-                    .lineLimit(1)
-                Text("\(rows.count) 条")
-                    .font(.caption2)
-                    .foregroundColor(AppTheme.secondary)
-                Spacer(minLength: 0)
-            }
-
-            ForEach(rows) { entry in
-                MatchResourceRow(entry: entry) {
-                    play(entry)
-                }
-            }
-        }
+        // 第 2 批：结果区统一交给共享分组组件（进度 / 筛选 / 换平台由组件内部处理）。
+        // 点条目仍走 play(entry)：切 active 源 → .detail，播放链路零改动。
+        MatchGroupedResultsView(
+            collection: loadState.collection,
+            onPick: { entry in play(entry) },
+            searchingSiteCount: sourceManager.sources.count
+        )
     }
 
     // MARK: - 数据
-
-    /// 全部分组（Identifiable 包装）；组顺序沿用 MatchCollection.grouped() 的已排好次序。
-    private var allGroups: [MatchGroup] {
-        loadState.collection.grouped().map { MatchGroup(key: $0.0, rows: $0.1) }
-    }
-
-    /// 筛选后的分组。
-    private var visibleGroups: [MatchGroup] {
-        guard let key = filterGroupKey else { return allGroups }
-        return allGroups.filter { $0.key == key }
-    }
-
-    // MARK: - 行为
 
     /// 加载：先取消旧任务；延迟块/Task 只捕获 loadState、SelectionManager、SourceManager 引用。
     private func startLoad(preferOriginal: Bool) {
@@ -303,6 +213,8 @@ struct MatchResourcesView: View {
             }
         }
     }
+
+    // MARK: - 行为
 
     /// 点条目即播：先关当前模态 → 0.45s → setActive → route=.detail（真实猫源条目）。
     /// header 透传链路（DetailView → PlayResolver → PlayerPresenter）一行不改。

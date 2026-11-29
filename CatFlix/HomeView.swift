@@ -141,7 +141,7 @@ struct DiscoverView: View {
                                 HStack(spacing: 6) {
                                     Image(systemName: "play.fill")
                                         .font(.caption)
-                                    Text("查看详情")
+                                    Text("找资源")
                                         .font(.subheadline.weight(.semibold))
                                 }
                                 .foregroundColor(.black)
@@ -239,10 +239,10 @@ struct DiscoverView: View {
     // MARK: - 行为（启动期只走 TMDB / Net.session）
 
     private func openDetail(_ media: TmdbMedia) {
-        // 单一 present 权威：详情只由 SelectionManager.route 驱动。
-        // 先作废其他页面挂起的延迟闭包，避免旧会话覆盖本次选择。
-        _ = selection.nextNavigationSerial()
-        selection.route = .tmdbDetail(media)
+        // UI 改造第 2 批：首页影片直达「匹配资源」页（真实猫源条目 + 换平台）。
+        // 单一 present 权威 + 导航令牌：先取令牌再 commit，避免旧会话覆盖本次选择。
+        let serial = selection.nextNavigationSerial()
+        selection.commit(.matchResources(media), for: serial)
     }
 
     @MainActor

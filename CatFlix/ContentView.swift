@@ -4,8 +4,8 @@ import UIKit
 struct ContentView: View {
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var selection: SelectionManager
-    // v16：新 key 避免老索引语义错位（旧 1=日历，新 1=收藏）。
-    @AppStorage("selectedTabV2") private var tab = 0
+    // v25：5 tab 导航（0视频/1收藏/2历史/3搜索/4设置），新 key 避免老索引语义错位。
+    @AppStorage("selectedTabV3") private var tab = 0
 
     init() {
         // 原生 TabView 样式：深色/浅色都跟随 AppTheme 色板，选中色为品牌紫。
@@ -31,14 +31,6 @@ struct ContentView: View {
         }
     }
 
-    /// 原生 tab bar 高度 49pt + Home Indicator 安全区。
-    private var bottomInset: CGFloat {
-        UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
-            .first { $0.isKeyWindow }?.safeAreaInsets.bottom ?? 0
-    }
-
     var body: some View {
         TabView(selection: $tab) {
             DiscoverView()
@@ -53,8 +45,8 @@ struct ContentView: View {
                 .tabItem { Label("历史", systemImage: "clock") }
                 .tag(2)
 
-            PlayerHubView()
-                .tabItem { Label("资源", systemImage: "folder") }
+            SearchView()
+                .tabItem { Label("搜索", systemImage: "magnifyingglass") }
                 .tag(3)
 
             SettingsView()
@@ -62,34 +54,12 @@ struct ContentView: View {
                 .tag(4)
         }
         .tint(AppTheme.accent)
-        // v20 根治：悬浮按钮只用 52x52 圆形命中区，offset 仅位移、不扩大 hit target；
-        // 不用 padding，避免透明扩展区盖住原生 TabBar 导致点击无响应。
-        .overlay(alignment: .bottomTrailing) {
-            floatingSearchButton
-                .offset(x: -18, y: -(49 + bottomInset + 14))
-        }
         .fullScreenCover(item: Binding(
             get: { selection.route },
             set: { selection.route = $0 }
         )) { route in
             routeView(route)
         }
-    }
-
-    private var floatingSearchButton: some View {
-        Button {
-            selection.showSearch = true
-        } label: {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundColor(.white)
-                .frame(width: 52, height: 52)
-                .background(AppTheme.coolGradient())
-                .clipShape(Circle())
-                .shadow(color: Color.black.opacity(0.18), radius: 10, x: 0, y: 5)
-        }
-        .buttonStyle(PlainButtonStyle())
-        .contentShape(Circle())
     }
 
     // MARK: - 模态路由（单一 present 权威）
