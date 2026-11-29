@@ -38,6 +38,9 @@ struct ContentView: View {
 
                 bottomTabBar(geo)
             }
+            // 底部对齐物理屏幕：让图标行紧贴 Home Indicator 上方，
+            // 避免 ZStack 先按安全区底对齐、内部再加 safeArea 留白的双重计算。
+            .ignoresSafeArea(edges: .bottom)
         }
         .fullScreenCover(item: Binding(
             get: { selection.route },
@@ -142,12 +145,13 @@ struct ContentView: View {
                 }
             }
             .padding(.top, 6)
-            .background(AppTheme.cardFill)
             .overlay(Divider(), alignment: .top)
 
-            // 底部安全区留白，随设备自适应。
+            // Home Indicator 区域只做背景延伸，不再额外抬高图标行。
             Color.clear.frame(height: geo.safeAreaInsets.bottom)
         }
+        // 背景覆盖图标行 + Home Indicator 区域，一直铺到物理底部。
+        .background(AppTheme.cardFill)
     }
 
     private func floatingSearch(_ geo: GeometryProxy) -> some View {
