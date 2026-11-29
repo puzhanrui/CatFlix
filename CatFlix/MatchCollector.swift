@@ -48,13 +48,15 @@ final class MatchCollector {
 
     // MARK: - 集中常量（真机可按体感调，不散落硬编码）
 
-    /// 收集上限：控内存与列表长度（T1）。40 条可容纳更多源，避免 24 条
-    /// 截断把靠后的源砍掉（用户核心诉求：一部片看到所有命中的源）。
-    static let defaultLimit = 40
-    /// 总硬超时（秒）：慢源拖累兜底，不再重现干转圈（T2）。
-    /// 不再设「完成 N 源且 M 条」的提前收口门槛——并发批为 12，低门槛
-    /// 等价于第一批就返回，剩余 80 个源永远搜不到。由 deadline + limit + 搜完收口。
-    static let defaultTimeout: TimeInterval = 12
+    /// 收集上限：80 条 ≈ 6 条/源 × 13 源，配合按源分桶避免单源灌满列表。
+    static let defaultLimit = 80
+    /// 单个源最多贡献的条目数（按分数取 top-N，非先到先得）。
+    static let perSourceLimit = 6
+    /// 单源临时候选池上限，控内存；排序阶段再截到 perSourceLimit。
+    static let perSourceBucketCap = 18
+    /// 总硬超时（秒）：单源 search 8s 后需要更大全局预算才跑得到多批；
+    /// 配合增量快照与 60s 失败冷却兜底体感。不再设提前收口门槛。
+    static let defaultTimeout: TimeInterval = 20
 
     /// 批级任务结果：哨兵的 outcome 为 nil（批级 deadline 到点）。
     /// 用包装类型规避 Optional<Optional<...>> 的解包歧义。
@@ -70,8 +72,8 @@ final class MatchCollector {
     /// - Parameters:
     ///   - media: TMDB 展示条目（仅提取标题，不进播放链路）。
     ///   - sources: 全量猫源。
-    ///   - limit: 条目上限，默认 40。
-    ///   - timeout: 总超时秒数，默认 12。
+    ///   - limit: 条目上限，默认 80。
+    ///   - timeout: 总超时秒数，默认 20。
     ///   - preferOriginal: 原名候选提到最前（「用原名重试」）。
     ///   - progress: 每批后回调当前已收集条数，供页面「已找到 N 条」提示。
     /// - Returns: MatchCollection（值类型，已分组排序并截断）。
@@ -264,24 +266,26 @@ final class MatchCollector {
 
     /// 纯关键词多源并发搜索（搜索页「猫源」标签专用，纯增量接口）。
     ///
-    /// 与 collect(media:) 共享批并发 / 哨兵 deadline / 取消 / 上限策略，但不做 TMDB 打分：
-    /// 源站已按关键词过滤，这里只做「同源按 source.key::vod_id 去重 + 源优先排序」。
-    /// 同名影片跨源全部保留（用户要求：一部片要显示所有能搜到它的猫源）。
+    /// 与 collect(media:) 共享批并发 / 哨兵 deadline / 取消 / 上限策略；
+    /// 关键词搜索复用 matchScore 打分 + SearchRanking 资讯降权，并按源分桶取 top-N，
+    /// 避免单个灌水源占满全局名额。同名影片跨源全部保留（entry.id 语义不变）。
     /// 只在订阅模式下遍历订阅 /config 返回的 searchable node 站点；JSCore 路线已废弃，
     /// .js 源不参与，因此不会再抛「加载爬虫失败：未找到导出的 spider」而整页无结果。
     ///
     /// - Parameters:
     ///   - keyword: 用户输入的搜索词。
     ///   - sources: 全量猫源（内部只取订阅 node 站点）。
-    ///   - limit: 结果上限，默认 40。
-    ///   - timeout: 总硬超时秒数，默认 12。
+    ///   - limit: 结果上限，默认 80。
+    ///   - timeout: 总硬超时秒数，默认 20。
+    ///   - perSourceLimit: 单个源最多贡献几条，默认 6。
     ///   - progress: 每批处理完后的结果快照（已排序、已截断）。只传值类型，
     ///     线程切换由调用方负责；nil 时行为与旧版完全一致。
-    /// - Returns: 已去重、按源优先排序并截断的 MatchEntry 列表（携带命中源）。
+    /// - Returns: 已打分过滤、按源限额排序并截断的 MatchEntry 列表（携带命中源）。
     static func collect(keyword: String,
                         sources: [MaoSource],
                         limit: Int = defaultLimit,
                         timeout: TimeInterval = defaultTimeout,
+                        perSourceLimit: Int = MatchCollector.perSourceLimit,
                         progress: (([MatchEntry]) -> Void)? = nil) async -> [MatchEntry] {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
@@ -308,15 +312,20 @@ final class MatchCollector {
         }
 
         // 去重键 = MatchEntry.id（source.key::vod_id）：同一源内同 id 只留一条，
-        // 跨源同名 / 同 vod_id 全部保留，避免一部片只剩 1~2 个源。
-        var keptByID: [String: MatchEntry] = [:]
+        // 跨源同名 / 同 vod_id 全部保留。buckets 按源分桶，桶内取 top-N 后再全局截断。
+        var buckets: [String: [MatchEntry]] = [:]
+        // 保底：某源有 base 达标的候选却全被硬过滤时，留其原始最高分 1 条，不整源消失。
+        var fallbackByKey: [String: MatchEntry] = [:]
 
         searchLoop: for batchStart in stride(from: 0, to: pool.count, by: bridge.concurrencyLimit) {
-            // 只由取消 / deadline / limit / 搜完全部源收口；不做「首批拿到几条就返回」，
-            // 否则剩余源永远没机会命中（用户要求一部片显示所有能搜到的猫源）。
+            // 只由取消 / deadline / limit / 搜完全部源收口；不做「首批拿到几条就返回」。
+            // 上限判断用分桶后的实际条数，避免单源候选过多提前占满计数。
             if Task.isCancelled { break }
             if Date() >= deadline { break }
-            if keptByID.count >= max(0, limit) { break }
+            if Self.rankedKeywordEntries(buckets,
+                                         fallback: fallbackByKey,
+                                         perSourceLimit: perSourceLimit,
+                                         limit: limit).count >= max(0, limit) { break }
 
             let end = min(batchStart + bridge.concurrencyLimit, pool.count)
             let batch = Array(pool[batchStart..<end])
@@ -362,8 +371,7 @@ final class MatchCollector {
                     return collected
                 }
 
-            // task group 返回顺序不确定；先按 tier + pool 位次排好，再串行写入，
-            // 使达到 limit 截断时优先保留更靠前的源（跨源同名不会被互相去重）。
+            // task group 返回顺序不确定；先按 tier + pool 位次排好，再串行打分写入。
             let ordered = outcomes.compactMap { $0 }.sorted { lhs, rhs in
                 let lt = PlayBridgeService.tier(lhs.source)
                 let rt = PlayBridgeService.tier(rhs.source)
@@ -374,50 +382,127 @@ final class MatchCollector {
             }
 
             for outcome in ordered {
+                let bonus = PlayBridgeService.isPreferredNode(outcome.source) ? 10 : 0
+                let nodeBonus = outcome.source.isNodeSource ? 3 : 0
+                let label = Self.label(from: outcome.source.name)
+
                 for item in outcome.items where !item.vod_name.isEmpty {
                     let nameKey = item.vod_name.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !nameKey.isEmpty else { continue }
 
-                    // 订阅源同 tier 同 bonus，不再因内置白名单误降权。
-                    let score = 100
-                        + (PlayBridgeService.isPreferredNode(outcome.source) ? 10 : 0)
-                        + (outcome.source.isNodeSource ? 3 : 0)
-                    let entry = MatchEntry(
-                        source: outcome.source,
-                        item: item,
-                        score: score,
-                        sourceLabel: Self.label(from: outcome.source.name),
-                        groupKey: outcome.source.key
-                    )
-                    // entry.id = source.key::vod_id：同源同 id 覆盖，跨源不互相抵消。
-                    keptByID[entry.id] = entry
-                    if keptByID.count >= max(0, limit) {
-                        progress?(Self.rankedKeywordEntries(keptByID, limit: limit))
-                        break searchLoop
+                    // 弱匹配过滤：复用 bridge() 的 matchScore，不改动其行为。
+                    let base = bridge.matchScore(trimmed, item.vod_name)
+                    guard base >= SearchRanking.weakMatchScore else { continue }
+
+                    let rawScore = base + bonus + nodeBonus
+                    let fallback = MatchEntry(source: outcome.source,
+                                              item: item,
+                                              score: max(1, rawScore),
+                                              sourceLabel: label,
+                                              groupKey: outcome.source.key)
+                    // 保底取该源未罚分的最高分候选，防止整源被硬过滤后消失。
+                    if let current = fallbackByKey[fallback.groupKey] {
+                        if fallback.score > current.score { fallbackByKey[fallback.groupKey] = fallback }
+                    } else {
+                        fallbackByKey[fallback.groupKey] = fallback
                     }
+
+                    if SearchRanking.isHardFiltered(title: item.vod_name,
+                                                    remarks: item.vod_remarks) { continue }
+
+                    let penalty = SearchRanking.penalty(title: item.vod_name,
+                                                        remarks: item.vod_remarks)
+                    let score = max(1, rawScore - penalty)
+                    let entry = MatchEntry(source: outcome.source,
+                                           item: item,
+                                           score: score,
+                                           sourceLabel: label,
+                                           groupKey: outcome.source.key)
+
+                    // 分桶内按 entry.id 去重（source.key::vod_id），同源同 id 留高分。
+                    var bucket = buckets[entry.groupKey] ?? []
+                    if let index = bucket.firstIndex(where: { $0.id == entry.id }) {
+                        if bucket[index].score >= score { continue }
+                        bucket[index] = entry
+                    } else {
+                        bucket.append(entry)
+                    }
+                    // 临时候选池只留分数最高的 perSourceBucketCap 条，控内存。
+                    if bucket.count > Self.perSourceBucketCap {
+                        bucket.sort { lhs, rhs in
+                            if lhs.score != rhs.score { return lhs.score > rhs.score }
+                            return lhs.item.vod_name < rhs.item.vod_name
+                        }
+                        bucket = Array(bucket.prefix(Self.perSourceBucketCap))
+                    }
+                    buckets[entry.groupKey] = bucket
                 }
             }
 
-            // 增量快照：每批收口后回调，使用与最终返回完全一致的排序，
-            // 保证列表逐批刷新时条目顺序不跳动。
-            progress?(Self.rankedKeywordEntries(keptByID, limit: limit))
+            // 增量快照：progress 与最终返回共用同一函数，保证逐批刷新顺序不跳动。
+            progress?(Self.rankedKeywordEntries(buckets,
+                                                fallback: fallbackByKey,
+                                                perSourceLimit: perSourceLimit,
+                                                limit: limit))
         }
 
-        return Self.rankedKeywordEntries(keptByID, limit: limit)
+        return Self.rankedKeywordEntries(buckets,
+                                         fallback: fallbackByKey,
+                                         perSourceLimit: perSourceLimit,
+                                         limit: limit)
     }
 
     // MARK: - 工具
 
-    /// 关键词搜索的统一排序与截断：分数降序 → 片名升序 → 源 key 升序。
-    /// 增量回调与最终返回共用，避免首屏快照与最终结果的顺序不一致。
-    private static func rankedKeywordEntries(_ kept: [String: MatchEntry],
+    /// 关键词搜索的统一排序与截断（v28 分桶版）：
+    /// 每源取 top-N（全被硬过滤时用保底 1 条）→ 桶间 tier↑/组最高分↓/标签↑ →
+    /// 桶内 score↓/片名↑ → 全局 prefix(limit)。progress 快照与最终返回共用。
+    private static func rankedKeywordEntries(_ buckets: [String: [MatchEntry]],
+                                             fallback: [String: MatchEntry],
+                                             perSourceLimit: Int,
                                              limit: Int) -> [MatchEntry] {
-        let ranked = kept.values.sorted { lhs, rhs in
-            if lhs.score != rhs.score { return lhs.score > rhs.score }
-            if lhs.item.vod_name != rhs.item.vod_name {
+        // key 集合必须并入 fallback：纯资讯源的候选全被硬过滤时 buckets 里没有该源，
+        // 只遍历 buckets 会让保底分支永远不可达，导致整源消失。
+        var allKeys = Set(buckets.keys)
+        allKeys.formUnion(fallback.keys)
+
+        var effective: [String: [MatchEntry]] = [:]
+        for key in allKeys {
+            let entries = buckets[key] ?? []
+            let sorted = entries.sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
                 return lhs.item.vod_name < rhs.item.vod_name
             }
-            return lhs.source.key < rhs.source.key
+            let top = Array(sorted.prefix(max(0, perSourceLimit)))
+            if top.isEmpty, let backup = fallback[key] {
+                // 保底条目在打分循环中已按未罚分最高分写入。
+                effective[key] = [backup]
+            } else if !top.isEmpty {
+                effective[key] = top
+            }
+        }
+
+        func meta(_ key: String) -> (tier: Int, score: Int, label: String) {
+            guard let first = effective[key]?.first else { return (Int.max, 0, key) }
+            return (PlayBridgeService.tier(first.source), first.score, first.sourceLabel)
+        }
+        let orderedKeys = effective.keys.sorted { lhs, rhs in
+            let a = meta(lhs)
+            let b = meta(rhs)
+            if a.tier != b.tier { return a.tier < b.tier }
+            if a.score != b.score { return a.score > b.score }
+            if a.label != b.label { return a.label < b.label }
+            // 完全同分同标签时以 source.key 收口，保证 progress 快照与最终返回顺序一致。
+            return lhs < rhs
+        }
+
+        var ranked: [MatchEntry] = []
+        for key in orderedKeys {
+            let rows = (effective[key] ?? []).sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.item.vod_name < rhs.item.vod_name
+            }
+            ranked.append(contentsOf: rows)
         }
         return Array(ranked.prefix(max(0, limit)))
     }

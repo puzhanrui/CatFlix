@@ -117,6 +117,12 @@ final class LibraryStore: ObservableObject {
         history.removeAll()
     }
 
+    /// 删除单条观看历史；以 HistoryEntry.id（每次播放唯一）为键，
+    /// 不用 vodId，避免同一部剧的多条进度记录被一并误删。didSet 会自动落盘。
+    func removeHistory(id: UUID) {
+        history.removeAll { $0.id == id }
+    }
+
     private func load() {
         favorites = loadArray(LibraryEntry.self, key: favoritesKey)
         watchlist = loadArray(LibraryEntry.self, key: watchlistKey)

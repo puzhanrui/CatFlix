@@ -211,3 +211,18 @@ struct TmdbDetail {
         genres.map(\.name).filter { !$0.isEmpty }
     }
 }
+
+// MARK: - 首页缓存 DTO
+
+/// 首页推荐快照：只编码可重建的数据，不保存 Feed 的 error/loading 等纯 UI 态。
+struct HomeFeedSnapshot: Codable {
+    var savedAt: Date
+    var feeds: [CachedFeed]
+}
+
+/// 单个栏目缓存：id/title 与 DiscoverView.Feed 对应，items 直接复用 TmdbMedia。
+struct CachedFeed: Codable {
+    let id: String
+    let title: String
+    var items: [TmdbMedia]
+}

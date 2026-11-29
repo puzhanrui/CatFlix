@@ -66,9 +66,9 @@ final class NodeCatClient {
     }
 
     func search(site: Site, keyword: String) async throws -> [VideoItem] {
-        // 只有搜索用短超时：403 / Cloudflare 挑战页等慢源不该占住批级窗口；
-        // 详情页与 /play 仍走 call() 默认的 8s，避免点源播放时概率性失败。
-        let data = try await call(site, "search", ["kw": keyword, "key": keyword], timeout: 5)
+        // 搜索超时 8s（v28 与全局 20s 预算配套）；call/post 默认值同为 8s，
+        // 详情页与 /play 调用点不变，播放链路不受影响。
+        let data = try await call(site, "search", ["kw": keyword, "key": keyword], timeout: 8)
         return decodeList(data).items
     }
 

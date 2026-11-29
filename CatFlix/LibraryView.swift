@@ -244,6 +244,13 @@ struct LibraryView: View {
                             RoundedRectangle(cornerRadius: 18, style: .continuous)
                                 .fill(AppTheme.cardFill)
                         )
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                library.removeHistory(id: entry.id)
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 16)

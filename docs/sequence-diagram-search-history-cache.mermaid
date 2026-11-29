@@ -1,0 +1,143 @@
+sequenceDiagram
+    autonumber
+
+    %% ========== 流程①：关键词搜索（需求①） ==========
+    rect rgb(238, 245, 255)
+    Note over U,GV: 流程① 搜「复仇者联盟5」——打分 / 短视频降权 / 每源限额 / 增量分组
+    actor U as 用户
+    participant SV as SearchView
+    participant MC as MatchCollector
+    participant CD as SearchCooldown
+    participant PB as PlayBridgeService
+    participant SR as SearchRanking
+    participant API as ApiService
+    participant NC as NodeCatClient
+    participant GV as MatchGroupedResultsView
+
+    U->>SV: 输入关键词并搜索
+    SV->>MC: collect(keyword, sources, progress)
+    MC->>PB: searchPool(sources) 过滤 searchable/低质源
+    PB-->>MC: pool（可信源在前）
+    loop 每个源
+        MC->>CD: isCooling(key)?
+        CD-->>MC: 冷却中 → skip / 可用 → 保留
+    end
+    Note over MC: pool 全量遍历，不再提前收口
+
+    loop 每批 12 个源（全局预算 20s，批级哨兵竞速）
+        par 批内并发
+            MC->>API: search(source, keyword)
+            API->>NC: search(site, keyword, timeout:8)
+            alt 成功（含空结果）
+                NC-->>API: [VideoItem]
+                API-->>MC: SearchOutcome(items)
+                MC->>CD: clear(key)
+            else 403/超时/无效地址
+                NC--xAPI: throw
+                API-->>MC: throw
+                MC->>CD: markFailure(key)（取消不算）
+            end
+        and 批级 deadline 哨兵
+            Note over MC: remaining 到点 → cancelAll 收口
+        end
+
+        Note over MC: 以下打分/分桶只在 group 外串行执行
+        loop 每个 item
+            MC->>PB: matchScore(keyword, vod_name)
+            PB-->>MC: base
+            alt base < 55
+                Note over MC: drop（弱匹配过滤）
+            else base >= 55
+                MC->>SR: penalty(title, vod_remarks)
+                SR-->>MC: penalty(0...80)
+                MC->>SR: isHardFiltered(title, vod_remarks)
+                alt 短时长(<600s)+强词 或 <180s+任意词
+                    SR-->>MC: true → drop
+                else 单信号/正片
+                    SR-->>MC: false → 保留
+                    Note over MC: score = base + bonus - penalty
+                    Note over MC: bestByID[id] 去重取高分
+                    Note over MC: buckets[groupKey] 保留 top18
+                end
+            end
+        end
+        MC->>MC: rankedKeywordEntries（每桶top6→组间排序→全局80）
+        MC-->>SV: progress(snapshot) 增量快照（与最终同序）
+        SV->>SV: @MainActor 按代次 serial 丢弃迟到回调
+        SV->>GV: 按源分组刷新（UI 零改动）
+    end
+    MC->>MC: 某源若有候选却全被过滤 → 保底保留其最高分 1 条
+    MC-->>SV: return [MatchEntry]（≤80，每源≤6）
+    SV->>GV: 最终快照分组渲染：真电影源在前，B站资讯沉底
+    U->>GV: 点条目 → openMaoDetail（切命中源 → 播放链路，FROZEN）
+    end
+
+    %% ========== 流程②：首页缓存（需求④） ==========
+    rect rgb(240, 255, 240)
+    Note over U,TS: 流程② 冷启动秒显 + 后台静默刷新 + 缓存管理
+    actor U as 用户
+    participant DV as DiscoverView
+    participant CS as CacheStore
+    participant FS as FileManager(Caches)
+    participant TS as TmdbService
+
+    U->>DV: onAppear
+    DV->>DV: load(force:false)
+    DV->>CS: loadHome()
+    CS->>FS: 读 home_feeds_v1.json
+    alt 命中且未过期(TTL 12h)
+        FS-->>CS: HomeFeedSnapshot(savedAt, feeds)
+        CS-->>DV: snapshot
+        DV->>DV: 填 feeds.items + 重建 heroItems，isLoading=false（秒显，无进度条）
+    else 无缓存/过期/损坏
+        CS->>FS: 删除过期文件
+        CS-->>DV: nil
+        Note over DV: 保持 isLoading=true，走原有进度态
+    end
+
+    par 静默刷新四栏目
+        DV->>TS: fetchNowPlaying / PopularMovies / PopularTV / TopRated
+        TS-->>DV: Result<[TmdbMedia], Error> ×4
+    end
+    alt 至少一个成功
+        DV->>DV: 成功项覆盖 UI；失败项保留旧 items + 显示 error
+        DV->>CS: saveHome(新 snapshot)（失败项沿用旧 items）
+        CS->>FS: JSONEncoder 原子写 home_feeds_v1.json
+    else 全部失败
+        Note over DV: 旧缓存与旧 UI 原样保留，仅显示错误提示
+    end
+
+    U->>DV: 下拉刷新
+    DV->>DV: load(force:true) 跳过缓存读取，强制网络刷新
+
+    U->>SV2: 进入设置页
+    participant SV2 as SettingsView
+    SV2->>CS: formattedHomeSize()
+    CS->>FS: 目录文件 size 求和
+    FS-->>CS: bytes
+    CS-->>SV2: "X.X MB"
+    U->>SV2: 点「清除首页缓存」→ 确认
+    SV2->>CS: clearHome()
+    CS->>FS: 删除 home_feeds_v1.json
+    CS-->>SV2: size 复位 "0.0 MB"
+    Note over CS: 不影响 JSManager.clearCache / 订阅 /config / 换源逻辑
+    end
+
+    %% ========== 流程③：历史单条删除（需求③） ==========
+    rect rgb(255, 245, 235)
+    Note over U,UD: 流程③ 历史左滑删除单条（iOS 15 swipeActions）
+    actor U as 用户
+    participant LV as LibraryView
+    participant LS as LibraryStore
+    participant UD as UserDefaults(rexcat_history)
+
+    U->>LV: 在历史条目上左滑
+    LV->>U: 显示红色「删除」(allowsFullSwipe:true)
+    U->>LV: 点删除
+    LV->>LS: removeHistory(id: entry.id)
+    LS->>LS: history.removeAll { $0.id == id }
+    LS->>UD: didSet → save()（JSONEncoder）
+    UD-->>LS: 落盘完成
+    LS-->>LV: @Published 驱动 ForEach 刷新
+    Note over LV: 顶栏「清空」+ 确认弹窗保持原样；其余历史条目不受影响
+    end

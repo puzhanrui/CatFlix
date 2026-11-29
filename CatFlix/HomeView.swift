@@ -36,9 +36,10 @@ struct DiscoverView: View {
             }
             .padding(.bottom, 36)
         }
-        .refreshable { await load() }
+        .refreshable { await load(true) }
         .onAppear {
-            if isLoading { Task { await load() } }
+            // 缓存优先：有快照时秒显并静默后台刷新；无快照时才走全屏 loading。
+            Task { await load(false) }
         }
     }
 
@@ -246,12 +247,33 @@ struct DiscoverView: View {
     }
 
     @MainActor
-    private func load() async {
-        isLoading = true
-        errorMessage = nil
-        feeds = Feed.blankFeeds
+    private func load(force: Bool = false) async {
+        // 1) 缓存优先：命中则秒显缓存内容，isLoading 立即为 false（后台静默刷新）。
+        var restored = false
+        if !force, let snapshot = CacheStore.shared.loadHome() {
+            var cached = Feed.blankFeeds
+            for feed in snapshot.feeds {
+                guard let index = cached.firstIndex(where: { $0.id == feed.id }) else { continue }
+                cached[index].items = feed.items
+                cached[index].error = nil
+                cached[index].loading = false
+            }
+            feeds = cached
+            let nowItems = cached.first(where: { $0.id == "now_playing" })?.items ?? []
+            let withBackdrop = nowItems.filter { !$0.backdropPath.isEmpty }
+            heroItems = Array((withBackdrop.isEmpty ? nowItems : withBackdrop).prefix(6))
+            if heroIndex >= heroItems.count { heroIndex = 0 }
+            isLoading = false
+            errorMessage = nil
+            restored = true
+        }
+        if !restored {
+            isLoading = true
+            errorMessage = nil
+            feeds = Feed.blankFeeds
+        }
 
-        // 四个栏目并发请求；每个栏目独立降级，互不影响。
+        // 2) 后台并发刷新：有缓存时保留旧 items，失败栏目不清空旧数据。
         async let now = safeFetch { try await TmdbService.shared.fetchNowPlaying(page: 1) }
         async let movies = safeFetch { try await TmdbService.shared.fetchPopularMovies(page: 1) }
         async let tv = safeFetch { try await TmdbService.shared.fetchPopularTV(page: 1) }
@@ -260,25 +282,31 @@ struct DiscoverView: View {
 
         var updated = feeds
         let all: [Result<[TmdbMedia], Error>] = [results.0, results.1, results.2, results.3]
+        var anySuccess = false
         for (index, result) in all.enumerated() {
             switch result {
             case .success(let items):
+                anySuccess = true
                 updated[index].items = items
                 updated[index].error = items.isEmpty ? "这个栏目暂时没有内容" : nil
             case .failure(let error):
+                // 缓存命中时 updated[index].items 仍是旧数据，保留不清。
                 updated[index].error = error.localizedDescription
             }
             updated[index].loading = false
         }
         feeds = updated
 
-        let nowItems: [TmdbMedia]
-        if case .success(let items) = results.0 { nowItems = items } else { nowItems = [] }
-        let withBackdrop = nowItems.filter { !$0.backdropPath.isEmpty }
-        let hero = Array((withBackdrop.isEmpty ? nowItems : withBackdrop).prefix(6))
-        heroItems = hero
-        if heroIndex >= heroItems.count { heroIndex = 0 }
+        // 3) hero 只在 now_playing 成功时重建；失败时保留缓存轮播，首页不空白。
+        if case .success(let items) = results.0 {
+            let withBackdrop = items.filter { !$0.backdropPath.isEmpty }
+            heroItems = Array((withBackdrop.isEmpty ? items : withBackdrop).prefix(6))
+            if heroIndex >= heroItems.count { heroIndex = 0 }
+        }
         isLoading = false
+
+        // 4) 至少一个栏目成功才覆盖缓存；全部失败保持旧快照不动。
+        if anySuccess { persistHomeCache() }
 
         let allFailed = all.allSatisfy { result in
             if case .failure = result { return true }
@@ -287,6 +315,16 @@ struct DiscoverView: View {
         if heroItems.isEmpty && allFailed {
             errorMessage = "TMDB 接口暂时不可用，请检查网络或到「设置 → TMDB 接口配置」更换代理"
         }
+    }
+
+    /// 把当前 feeds 写成首页快照（后台刷新成功后调用）。
+    @MainActor
+    private func persistHomeCache() {
+        let snapshot = HomeFeedSnapshot(
+            savedAt: Date(),
+            feeds: feeds.map { CachedFeed(id: $0.id, title: $0.title, items: $0.items) }
+        )
+        CacheStore.shared.saveHome(snapshot)
     }
 
     @MainActor
@@ -315,6 +353,7 @@ struct DiscoverView: View {
                 heroItems = Array((valid.isEmpty ? items : valid).prefix(6))
                 if heroIndex >= heroItems.count { heroIndex = 0 }
             }
+            persistHomeCache()
         case .failure(let error):
             feeds[index].error = error.localizedDescription
         }

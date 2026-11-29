@@ -252,3 +252,85 @@ final class PlayBridgeService {
         ["豆瓣", "日期", "网盘"].contains { token in name.contains(token) }
     }
 }
+
+// MARK: - 搜索质量治理（独立工具，现有方法零改动）
+
+/// 关键词搜索的资讯 / 短视频降权规则（v28）。
+/// 只被 MatchCollector.collect(keyword:) 调用，与 bridge() 的命中即停语义无关。
+enum SearchRanking {
+    static let weakMatchScore: Int = 55
+    static let shortClipSeconds: TimeInterval = 600
+    static let veryShortSeconds: TimeInterval = 180
+    static let maxPenalty: Int = 80
+
+    /// 剧集标记：命中即不解析时长，防止「更新至12集」被误判成 12 秒短片。
+    private static let episodeMarkers = ["集", "季", "更新至", "全", "完结", "期"]
+
+    private static let strongInfoWords = [
+        "预告", "海报", "花絮", "幕后", "解说", "评测", "测评", "点评", "盘点",
+        "混剪", "剪辑", "片段", "纯享", "开箱", "手办", "模型", "玩具", "剧透",
+        "定档", "立项", "票房", "新闻", "资讯", "曝光", "杀青", "采访", "彩蛋",
+        "封面", "先导", "特辑", "榜单", "排行", "mv", "top10", "hot toys", "ign"
+    ]
+    private static let weakInfoWords = ["官方", "独家", "抢先", "先看", "发布"]
+
+    /// 严格 M:SS / MM:SS / H:MM:SS 才解析为秒；剧集标记与其他格式一律返回 nil。
+    static func seconds(from remarks: String?) -> TimeInterval? {
+        guard let text = remarks?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return nil }
+        guard !episodeMarkers.contains(where: { text.contains($0) }) else { return nil }
+
+        let pattern = #"^(\d{1,2}):([0-5]\d)(?::([0-5]\d))?$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text,
+                                           range: NSRange(text.startIndex..., in: text))
+        else { return nil }
+
+        func group(_ index: Int) -> Double? {
+            guard let range = Range(match.range(at: index), in: text) else { return nil }
+            return Double(String(text[range]))
+        }
+        guard let first = group(1), let second = group(2) else { return nil }
+        if let third = group(3) {
+            // 三段为 H:MM:SS：组1=小时、组2=分、组3=秒。
+            return first * 3600 + second * 60 + third
+        }
+        // 两段为 M:SS / MM:SS：组1=分、组2=秒。
+        return first * 60 + second
+    }
+
+    private static func containsAny(_ text: String, tokens: [String]) -> Bool {
+        let lower = text.lowercased()
+        return tokens.contains { lower.contains($0) }
+    }
+
+    private static func hasStrongInfo(_ title: String) -> Bool {
+        containsAny(title, tokens: strongInfoWords)
+    }
+
+    private static func hasWeakInfo(_ title: String) -> Bool {
+        if containsAny(title, tokens: weakInfoWords) { return true }
+        // 「新」只在独立成词或作前缀时算弱资讯，避免误伤「全新 / 创新」类正片标题。
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == "新" || trimmed.hasPrefix("新")
+    }
+
+    /// 资讯 / 短片段罚分，范围 0...maxPenalty。
+    static func penalty(title: String, remarks: String?) -> Int {
+        var value = 0
+        if let seconds = seconds(from: remarks), seconds < shortClipSeconds { value += 40 }
+        if hasStrongInfo(title) { value += 30 }
+        if hasWeakInfo(title) { value += 10 }
+        return min(maxPenalty, value)
+    }
+
+    /// 只有「双信号叠加」才硬过滤；单信号仅降权，避免误杀短剧与动画。
+    static func isHardFiltered(title: String, remarks: String?) -> Bool {
+        guard let seconds = seconds(from: remarks) else { return false }
+        let strong = hasStrongInfo(title)
+        let anyInfo = strong || hasWeakInfo(title)
+        if seconds < shortClipSeconds && strong { return true }
+        if seconds < veryShortSeconds && anyInfo { return true }
+        return false
+    }
+}

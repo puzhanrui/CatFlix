@@ -11,6 +11,8 @@ struct SettingsView: View {
     @State private var showTmdbConfig = false
     @State private var showLogCenter = false
     @State private var showSubscription = false
+    @State private var showClearHomeAlert = false
+    @State private var homeCacheSize = "0.0 MB"
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
@@ -109,6 +111,38 @@ struct SettingsView: View {
                 }
                 .padding(.horizontal, 16)
 
+                // 首页缓存与 JS 脚本缓存语义分离：这里只管 TMDB 推荐快照。
+                SoftCard {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("存储")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(AppTheme.ink)
+
+                        HStack(spacing: 12) {
+                            Image(systemName: "internaldrive")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundColor(AppTheme.accent)
+                                .frame(width: 28)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("首页缓存")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundColor(AppTheme.ink)
+                                Text("当前占用 \(homeCacheSize) · 12 小时自动更新")
+                                    .font(.caption2)
+                                    .foregroundColor(AppTheme.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 8)
+
+                        settingRow(icon: "trash", title: "清除首页缓存",
+                                   detail: "只清首页推荐缓存，不影响 JS 脚本缓存 / 猫源订阅 / 播放记录") {
+                            showClearHomeAlert = true
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+
                 SoftCard {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("诊断与订阅")
@@ -133,7 +167,7 @@ struct SettingsView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(AppTheme.ink)
 
-                        aboutRow(title: "版本", value: "2.0 · TMDB 内容发现")
+                        aboutRow(title: "版本", value: versionText)
                         aboutRow(title: "部署目标", value: "iOS 15.0")
                         aboutRow(title: "播放器", value: "系统 AVPlayer")
                         aboutRow(title: "脚本引擎", value: "JavaScriptCore")
@@ -187,6 +221,25 @@ struct SettingsView: View {
         } message: {
             Text("下次加载 JS 源时会重新下载脚本并校验 MD5。")
         }
+        .alert("清除首页缓存？", isPresented: $showClearHomeAlert) {
+            Button("取消", role: .cancel) {}
+            Button("清除") {
+                CacheStore.shared.clearHome()
+                homeCacheSize = CacheStore.shared.formattedHomeSize()
+            }
+        } message: {
+            Text("只清除首页 TMDB 推荐缓存，下次进入首页会重建；不影响 JS 脚本缓存、猫源订阅与播放记录。")
+        }
+        .onAppear {
+            homeCacheSize = CacheStore.shared.formattedHomeSize()
+        }
+    }
+
+    /// 版本号从 Bundle 读取，禁止硬编码；格式固定 v<marketing> (build <build>)。
+    private var versionText: String {
+        let marketing = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未知"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知"
+        return "v\(marketing) (build \(build))"
     }
 
     private var header: some View {

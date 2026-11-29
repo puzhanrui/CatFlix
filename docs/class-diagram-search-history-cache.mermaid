@@ -1,0 +1,208 @@
+classDiagram
+    %% ===== 需求①：搜索质量治理 =====
+    class MatchCollector {
+        +static Int defaultLimit = 80
+        +static Int perSourceLimit = 6
+        +static Int perSourceBucketCap = 18
+        +static TimeInterval defaultTimeout = 20
+        +collect(keyword, sources, limit, timeout, perSourceLimit, progress) async [MatchEntry]
+        +collect(media, sources, limit, timeout, preferOriginal, progress) async MatchCollection
+        -rankedKeywordEntries(kept, limit, perSourceLimit) [MatchEntry]
+        -label(from name) String
+    }
+    note for MatchCollector "collect(keyword:) 新增可选参数 perSourceLimit（默认值），调用点零改动\n返回类型 [MatchEntry] 不变，entry.id 仍为 source.key::vod_id"
+
+    class SearchRanking {
+        <<enumeration>>
+        +static Int weakMatchScore = 55
+        +static TimeInterval shortClipSeconds = 600
+        +static TimeInterval veryShortSeconds = 180
+        +static Int maxPenalty = 80
+        +static strongClipKeywords [String]
+        +static weakClipKeywords [String]
+        +static episodeMarkers [String]
+        +seconds(from remarks) TimeInterval?
+        +penalty(title, remarks) Int
+        +isHardFiltered(title, remarks) Bool
+    }
+    note for SearchRanking "新文件/新工具，纯静态、无状态\n只被 MatchCollector 调用，不触碰 bridge()"
+
+    class PlayBridgeService {
+        +shared PlayBridgeService
+        +concurrencyLimit = 12
+        +matchScore(title, candidate) Int
+        +candidateTitles(media) [String]
+        +searchPool(sources, onlyActive) [MaoSource]
+        +tier(source) Int
+        +bridge(media, sources, onlyActive) async BridgeResult
+        +collectMatches(media, sources) async MatchCollection
+    }
+    note for PlayBridgeService "FROZEN：bridge()/matchScore/candidateTitles/searchPool/tier 行为一行不改\nMatchCollector 仅复用 matchScore"
+
+    class MatchEntry {
+        +MaoSource source
+        +VideoItem item
+        +Int score
+        +String sourceLabel
+        +String groupKey
+        +id String
+    }
+    note for MatchEntry "结构不变；id = source.key::vod_id，跨源不去重"
+
+    class VideoItem {
+        +String vod_id
+        +String vod_name
+        +String vod_pic
+        +String? vod_remarks
+        +String? type_name
+        +String? vod_year
+    }
+    note for VideoItem "vod_remarks 是短视频/剧集识别的关键输入\n结构不变"
+
+    class NodeCatClient {
+        +search(site, keyword) async [VideoItem]
+        +detail(site, id) async VodDetail?
+        +playURL(site, flag, id) async PlayResult?
+        -call(site, endpoint, body, timeout) async Data
+    }
+    note for NodeCatClient "仅 search 的 timeout 5→8；call 默认 8 与 detail/play/parsePlayHeaders FROZEN"
+
+    class SearchCooldown {
+        <<private>>
+        +shared
+        +isCooling(key) Bool
+        +markFailure(key)
+        +clear(key)
+    }
+    note for SearchCooldown "不改动；403/超时源 60s 跳过"
+
+    class SearchView {
+        -[MatchEntry] maoResults
+        +runSearch(keyword, scope) async
+        +openMaoDetail(entry)
+    }
+    note for SearchView "已用 MatchGroupedResultsView 按源分组，UI 零改动"
+
+    MatchCollector ..> SearchRanking : 打分/过滤复用
+    MatchCollector ..> PlayBridgeService : 复用 matchScore
+    MatchCollector ..> SearchCooldown : 池过滤/失败标记
+    MatchCollector ..> NodeCatClient : 经 ApiService.search
+    MatchCollector --> MatchEntry : 产出
+    MatchEntry *-- VideoItem
+    SearchView ..> MatchCollector : collect(keyword:)
+    SearchView *-- MatchEntry
+
+    %% ===== 需求④：首页缓存 =====
+    class CacheStore {
+        +shared CacheStore
+        +static TimeInterval ttl = 43200
+        -URL homeCacheURL
+        +saveHome(snapshot) HomeFeedSnapshot
+        +loadHome() HomeFeedSnapshot?
+        +formattedHomeSize() String
+        +clearHome()
+    }
+    note for CacheStore "新文件，放 CatFlix/ 自动纳入 XcodeGen\n目录 Caches/CatFlixHomeCache，文件 home_feeds_v1.json\n只管首页 TMDB 快照"
+
+    class HomeFeedSnapshot {
+        +Date savedAt
+        +[CachedFeed] feeds
+    }
+    class CachedFeed {
+        +String id
+        +String title
+        +[TmdbMedia] items
+    }
+    note for HomeFeedSnapshot "新 Codable DTO，放 TmdbModels.swift\n不编码 UI 态 error/loading"
+
+    class DiscoverView {
+        -[Feed] feeds
+        -[TmdbMedia] heroItems
+        -Bool isLoading
+        +load(force) async
+        +reloadSection(id) async
+        +openDetail(media)
+    }
+    class Feed {
+        <<private UI struct>>
+        +String id
+        +String title
+        +[TmdbMedia] items
+        +String? error
+        +Bool loading
+    }
+    note for Feed "保持私有 UI struct，不加 Codable\n缓存由 HomeFeedSnapshot 承担"
+
+    class TmdbMedia {
+        <<Codable>>
+        +Int id
+        +String mediaType
+        +String title
+        +String posterPath
+    }
+    class TmdbService {
+        +shared
+        +fetchNowPlaying(page) async [TmdbMedia]
+        +fetchPopularMovies(page) async [TmdbMedia]
+        +fetchPopularTV(page) async [TmdbMedia]
+        +fetchTopRated(page) async [TmdbMedia]
+    }
+
+    CacheStore ..> HomeFeedSnapshot : 读写
+    HomeFeedSnapshot *-- CachedFeed
+    CachedFeed *-- TmdbMedia
+    DiscoverView ..> CacheStore : 秒显/回写/清除
+    DiscoverView ..> TmdbService : 静默刷新
+    DiscoverView *-- Feed
+    Feed *-- TmdbMedia
+
+    %% ===== 需求②③：版本号 / 历史删除 =====
+    class SettingsView {
+        -String homeCacheSize
+        -Bool showClearCacheAlert
+        -String versionText
+        +aboutRow(title, value)
+        +settingRow(icon, title, detail, action)
+    }
+    note for SettingsView "versionText = v+CFBundleShortVersionString+(build +CFBundleVersion+)\n存储卡片与 JS 缓存并列且独立"
+    class Bundle {
+        <<Foundation>>
+        +object(forInfoDictionaryKey) Any?
+    }
+
+    class LibraryView {
+        -LibraryMode mode
+        +historySection
+        +collectionSection(title, entries, icon)
+    }
+    class LibraryStore {
+        +shared
+        +[HistoryEntry] history
+        +record(session)
+        +updateProgress(sessionID, progress)
+        +clearHistory()
+        +removeHistory(id) UUID
+    }
+    note for LibraryStore "新增 removeHistory(id: UUID)，按 HistoryEntry.id 删除\nhistory.didSet 自动 save() 到 UserDefaults"
+    class HistoryEntry {
+        +UUID id
+        +UUID sessionID
+        +String vodId
+        +String title
+        +Date date
+        +Double progress
+    }
+
+    SettingsView ..> Bundle : 版本号
+    SettingsView ..> CacheStore : 大小/清除
+    LibraryView ..> LibraryStore : swipe 删除
+    LibraryStore *-- HistoryEntry
+
+    %% ===== Info.plist（配置） =====
+    class InfoPlist {
+        <<plist>>
+        +CFBundleShortVersionString = 2.0
+        +CFBundleVersion = 28
+    }
+    note for InfoPlist "build 由 20 改为 28，对应 v28 交付"
+    Bundle ..> InfoPlist : 读取
