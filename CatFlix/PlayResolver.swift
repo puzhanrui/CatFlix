@@ -37,6 +37,12 @@ struct PlayResolver {
             return Result(url: trimmed, resolved: false, source: "passthrough")
         }
 
+        // 已经是直链媒体：不必再请求一次（既慢又可能触发防盗链）
+        let ext = url.path.lowercased()
+        if ext.hasSuffix(".m3u8") || ext.hasSuffix(".mp4") || ext.hasSuffix(".m4v") || ext.hasSuffix(".mov") {
+            return Result(url: trimmed, resolved: false, source: "direct-ext")
+        }
+
         do {
             let (data, response) = try await Net.session.data(from: url)
             let mime = (response as? HTTPURLResponse)?.allHeaderFields["Content-Type"] as? String ?? ""

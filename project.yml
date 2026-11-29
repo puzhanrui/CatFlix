@@ -36,6 +36,10 @@ targets:
       - path: CatFlix/nodejs-project/source/index.js
       - path: CatFlix/nodejs-project/engine-main.js
       - path: CatFlix/nodejs-project/engine-boot.js
+      - path: CatFlix/nodejs-project/source-worker-runtime.js
+      - path: CatFlix/nodejs-project/source-worker-child-guard.js
+      - path: CatFlix/nodejs-project/node-output-guard.js
+      - path: CatFlix/nodejs-project/node-network-serialization-guard.js
       - path: CatFlix/nodejs-project/sites.json
     dependencies:
       # 关键：link: false —— 不做静态 LC_LOAD_DYLIB 链接，避免 App 启动的 dyld 阶段

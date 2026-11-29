@@ -77,6 +77,7 @@ final class NodeCatClient {
             d.vod_pic = flex(obj["vod_pic"]) ?? ""
             d.vod_content = flex(obj["vod_content"])
             d.vod_play_url = flex(obj["vod_play_url"])
+            d.vod_play_from = flex(obj["vod_play_from"])
             d.vod_director = flex(obj["vod_director"])
             d.vod_actor = flex(obj["vod_actor"])
             d.type_name = flex(obj["type_name"])

@@ -117,6 +117,7 @@ struct VodDetail: Codable, Identifiable {
     var vod_pic: String
     var vod_content: String?
     var vod_play_url: String?
+    var vod_play_from: String?
     var vod_director: String?
     var vod_actor: String?
     var vod_year: String?
@@ -124,7 +125,7 @@ struct VodDetail: Codable, Identifiable {
     var id: String { vod_id }
 
     enum CodingKeys: String, CodingKey {
-        case vod_id, vod_name, vod_pic, vod_content, vod_play_url
+        case vod_id, vod_name, vod_pic, vod_content, vod_play_url, vod_play_from
         case vod_director, vod_actor, vod_year, type_name
     }
 
@@ -135,6 +136,7 @@ struct VodDetail: Codable, Identifiable {
         vod_pic = flexString(c, .vod_pic)
         vod_content = flexOptional(c, .vod_content)
         vod_play_url = flexOptional(c, .vod_play_url)
+        vod_play_from = flexOptional(c, .vod_play_from)
         vod_director = flexOptional(c, .vod_director)
         vod_actor = flexOptional(c, .vod_actor)
         vod_year = flexOptional(c, .vod_year)
@@ -143,7 +145,7 @@ struct VodDetail: Codable, Identifiable {
 
     // 便捷成员构造（供 Node 猫源宽容解析使用）
     init(vod_id: String, vod_name: String, vod_pic: String,
-         vod_content: String? = nil, vod_play_url: String? = nil,
+         vod_content: String? = nil, vod_play_url: String? = nil, vod_play_from: String? = nil,
          vod_director: String? = nil, vod_actor: String? = nil,
          vod_year: String? = nil, type_name: String? = nil) {
         self.vod_id = vod_id
@@ -151,6 +153,7 @@ struct VodDetail: Codable, Identifiable {
         self.vod_pic = vod_pic
         self.vod_content = vod_content
         self.vod_play_url = vod_play_url
+        self.vod_play_from = vod_play_from
         self.vod_director = vod_director
         self.vod_actor = vod_actor
         self.vod_year = vod_year
@@ -213,10 +216,13 @@ struct PlayGroup: Identifiable, Hashable {
 }
 
 // 解析 vod_play_url。
-// 格式： 线路1$url1#线路1$url2$$$线路2$url3
+// 格式： 线路1$url1#线路2$url2$$$线路1$url3
 // 用 $$$ 分隔不同播放线路，用 # 分隔同线路下的集数，每集为 "名字$地址"。
-func parsePlayUrl(_ raw: String) -> [PlayGroup] {
+// 猫源（type 3）的"地址"其实是 spider 内部 token，需要再调 /play 才能换成真实
+// m3u8；线路名（vod_play_from）就是 /play 需要的 flag，所以这里一并带上。
+func parsePlayUrl(_ raw: String, from: String? = nil, isNodeSource: Bool = false) -> [PlayGroup] {
     guard !raw.isEmpty else { return [] }
+    let fromNames = (from ?? "").components(separatedBy: "$$$")
     var groups: [PlayGroup] = []
     let groupStrings = raw.components(separatedBy: "$$$")
     for (index, group) in groupStrings.enumerated() {
@@ -230,12 +236,15 @@ func parsePlayUrl(_ raw: String) -> [PlayGroup] {
                 let name = parts[0]
                 let url = parts.dropFirst().joined(separator: "$")
                 episodes.append(PlayEpisode(name: name, url: url))
-            } else if parts.count == 1, let only = parts.first, only.contains("://") {
+            } else if parts.count == 1, let only = parts.first,
+                      only.contains("://") || isNodeSource {
                 episodes.append(PlayEpisode(name: "播放", url: only))
             }
         }
         if !episodes.isEmpty {
-            groups.append(PlayGroup(name: "线路\(index + 1)", episodes: episodes))
+            let flag = index < fromNames.count ? fromNames[index] : ""
+            let title = flag.isEmpty ? "线路\(index + 1)" : flag
+            groups.append(PlayGroup(name: title, episodes: episodes))
         }
     }
     return groups

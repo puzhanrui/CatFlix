@@ -58,7 +58,7 @@ struct PlayerHubView: View {
     private func continueCard(_ entry: HistoryEntry) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                guard let url = URL(string: entry.episodeURL) else { return }
+                guard let url = URL(string: entry.episodeURL), url.scheme != nil else { return }
                 let session = PlaybackSession(
                     id: UUID(),
                     url: url,
@@ -170,7 +170,7 @@ struct PlayerHubView: View {
                             Spacer()
 
                             Button {
-                                guard let url = URL(string: entry.episodeURL) else { return }
+                                guard let url = URL(string: entry.episodeURL), url.scheme != nil else { return }
                                 let session = PlaybackSession(
                                     id: UUID(),
                                     url: url,

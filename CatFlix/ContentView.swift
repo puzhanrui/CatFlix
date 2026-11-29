@@ -5,7 +5,7 @@ struct ContentView: View {
     @EnvironmentObject var selection: SelectionManager
     @AppStorage("selectedTab") private var tab = 0
 
-    private let tabs = ["目录", "清单", "播放器", "设置"]
+    private let tabs = ["目录", "日历", "清单", "播放器", "设置"]
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -15,8 +15,9 @@ struct ContentView: View {
             Group {
                 switch tab {
                 case 0: DiscoverView()
-                case 1: LibraryView()
-                case 2: PlayerHubView()
+                case 1: CalendarView()
+                case 2: LibraryView()
+                case 3: PlayerHubView()
                 default: SettingsView()
                 }
             }

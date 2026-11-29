@@ -81,7 +81,10 @@ final class ApiService {
     static func resolvePlayGroups(source: MaoSource, id: String) async throws
         -> (detail: VodDetail?, groups: [PlayGroup]) {
         let detail = try await fetchDetail(source: source, id: id)
-        var groups = parsePlayUrl(detail?.vod_play_url ?? "")
+        // 猫源的 vod_play_url 是内部 token，必须配合 vod_play_from（线路名）才能解析
+        var groups = parsePlayUrl(detail?.vod_play_url ?? "",
+                                 from: detail?.vod_play_from,
+                                 isNodeSource: source.isNodeSource)
 
         // Node 猫源：用 /play 接口解析真实播放地址
         if groups.isEmpty, source.isNodeSource, let ns = source.nodeSite {

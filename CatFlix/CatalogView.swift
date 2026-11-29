@@ -130,7 +130,7 @@ struct CatalogView: View {
                 ) {
                     ForEach(items) { item in
                         Button {
-                            selection.selectedItem = item
+                            openDetail(item)
                         } label: {
                             PosterCard(item: item, width: 105)
                         }
@@ -200,6 +200,17 @@ struct CatalogView: View {
                 isLoading = false
                 if items.isEmpty { errorMessage = error.localizedDescription }
             }
+        }
+    }
+
+    // 分类页是以 sheet 形式盖在首页上的。若直接设置 selectedItem，
+    // ContentView 的 fullScreenCover 会在 sheet 还展示时发起 present，
+    // iOS 15 会抛 "Attempt to present ... which is already presenting" 直接闪退。
+    // 因此先收起 sheet，等转场结束再进详情。
+    private func openDetail(_ item: VideoItem) {
+        presentationMode.wrappedValue.dismiss()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            selection.selectedItem = item
         }
     }
 }

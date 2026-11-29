@@ -10,6 +10,7 @@ struct DiscoverView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var catalogClass: VodClass?
+    @State private var homeClassList: [VodClass] = []
 
     private struct FeedSection: Identifiable {
         let id = UUID()
@@ -72,6 +73,7 @@ struct DiscoverView: View {
         } else {
             heroCarousel
             pageDots
+            classStrip
 
             ForEach(sections) { section in
                 sectionView(section)
@@ -173,6 +175,32 @@ struct DiscoverView: View {
         .padding(.horizontal, 14)
     }
 
+    // 栏目快捷入口（豆瓣这类源首页只有栏目，靠它进入分类）
+    @ViewBuilder
+    private var classStrip: some View {
+        if !homeClassList.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(homeClassList.prefix(10))) { cls in
+                        Button {
+                            catalogClass = cls
+                        } label: {
+                            Text(cls.type_name)
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(AppTheme.ink)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(AppTheme.chipFill)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
     private var pageDots: some View {
         HStack(spacing: 6) {
             ForEach(Array(heroItems.prefix(8).indices), id: \.self) { index in
@@ -227,15 +255,20 @@ struct DiscoverView: View {
         }
 
         do {
-            let (latest, classes) = try await ApiService.fetchList(source: source, typeId: nil, page: 1)
+            // 1) 首页接口。注意：豆瓣/日期这类源只返回 class（栏目），没有 list，
+            //    此时必须继续按栏目取内容，否则首页会一片空白。
+            let (latest, classes) = try await ApiService.fetchList(source: source,
+                                                                  typeId: nil, page: 1)
+            let homeClasses = classes ?? []
             var rows: [FeedSection] = []
 
             if !latest.isEmpty {
                 rows.append(FeedSection(title: "为你推荐", items: Array(latest.prefix(14))))
             }
 
-            for cls in Array((classes ?? []).prefix(3)) {
-                let (items, _) = try await ApiService.fetchList(source: source, typeId: cls.type_id, page: 1)
+            for cls in homeClasses.prefix(4) {
+                let (items, _) = try await ApiService.fetchList(source: source,
+                                                               typeId: cls.type_id, page: 1)
                 if !items.isEmpty {
                     rows.append(FeedSection(title: cls.type_name,
                                             items: Array(items.prefix(14)),
@@ -243,15 +276,21 @@ struct DiscoverView: View {
                 }
             }
 
-            if rows.isEmpty, latest.count > 14 {
-                rows.append(FeedSection(title: "最新上架", items: Array(latest.dropFirst(14).prefix(14))))
+            // 2) 首页没有 list 时，用栏目内容充当主视觉（豆瓣就是这样）
+            var hero = Array(latest.prefix(6))
+            if hero.isEmpty {
+                hero = Array(rows.flatMap { $0.items }.prefix(6))
             }
 
             await MainActor.run {
-                heroItems = Array(latest.prefix(6))
+                heroItems = hero
                 if heroIndex >= heroItems.count { heroIndex = 0 }
                 sections = rows
+                homeClassList = homeClasses
                 isLoading = false
+                if hero.isEmpty && rows.isEmpty {
+                    errorMessage = "这个源首页暂时没有内容，可换个源，或在「设置」里刷新站点"
+                }
             }
         } catch {
             await MainActor.run {

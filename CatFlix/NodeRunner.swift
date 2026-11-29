@@ -175,7 +175,7 @@ final class NodeRunner {
     // 等待猫源 /health 就绪，最多 ~30 秒
     private func waitReady() async -> Bool {
         let url = URL(string: baseURL + "/health")!
-        for _ in 0..<60 {
+        for _ in 0..<120 {
             do {
                 let (data, resp) = try await Net.session.data(from: url)
                 if let http = resp as? HTTPURLResponse, http.statusCode == 200,
@@ -197,89 +197,82 @@ final class NodeRunner {
         guard let bundle = Bundle.main.resourceURL else { return false }
         let fm = FileManager.default
 
-        // XcodeGen 可能把资源保留成 nodejs-project/source/index.js，
-        // 也可能平铺成 bundle 根目录的 index.js，两种都兼容。
-        let candidates = [
-            bundle.appendingPathComponent("nodejs-project/source/index.js"),
-            bundle.appendingPathComponent("source/index.js"),
-            bundle.appendingPathComponent("index.js")
-        ]
-        let bundledEntry = candidates.first { fm.fileExists(atPath: $0.path) }
+        // 引擎文件在 bundle 里的位置：显式声明的资源会被平铺到根目录，
+        // 也可能保留 nodejs-project/ 子目录，两种都兼容。
+        func bundled(_ name: String) -> URL? {
+            let candidates = [
+                bundle.appendingPathComponent(name),
+                bundle.appendingPathComponent("nodejs-project/" + name),
+                bundle.appendingPathComponent("nodejs-project/source/" + name)
+            ]
+            return candidates.first { fm.fileExists(atPath: $0.path) }
+        }
+
+        let pkgDir = (nodeHome as NSString).appendingPathComponent("pkg")
+        let homeDir = (nodeHome as NSString).appendingPathComponent("home")
 
         do {
             try fm.createDirectory(atPath: nodeHome, withIntermediateDirectories: true)
+            try fm.createDirectory(atPath: pkgDir, withIntermediateDirectories: true)
+            try fm.createDirectory(atPath: homeDir, withIntermediateDirectories: true)
 
-            // 1) 猫源本体 index.js（worker 里加载的实际业务脚本）。
-            //    沙盒里已有则保留（可能被在线更新过），否则从 bundle 拷入。
-            let sourceEntryPath = (nodeHome as NSString).appendingPathComponent("index.js")
-            if !fm.fileExists(atPath: sourceEntryPath) {
-                guard let src = bundledEntry else {
-                    print("[NodeRunner] bundle 内找不到猫源 index.js，候选: \(candidates.map { $0.path })")
-                    return false
-                }
-                try fm.copyItem(at: src, to: URL(fileURLWithPath: sourceEntryPath))
+            // 1) 猫源本体：放 pkg/（MiraPlay 的 source package 目录，只读语义）
+            guard let srcEntry = bundled("index.js") else {
+                diag("❌ bundle 内找不到猫源 index.js")
+                return false
+            }
+            let pkgEntry = (pkgDir as NSString).appendingPathComponent("index.js")
+            let srcSize = (try? fm.attributesOfItem(atPath: srcEntry.path)[.size] as? Int) ?? 0
+            let dstSize = (try? fm.attributesOfItem(atPath: pkgEntry.path)[.size] as? Int) ?? -1
+            if srcSize != dstSize {
+                if fm.fileExists(atPath: pkgEntry) { try? fm.removeItem(atPath: pkgEntry) }
+                try fm.copyItem(at: srcEntry, to: URL(fileURLWithPath: pkgEntry))
+                diag("已部署猫源 index.js（\(srcSize) bytes）")
             }
 
-            // 2) 引擎入口 engine-main.js（worker 隔离 + 指数退避重启）。每次覆盖，
-            //    确保升级后的隔离逻辑生效。
-            let mainDst = URL(fileURLWithPath: entryPath)
-            let mainCandidates = [
-                bundle.appendingPathComponent("engine-main.js"),
-                bundle.appendingPathComponent("nodejs-project/engine-main.js")
+            // 2) 引擎 + MiraPlay 同款运行时/守护模块，全部放 nodeHome 根目录
+            let engineFiles = [
+                "engine-main.js",
+                "engine-boot.js",
+                "source-worker-runtime.js",
+                "source-worker-child-guard.js",
+                "node-output-guard.js",
+                "node-network-serialization-guard.js"
             ]
-            if let mainSrc = mainCandidates.first(where: { fm.fileExists(atPath: $0.path) }) {
-                if fm.fileExists(atPath: mainDst.path) { try? fm.removeItem(at: mainDst) }
-                try fm.copyItem(at: mainSrc, to: mainDst)
-                self.diag("已部署 engine-main.js 引擎入口")
-            } else {
-                self.diag("⚠️ bundle 内找不到 engine-main.js")
-            }
-
-            // 3) 保护入口 engine-boot.js（MiraPlay 同款）：XcodeGen 的 folder 资源
-            // 常被平铺到 bundle 根目录，因此平铺与子目录两种路径都尝试。
-            // 每次覆盖，确保升级后的保护逻辑生效。
-            let bootDst = URL(fileURLWithPath: (nodeHome as NSString).appendingPathComponent("engine-boot.js"))
-            let bootCandidates = [
-                bundle.appendingPathComponent("engine-boot.js"),
-                bundle.appendingPathComponent("nodejs-project/engine-boot.js")
-            ]
-            if let bootSrc = bootCandidates.first(where: { fm.fileExists(atPath: $0.path) }) {
-                if fm.fileExists(atPath: bootDst.path) { try? fm.removeItem(at: bootDst) }
-                try fm.copyItem(at: bootSrc, to: bootDst)
-                self.diag("已部署 engine-boot.js 保护脚本")
-            } else {
-                self.diag("⚠️ bundle 内找不到 engine-boot.js")
-            }
-
-            // 守护模块（worker 隔离才需要，非必需）：平铺或子目录都尝试拷入
-            let libDst = (nodeHome as NSString).appendingPathComponent("lib")
-            if !fm.fileExists(atPath: libDst) {
-                let libSources = [
-                    bundle.appendingPathComponent("nodejs-project/lib"),
-                    bundle.appendingPathComponent("lib")
-                ]
-                if let libSrc = libSources.first(where: { fm.fileExists(atPath: $0.path) }) {
-                    try? fm.copyItem(at: libSrc, to: URL(fileURLWithPath: libDst))
+            for name in engineFiles {
+                guard let src = bundled(name) else {
+                    diag("⚠️ bundle 内找不到 \(name)")
+                    continue
                 }
+                let dst = URL(fileURLWithPath: (nodeHome as NSString).appendingPathComponent(name))
+                if fm.fileExists(atPath: dst.path) { try? fm.removeItem(at: dst) }
+                try fm.copyItem(at: src, to: dst)
             }
+            diag("已部署引擎文件：\(engineFiles.filter { bundled($0) != nil }.joined(separator: ", "))")
 
-            // 猫源要写 .cache 到 __dirname/../.cache（__dirname = nodeHome），
-            // 即 Application Support/.cache，同时兼容 nodeHome/.cache。
+            // 3) 清理旧版本遗留（旧的 index.js / source/ 目录），避免两份源混淆
+            let legacyEntry = (nodeHome as NSString).appendingPathComponent("index.js")
+            if fm.fileExists(atPath: legacyEntry) { try? fm.removeItem(atPath: legacyEntry) }
+            let legacySource = (nodeHome as NSString).appendingPathComponent("source")
+            if fm.fileExists(atPath: legacySource) { try? fm.removeItem(atPath: legacySource) }
+
+            // 4) 猫源要写 .cache（NODE_PATH/../.cache 与 NODE_PATH/.cache 两种约定）
             let parent = (nodeHome as NSString).deletingLastPathComponent
             try fm.createDirectory(atPath: (parent as NSString).appendingPathComponent(".cache"),
                                    withIntermediateDirectories: true)
-            try fm.createDirectory(atPath: (nodeHome as NSString).appendingPathComponent(".cache"),
+            try fm.createDirectory(atPath: (homeDir as NSString).appendingPathComponent(".cache"),
                                    withIntermediateDirectories: true)
 
             return fm.fileExists(atPath: entryPath)
         } catch {
-            print("[NodeRunner] 部署失败: \(error)")
+            diag("❌ 部署失败: \(error)")
             return false
         }
     }
 
     // 用新下载的源脚本替换沙盒里的 index.js（源更新时调用）
     func replaceSource(with data: Data) throws {
-        try data.write(to: URL(fileURLWithPath: entryPath), options: .atomic)
+        let pkgEntry = (nodeHome as NSString).appendingPathComponent("pkg/index.js")
+        try data.write(to: URL(fileURLWithPath: pkgEntry), options: .atomic)
     }
 }

@@ -276,17 +276,43 @@ struct DetailView: View {
         let episodeName = episode.name
         let vodId = item.vod_id
         let key = sourceKey
+        let lineName = groups[safe: selectedLine]?.name ?? ""
 
-        // 采集源经常把「网页播放页」当播放地址返回，直接喂给 AVPlayer 会黑屏/闪退。
-        // 这里先异步解析出真实 m3u8/mp4 再跳转播放器。解析失败安全回退原地址。
-        //
-        // 播放器改用 UIKit 直接 present（PlayerPresenter），不再走 SwiftUI 的
-        // fullScreenCover(item:) 替换，避免 iOS 15 上详情页→播放页的 present 冲突
-        // 导致的 objc_exception_throw 闪退。
+        // 猫源的 vod_play_url 里放的是 spider 内部 token（不是 URL），
+        // 必须先 POST /spider/{key}/3/play {flag:线路名, id:token} 换成真实 m3u8。
+        // 之前直接把 token 丢给 AVPlayer，所以"点了没反应/不能播放"。
         Task {
-            let result = await PlayResolver.shared.resolve(episode.url)
-            guard let url = URL(string: result.url) else {
-                await MainActor.run { alertMessage = "播放地址无效：\(result.url)" }
+            var raw = episode.url
+            let isNode = sourceManager.active?.isNodeSource == true
+            if isNode, !raw.lowercased().hasPrefix("http") {
+                guard let ns = sourceManager.active?.nodeSite else {
+                    await MainActor.run { alertMessage = "当前源不是可播放的猫源站点" }
+                    return
+                }
+                let site = NodeCatClient.Site(key: ns.key, name: sourceManager.active?.name ?? "",
+                                              type: 3, api: ns.apiPath, searchable: 1, filterable: 1)
+                do {
+                    guard let real = try await NodeCatClient.shared.playURL(site: site,
+                                                                            flag: lineName,
+                                                                            id: raw),
+                          !real.isEmpty else {
+                        await MainActor.run {
+                            alertMessage = "这条线路没有解析出播放地址。\n常见原因：该线路是网盘资源，需要先在源配置里登录对应网盘账号；换一条线路试试。"
+                        }
+                        return
+                    }
+                    raw = real
+                } catch {
+                    await MainActor.run {
+                        alertMessage = "解析播放地址失败：\(error.localizedDescription)\n可以换一条线路再试。"
+                    }
+                    return
+                }
+            }
+
+            let result = await PlayResolver.shared.resolve(raw)
+            guard let url = URL(string: result.url), url.scheme != nil else {
+                await MainActor.run { alertMessage = "播放地址无效：\(result.url.prefix(120))" }
                 return
             }
             await MainActor.run {
@@ -304,7 +330,7 @@ struct DetailView: View {
                 PlayerPresenter.present(url: url, title: title) { progress in
                     library.updateProgress(sessionID: session.id, progress: progress)
                 } onClose: {
-                    // 播放器关闭后无需额外处理；播放记录已在打开时写入。
+                    // 播放记录已在打开时写入
                 }
             }
         }

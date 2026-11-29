@@ -119,7 +119,7 @@ struct SearchView: View {
                     ) {
                         ForEach(results) { item in
                             Button {
-                                selection.selectedItem = item
+                                openDetail(item)
                             } label: {
                                 PosterCard(item: item, width: 108)
                             }
@@ -161,6 +161,13 @@ struct SearchView: View {
                     errorMessage = error.localizedDescription
                 }
             }
+        }
+    }
+
+    private func openDetail(_ item: VideoItem) {
+        presentationMode.wrappedValue.dismiss()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            selection.selectedItem = item
         }
     }
 }

@@ -224,7 +224,7 @@ struct LibraryView: View {
                             Spacer()
 
                             Button {
-                                guard let url = URL(string: entry.episodeURL) else { return }
+                                guard let url = URL(string: entry.episodeURL), url.scheme != nil else { return }
                                 let session = PlaybackSession(
                                     id: UUID(),
                                     url: url,

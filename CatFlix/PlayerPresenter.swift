@@ -5,64 +5,77 @@ import AVFoundation
 // 播放器呈现器（UIKit 直接 present）。
 //
 // 为什么不用 SwiftUI 的 fullScreenCover：
-//   CatFlix 原本用单个 fullScreenCover(item:) 同时承载详情页和播放页。
-//   当用户在详情页点击播放、把 item 从 .detail 换成 .player 时，
-//   SwiftUI 会在同一个 presentation 内替换内容 —— iOS 15 上这极易触发
-//   "Attempt to present ... while a presentation is in progress" 一类的
-//   NSException（objc_exception_throw → _presentViewController），表现为点播放闪退。
+//   iOS 15 上在详情页把 fullScreenCover 的 item 从 .detail 换成 .player，
+//   会在同一 presentation 内替换内容，触发
+//   "Attempt to present ... while a presentation is in progress"
+//   （objc_exception_throw → _presentViewController），表现为点播放闪退。
 //
-//   改为从当前最顶层 UIViewController 直接 present AVPlayerViewController，
-//   与详情页的呈现彻底解耦，不会再出现 present 冲突。
-//
-// 证书兼容：https 媒体仍走 SecureHLSLoader（trust-all 代理），
-// 解决 iOS 15.3 不信任新证书链导致的黑屏 / --:--。
+// 本类还处理两个稳定性问题：
+//   1) 转场冲突：如果顶层控制器正在 present/dismiss/转场动画中，延后重试，
+//      绝不在动画期间叠加 present（这正是之前崩溃日志里的根因）。
+//   2) 播放失败回退：先直连播放（带 UA/Referer 头）；失败时自动改用
+//      SecureHLSLoader（trust-all 代理）重试一次，解决旧系统证书链问题。
 enum PlayerPresenter {
 
     private static var current: PlayerSession?
+    private static let playerQueue = DispatchQueue(label: "catflix.player.present")
 
     static func present(url: URL,
                         title: String,
                         onProgress: @escaping (Double) -> Void,
                         onClose: @escaping () -> Void) {
         DispatchQueue.main.async {
-            guard let top = topViewController() else {
-                onClose()
-                return
+            // 已有播放器时先关掉，避免叠加 present
+            if let existing = current {
+                existing.controller.dismiss(animated: false)
+                current = nil
             }
+            presentWhenReady(attempt: 0, url: url, title: title,
+                             onProgress: onProgress, onClose: onClose)
+        }
+    }
 
-            let asset: AVURLAsset
-            if let rewritten = SecureHLSLoader.rewriteForPlayer(url.absoluteString),
-               rewritten.scheme == SecureHLSLoader.scheme {
-                asset = AVURLAsset(url: rewritten)
-                asset.resourceLoader.setDelegate(SecureHLSLoader.shared,
-                                                 queue: .global(qos: .userInitiated))
-            } else {
-                asset = AVURLAsset(url: url)
+    private static func presentWhenReady(attempt: Int,
+                                         url: URL,
+                                         title: String,
+                                         onProgress: @escaping (Double) -> Void,
+                                         onClose: @escaping () -> Void) {
+        guard attempt < 10 else {
+            onClose()
+            return
+        }
+        guard let top = topViewController() else {
+            onClose()
+            return
+        }
+
+        // 正在转场 / 正在 present 时不要抢着 present，等动画结束再试
+        let busy = top.transitionCoordinator != nil
+            || top.isBeingPresented
+            || top.isBeingDismissed
+            || (top.presentedViewController != nil && top.presentedViewController?.isBeingDismissed == true)
+
+        if busy {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                presentWhenReady(attempt: attempt + 1, url: url, title: title,
+                                 onProgress: onProgress, onClose: onClose)
             }
+            return
+        }
 
-            let item = AVPlayerItem(asset: asset)
-            let player = AVPlayer(playerItem: item)
-            let controller = PlayerViewController()
-            controller.player = player
-            controller.title = title
-            controller.allowsPictureInPicturePlayback = true
-            controller.videoGravity = .resizeAspect
+        let controller = PlayerViewController()
+        let session = PlayerSession(url: url, controller: controller,
+                                    onProgress: onProgress, onClose: onClose)
+        controller.player = session.player
+        controller.title = title
+        controller.allowsPictureInPicturePlayback = true
+        controller.videoGravity = .resizeAspect
+        controller.onDisappear = { [weak session] in session?.finish() }
+        current = session
+        session.observeError()
 
-            let session = PlayerSession(player: player,
-                                        controller: controller,
-                                        onProgress: onProgress,
-                                        onClose: onClose)
-            current = session
-            controller.onDisappear = { [weak session] in
-                session?.finish()
-            }
-
-            // 监听播放失败，记录日志，避免黑屏无提示。
-            session.observeError()
-
-            top.present(controller, animated: true) {
-                player.play()
-            }
+        top.present(controller, animated: true) {
+            session.player.play()
         }
     }
 
@@ -75,7 +88,7 @@ enum PlayerPresenter {
             ?? UIApplication.shared.windows.first { $0.isKeyWindow }
 
         var top = keyWindow?.rootViewController
-        while let presented = top?.presentedViewController {
+        while let presented = top?.presentedViewController, !presented.isBeingDismissed {
             top = presented
         }
         return top
@@ -84,30 +97,37 @@ enum PlayerPresenter {
     // 玩家控制器：覆写 viewDidDisappear 以便在关闭时清理。
     final class PlayerViewController: AVPlayerViewController {
         var onDisappear: (() -> Void)?
+        private var hasDisappeared = false
         override func viewDidDisappear(_ animated: Bool) {
             super.viewDidDisappear(animated)
+            guard !hasDisappeared else { return }
+            hasDisappeared = true
             onDisappear?()
         }
     }
 
-    // 单个播放会话：持有 player/observer，统一清理。
+    // 单个播放会话：持有 player / observer，统一清理。
     final class PlayerSession {
         let player: AVPlayer
         let controller: PlayerViewController
+        private let rawURL: URL
         private let onProgress: (Double) -> Void
         private let onClose: () -> Void
         private var timeObserver: Any?
         private var statusObservation: NSKeyValueObservation?
         private var finished = false
+        private var triedSecureFallback = false
+        private var failObserver: NSObjectProtocol?
 
-        init(player: AVPlayer,
+        init(url: URL,
              controller: PlayerViewController,
              onProgress: @escaping (Double) -> Void,
              onClose: @escaping () -> Void) {
-            self.player = player
+            self.rawURL = url
             self.controller = controller
             self.onProgress = onProgress
             self.onClose = onClose
+            self.player = AVPlayer(playerItem: AVPlayerItem(asset: Self.makeAsset(url, secure: false)))
 
             self.timeObserver = player.addPeriodicTimeObserver(
                 forInterval: CMTime(value: 1, timescale: 1),
@@ -121,13 +141,45 @@ enum PlayerPresenter {
             }
         }
 
+        // 直连失败 → 用 trust-all 代理再试一次
         func observeError() {
-            statusObservation = player.currentItem?.observe(\.status, options: [.new]) { item, _ in
-                if item.status == .failed {
-                    NSLog("[PlayerPresenter] 播放失败: %@",
-                          item.error?.localizedDescription ?? "unknown")
-                }
+            statusObservation = player.currentItem?.observe(\.status, options: [.new]) { [weak self] item, _ in
+                guard let self = self, item.status == .failed else { return }
+                NSLog("[PlayerPresenter] 播放失败: %@", item.error?.localizedDescription ?? "unknown")
+                self.retryWithSecureLoader()
             }
+            failObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemFailedToPlayToEndTime,
+                object: player.currentItem,
+                queue: .main
+            ) { [weak self] _ in
+                self?.retryWithSecureLoader()
+            }
+        }
+
+        private func retryWithSecureLoader() {
+            guard !triedSecureFallback else { return }
+            triedSecureFallback = true
+            let secure = Self.makeAsset(rawURL, secure: true)
+            guard secure.url.scheme == SecureHLSLoader.scheme else { return }
+            player.replaceCurrentItem(with: AVPlayerItem(asset: secure))
+            player.play()
+        }
+
+        private static func makeAsset(_ url: URL, secure: Bool) -> AVURLAsset {
+            if secure,
+               let rewritten = SecureHLSLoader.rewriteForPlayer(url.absoluteString),
+               rewritten.scheme == SecureHLSLoader.scheme {
+                let asset = AVURLAsset(url: rewritten)
+                asset.resourceLoader.setDelegate(SecureHLSLoader.shared,
+                                                 queue: .global(qos: .userInitiated))
+                return asset
+            }
+            let headers: [String: String] = [
+                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 15_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.3 Mobile/15E148 Safari/604.1",
+                "Referer": url.scheme == "https" ? "https://www.douban.com/" : "http://www.douban.com/"
+            ]
+            return AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         }
 
         // 控制器消失时调用一次。
@@ -140,6 +192,8 @@ enum PlayerPresenter {
             }
             statusObservation?.invalidate()
             statusObservation = nil
+            if let token = failObserver { NotificationCenter.default.removeObserver(token) }
+            failObserver = nil
             player.pause()
             onClose()
         }
