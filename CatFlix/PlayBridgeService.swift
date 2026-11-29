@@ -124,9 +124,10 @@ final class PlayBridgeService {
         append(cleaned(media.originalTitle))
 
         // 副标题/别名：取「：」或 ":" 前的主标题。
+        // 用 range(of:)（接受 String），避免 firstIndex(of:) 要求 Character 的类型不匹配。
         for separator in ["：", ":"] {
-            if let index = display.firstIndex(of: separator) {
-                append(String(display.prefix(index)))
+            if let range = display.range(of: separator) {
+                append(String(display[..<range.lowerBound]))
             }
         }
         return Array(out.prefix(maxTitles))

@@ -4,19 +4,23 @@ import SwiftUI
 /// apikey / 域名只从 TmdbConfig 读取，其他文件不得硬编码。
 enum TmdbImage {
     static func posterURL(_ path: String?, _ size: String = "w342") -> URL? {
-        makeURL(path, size: size, base: TmdbConfig.resolvedImageBase())
+        guard let normalized = normalizedPath(path) else { return nil }
+        return makeURL(normalized, size: size, base: TmdbConfig.resolvedImageBase())
     }
 
     static func backdropURL(_ path: String?, _ size: String = "w780") -> URL? {
-        makeURL(path, size: size, base: TmdbConfig.resolvedImageBase())
+        guard let normalized = normalizedPath(path) else { return nil }
+        return makeURL(normalized, size: size, base: TmdbConfig.resolvedImageBase())
     }
 
     /// 主域名失效时的备用 URL；与主域名相同时不重复返回。
     static func fallbackURL(_ path: String?, _ size: String, isBackdrop: Bool) -> URL? {
+        guard let normalized = normalizedPath(path) else { return nil }
         let primary = isBackdrop
             ? backdropURL(path, size)
             : posterURL(path, size)
-        let fallback = makeURL(path, size: size, base: TmdbConfig.resolvedImageFallbackBase())
+        let fallback = makeURL(normalized, size: size,
+                               base: TmdbConfig.resolvedImageFallbackBase())
         guard let f = fallback, f != primary else { return nil }
         return f
     }

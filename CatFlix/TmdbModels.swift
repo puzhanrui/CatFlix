@@ -111,6 +111,23 @@ struct TmdbMedia: Identifiable, Codable, Hashable {
         }
     }
 
+    /// 手动编码存储属性：CodingKeys 里的 name / originalName / firstAirDate
+    /// 只是解码别名，无对应存储属性，故必须自定义 encode(to:) 才满足 Encodable。
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(mediaType, forKey: .mediaType)
+        try c.encode(title, forKey: .title)
+        try c.encode(originalTitle, forKey: .originalTitle)
+        try c.encode(overview, forKey: .overview)
+        try c.encode(posterPath, forKey: .posterPath)
+        try c.encode(backdropPath, forKey: .backdropPath)
+        try c.encode(voteAverage, forKey: .voteAverage)
+        try c.encode(voteCount, forKey: .voteCount)
+        try c.encode(releaseDate, forKey: .releaseDate)
+        try c.encode(genreIds, forKey: .genreIds)
+    }
+
     func isMovie() -> Bool { mediaType == "movie" }
 
     func displayName() -> String {
