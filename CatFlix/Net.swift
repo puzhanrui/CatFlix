@@ -26,7 +26,9 @@ enum Net {
     static let session: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 60
+        // 订阅配置约 6.6MB，慢网下总耗时可能超过 60s；放宽整体资源超时，
+        // 避免大文件下载被过早中断。单次请求空闲超时仍保持 30s。
+        cfg.timeoutIntervalForResource = 300
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: cfg, delegate: TrustAllDelegate.shared, delegateQueue: nil)

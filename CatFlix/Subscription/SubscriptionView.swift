@@ -6,7 +6,11 @@ struct SubscriptionView: View {
     @Environment(\.presentationMode) private var presentationMode
     @ObservedObject private var manager = SubscriptionManager.shared
 
-    @State private var addressInput = SubscriptionManager.shared.state.address
+    /// 预填用户的订阅链接（仅 UI 默认值，点「刷新订阅」才会真正下载 6.6MB 配置）。
+    @State private var addressInput: String = {
+        let saved = SubscriptionManager.shared.state.address
+        return saved.isEmpty ? SubscriptionManager.defaultSubscriptionAddress : saved
+    }()
     @State private var alertMessage: String?
     @State private var isBusy = false
 
@@ -28,11 +32,11 @@ struct SubscriptionView: View {
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundColor(AppTheme.ink)
 
-                                Text("支持 .md5 直链、index.js 直链或 JSON 订阅。填入完整地址后自动下载校验并部署。")
+                                Text("已预填你的订阅链接。点「刷新订阅」才会下载约 6.6MB 配置、校验 MD5 并部署；也可改成其它 .md5 / index.js / JSON 地址。")
                                     .font(.caption2)
                                     .foregroundColor(AppTheme.secondary)
 
-                                TextField("https://example.com/cat/index.js.md5", text: $addressInput)
+                                TextField(SubscriptionManager.defaultSubscriptionAddress, text: $addressInput)
                                     .autocapitalization(.none)
                                     .disableAutocorrection(true)
                                     .textFieldStyle(RoundedBorderTextFieldStyle())
@@ -46,7 +50,7 @@ struct SubscriptionView: View {
                                                 ProgressView()
                                                     .progressViewStyle(CircularProgressViewStyle(tint: .white))
                                             }
-                                            Text(isBusy ? "刷新中…" : "刷新订阅")
+                                            Text(isBusy ? "正在下载配置…" : "刷新订阅")
                                         }
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundColor(.white)
@@ -69,6 +73,11 @@ struct SubscriptionView: View {
                                             .background(AppTheme.chipFill)
                                             .cornerRadius(12)
                                     }
+                                }
+                                if isBusy {
+                                    Text("正在下载约 6.6MB 配置并校验 MD5，请稍候…")
+                                        .font(.caption2)
+                                        .foregroundColor(AppTheme.secondary)
                                 }
                             }
                         }

@@ -104,6 +104,9 @@ final class SubscriptionManager: ObservableObject {
 
     static let shared = SubscriptionManager()
 
+    /// 订阅页输入框预填的默认值（仅 UI 预填，绝不自动下载；必须用户点「刷新订阅」才触发）。
+    static let defaultSubscriptionAddress = "https://9280.kstore.vip/cat/index.js.md5"
+
     @Published var state: SubscriptionState
 
     private let stateKey = "catflix_subscription_state"
@@ -162,6 +165,7 @@ final class SubscriptionManager: ObservableObject {
     /// 下载 → 校验 → 部署。任何失败都保留已部署源，写入中文错误。
     @MainActor
     func refresh(address: String) async {
+        log("收到订阅提交：地址=\(address)", level: .info)
         guard let descriptor = Self.classify(address: address) else {
             updateState { s in
                 s.address = address
@@ -178,7 +182,7 @@ final class SubscriptionManager: ObservableObject {
         state.userMessage = ""
         state.needsRestart = false
         persist()
-        log("开始刷新订阅：\(descriptor.kind)", level: .info)
+        log("[订阅提交] 开始刷新订阅：\(descriptor.kind)", level: .info)
 
         do {
             switch descriptor.kind {
@@ -231,6 +235,7 @@ final class SubscriptionManager: ObservableObject {
         // 1) 期望 MD5（.md5 直链必须；index.js 直链尝试同路径 .md5）
         var expected: String? = nil
         if let murl = md5URL {
+            log("[订阅提交] 正在下载 .md5 校验文件", level: .info)
             do {
                 let (mdata, mresp) = try await Net.session.data(from: murl)
                 if let mh = mresp as? HTTPURLResponse, (200..<300).contains(mh.statusCode),
@@ -247,13 +252,16 @@ final class SubscriptionManager: ObservableObject {
         if requireMD5 && expected == nil {
             throw SubscriptionError.md5Missing
         }
+        log("[订阅提交] 期望 MD5=\(expected ?? "未取得")", level: .info)
 
-        // 2) 下载 index.js
+        // 2) 下载 index.js（约 6.6MB，耗时数秒属正常）
+        log("[订阅提交] 开始下载配置（约 6.6MB），请稍候", level: .info)
         let (data, response) = try await Net.session.data(from: jsURL)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw SubscriptionError.downloadFailed("脚本下载返回异常状态")
         }
         guard !data.isEmpty else { throw SubscriptionError.downloadFailed("脚本内容为空") }
+        log("[订阅提交] 配置下载完成：\(data.count) bytes", level: .info)
 
         // 3) 校验
         let actual = Self.md5Hex(data)
@@ -262,6 +270,7 @@ final class SubscriptionManager: ObservableObject {
                 throw SubscriptionError.md5Mismatch(expected: expected, actual: actual)
             }
         }
+        log("[订阅提交] MD5 校验通过：\(actual)", level: .info)
 
         // 4) 部署（原子替换），并设置 sourceMode=subscription
         do {
@@ -279,7 +288,7 @@ final class SubscriptionManager: ObservableObject {
             s.actualMD5 = actual
             s.errorMessage = ""
         }
-        log("脚本订阅部署成功（MD5=\(actual)），正在加载订阅站点清单", level: .info)
+        log("[订阅提交] 脚本部署成功（MD5=\(actual)），正在加载订阅站点清单", level: .info)
 
         // 5) 热换源可行性判断（必修1）：
         // node_start 同步阻塞在独立 Thread，Task.cancel 无法终止，旧进程仍占 19788 且
@@ -295,6 +304,7 @@ final class SubscriptionManager: ObservableObject {
             do {
                 let sites = try await NodeCatClient.shared.fetchSites()
                 if !sites.isEmpty {
+                    log("[订阅提交] 从 /config 加载 \(sites.count) 个订阅站点", level: .info)
                     let nodeSources = sites.map { site in
                         MaoSource(key: "node_\(site.key)",
                                   name: site.name,
@@ -319,7 +329,7 @@ final class SubscriptionManager: ObservableObject {
                 s.needsRestart = true
                 s.userMessage = siteLoadFailed
                     ? "订阅脚本已部署，站点列表将在重启后加载"
-                    : "订阅已更新，请重启 App 生效"
+                    : "已加载 \(SourceManager.shared.sources.count) 个猫源；脚本重启后完全生效"
             }
             log("订阅脚本已部署；引擎 state=\(engineState.rawValue)，跳过热换源并提示重启", level: .info)
             return
@@ -365,7 +375,7 @@ final class SubscriptionManager: ObservableObject {
                 s.needsRestart = false
                 s.userMessage = "订阅站点已加载：\(nodeSources.count) 个源"
             }
-            log("订阅站点已加载：\(nodeSources.count) 个源，当前激活 \(nodeSources.first?.name ?? "")",
+            log("[订阅提交] 从 /config 加载 \(nodeSources.count) 个订阅站点，当前激活 \(nodeSources.first?.name ?? "")",
                 level: .info)
         } catch {
             updateState { s in
@@ -421,10 +431,8 @@ final class SubscriptionManager: ObservableObject {
 
     @MainActor
     private func performSourcesCompensation() async {
-        guard !isBuiltin() else {
-            log("启动补偿：非订阅模式，跳过 /config", level: .debug)
-            return
-        }
+        // 不再因 sourceMode/地址为空跳过：脚本已在引擎里跑（bundle 与订阅为同一 kstore 程序），
+        // 只要引擎 ready 且无 node 源就无条件拉 /config，保证搜索不会零结果（双保险）。
         do {
             // 引擎已 ready 时 ensureStarted 走 waitReady + instanceTag 校验，安全复用；
             // 引擎未起时会按需拉起，覆盖"预热失败、搜索时才启动"的场景。
