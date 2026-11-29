@@ -44,9 +44,12 @@ final class NodeRunner {
 
     // 诊断日志：写到沙盒 Library/Caches/node-diagnostic.log，用户可在「设置」里查看。
     // 移动端 Node 若被 Jetsam 杀死不产生标准崩溃日志，这是唯一能定位的手段。
+    // 写到 Documents 而不是 Caches：Info.plist 里开了 UIFileSharingEnabled，
+    // 用户可以在「文件」App → 我的 iPhone → CatFlix 里直接把日志拿出来发给我们，
+    // 不用等他自己想办法导日志。
     private var diagnosticURL: URL {
-        let base = NSSearchPathForDirectoriesInDomains(.cachesDirectory, .userDomainMask, true).first ?? NSHomeDirectory()
-        return URL(fileURLWithPath: base).appendingPathComponent("node-diagnostic.log")
+        let base = NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true).first ?? NSHomeDirectory()
+        return URL(fileURLWithPath: base).appendingPathComponent("catflix-诊断日志.txt")
     }
 
     func diagnosticLog() -> String {
@@ -54,10 +57,10 @@ final class NodeRunner {
         if let swiftLog = try? String(contentsOf: diagnosticURL, encoding: .utf8) {
             parts.append("=== Swift 引擎日志 ===\n" + swiftLog)
         }
-        // Node worker 侧日志（engine-main.js 写入，记录 worker 启停/崩溃/退避重启）。
-        let engineURL = URL(fileURLWithPath: (nodeHome as NSString).appendingPathComponent("engine-diag.log"))
-        if let nodeLog = try? String(contentsOf: engineURL, encoding: .utf8) {
-            parts.append("=== Node 引擎日志 ===\n" + nodeLog)
+        // Node 侧的 stdout/stderr 尾部（可能有猫源自己的报错）
+        let runLog = URL(fileURLWithPath: (nodeHome as NSString).appendingPathComponent("node-stdout.log"))
+        if let nodeLog = try? String(contentsOf: runLog, encoding: .utf8), !nodeLog.isEmpty {
+            parts.append("=== Node 输出（尾部）===\n" + String(nodeLog.suffix(4000)))
         }
         return parts.isEmpty ? "（暂无诊断日志）" : parts.joined(separator: "\n\n")
     }
@@ -86,10 +89,13 @@ final class NodeRunner {
         return (base as NSString).appendingPathComponent("nodejs")
     }
 
-    // 引擎入口：engine-main.js 在主线程当"管家"，把猫源 index.js 放进 worker
-    // 隔离运行（移植自 MiraPlay / iOS Node 最佳实践）。这样猫源崩溃不会带走 App。
+    // 引擎入口：直接把猫源 index.js 交给 node_start。
+    // 猫源顶层代码自己会 listen（PORT/HOST 从环境变量读），不需要任何 wrapper。
+    // 注意：不要在这里塞 worker_threads 宿主。nodejs-mobile 的 Node 跑在
+    // 自定义线程上，V8 platform 没有 worker 后端任务，new Worker() 会直接把
+    // 进程打崩（表现为"打开 1-3 秒闪退、日志里什么都没有"）。
     private var entryPath: String {
-        (nodeHome as NSString).appendingPathComponent("engine-main.js")
+        (nodeHome as NSString).appendingPathComponent("pkg/index.js")
     }
 
     // MARK: - 启动
@@ -145,12 +151,28 @@ final class NodeRunner {
             //   2) 给 http/net 核心对象装小摘要 toJSON，阻止 AxiosError/Pino
             //      把整个 Socket 对象图序列化成数百 MB（移动端 Jetsam 主因）。
             let bootPath = (self.nodeHome as NSString).appendingPathComponent("engine-boot.js")
-            setenv("NODE_OPTIONS", "--require=\(bootPath)", 1)
-            self.diag("NODE_OPTIONS=--require=\(bootPath)")
-            // Node worker 侧诊断日志路径（engine-main.js 读取此变量）。
-            setenv("CATFLIX_DIAG", (self.nodeHome as NSString).appendingPathComponent("engine-diag.log"), 1)
+            if FileManager.default.fileExists(atPath: bootPath) {
+                setenv("NODE_OPTIONS", "--require=\(bootPath)", 1)
+                self.diag("NODE_OPTIONS=--require=\(bootPath)")
+            } else {
+                // 保护脚本缺失时绝不能留 --require 指向不存在的文件：
+                // Node 会在启动阶段直接退出，用户看到的就是"打不开"。
+                unsetenv("NODE_OPTIONS")
+                self.diag("⚠️ engine-boot.js 缺失，跳过保护预加载")
+            }
             // 猫源用 process.cwd() 读写数据，iOS 默认 cwd 只读，先切到可写沙盒。
             self.nodeHome.withCString { chdir($0) }
+
+            // 把 Node 的 fd 1/2 接到沙盒文件。猫源的日志器（pino）是直接写 fd 1 的，
+            // 只包 process.stdout.write 抓不到。文件每次启动清空，大小天然有界；
+            // 这份文件会出现在「文件」App → CatFlix 里，出问题直接发给我们。
+            let runLog = (self.nodeHome as NSString).appendingPathComponent("node-stdout.log")
+            try? FileManager.default.removeItem(atPath: runLog)
+            runLog.withCString { p in
+                _ = freopen(p, "a", stdout)
+                _ = freopen(p, "a", stderr)
+            }
+            setvbuf(stdout, nil, _IOLBF, 0)
 
             self.diag("即将调用 node_start，argv[1]=\(self.entryPath)")
             var arg0 = strdup("node")
@@ -230,15 +252,10 @@ final class NodeRunner {
                 diag("已部署猫源 index.js（\(srcSize) bytes）")
             }
 
-            // 2) 引擎 + MiraPlay 同款运行时/守护模块，全部放 nodeHome 根目录
-            let engineFiles = [
-                "engine-main.js",
-                "engine-boot.js",
-                "source-worker-runtime.js",
-                "source-worker-child-guard.js",
-                "node-output-guard.js",
-                "node-network-serialization-guard.js"
-            ]
+            // 2) 只部署一个可选的输出/网络保护脚本（engine-boot.js，自包含）。
+            //    之前这里还拷了 MiraPlay 的 worker runtime，但那套依赖
+            //    worker_threads，在 nodejs-mobile 上会崩，已全部移除。
+            let engineFiles = ["engine-boot.js"]
             for name in engineFiles {
                 guard let src = bundled(name) else {
                     diag("⚠️ bundle 内找不到 \(name)")
