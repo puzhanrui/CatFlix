@@ -30,6 +30,9 @@ targets:
         excludes:
           - Info.plist
           - "*.md"
+          # Node 资源全部由下面的 resources 显式声明，避免同一文件被
+          # 两次拷进 bundle（Xcode 会报 Multiple commands produce）。
+          - nodejs-project
     resources:
       # 显式声明关键 Node 资源，避免 folder 类型在某些 XcodeGen 版本把子目录
       # 文件平铺/漏打包。这些文件会被放到 bundle 根目录，NodeRunner 按此查找。
