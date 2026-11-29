@@ -141,7 +141,7 @@ enum PlayerPresenter {
             // 直连会让分片走系统栈触发 iOS 15.3 证书链失败（黑屏），所以先代理。
             SecureHLSLoader.shared.setHeaders(headers,
                                               fallbackReferer: Self.referer(for: url, headers: headers))
-            self.player = AVPlayer(playerItem: AVPlayerItem(asset: makeAsset(url, proxy: true)))
+            self.player = AVPlayer(playerItem: AVPlayerItem(asset: Self.makeAsset(url, proxy: true, headers: headers)))
 
             self.timeObserver = player.addPeriodicTimeObserver(
                 forInterval: CMTime(value: 1, timescale: 1),
@@ -194,13 +194,13 @@ enum PlayerPresenter {
         private func retryFallback() {
             guard usedProxy else { return }
             usedProxy = false
-            let direct = makeAsset(rawURL, proxy: false)
+            let direct = Self.makeAsset(rawURL, proxy: false, headers: headers)
             player.replaceCurrentItem(with: AVPlayerItem(asset: direct))
             player.play()
         }
 
         /// 直连分支用猫源返回的完整 header（含 Referer/Cookie），缺失项才用默认值兜底。
-        private func makeAsset(_ url: URL, proxy: Bool) -> AVURLAsset {
+        private static func makeAsset(_ url: URL, proxy: Bool, headers: [String: String]) -> AVURLAsset {
             if proxy,
                let rewritten = SecureHLSLoader.rewriteForPlayer(url.absoluteString),
                rewritten.scheme == SecureHLSLoader.schemeHTTPS
