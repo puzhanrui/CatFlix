@@ -127,8 +127,16 @@ final class NodeRunner {
             setenv("NODE_ENV", "production", 1)
             // 关掉猫源面向 Dart/终端的花哨日志，减少内存与输出开销
             setenv("NODE_NO_WARNINGS", "1", 1)
-            // 限制 Node 老生代堆内存，避免移动端内存超限被 Jetsam 杀死。
-            setenv("NODE_OPTIONS", "--max-old-space-size=128", 1)
+            // —— 移植自 MiraPlay 的移动端 Node 保护 ——
+            // 不再设 --max-old-space-size=128：过低的老生代上限会让 6.6MB 猫源
+            // 加载即 OOM（点第一个源就闪退），MiraPlay 本身也不设此限制。
+            // 改为 --require 预加载 MiraPlay 同款保护脚本 engine-boot.js：
+            //   1) stdout/stderr 写入限流，防巨型日志字符串；
+            //   2) 给 http/net 核心对象装小摘要 toJSON，阻止 AxiosError/Pino
+            //      把整个 Socket 对象图序列化成数百 MB（移动端 Jetsam 主因）。
+            let bootPath = (self.nodeHome as NSString).appendingPathComponent("engine-boot.js")
+            setenv("NODE_OPTIONS", "--require=\(bootPath)", 1)
+            self.diag("NODE_OPTIONS=--require=\(bootPath)")
             // 猫源用 process.cwd() 读写数据，iOS 默认 cwd 只读，先切到可写沙盒。
             self.nodeHome.withCString { chdir($0) }
 
@@ -197,6 +205,22 @@ final class NodeRunner {
                     return false
                 }
                 try fm.copyItem(at: src, to: dstEntry)
+            }
+
+            // 保护入口 engine-boot.js（MiraPlay 同款）：XcodeGen 的 folder 资源
+            // 常被平铺到 bundle 根目录，因此平铺与子目录两种路径都尝试。
+            // 每次覆盖，确保升级后的保护逻辑生效。
+            let bootDst = URL(fileURLWithPath: (nodeHome as NSString).appendingPathComponent("engine-boot.js"))
+            let bootCandidates = [
+                bundle.appendingPathComponent("engine-boot.js"),
+                bundle.appendingPathComponent("nodejs-project/engine-boot.js")
+            ]
+            if let bootSrc = bootCandidates.first(where: { fm.fileExists(atPath: $0.path) }) {
+                if fm.fileExists(atPath: bootDst.path) { try? fm.removeItem(at: bootDst) }
+                try fm.copyItem(at: bootSrc, to: bootDst)
+                self.diag("已部署 engine-boot.js 保护脚本")
+            } else {
+                self.diag("⚠️ bundle 内找不到 engine-boot.js")
             }
 
             // 守护模块（worker 隔离才需要，非必需）：平铺或子目录都尝试拷入

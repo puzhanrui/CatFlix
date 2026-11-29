@@ -31,9 +31,11 @@ targets:
           - Info.plist
           - "*.md"
     resources:
-      # folder 类型保留目录结构：nodejs-project/source/index.js、nodejs-project/lib/...
-      - path: CatFlix/nodejs-project
-        type: folder
+      # 显式声明关键 Node 资源，避免 folder 类型在某些 XcodeGen 版本把子目录
+      # 文件平铺/漏打包。三个文件会被放到 bundle 根目录，NodeRunner 按此查找。
+      - path: CatFlix/nodejs-project/source/index.js
+      - path: CatFlix/nodejs-project/engine-boot.js
+      - path: CatFlix/nodejs-project/sites.json
     dependencies:
       # 关键：link: false —— 不做静态 LC_LOAD_DYLIB 链接，避免 App 启动的 dyld 阶段
       # 强制加载 framework 导致签名校验失败闪退。framework 仍 embed 进包，
