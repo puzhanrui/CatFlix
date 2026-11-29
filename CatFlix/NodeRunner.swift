@@ -223,7 +223,7 @@ final class NodeRunner {
             }
             let pkgEntry = (pkgDir as NSString).appendingPathComponent("index.js")
             let srcSize = (try? fm.attributesOfItem(atPath: srcEntry.path)[.size] as? Int) ?? 0
-            let dstSize = (try? fm.attributesOfItem(atPath: pkgEntry.path)[.size] as? Int) ?? -1
+            let dstSize = (try? fm.attributesOfItem(atPath: pkgEntry)[.size] as? Int) ?? -1
             if srcSize != dstSize {
                 if fm.fileExists(atPath: pkgEntry) { try? fm.removeItem(atPath: pkgEntry) }
                 try fm.copyItem(at: srcEntry, to: URL(fileURLWithPath: pkgEntry))
