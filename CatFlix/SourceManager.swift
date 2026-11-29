@@ -76,8 +76,22 @@ final class SourceManager: ObservableObject {
         var merged = self.sources.filter { !$0.key.hasPrefix("node_") }
         self.sources = nodeSources + merged
         if self.activeKey.isEmpty {
-            self.activeKey = nodeSources.first?.key ?? self.activeKey
+            self.activeKey = Self.defaultNodeKey(nodeSources)
         }
+    }
+
+    // 默认不要落在「豆瓣|首页」「日期」这类榜单聚合站——它们的详情没有
+    // 可播放直链，用户点进去只会看到"不能播放"。优先选实测能出 m3u8 的站。
+    private static func defaultNodeKey(_ sites: [MaoSource]) -> String {
+        let preferred = ["nodejs_appv7zhuijudaren", "nodejs_libvio", "nodejs_wogg"]
+        for key in preferred {
+            if let hit = sites.first(where: { $0.key == key }) { return hit.key }
+        }
+        // 再退而求其次：名字里不含"豆瓣/日期/网盘"的第一个站
+        if let ok = sites.first(where: { s in
+            !["豆瓣", "日期", "网盘"].contains { token in s.name.contains(token) }
+        }) { return ok.key }
+        return sites.first?.key ?? ""
     }
 
     // 保留：按需刷新站点（设置里可手动触发，会启动 Node）。
@@ -99,7 +113,7 @@ final class SourceManager: ObservableObject {
                 self.sources = merged
                 // 首次加载默认选中第一个可用站点
                 if self.activeKey.isEmpty || self.activeKey.hasPrefix("node_") == false {
-                    self.activeKey = nodeSources.first?.key ?? self.activeKey
+                    self.activeKey = Self.defaultNodeKey(nodeSources)
                 }
             }
         } catch {
@@ -221,30 +235,10 @@ final class SourceManager: ObservableObject {
         }
     }
 
-    // 内置苹果CMS v10 采集源（2026-11-28 实测可返回真实列表/详情/搜索数据）。
-    // 资源站域名可能随时变更失效，可在「播放源」里自行添加/删除/切换。
-    static func presetSources() -> [MaoSource] {
-        let presets: [(String, String)] = [
-            ("无尽资源", "https://api.wujinapi.com/api.php/provide/vod/"),
-            ("光速资源", "https://api.guangsuapi.com/api.php/provide/vod/"),
-            ("闪电资源", "http://sdzyapi.com/api.php/provide/vod/"),
-            ("金鹰资源", "http://jyzyapi.com/api.php/provide/vod/"),
-            ("红牛资源", "https://www.hongniuzy2.com/api.php/provide/vod/"),
-            ("豪华资源", "https://hhzyapi.com/api.php/provide/vod/"),
-            ("虎牙资源", "https://www.huyaapi.com/api.php/provide/vod/"),
-            ("极速资源", "https://jszyapi.com/api.php/provide/vod/"),
-            ("魔都资源", "https://caiji.moduapi.cc/api.php/provide/vod/"),
-            ("天涯资源", "https://tyyszyapi.com/api.php/provide/vod/"),
-            ("百度资源", "https://api.apibdzy.com/api.php/provide/vod/")
-        ]
-        return presets.enumerated().map { idx, item in
-            MaoSource(key: "preset_cms_\(idx)",
-                      name: item.0,
-                      api: item.1,
-                      searchable: 1,
-                      isPreset: true)
-        }
-    }
+    // 不内置任何 vod 采集源。用户只要猫源：站内站点全部来自内置 sites.json
+    // （由猫源 /config 固化），用户也可在「源管理」自行添加自己的猫源地址。
+    static func presetSources() -> [MaoSource] { [] }
+
 }
 
 private extension MaoSource {

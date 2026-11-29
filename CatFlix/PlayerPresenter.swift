@@ -116,7 +116,7 @@ enum PlayerPresenter {
         private var timeObserver: Any?
         private var statusObservation: NSKeyValueObservation?
         private var finished = false
-        private var triedSecureFallback = false
+        private var usedProxy = true
         private var failObserver: NSObjectProtocol?
 
         init(url: URL,
@@ -127,7 +127,11 @@ enum PlayerPresenter {
             self.controller = controller
             self.onProgress = onProgress
             self.onClose = onClose
-            self.player = AVPlayer(playerItem: AVPlayerItem(asset: Self.makeAsset(url, secure: false)))
+
+            // 默认直接走 trust-all 代理。猫源 m3u8 常是 http 主列表 + https 分片，
+            // 直连会让分片走系统栈触发 iOS 15.3 证书链失败（黑屏），所以先代理。
+            SecureHLSLoader.shared.setHeaders(referer: Self.referer(for: url))
+            self.player = AVPlayer(playerItem: AVPlayerItem(asset: Self.makeAsset(url, proxy: true)))
 
             self.timeObserver = player.addPeriodicTimeObserver(
                 forInterval: CMTime(value: 1, timescale: 1),
@@ -141,35 +145,43 @@ enum PlayerPresenter {
             }
         }
 
-        // 直连失败 → 用 trust-all 代理再试一次
+        // Referer 取自主 m3u8 的 origin，避免硬编码 douban.com 被防盗链拒绝。
+        private static func referer(for url: URL) -> String {
+            guard let scheme = url.scheme, let host = url.host else { return "" }
+            var port = ""
+            if let p = url.port { port = ":\(p)" }
+            return "\(scheme)://\(host)\(port)/"
+        }
+
         func observeError() {
             statusObservation = player.currentItem?.observe(\.status, options: [.new]) { [weak self] item, _ in
                 guard let self = self, item.status == .failed else { return }
                 NSLog("[PlayerPresenter] 播放失败: %@", item.error?.localizedDescription ?? "unknown")
-                self.retryWithSecureLoader()
+                self.retryFallback()
             }
             failObserver = NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemFailedToPlayToEndTime,
                 object: player.currentItem,
                 queue: .main
             ) { [weak self] _ in
-                self?.retryWithSecureLoader()
+                self?.retryFallback()
             }
         }
 
-        private func retryWithSecureLoader() {
-            guard !triedSecureFallback else { return }
-            triedSecureFallback = true
-            let secure = Self.makeAsset(rawURL, secure: true)
-            guard secure.url.scheme == SecureHLSLoader.scheme else { return }
-            player.replaceCurrentItem(with: AVPlayerItem(asset: secure))
+        // 代理也失败时，最后直连试一次（有些源不需要代理、且直连更省事）。
+        private func retryFallback() {
+            guard usedProxy else { return }
+            usedProxy = false
+            let direct = Self.makeAsset(rawURL, proxy: false)
+            player.replaceCurrentItem(with: AVPlayerItem(asset: direct))
             player.play()
         }
 
-        private static func makeAsset(_ url: URL, secure: Bool) -> AVURLAsset {
-            if secure,
+        private static func makeAsset(_ url: URL, proxy: Bool) -> AVURLAsset {
+            if proxy,
                let rewritten = SecureHLSLoader.rewriteForPlayer(url.absoluteString),
-               rewritten.scheme == SecureHLSLoader.scheme {
+               rewritten.scheme == SecureHLSLoader.schemeHTTPS
+                    || rewritten.scheme == SecureHLSLoader.schemeHTTP {
                 let asset = AVURLAsset(url: rewritten)
                 asset.resourceLoader.setDelegate(SecureHLSLoader.shared,
                                                  queue: .global(qos: .userInitiated))
@@ -177,7 +189,7 @@ enum PlayerPresenter {
             }
             let headers: [String: String] = [
                 "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 15_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.3 Mobile/15E148 Safari/604.1",
-                "Referer": url.scheme == "https" ? "https://www.douban.com/" : "http://www.douban.com/"
+                "Referer": referer(for: url)
             ]
             return AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         }
