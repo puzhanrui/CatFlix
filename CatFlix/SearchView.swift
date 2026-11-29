@@ -1,12 +1,21 @@
 import SwiftUI
 
+/// 搜索页（S01）：默认 TMDB 搜索并进入 TMDB 详情；
+/// 「猫源」页签保留为 P1 兜底（显式选择才触发猫源，启动期不触发）。
 struct SearchView: View {
     @EnvironmentObject var sourceManager: SourceManager
     @EnvironmentObject var selection: SelectionManager
     @Environment(\.presentationMode) private var presentationMode
 
+    private enum Scope: String, CaseIterable, Equatable {
+        case tmdb = "TMDB"
+        case mao = "猫源"
+    }
+
     @State private var query = ""
-    @State private var results: [VideoItem] = []
+    @State private var scope: Scope = .tmdb
+    @State private var results: [TmdbMedia] = []
+    @State private var maoResults: [VideoItem] = []
     @State private var isLoading = false
     @State private var didSearch = false
     @State private var errorMessage: String?
@@ -18,6 +27,7 @@ struct SearchView: View {
 
             VStack(spacing: 0) {
                 searchBar
+                scopePicker
                 content
             }
         }
@@ -48,8 +58,7 @@ struct SearchView: View {
                 if !query.isEmpty {
                     Button {
                         query = ""
-                        results = []
-                        didSearch = false
+                        clearResults()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundColor(AppTheme.secondary)
@@ -77,6 +86,18 @@ struct SearchView: View {
         .padding(.top, 10)
     }
 
+    private var scopePicker: some View {
+        Picker("搜索范围", selection: $scope) {
+            ForEach(Scope.allCases, id: \.self) { item in
+                Text(item.rawValue).tag(item)
+            }
+        }
+        .pickerStyle(SegmentedPickerStyle())
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .onChange(of: scope) { _ in clearResults() }
+    }
+
     @ViewBuilder
     private var content: some View {
         if isLoading {
@@ -84,11 +105,11 @@ struct SearchView: View {
                 .foregroundColor(AppTheme.secondary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 120)
-        } else if results.isEmpty {
+        } else if !hasResults {
             if didSearch {
                 EmptyStateView(systemImage: "magnifyingglass",
                                title: "没有找到结果",
-                               message: errorMessage ?? "换个关键词试试，或者切换其他猫源。",
+                               message: errorMessage ?? "换个关键词试试，或者切换搜索范围。",
                                buttonTitle: "重试") { runSearch() }
             } else {
                 VStack(spacing: 12) {
@@ -98,7 +119,7 @@ struct SearchView: View {
                     Text("想看什么，搜一下")
                         .font(.headline)
                         .foregroundColor(AppTheme.ink)
-                    Text("当前源：\(sourceManager.active?.name ?? "未设置")")
+                    Text(scope == .tmdb ? "在 TMDB 海量影视里发现好剧" : "当前猫源：\(sourceManager.active?.name ?? "未设置")")
                         .font(.caption)
                         .foregroundColor(AppTheme.secondary)
                 }
@@ -108,7 +129,7 @@ struct SearchView: View {
         } else {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("找到 \(results.count) 部作品")
+                    Text("找到 \(resultCount) 部作品")
                         .font(.caption)
                         .foregroundColor(AppTheme.secondary)
                         .padding(.horizontal, 18)
@@ -117,13 +138,20 @@ struct SearchView: View {
                         columns: [GridItem(.adaptive(minimum: 100, maximum: 132), spacing: 16)],
                         spacing: 20
                     ) {
-                        ForEach(results) { item in
-                            Button {
-                                openDetail(item)
-                            } label: {
-                                PosterCard(item: item, width: 108)
+                        if scope == .tmdb {
+                            ForEach(results) { media in
+                                Button { openTmdbDetail(media) } label: {
+                                    PosterCard(tmdb: media, width: 108)
+                                }
+                                .buttonStyle(PlainButtonStyle())
                             }
-                            .buttonStyle(PlainButtonStyle())
+                        } else {
+                            ForEach(maoResults) { item in
+                                Button { openMaoDetail(item) } label: {
+                                    PosterCard(item: item, width: 108)
+                                }
+                                .buttonStyle(PlainButtonStyle())
+                            }
                         }
                     }
                     .padding(.horizontal, 16)
@@ -134,26 +162,46 @@ struct SearchView: View {
         }
     }
 
+    private var hasResults: Bool {
+        scope == .tmdb ? !results.isEmpty : !maoResults.isEmpty
+    }
+
+    private var resultCount: Int {
+        scope == .tmdb ? results.count : maoResults.count
+    }
+
+    private func clearResults() {
+        results = []
+        maoResults = []
+        didSearch = false
+        errorMessage = nil
+    }
+
     private func runSearch() {
         let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty else { return }
-        guard let source = sourceManager.active else {
-            errorMessage = "请先添加猫源"
-            didSearch = true
-            return
-        }
 
         isLoading = true
         didSearch = true
         errorMessage = nil
         results = []
+        maoResults = []
 
         Task {
             do {
-                let items = try await ApiService.search(source: source, keyword: keyword)
-                await MainActor.run {
-                    results = items
-                    isLoading = false
+                if scope == .tmdb {
+                    let items = try await TmdbService.shared.search(query: keyword)
+                    await MainActor.run { results = items; isLoading = false }
+                } else {
+                    guard let source = sourceManager.active else {
+                        await MainActor.run {
+                            isLoading = false
+                            errorMessage = "请先添加猫源"
+                        }
+                        return
+                    }
+                    let items = try await ApiService.search(source: source, keyword: keyword)
+                    await MainActor.run { maoResults = items; isLoading = false }
                 }
             } catch {
                 await MainActor.run {
@@ -164,7 +212,15 @@ struct SearchView: View {
         }
     }
 
-    private func openDetail(_ item: VideoItem) {
+    // K7：先 dismiss 当前搜索模态，0.45s 后再设置单一 route，避免 present 冲突。
+    private func openTmdbDetail(_ media: TmdbMedia) {
+        presentationMode.wrappedValue.dismiss()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            selection.route = .tmdbDetail(media)
+        }
+    }
+
+    private func openMaoDetail(_ item: VideoItem) {
         presentationMode.wrappedValue.dismiss()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
             selection.selectedItem = item

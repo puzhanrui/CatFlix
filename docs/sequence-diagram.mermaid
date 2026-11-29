@@ -1,0 +1,69 @@
+%% 图1：启动 → TMDB 首页（零 Node）
+sequenceDiagram
+    participant App as CatFlixApp
+    participant CV as ContentView
+    participant DV as DiscoverView
+    participant TS as TmdbService
+    participant TI as TmdbImage
+    participant Net as Net.session
+    Note over App,Net: 启动期全程不调用 ApiService / NodeRunner
+    App->>CV: 渲染（tab=0）
+    CV->>DV: onAppear
+    DV->>TS: fetchNowPlaying / PopularMovies / PopularTV / TopRated (并发)
+    TS->>Net: GET apiBase/... ?api_key&language=zh-CN
+    Net-->>TS: Data
+    TS-->>DV: [TmdbMedia]（失败则抛 TmdbError）
+    DV->>TI: posterURL/backdropURL 构造
+    TI-->>DV: URL（双域名回退）
+    DV->>DV: 渲染轮播 + 海报墙 / 失败占位 + 重试
+
+%% 图2：TMDB 详情 → 猫源播放桥接（核心链路）
+sequenceDiagram
+    participant U as 用户
+    participant DV as DiscoverView
+    participant TD as TmdbDetailView
+    participant CB as ContentView(route)
+    participant PB as PlayBridgeService
+    participant TS as TmdbService
+    participant AS as ApiService
+    participant NR as NodeRunner
+    participant PV as PlayerPresenter
+    U->>DV: 点击海报条目
+    DV->>CB: selection.route = .tmdbDetail(media)
+    CB->>TD: fullScreenCover 呈现详情
+    TD->>TS: fetchDetail(media) 补全评分/简介/演职员
+    TS-->>TD: TmdbDetail
+    U->>TD: 点「播放」
+    TD->>PB: bridge(media, sources, onlyActive=false)
+    PB->>PB: candidateTitles: 中文名→原名→去后缀别名
+    loop 每个候选标题 × 每个启用源
+        PB->>AS: search(source, keyword)
+        AS->>NR: （若 node 源）ensureStarted → 懒加载 Node
+        NR-->>AS: ready / fail-soft
+        AS-->>PB: [VideoItem]
+    end
+    alt 命中
+        PB-->>TD: BridgeResult(matched=true, item, source)
+        TD->>CB: dismiss 详情 → 设 active source → selection.selectedItem = item
+        CB->>PV: DetailView 点集数 → present(url)
+        PV->>PV: UIKit 直 present（转场冲突重试）
+    else 未命中
+        PB-->>TD: BridgeResult(matched=false, hint)
+        TD->>U: 中文提示「未找到可用播放源」+ 原名重试/返回
+    end
+
+%% 图3：追剧日历（与播放解耦）
+sequenceDiagram
+    participant U as 用户
+    participant Cal as CalendarView
+    participant CS as CalendarService
+    participant LS as LibraryStore
+    participant TS as TmdbService
+    U->>Cal: 进入日历 tab
+    Cal->>CS: fetch() B站时间线
+    CS-->>Cal: [CalDay]
+    Cal->>LS: 读取 watchlist + favorites
+    LS-->>Cal: [LibraryEntry]
+    Cal->>TS: （P1）按 tmdbId 补全海报/评分，失败跳过
+    TS-->>Cal: 元数据 / 占位
+    Cal->>Cal: 标题匹配 → 标注「已追」；失败态可重试

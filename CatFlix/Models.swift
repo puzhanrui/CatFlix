@@ -260,6 +260,11 @@ struct LibraryEntry: Codable, Identifiable, Hashable {
     var image: String
     var typeName: String?
     var addedAt: Date
+
+    // TMDB 元数据（可选，向后兼容旧 UserDefaults 数据 / 新 Bundle ID 独立沙盒）。
+    // 仅用于本地清单的标题/海报/评分补全，不参与猫源播放寻址。
+    var tmdbId: Int? = nil
+    var tmdbMediaType: String? = nil
 }
 
 struct HistoryEntry: Codable, Identifiable, Hashable {

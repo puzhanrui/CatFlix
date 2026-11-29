@@ -53,7 +53,14 @@ final class NodeRunner {
     }
 
     func diagnosticLog() -> String {
-        var parts: [String] = []
+        // P1 诊断增强：只读状态摘要，不触碰加载机制 / 加固项。
+        lock.lock()
+        let isStarted = started
+        lock.unlock()
+        let entryExists = FileManager.default.fileExists(atPath: entryPath)
+        var parts: [String] = [
+            "=== 引擎状态 ===\nstarted=\(isStarted)  baseURL=\(baseURL)  index.js已部署=\(entryExists)"
+        ]
         if let swiftLog = try? String(contentsOf: diagnosticURL, encoding: .utf8) {
             parts.append("=== Swift 引擎日志 ===\n" + swiftLog)
         }

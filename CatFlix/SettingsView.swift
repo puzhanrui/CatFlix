@@ -8,6 +8,7 @@ struct SettingsView: View {
     @State private var showSources = false
     @State private var showClearAlert = false
     @State private var showDiagnostics = false
+    @State private var showTmdbConfig = false
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
@@ -71,6 +72,20 @@ struct SettingsView: View {
 
                 SoftCard {
                     VStack(alignment: .leading, spacing: 10) {
+                        Text("TMDB 数据（P1）")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(AppTheme.ink)
+
+                        settingRow(icon: "network", title: "接口配置",
+                                   detail: "apikey / API 代理 / 图片域名，代理失效时可替换") {
+                            showTmdbConfig = true
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+
+                SoftCard {
+                    VStack(alignment: .leading, spacing: 10) {
                         Text("猫源")
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(AppTheme.ink)
@@ -97,7 +112,7 @@ struct SettingsView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(AppTheme.ink)
 
-                        aboutRow(title: "版本", value: "1.1 · REX 风格界面")
+                        aboutRow(title: "版本", value: "2.0 · TMDB 内容发现")
                         aboutRow(title: "部署目标", value: "iOS 15.0")
                         aboutRow(title: "播放器", value: "系统 AVPlayer")
                         aboutRow(title: "脚本引擎", value: "JavaScriptCore")
@@ -114,6 +129,9 @@ struct SettingsView: View {
         }
         .sheet(isPresented: $showSources) {
             SourcesView()
+        }
+        .sheet(isPresented: $showTmdbConfig) {
+            TmdbConfigView()
         }
         .sheet(isPresented: $showDiagnostics) {
             NavigationView {
@@ -218,6 +236,70 @@ struct SettingsView: View {
             Text(value)
                 .font(.caption.weight(.medium))
                 .foregroundColor(AppTheme.ink)
+        }
+    }
+}
+
+// MARK: - TMDB 接口配置（P1；值写入 TmdbConfig 的 UserDefaults 覆盖）
+
+struct TmdbConfigView: View {
+    @Environment(\.presentationMode) private var presentationMode
+
+    @State private var apiKey = TmdbConfig.resolvedAPIKey()
+    @State private var apiBase = TmdbConfig.resolvedAPIBase()
+    @State private var imageBase = TmdbConfig.resolvedImageBase()
+    @State private var imageFallback = TmdbConfig.resolvedImageFallbackBase()
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("鉴权")) {
+                    TextField("apikey", text: $apiKey)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                }
+                Section(header: Text("接口代理")) {
+                    TextField("API 地址", text: $apiBase)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                }
+                Section(header: Text("图片代理")) {
+                    TextField("主域名", text: $imageBase)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                    TextField("备用域名", text: $imageFallback)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                }
+                Section {
+                    Button("恢复默认配置") {
+                        TmdbConfig.clearAllOverrides()
+                        apiKey = TmdbConfig.resolvedAPIKey()
+                        apiBase = TmdbConfig.resolvedAPIBase()
+                        imageBase = TmdbConfig.resolvedImageBase()
+                        imageFallback = TmdbConfig.resolvedImageFallbackBase()
+                    }
+                    Text("留空即使用内置默认值。修改后下拉刷新首页即可生效。")
+                        .font(.caption2)
+                        .foregroundColor(AppTheme.secondary)
+                }
+            }
+            .navigationTitle("TMDB 接口配置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("关闭") { presentationMode.wrappedValue.dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("保存") {
+                        TmdbConfig.setOverride(key: TmdbConfig.OverrideKey.apiKey, value: apiKey)
+                        TmdbConfig.setOverride(key: TmdbConfig.OverrideKey.apiBase, value: apiBase)
+                        TmdbConfig.setOverride(key: TmdbConfig.OverrideKey.imageBase, value: imageBase)
+                        TmdbConfig.setOverride(key: TmdbConfig.OverrideKey.imageFallback, value: imageFallback)
+                        presentationMode.wrappedValue.dismiss()
+                    }
+                }
+            }
         }
     }
 }

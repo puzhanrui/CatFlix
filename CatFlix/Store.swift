@@ -60,6 +60,33 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    // MARK: - TMDB 本地「我在追的」（不做 TMDB 账号 watchlist）
+
+    func isInWatchlist(_ media: TmdbMedia) -> Bool {
+        watchlist.contains { entry in
+            entry.tmdbId == media.id && entry.tmdbMediaType == media.mediaType
+        }
+    }
+
+    func toggleWatchlist(_ media: TmdbMedia) {
+        let virtualID = "tmdb-\(media.mediaType)-\(media.id)"
+        if let index = watchlist.firstIndex(where: { $0.vodId == virtualID }) {
+            watchlist.remove(at: index)
+            return
+        }
+        let entry = LibraryEntry(
+            vodId: virtualID,
+            sourceKey: "tmdb",
+            title: media.displayName(),
+            image: TmdbImage.posterURL(media.posterPath)?.absoluteString ?? "",
+            typeName: media.isMovie() ? "电影" : "剧集",
+            addedAt: Date(),
+            tmdbId: media.id,
+            tmdbMediaType: media.mediaType
+        )
+        watchlist.insert(entry, at: 0)
+    }
+
     func record(session: PlaybackSession) {
         let existing = history.first { $0.vodId == session.vodId && $0.episodeURL == session.url.absoluteString }
         let entry = HistoryEntry(id: existing?.id ?? UUID(),
@@ -122,12 +149,14 @@ final class LibraryStore: ObservableObject {
 // MARK: - 全局页面跳转 / 播放会话
 enum AppRoute: Identifiable {
     case detail(VideoItem)
+    case tmdbDetail(TmdbMedia)
     case search
     case player(PlaybackSession)
 
     var id: String {
         switch self {
         case .detail(let item): return "detail-\(item.vod_id)-\(item.vod_name)"
+        case .tmdbDetail(let media): return "tmdb-\(media.mediaType)-\(media.id)"
         case .search: return "search"
         case .player(let session): return "player-\(session.id.uuidString)"
         }

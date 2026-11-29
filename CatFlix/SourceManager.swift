@@ -80,12 +80,22 @@ final class SourceManager: ObservableObject {
         }
     }
 
+    /// 规范化节点 key：剥离 applyNodeSites 加的 "node_" 前缀。
+    /// 白名单项与站点 key 都经此函数比较，兼容带/不带前缀两种形态。
+    private static func normalizedNodeKey(_ key: String) -> String {
+        let prefix = "node_"
+        return key.hasPrefix(prefix) ? String(key.dropFirst(prefix.count)) : key
+    }
+
     // 默认不要落在「豆瓣|首页」「日期」这类榜单聚合站——它们的详情没有
     // 可播放直链，用户点进去只会看到"不能播放"。优先选实测能出 m3u8 的站。
     private static func defaultNodeKey(_ sites: [MaoSource]) -> String {
         let preferred = ["nodejs_appv7zhuijudaren", "nodejs_libvio", "nodejs_wogg"]
         for key in preferred {
-            if let hit = sites.first(where: { $0.key == key }) { return hit.key }
+            let bareKey = Self.normalizedNodeKey(key)
+            if let hit = sites.first(where: { Self.normalizedNodeKey($0.key) == bareKey }) {
+                return hit.key
+            }
         }
         // 再退而求其次：名字里不含"豆瓣/日期/网盘"的第一个站
         if let ok = sites.first(where: { s in

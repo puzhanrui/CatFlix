@@ -1,0 +1,139 @@
+classDiagram
+    class TmdbConfig {
+        +String apiKey
+        +String apiBase
+        +String imageBase
+        +String imageFallbackBase
+        +String language
+        +static shared
+        +String resolvedAPIBase()$
+        +String resolvedImageBase()$
+        +setOverride(key, value)$
+    }
+
+    class TmdbMedia {
+        +Int id
+        +String mediaType
+        +String title
+        +String originalTitle
+        +String overview
+        +String posterPath
+        +String backdropPath
+        +Double voteAverage
+        +Int voteCount
+        +String releaseDate
+        +[Int] genreIds
+        +Bool isMovie()
+        +String displayName()
+        +String year()
+    }
+
+    class TmdbDetail {
+        +TmdbMedia base
+        +[TmdbGenre] genres
+        +Int runtime
+        +Int numberOfSeasons
+        +Int numberOfEpisodes
+        +String status
+        +[TmdbCredit] credits
+    }
+
+    class TmdbCredit {
+        +Int id
+        +String name
+        +String character
+        +String job
+        +String profilePath
+        +Int order
+    }
+
+    class TmdbGenre {
+        +Int id
+        +String name
+    }
+
+    class TmdbService {
+        +static shared
+        -URLSession session
+        +fetchNowPlaying(page) async TmdbMedia
+        +fetchPopularMovies(page) async TmdbMedia
+        +fetchPopularTV(page) async TmdbMedia
+        +fetchTopRated(page) async TmdbMedia
+        +fetchDetail(media) async TmdbDetail
+        +search(query) async TmdbMedia
+        +posterURL(path, size) URL
+        +backdropURL(path, size) URL
+        -request(path, query) async Data
+    }
+
+    class TmdbImage {
+        +posterURL(path, size)$ URL
+        +backdropURL(path, size)$ URL
+        +TmdbPoster(view)$
+    }
+
+    class PlayBridgeService {
+        +static shared
+        +bridge(media, sources, onlyActive) async BridgeResult
+        -candidateTitles(media) String
+        -matchScore(title, candidate) Int
+    }
+
+    class BridgeResult {
+        +VideoItem item
+        +MaoSource source
+        +Bool matched
+        +String hint
+    }
+
+    class VideoItem {
+        +String vod_id
+        +String vod_name
+        +String vod_pic
+        +String vod_remarks
+        +String type_name
+        +String vod_year
+    }
+
+    class ApiService {
+        +search(source, keyword, page) async VideoItem$
+        +fetchList(source, typeId, page) async$
+        +resolvePlayGroups(source, id) async$
+    }
+
+    class NodeRunner {
+        +static shared
+        +ensureStarted() async Bool
+        +diagnosticLog() String
+    }
+
+    class SelectionManager {
+        +AppRoute route
+        +selectedItem
+        +showSearch
+        +playback
+    }
+
+    class LibraryStore {
+        +[LibraryEntry] favorites
+        +[LibraryEntry] watchlist
+        +[HistoryEntry] history
+        +toggleFavorite(item, sourceKey)
+        +toggleWatchlist(item, sourceKey)
+    }
+
+    TmdbDetail "1" *-- "n" TmdbCredit
+    TmdbDetail "1" *-- "n" TmdbGenre
+    TmdbDetail --> TmdbMedia : wraps
+    TmdbService ..> TmdbConfig : reads
+    TmdbService ..> TmdbMedia : decodes
+    TmdbService ..> TmdbDetail : decodes
+    TmdbImage ..> TmdbConfig : reads
+    PlayBridgeService ..> TmdbDetail : input
+    PlayBridgeService ..> ApiService : search via
+    PlayBridgeService --> BridgeResult : returns
+    BridgeResult --> VideoItem : contains
+    ApiService ..> NodeRunner : lazy start on play
+    SelectionManager --> ContentView : drives route
+    LibraryStore --> VideoItem : stores
+    TmdbMedia ..> VideoItem : mapped to (display only)

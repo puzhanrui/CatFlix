@@ -147,9 +147,72 @@ struct SectionHeader: View {
 struct PosterCard: View {
     let item: VideoItem
     var width: CGFloat = 112
+    // 非空时图片走 TmdbImage 双域名回退（K4）；为空则沿用猫源原图。
+    private let tmdbPath: String?
+
+    init(item: VideoItem, width: CGFloat = 112) {
+        self.item = item
+        self.width = width
+        self.tmdbPath = nil
+    }
+
+    /// TMDB 适配重载：仅展示用 VideoItem（K5），图片与评角标来自 TmdbMedia。
+    init(tmdb: TmdbMedia, width: CGFloat = 112) {
+        self.item = tmdb.toVideoItem()
+        self.width = width
+        self.tmdbPath = tmdb.posterPath
+    }
+
+    /// TMDB 映射的 vod_remarks 形如 "★ 8.7"，用作右上角评分角标。
+    private var ratingText: String? {
+        guard let remarks = item.vod_remarks, remarks.hasPrefix("★") else { return nil }
+        let value = String(remarks.dropFirst()).trimmingCharacters(in: .whitespaces)
+        return value.isEmpty ? nil : value
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
+            posterLayer
+                .frame(width: width, height: width * 1.42)
+                .clipped()
+                .cornerRadius(14)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.35), lineWidth: 0.8)
+                )
+                .overlay(alignment: .topTrailing) {
+                    if let rating = ratingText {
+                        Text(rating)
+                            .font(.caption2.weight(.bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.black.opacity(0.62)))
+                            .padding(6)
+                    }
+                }
+                .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 4)
+
+            Text(item.vod_name)
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(AppTheme.ink)
+                .lineLimit(1)
+
+            if ratingText == nil, let remarks = item.vod_remarks, !remarks.isEmpty {
+                Text(remarks)
+                    .font(.caption2)
+                    .foregroundColor(AppTheme.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .frame(width: width, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var posterLayer: some View {
+        if let path = tmdbPath {
+            TmdbPoster(path: path, width: width, height: width * 1.42)
+        } else {
             AsyncImage(url: URL(string: item.vod_pic)) { phase in
                 switch phase {
                 case .success(let image):
@@ -170,28 +233,7 @@ struct PosterCard: View {
                     }
                 }
             }
-            .frame(width: width, height: width * 1.42)
-            .clipped()
-            .cornerRadius(14)
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(Color.white.opacity(0.35), lineWidth: 0.8)
-            )
-            .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 4)
-
-            Text(item.vod_name)
-                .font(.subheadline.weight(.semibold))
-                .foregroundColor(AppTheme.ink)
-                .lineLimit(1)
-
-            if let remarks = item.vod_remarks, !remarks.isEmpty {
-                Text(remarks)
-                    .font(.caption2)
-                    .foregroundColor(AppTheme.secondary)
-                    .lineLimit(1)
-            }
         }
-        .frame(width: width, alignment: .leading)
     }
 }
 
@@ -226,6 +268,17 @@ struct BackdropImage: View {
 struct InfoTag: View {
     let text: String
     var color: Color = AppTheme.accent
+
+    init(text: String, color: Color = AppTheme.accent) {
+        self.text = text
+        self.color = color
+    }
+
+    /// TMDB 适配重载：评分角标。
+    init(rating: Double, color: Color = AppTheme.orange) {
+        self.text = String(format: "★ %.1f", rating)
+        self.color = color
+    }
 
     var body: some View {
         HStack(spacing: 5) {

@@ -244,9 +244,17 @@ struct DetailView: View {
                 }
             } else {
                 SoftCard {
-                    EmptyStateView(systemImage: "rectangle.and.play.rectangle",
-                                   title: "暂无播放地址",
-                                   message: "该源没有返回可用线路，换一个猫源试试。")
+                    VStack(spacing: 8) {
+                        EmptyStateView(systemImage: "rectangle.and.play.rectangle",
+                                       title: "暂无播放地址",
+                                       message: "该源没有返回可用线路。若从 TMDB 详情桥接而来，可返回详情页用原名重试或换源。")
+                        // K7：模态页内先关闭自身，再回到上级（TMDB 详情）重试。
+                        Button("返回详情页重试") {
+                            presentationMode.wrappedValue.dismiss()
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(AppTheme.accent)
+                    }
                 }
             }
         }
@@ -327,10 +335,14 @@ struct DetailView: View {
                     image: image
                 )
                 library.record(session: session)
-                PlayerPresenter.present(url: url, title: title) { progress in
-                    library.updateProgress(sessionID: session.id, progress: progress)
-                } onClose: {
-                    // 播放记录已在打开时写入
+                // P-04/P-05：播放前先让详情模态转场结束，再 UIKit 直 present，
+                // 避免 SwiftUI 模态与 UIKit present 叠加（历史崩点）。
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                    PlayerPresenter.present(url: url, title: title) { progress in
+                        library.updateProgress(sessionID: session.id, progress: progress)
+                    } onClose: {
+                        // 播放记录已在打开时写入
+                    }
                 }
             }
         }

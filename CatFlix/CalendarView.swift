@@ -16,6 +16,14 @@ struct CalendarView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var searchingTitle: String?
+    // P1/S04：本地清单的 TMDB 元数据补全缓存（失败跳过，沿用已有猫源图）。
+    @State private var tmdbMeta: [String: TmdbMeta] = [:]
+
+    private struct TmdbMeta {
+        let title: String
+        let image: String
+        let rating: String
+    }
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
@@ -191,6 +199,15 @@ struct CalendarView: View {
                             .padding(.vertical, 2)
                             .background((ep.published ? AppTheme.green : AppTheme.orange).opacity(0.12))
                             .cornerRadius(6)
+                        if isTracked(ep.title) {
+                            Text("已追")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(AppTheme.pink)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(AppTheme.pink.opacity(0.12))
+                                .cornerRadius(6)
+                        }
                     }
                 }
                 Spacer()
@@ -213,30 +230,49 @@ struct CalendarView: View {
 
     private var myShowsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SectionHeader(title: "我在追的", subtitle: "点海报直接在当前源里找", actionTitle: nil, action: nil)
+            SectionHeader(title: "我在追的",
+                          subtitle: "本地清单 · TMDB 元数据补全",
+                          actionTitle: nil,
+                          action: nil)
 
             let entries = dedup(library.watchlist + library.favorites)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 14) {
                     ForEach(entries) { entry in
-                        Button {
-                            Task { await openShow(named: entry.title) }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                CachedImage(url: entry.image, width: 104, height: 148)
-                                Text(entry.title)
-                                    .font(.caption)
-                                    .foregroundColor(AppTheme.ink)
-                                    .lineLimit(1)
-                                    .frame(width: 104, alignment: .leading)
-                            }
-                        }
-                        .buttonStyle(PlainButtonStyle())
+                        trackedShowCard(entry)
                     }
                 }
                 .padding(.horizontal, 16)
             }
         }
+    }
+
+    private func trackedShowCard(_ entry: LibraryEntry) -> some View {
+        let meta = tmdbMeta[metaKey(entry)]
+        return Button {
+            Task { await openShow(named: meta?.title ?? entry.title) }
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                ZStack(alignment: .topTrailing) {
+                    CachedImage(url: meta?.image ?? entry.image, width: 104, height: 148)
+                    if let rating = meta?.rating, !rating.isEmpty {
+                        Text(rating)
+                            .font(.caption2.weight(.bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.black.opacity(0.62)))
+                            .padding(4)
+                    }
+                }
+                Text(meta?.title ?? entry.title)
+                    .font(.caption)
+                    .foregroundColor(AppTheme.ink)
+                    .lineLimit(1)
+                    .frame(width: 104, alignment: .leading)
+            }
+        }
+        .buttonStyle(PlainButtonStyle())
     }
 
     private func dedup(_ list: [LibraryEntry]) -> [LibraryEntry] {
@@ -283,6 +319,53 @@ struct CalendarView: View {
                 isLoading = false
                 errorMessage = "日历加载失败：\(error.localizedDescription)"
             }
+        }
+        // P1/S04：TMDB 元数据补全与日历主链路解耦，失败逐条跳过。
+        await enrichTMDBMeta()
+    }
+
+    // MARK: - TMDB 元数据补全 / 已追标识（P1）
+
+    private func metaKey(_ entry: LibraryEntry) -> String {
+        "\(entry.tmdbId ?? 0)-\(entry.tmdbMediaType ?? "")"
+    }
+
+    @MainActor
+    private func enrichTMDBMeta() async {
+        let entries = Array((library.watchlist + library.favorites)
+            .filter { $0.tmdbId != nil }
+            .prefix(12))
+        for entry in entries {
+            guard let id = entry.tmdbId else { continue }
+            let key = metaKey(entry)
+            guard tmdbMeta[key] == nil else { continue }
+            let mediaType = entry.tmdbMediaType ?? "tv"
+            do {
+                let detail = try await TmdbService.shared.fetchDetail(mediaType: mediaType, id: id)
+                let meta = TmdbMeta(
+                    title: detail.base.displayName(),
+                    image: TmdbImage.posterURL(detail.base.posterPath)?.absoluteString ?? entry.image,
+                    rating: detail.base.voteAverage > 0
+                        ? String(format: "★ %.1f", detail.base.voteAverage) : ""
+                )
+                await MainActor.run { tmdbMeta[key] = meta }
+            } catch {
+                // 补全失败沿用本地清单已有标题 / 猫源海报，不影响日历。
+            }
+        }
+    }
+
+    private func isTracked(_ title: String) -> Bool {
+        let normalizedTitle = title.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
+        guard !normalizedTitle.isEmpty else { return false }
+        let entries = library.watchlist + library.favorites
+        return entries.contains { entry in
+            let normalizedEntry = entry.title.lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
+            guard !normalizedEntry.isEmpty else { return false }
+            return normalizedEntry.contains(normalizedTitle)
+                || normalizedTitle.contains(normalizedEntry)
         }
     }
 

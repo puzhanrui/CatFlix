@@ -39,6 +39,9 @@ struct ContentView: View {
         case .detail(let item):
             DetailView(item: item)
 
+        case .tmdbDetail(let media):
+            TmdbDetailView(media: media)
+
         case .search:
             SearchView()
 

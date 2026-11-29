@@ -12,7 +12,9 @@ targets:
     platform: iOS
     deploymentTarget: "15.0"
     settings:
-      PRODUCT_BUNDLE_IDENTIFIER: com.catflix.app
+      # 新 Bundle ID 与旧版 com.catflix.app 共存；PRODUCT_NAME 保持 CatFlix
+      # （scheme / archive / CatFlix.ipa 与构建脚本均依赖它，禁止改动）。
+      PRODUCT_BUNDLE_IDENTIFIER: com.catflix.catflix
       PRODUCT_NAME: CatFlix
       INFOPLIST_FILE: CatFlix/Info.plist
       SWIFT_VERSION: "5.9"
