@@ -53,6 +53,21 @@ jobs:
             ENTITLEMENTS_REQUIRED=NO \
             clean archive
 
+      - name: Ad-hoc sign embedded frameworks
+        run: |
+          APP="build/CatFlix.xcarchive/Products/Applications/CatFlix.app"
+          echo "=== signing embedded frameworks ad-hoc ==="
+          find "$APP/Frameworks" -maxdepth 1 -name "*.framework" -print0 | while IFS= read -r -d '' fw; do
+            echo "Signing $fw"
+            codesign --force --sign - --timestamp=none "$fw"
+          done
+          echo "=== verify signatures ==="
+          find "$APP/Frameworks" -maxdepth 1 -name "*.framework" -print0 | while IFS= read -r -d '' fw; do
+            codesign --verify --verbose=2 "$fw" || echo "WARN verify failed: $fw"
+            bin="$fw/$(basename "$fw" .framework)"
+            otool -l "$bin" 2>/dev/null | grep -A1 LC_CODE_SIGNATURE || echo "WARN no LC_CODE_SIGNATURE on $bin"
+          done
+
       - name: Package unsigned IPA
         run: |
           APP="build/CatFlix.xcarchive/Products/Applications/CatFlix.app"
