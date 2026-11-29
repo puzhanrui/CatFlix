@@ -199,9 +199,9 @@ struct SearchView: View {
         results = []
         maoResults = []
 
-        // 只捕获值类型快照（Bool / 数组），不把 View / @State 大对象带进异步闭包。
+        // 只捕获值类型快照（Bool / 引用），不把 View / @State 大对象带进异步闭包。
         let isTmdbScope = scope == .tmdb
-        let allSources = sourceManager.sources
+        let sourceManagerRef = sourceManager
 
         searchTask = Task {
             if isTmdbScope {
@@ -217,9 +217,13 @@ struct SearchView: View {
                     }
                 }
             } else {
-                // 猫源：并发遍历订阅脚本返回的 node 站点，不再依赖当前激活的单个（可能是坏掉的）.js 源。
+                // 猫源：先兜底补源——覆盖安装 / 预热失败时源列表可能仍为空，
+                // 补偿入口按需拉起引擎并从 /config 注入 node 源（幂等，已就绪立即返回）。
+                await SubscriptionManager.shared.ensureSubscriptionSourcesReady()
+                let liveSources = await MainActor.run { sourceManagerRef.sources }
+                guard !Task.isCancelled else { return }
                 // collect(keyword:) 内部吞掉单源异常，超时/上限/去重全部沿用匹配资源页策略。
-                let hits = await MatchCollector.collect(keyword: keyword, sources: allSources)
+                let hits = await MatchCollector.collect(keyword: keyword, sources: liveSources)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     maoResults = hits

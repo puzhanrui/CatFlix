@@ -34,14 +34,22 @@ final class SourceManager: ObservableObject {
         let presets = Self.presetSources()
         let user = loadUserSources()
         sources = presets + user
+        // 覆盖安装后清理历史残留的 JSCore 坏源：此类源无法播放且会污染匹配资源页日志。
+        let before = sources.count
+        sources.removeAll { $0.isJSSource }
+        let removed = before - sources.count
         let saved = UserDefaults.standard.string(forKey: activeKeyKey)
         if let saved = saved, sources.contains(where: { $0.key == saved }) {
             activeKey = saved
         } else {
             activeKey = sources.first?.key ?? ""
         }
+        if removed > 0 {
+            UserDefaults.standard.set(activeKey, forKey: activeKeyKey)
+            saveUserSources()
+        }
         // 不再从 bundle sites.json 注入内置站点：订阅脚本是唯一猫源。
-        // 站点清单由 SubscriptionManager 在脚本部署成功后拉 /config 并 replaceAllSources。
+        // 站点清单由 SubscriptionManager 的补偿入口从 /config 拉取并 replaceAllSources。
     }
 
     /// 替换语义：整体换成新源列表（不保留旧的内置 / 缓存站点）。

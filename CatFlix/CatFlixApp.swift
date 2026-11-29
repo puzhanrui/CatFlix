@@ -103,6 +103,9 @@ struct CatFlixApp: App {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) {
             Task {
                 await NodeRunner.shared.prewarmIfIdle()
+                // 覆盖安装 / 冷启动后 no node 源：引擎就绪后自动补拉 /config 注入订阅站点。
+                // 幂等，已有 node 源会立即返回。
+                await SubscriptionManager.shared.ensureSubscriptionSourcesReady()
             }
         }
     }

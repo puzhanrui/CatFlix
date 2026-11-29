@@ -109,6 +109,9 @@ final class SubscriptionManager: ObservableObject {
     private let stateKey = "catflix_subscription_state"
     private let modeKey = "catflix_source_mode"
 
+    /// 启动期 / 搜索期补偿拉 /config 的并发合并任务，避免重复拉源、重复重启引擎。
+    private var sourcesReadyTask: Task<Void, Never>?
+
     private init() {
         if let data = UserDefaults.standard.data(forKey: stateKey),
            let decoded = try? JSONDecoder().decode(SubscriptionState.self, from: data) {
@@ -392,7 +395,66 @@ final class SubscriptionManager: ObservableObject {
         log("已清除订阅源并停止引擎（无内置源可回退），请重新配置订阅", level: .info)
     }
 
-    func isBuiltin() -> Bool { currentSourceMode == .builtin }
+    func isBuiltin() -> Bool {
+        // 覆盖安装 / 状态迁移兜底：用户填过订阅地址但 mode 仍是 builtin 时按订阅模式处理，
+        // 避免 MatchCollector 的 builtin 守卫误杀搜索（此时脚本可能已在沙盒里正常运行）。
+        if !state.address.isEmpty { return false }
+        return currentSourceMode == .builtin
+    }
+
+    /// 启动补偿入口（首屏预热后 / 猫源搜索前调用）：订阅模式下确保 /config 站点已注入。
+    /// 幂等：已有 node:// 源直接返回；并发调用复用同一 Task；失败不清源、不崩溃。
+    @MainActor
+    func ensureSubscriptionSourcesReady() async {
+        if SourceManager.shared.sources.contains(where: { $0.isNodeSource }) { return }
+        if let task = sourcesReadyTask {
+            await task.value
+            return
+        }
+        let task = Task {
+            await self.performSourcesCompensation()
+        }
+        sourcesReadyTask = task
+        await task.value
+        sourcesReadyTask = nil
+    }
+
+    @MainActor
+    private func performSourcesCompensation() async {
+        guard !isBuiltin() else {
+            log("启动补偿：非订阅模式，跳过 /config", level: .debug)
+            return
+        }
+        do {
+            // 引擎已 ready 时 ensureStarted 走 waitReady + instanceTag 校验，安全复用；
+            // 引擎未起时会按需拉起，覆盖"预热失败、搜索时才启动"的场景。
+            let started = await NodeRunner.shared.ensureStarted()
+            guard started else {
+                log("启动补偿：引擎未就绪，未拉 /config（脚本可能尚未部署）", level: .warn)
+                return
+            }
+            let sites = try await NodeCatClient.shared.fetchSites()
+            guard !sites.isEmpty else {
+                // 区分"脚本没跑"（上面 started=false）与"脚本跑了但 /config 无站点"。
+                log("启动补偿：脚本已运行但 /config 返回 0 个站点", level: .warn)
+                return
+            }
+            let nodeSources = sites.map { site in
+                MaoSource(key: "node_\(site.key)",
+                          name: site.name,
+                          api: "node://\(site.key)|\(site.api)",
+                          searchable: Int(site.searchable ?? 1),
+                          isPreset: false)
+            }
+            SourceManager.shared.replaceAllSources(nodeSources)
+            if let first = nodeSources.first {
+                SourceManager.shared.setActive(first.key)
+            }
+            log("启动补偿：从 /config 加载 \(nodeSources.count) 个订阅站点", level: .info)
+        } catch {
+            log("启动补偿：/config 拉取失败（保留现有源）：\(error.localizedDescription)", level: .warn)
+        }
+    }
 
     // MARK: - 内部
 
