@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @EnvironmentObject var library: LibraryStore
@@ -6,38 +7,66 @@ struct ContentView: View {
     // v16：新 key 避免老索引语义错位（旧 1=日历，新 1=收藏）。
     @AppStorage("selectedTabV2") private var tab = 0
 
-    private let tabs: [(title: String, icon: String)] = [
-        ("视频", "play.rectangle"),
-        ("收藏", "star"),
-        ("历史", "clock"),
-        ("资源", "folder"),
-        ("设置", "gearshape")
-    ]
+    init() {
+        // 原生 TabView 样式：深色/浅色都跟随 AppTheme 色板，选中色为品牌紫。
+        let appearance = UITabBarAppearance()
+        appearance.configureWithOpaqueBackground()
+        appearance.backgroundColor = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(hex: "1F1D24")
+                : UIColor(hex: "F5F3F7")
+        }
+        UITabBar.appearance().standardAppearance = appearance
+        UITabBar.appearance().scrollEdgeAppearance = appearance
+        UITabBar.appearance().isTranslucent = false
+        UITabBar.appearance().tintColor = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(hex: "8B7CF6")
+                : UIColor(hex: "6C5CE7")
+        }
+        UITabBar.appearance().unselectedItemTintColor = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(hex: "A9A3B2")
+                : UIColor(hex: "77717F")
+        }
+    }
+
+    /// 原生 tab bar 高度 49pt + Home Indicator 安全区。
+    private var bottomInset: CGFloat {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }?.safeAreaInsets.bottom ?? 0
+    }
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .bottom) {
-                AppTheme.pageBackground
-                    .ignoresSafeArea()
+        TabView(selection: $tab) {
+            DiscoverView()
+                .tabItem { Label("视频", systemImage: "play.rectangle") }
+                .tag(0)
 
-                // 主内容：底部给 TabBar 留白，顶部回收原 capsule 占位（C5 / N03）。
-                Group {
-                    switch tab {
-                    case 0: DiscoverView()
-                    case 1: LibraryView(mode: .favorites)
-                    case 2: LibraryView(mode: .history)
-                    case 3: PlayerHubView()
-                    default: SettingsView()
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.bottom, bottomBarHeight(geo))
+            LibraryView(mode: .favorites)
+                .tabItem { Label("收藏", systemImage: "star") }
+                .tag(1)
 
-                // 悬浮搜索：位于 ZStack 层，不随内容滚动。
-                floatingSearch(geo)
+            LibraryView(mode: .history)
+                .tabItem { Label("历史", systemImage: "clock") }
+                .tag(2)
 
-                bottomTabBar(geo)
-            }
+            PlayerHubView()
+                .tabItem { Label("资源", systemImage: "folder") }
+                .tag(3)
+
+            SettingsView()
+                .tabItem { Label("设置", systemImage: "gearshape") }
+                .tag(4)
+        }
+        .tint(AppTheme.accent)
+        // v20 根治：悬浮按钮只用 52x52 圆形命中区，offset 仅位移、不扩大 hit target；
+        // 不用 padding，避免透明扩展区盖住原生 TabBar 导致点击无响应。
+        .overlay(alignment: .bottomTrailing) {
+            floatingSearchButton
+                .offset(x: -18, y: -(49 + bottomInset + 14))
         }
         .fullScreenCover(item: Binding(
             get: { selection.route },
@@ -45,6 +74,22 @@ struct ContentView: View {
         )) { route in
             routeView(route)
         }
+    }
+
+    private var floatingSearchButton: some View {
+        Button {
+            selection.showSearch = true
+        } label: {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 52, height: 52)
+                .background(AppTheme.coolGradient())
+                .clipShape(Circle())
+                .shadow(color: Color.black.opacity(0.18), radius: 10, x: 0, y: 5)
+        }
+        .buttonStyle(PlainButtonStyle())
+        .contentShape(Circle())
     }
 
     // MARK: - 模态路由（单一 present 权威）
@@ -108,61 +153,5 @@ struct ContentView: View {
             }
             .background(AppTheme.pageBackground)
         }
-    }
-
-    // MARK: - 底部导航（v16 / T04）
-
-    /// TabBar 可交互高度 = 图标行 56pt；底部安全区只由背景延伸覆盖，不占交互高度。
-    private func bottomBarHeight(_ geo: GeometryProxy) -> CGFloat {
-        56
-    }
-
-    private func bottomTabBar(_ geo: GeometryProxy) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                ForEach(Array(tabs.enumerated()), id: \.offset) { index, item in
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) { tab = index }
-                    } label: {
-                        VStack(spacing: 3) {
-                            Image(systemName: item.icon)
-                                .font(.system(size: 20,
-                                              weight: tab == index ? .semibold : .regular))
-                            Text(item.title)
-                                .font(.caption2.weight(tab == index ? .semibold : .medium))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                        }
-                        .foregroundColor(tab == index ? AppTheme.accent : AppTheme.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PlainButtonStyle())
-                }
-            }
-            .padding(.top, 6)
-            .overlay(Divider(), alignment: .top)
-        }
-        // 只让背景延伸到物理底部；图标行仍留在安全区内，保证点击命中。
-        .background(AppTheme.cardFill.ignoresSafeArea(edges: .bottom))
-    }
-
-    private func floatingSearch(_ geo: GeometryProxy) -> some View {
-        Button {
-            selection.showSearch = true
-        } label: {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundColor(.white)
-                .frame(width: 52, height: 52)
-                .background(AppTheme.coolGradient())
-                .clipShape(Circle())
-                .shadow(color: Color.black.opacity(0.18), radius: 10, x: 0, y: 5)
-        }
-        .buttonStyle(PlainButtonStyle())
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-        .padding(.trailing, 18)
-        .padding(.bottom, bottomBarHeight(geo) + 14)
     }
 }
