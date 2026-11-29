@@ -22,13 +22,13 @@ enum PlayerPresenter {
     /// 明确禁止注入的私有 / 危险键（避免 AVURLAsset 私有 key 对异常值敏感）。
     /// 采用「排除法」而非严格白名单：猫源 /play 可能返回自定义 CDN 验证头，
     /// 一律保留合法键名，避免过滤掉防盗链必需头而重新引入 403（v12 核心修复）。
-    private static let blockedHeaderKeys: Set<String> = [
+    fileprivate static let blockedHeaderKeys: Set<String> = [
         "avurlassethttpheaderfieldskey", "content-length", "host", "connection",
         "transfer-encoding", "proxy-authorization"
     ]
 
     /// 合法 HTTP header 键名：非空、ASCII token（RFC 7230），不含空格/冒号/控制字符。
-    private static func isValidHeaderKey(_ key: String) -> Bool {
+    fileprivate static func isValidHeaderKey(_ key: String) -> Bool {
         guard !key.isEmpty else { return false }
         let allowed = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
         return key.utf8.allSatisfy { byte in allowed.utf8.contains(byte) }
@@ -230,7 +230,7 @@ enum PlayerPresenter {
             }
             // S6：过滤非法键名与私有键，保留全部合法 CDN 头（Referer/Cookie/自定义验证头）。
             var finalHeaders = headers.filter {
-                Self.isValidHeaderKey($0.key) && !Self.blockedHeaderKeys.contains($0.key.lowercased())
+                PlayerPresenter.isValidHeaderKey($0.key) && !PlayerPresenter.blockedHeaderKeys.contains($0.key.lowercased())
             }
             if Self.headerValue(finalHeaders, forKey: "User-Agent") == nil {
                 finalHeaders["User-Agent"] = Self.defaultUserAgent
