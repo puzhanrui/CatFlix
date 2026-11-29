@@ -237,12 +237,15 @@ final class NodeRunner {
             setenv("NODE_ENV", "production", 1)
             setenv("NODE_NO_WARNINGS", "1", 1)
             // 不设 --max-old-space-size（128MB 曾致 OOM）；用 engine-boot.js 双层保护。
+            // 关键修复：绝不用 NODE_OPTIONS 注入 --require —— bootPath 含空格
+            // ("Application Support")，NODE_OPTIONS 按空格分词会把路径截断成
+            // ".../Library/Application" → MODULE_NOT_FOUND → nodejs-mobile 终止进程。
+            // --require 改由 argv 独立元素注入（下方构造 argv 处），此处仅清除残留双保险。
             let bootPath = (self.nodeHome as NSString).appendingPathComponent("engine-boot.js")
+            unsetenv("NODE_OPTIONS")
             if FileManager.default.fileExists(atPath: bootPath) {
-                setenv("NODE_OPTIONS", "--require=\(bootPath)", 1)
-                self.diag("NODE_OPTIONS=--require=\(bootPath)")
+                self.diag("已清除 NODE_OPTIONS，engine-boot 改由 argv --require 注入")
             } else {
-                unsetenv("NODE_OPTIONS")
                 self.diag("⚠️ engine-boot.js 缺失，跳过保护预加载")
             }
             self.nodeHome.withCString { chdir($0) }
@@ -255,14 +258,26 @@ final class NodeRunner {
             }
             setvbuf(stdout, nil, _IOLBF, 0)
 
-            self.diag("即将调用 node_start，argv[1]=\(self.entryPath)")
+            // argv 是预先切好的 C 字符串数组，--require 作为独立元素，其路径内空格不会再被分词。
             var arg0 = strdup("node")
+            var argBoot: UnsafeMutablePointer<CChar>? = FileManager.default.fileExists(atPath: bootPath)
+                ? strdup("--require=\(bootPath)") : nil
             var arg1 = strdup(self.entryPath)
-            var args: [UnsafeMutablePointer<CChar>?] = [arg0, arg1, nil]
+            var args: [UnsafeMutablePointer<CChar>?] = [arg0]
+            if let b = argBoot { args.append(b) }
+            args.append(arg1)
+            args.append(nil)
+            var argvDesc = ""
+            for item in args {
+                if let item = item {
+                    argvDesc += (argvDesc.isEmpty ? "" : " ") + String(cString: item)
+                }
+            }
+            self.diag("即将调用 node_start，argv=[\(argvDesc)]")
             let result = args.withUnsafeMutableBufferPointer { buf in
                 nodeStart(Int32(buf.count - 1), buf.baseAddress)
             }
-            free(arg0); free(arg1)
+            free(arg0); if let b = argBoot { free(b) }; free(arg1)
             self.diag("node_start 返回 \(result)（非 0 表示 Node 异常退出）")
             dlclose(handle)
         }
