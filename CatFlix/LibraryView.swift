@@ -4,6 +4,13 @@ struct LibraryView: View {
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var selection: SelectionManager
 
+    // v16：同一视图承载「收藏」与「历史」两个 Tab；旧调用 LibraryView() 仍编译。
+    var mode: LibraryMode = .favorites
+
+    init(mode: LibraryMode = .favorites) {
+        self.mode = mode
+    }
+
     private let dateFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "M月d日"
@@ -14,11 +21,18 @@ struct LibraryView: View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 20) {
                 header
+                // 统计卡两页共用；收藏页隐藏观看历史，历史页隐藏收藏/待看。
                 statsCard
-                collectionSection(title: "我的收藏", entries: library.favorites, icon: "heart.fill")
-                collectionSection(title: "待看清单", entries: library.watchlist, icon: "bookmark.fill")
-                genreCard
-                historySection
+                switch mode {
+                case .favorites:
+                    collectionSection(title: "我的收藏",
+                                      entries: library.favorites, icon: "heart.fill")
+                    collectionSection(title: "待看清单",
+                                      entries: library.watchlist, icon: "bookmark.fill")
+                case .history:
+                    historySection
+                    genreCard
+                }
             }
             .padding(.bottom, 36)
         }
@@ -27,10 +41,11 @@ struct LibraryView: View {
     private var header: some View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("观影中心")
+                Text(mode == .favorites ? "观影中心" : "观看历史")
                     .font(.system(size: 30, weight: .bold, design: .rounded))
                     .foregroundColor(AppTheme.ink)
-                Text("看过、想看、正在追，都在这里")
+                Text(mode == .favorites ? "看过、想看、正在追，都在这里"
+                                        : "最近看过的内容与观看时长统计")
                     .font(.caption)
                     .foregroundColor(AppTheme.secondary)
             }

@@ -14,8 +14,6 @@ struct TmdbDetailView: View {
     @State private var detail: TmdbDetail?
     @State private var isLoading = true
     @State private var errorMessage: String?
-    @State private var isBridging = false
-    @State private var bridgeMessage: String?
     @State private var alertMessage: String?
     @State private var overviewExpanded = false
 
@@ -103,16 +101,11 @@ struct TmdbDetailView: View {
 
                 HStack(spacing: 12) {
                     Button {
-                        Task { await play() }
+                        play()
                     } label: {
                         HStack(spacing: 8) {
-                            if isBridging {
-                                ProgressView()
-                                    .progressViewStyle(CircularProgressViewStyle(tint: .black))
-                            } else {
-                                Image(systemName: "play.fill")
-                            }
-                            Text(isBridging ? "正在匹配播放源…" : "播放")
+                            Image(systemName: "play.fill")
+                            Text("播放")
                                 .font(.subheadline.weight(.semibold))
                         }
                         .foregroundColor(.black)
@@ -121,7 +114,6 @@ struct TmdbDetailView: View {
                         .background(Capsule().fill(Color.white))
                     }
                     .buttonStyle(PlainButtonStyle())
-                    .disabled(isBridging)
 
                     Button {
                         library.toggleWatchlist(media)
@@ -182,19 +174,6 @@ struct TmdbDetailView: View {
                             Button("重试") { Task { await loadDetail() } }
                                 .font(.footnote.weight(.semibold))
                                 .foregroundColor(AppTheme.accent)
-                        }
-                    }
-                }
-
-                if let message = bridgeMessage {
-                    SoftCard {
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: "info.circle")
-                                .foregroundColor(AppTheme.accent)
-                            Text(message)
-                                .font(.footnote)
-                                .foregroundColor(AppTheme.ink)
-                            Spacer()
                         }
                     }
                 }
@@ -324,38 +303,18 @@ struct TmdbDetailView: View {
         }
     }
 
-    @MainActor
-    private func play() async {
-        guard !isBridging else { return }
-        isBridging = true
-        bridgeMessage = nil
-
-        AppLogger.shared.log(.info, "点播放（桥接）：\(media.displayName())",
+    /// v16：点播放不再原位桥接/转圈，改为「先 dismiss → 0.45s → route=.matchResources」，
+    /// 由匹配资源页列出全部可播源供用户选择（K6/K7 单一 route 权威）。
+    private func play() {
+        AppLogger.shared.log(.info, "点播放（匹配资源）：\(media.displayName())",
                              screen: "TMDB详情", operation: "play")
         WatchdogSnapshot.shared.mark(.playTapped, operation: "TMDB 点播放：\(media.displayName())")
 
-        let result = await PlayBridgeService.shared.bridge(
-            media: media,
-            sources: sourceManager.sources,
-            onlyActive: false
-        )
-
-        isBridging = false
-        guard result.matched, let item = result.item, let source = result.source else {
-            AppLogger.shared.log(.warn, "桥接未命中：\(result.hint)",
-                                 screen: "TMDB详情", operation: "play")
-            bridgeMessage = result.hint
-            alertMessage = result.hint
-            return
-        }
-        AppLogger.shared.log(.info, "桥接命中：\(source.name) / \(item.vod_name)",
-                             screen: "TMDB详情", operation: "play")
-
-        // K6/K7：先关当前模态，转场结束后再设置 route 进入猫源详情。
-        sourceManager.setActive(source.key)
+        let target = media
+        let sel = selection
         presentationMode.wrappedValue.dismiss()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            selection.selectedItem = item
+            sel.matchMedia = target
         }
     }
 

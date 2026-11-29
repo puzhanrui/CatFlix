@@ -1,0 +1,44 @@
+sequenceDiagram
+    participant U as 用户
+    participant TD as TmdbDetailView
+    participant SEL as SelectionManager
+    participant CV as ContentView
+    participant MRV as MatchResourcesView
+    participant MC as MatchCollector
+    participant PB as PlayBridgeService
+    participant AS as ApiService
+    participant SM as SourceManager
+    participant DV as DetailView
+    participant PP as PlayerPresenter
+    Note over U,PP: 全程单一 route 权威；header 透传链路一行不改
+    U->>TD: 点「播放」
+    TD->>TD: 瞬时防抖 + AppLogger/WatchdogSnapshot.mark(playTapped)
+    TD->>CV: presentationMode.dismiss() 先关当前模态
+    TD->>SEL: asyncAfter 0.45s route = .matchResources(media)
+    CV->>MRV: fullScreenCover 呈现匹配页
+    MRV->>MRV: onAppear setScreen(匹配资源) + 创建 loadTask
+    MRV->>MC: collect(media, sources, limit=24, timeout=15) 异步
+    MC->>PB: candidateTitles / searchPool / matchScore 复用
+    loop 每批 concurrencyLimit=6（可信源在前）
+        MC->>AS: search(source, keyword)
+        AS-->>MC: [VideoItem]（node 源仍按需懒加载引擎）
+        MC->>MC: 打分→去重→追加→查 deadline/上限/取消
+    end
+    MC-->>MRV: MatchCollection(entries, hint, truncated)
+    alt entries 非空
+        MRV->>U: 分组列表 + 源标签 chip + 筛选 chip
+        U->>MRV: 点某条目
+        MRV->>CV: 先 dismiss 匹配页
+        MRV->>SM: asyncAfter 0.45s setActive(entry.source.key)
+        MRV->>SEL: route = .detail(entry.item) 真实猫源条目
+        CV->>DV: 呈现猫源详情
+        DV->>AS: resolvePlayGroups → token/play → m3u8 + headers
+        DV->>PP: asyncAfter 0.45s present(url, headers) 透传保持
+    else entries 为空
+        MRV->>U: 空态：中文提示 + 用原名重试 / 换源(SourcesView sheet)
+    end
+    opt 加载中点返回 / onDisappear
+        U->>MRV: 系统返回或点返回
+        MRV->>MC: loadTask.cancel() → 批级 cancelAll
+        MRV->>CV: dismiss，无残留模态/无野指针回调
+    end

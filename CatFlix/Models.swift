@@ -293,3 +293,54 @@ struct PlaybackSession: Identifiable {
     let typeName: String?
     let image: String
 }
+
+// MARK: - 匹配资源（v16）
+
+/// 「清单」Tab 的展示模式：收藏 / 观看历史。
+/// 声明 Equatable 便于条件分支；无关联值，编译器可合成。
+enum LibraryMode: Equatable {
+    case favorites
+    case history
+}
+
+/// 一条匹配结果：猫源真实条目 + 匹配分 + 展示标签。
+/// `id` 即去重键 `source.key::vod_id`（同键只留分数最高者，不同源全保留）。
+struct MatchEntry: Identifiable, Hashable {
+    var source: MaoSource
+    var item: VideoItem
+    var score: Int
+    var sourceLabel: String
+    var groupKey: String
+
+    var id: String { "\(source.key)::\(item.vod_id)" }
+}
+
+/// 一次匹配的完整结果集合（值类型，Task 只回传此类对象，无野指针回调）。
+struct MatchCollection {
+    var entries: [MatchEntry] = []
+    var hint: String = ""
+    var truncated: Bool = false
+    var duration: TimeInterval = 0
+    var sourceCount: Int = 0
+
+    init() {}
+
+    /// 按 groupKey 分组；组顺序沿用 entries 已排好的次序（可信源在前），
+    /// 只统计截断后实际可见条数，避免组头角标与可见行不符。
+    func grouped() -> [(String, [MatchEntry])] {
+        var order: [String] = []
+        var buckets: [String: [MatchEntry]] = [:]
+        for entry in entries {
+            let key = entry.groupKey
+            if buckets[key] == nil {
+                order.append(key)
+                buckets[key] = []
+            }
+            buckets[key]?.append(entry)
+        }
+        return order.compactMap { key in
+            guard let items = buckets[key] else { return nil }
+            return (key, items)
+        }
+    }
+}

@@ -152,6 +152,9 @@ enum AppRoute: Identifiable {
     case tmdbDetail(TmdbMedia)
     case search
     case player(PlaybackSession)
+    // v16：匹配资源页（可返回的 fullScreenCover）与日历入口。
+    case matchResources(TmdbMedia)
+    case calendar
 
     var id: String {
         switch self {
@@ -159,6 +162,8 @@ enum AppRoute: Identifiable {
         case .tmdbDetail(let media): return "tmdb-\(media.mediaType)-\(media.id)"
         case .search: return "search"
         case .player(let session): return "player-\(session.id.uuidString)"
+        case .matchResources(let media): return "match-\(media.mediaType)-\(media.id)"
+        case .calendar: return "calendar"
         }
     }
 }
@@ -195,5 +200,29 @@ final class SelectionManager: ObservableObject {
             return nil
         }
         set { route = newValue.map { AppRoute.player($0) } }
+    }
+
+    // v16：匹配资源的 TMDB 展示条目（页内自行加载，route 只携带 media）。
+    var matchMedia: TmdbMedia? {
+        get {
+            if case .matchResources(let media)? = route { return media }
+            return nil
+        }
+        set { route = newValue.map { AppRoute.matchResources($0) } }
+    }
+
+    // v16：日历入口（并入「视频」Tab 顶部，route 呈现，关闭时只清自身 case）。
+    var showCalendar: Bool {
+        get {
+            if case .calendar? = route { return true }
+            return false
+        }
+        set {
+            if newValue {
+                route = .calendar
+            } else if case .calendar? = route {
+                route = nil
+            }
+        }
     }
 }

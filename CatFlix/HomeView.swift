@@ -53,9 +53,18 @@ struct DiscoverView: View {
                     .foregroundColor(AppTheme.secondary)
             }
             Spacer()
-            Image(systemName: "sparkles")
-                .font(.title3)
-                .foregroundColor(AppTheme.pink)
+            // v16：日历入口并入「视频」Tab 顶部；只设 route，不引入任何猫源/Node 调用。
+            Button {
+                selection.showCalendar = true
+            } label: {
+                Image(systemName: "calendar")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(AppTheme.accent)
+                    .frame(width: 40, height: 40)
+                    .background(AppTheme.chipFill)
+                    .clipShape(Circle())
+            }
+            .buttonStyle(PlainButtonStyle())
         }
         .padding(.horizontal, 20)
         .padding(.top, 4)

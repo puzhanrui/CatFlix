@@ -1,0 +1,171 @@
+classDiagram
+    class MatchEntry {
+        +MaoSource source
+        +VideoItem item
+        +Int score
+        +String sourceLabel
+        +String groupKey
+        +String id
+    }
+    class MatchCollection {
+        +[MatchEntry] entries
+        +String hint
+        +Bool truncated
+        +TimeInterval duration
+        +Int sourceCount
+        +grouped() [(String,[MatchEntry])]
+    }
+    class MatchCollector {
+        +Int defaultLimit$
+        +TimeInterval defaultTimeout$
+        +collect(media, sources, limit, timeout, preferOriginal) async MatchCollection$
+        -buildPairs(candidates, pool)$
+        -label(from: String) String$
+        -deadlineReached(now) Bool$
+    }
+    class PlayBridgeService {
+        +static shared
+        +bridge(media, sources, onlyActive) async BridgeResult
+        +collectMatches(media, sources, limit, timeout) async MatchCollection
+        +candidateTitles(media) [String]
+        +matchScore(title, candidate) Int
+        -searchPool(sources, onlyActive) [MaoSource]
+        -tier(source) Int
+        -preferredNodeKeys [String]
+        -concurrencyLimit Int
+    }
+    class BridgeResult {
+        +VideoItem item
+        +MaoSource source
+        +Bool matched
+        +String hint
+    }
+    class SearchOutcome {
+        +String title
+        +MaoSource source
+        +[VideoItem] items
+    }
+    class MaoSource {
+        +String key
+        +String name
+        +String api
+        +Int searchable
+        +Bool isNodeSource
+        +nodeSite
+    }
+    class VideoItem {
+        +String vod_id
+        +String vod_name
+        +String vod_pic
+    }
+    class TmdbMedia {
+        +Int id
+        +String mediaType
+        +String originalTitle
+        +displayName() String
+    }
+    class AppRoute {
+        <<enum>>
+        +detail(VideoItem)
+        +tmdbDetail(TmdbMedia)
+        +search
+        +player(PlaybackSession)
+        +matchResources(TmdbMedia)
+        +calendar
+        +id String
+    }
+    class SelectionManager {
+        +AppRoute route
+        +selectedItem
+        +matchMedia
+        +showCalendar
+        +showSearch
+        +playback
+    }
+    class MatchResourcesView {
+        +TmdbMedia media
+        -[MatchEntry] entries
+        -Phase phase
+        -Bool preferOriginal
+        -String filterGroupKey
+        -Task loadTask
+        -Bool showSources
+        +onAppear() load()
+        +play(entry)
+        +retry(original)
+        +cancel()
+    }
+    class MatchResourceRow {
+        +MatchEntry entry
+        +onTap()
+    }
+    class ContentView {
+        -Int tab
+        +routeView(route) View
+        +bottomTabBar() View
+        +floatingSearch() View
+    }
+    class TmdbDetailView {
+        +TmdbMedia media
+        +play() async
+    }
+    class DetailView {
+        +VideoItem item
+        +play(episode)
+    }
+    class PlayerPresenter {
+        +present(url, title, headers)$
+    }
+    class ApiService {
+        +search(source, keyword, page) async VideoItem$
+        +resolvePlayGroups(source, id) async$
+    }
+    class SourceManager {
+        +[MaoSource] sources
+        +MaoSource active
+        +setActive(key)
+    }
+    class AppLogger {
+        +static shared
+        +log(level, message, screen, operation)
+        +setScreen(name)
+    }
+    class WatchdogSnapshot {
+        +static shared
+        +mark(phase, operation, engineState)
+    }
+    class DiscoverView {
+        +openCalendar()
+    }
+    class LibraryView {
+        +LibraryMode mode
+    }
+    class PlayerHubView
+    class CalendarView
+
+    PlayBridgeService ..> MatchCollector : collectMatches delegates
+    PlayBridgeService --> SearchOutcome : produces
+    PlayBridgeService ..> ApiService : search via
+    PlayBridgeService ..> SourceManager : reads sources
+    MatchCollector --> MatchCollection : returns
+    MatchCollector ..> PlayBridgeService : reuses scoring
+    MatchCollection "1" *-- "n" MatchEntry
+    MatchEntry --> MaoSource
+    MatchEntry --> VideoItem
+    MatchResourcesView --> MatchCollector : loads
+    MatchResourcesView *-- MatchResourceRow
+    MatchResourcesView --> SelectionManager : route
+    MatchResourcesView --> SourceManager : setActive
+    MatchResourcesView ..> AppLogger
+    MatchResourcesView ..> WatchdogSnapshot
+    SelectionManager --> AppRoute : drives
+    ContentView --> SelectionManager : reads route
+    ContentView --> MatchResourcesView : fullScreenCover
+    ContentView --> CalendarView : fullScreenCover
+    ContentView --> DiscoverView
+    ContentView --> LibraryView
+    ContentView --> PlayerHubView
+    TmdbDetailView --> SelectionManager : route = matchResources
+    DetailView --> PlayerPresenter : UIKit present
+    DetailView ..> ApiService : resolvePlayGroups
+    DiscoverView --> SelectionManager : route = calendar

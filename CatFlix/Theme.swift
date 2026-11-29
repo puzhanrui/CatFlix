@@ -376,6 +376,27 @@ struct InfoTag: View {
     }
 }
 
+// MARK: - 来源标签 chip（v16 匹配资源页，图 3 红色系观感）
+/// 只用 AppTheme 色板派生，深色自动协调，不硬编码UIColor/Color。
+struct SourceChip: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.bold))
+            .foregroundColor(AppTheme.pink)
+            .lineLimit(1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(AppTheme.pink.opacity(0.14))
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(AppTheme.pink.opacity(0.38), lineWidth: 0.8)
+            )
+    }
+}
+
 // MARK: - 空状态
 struct EmptyStateView: View {
     let systemImage: String

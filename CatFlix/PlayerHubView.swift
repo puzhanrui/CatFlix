@@ -42,7 +42,7 @@ struct PlayerHubView: View {
     private var header: some View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("播放器")
+                Text("资源")
                     .font(.system(size: 30, weight: .bold, design: .rounded))
                     .foregroundColor(AppTheme.ink)
                 Text("上次看到哪里，接着看")

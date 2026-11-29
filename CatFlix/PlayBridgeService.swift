@@ -17,17 +17,19 @@ final class PlayBridgeService {
     static let shared = PlayBridgeService()
 
     // 实测能出 m3u8 的节点白名单（与 SourceManager.defaultNodeKey 同款）。
-    private let preferredNodeKeys = [
+    // v16：提升为 static/internal，供 searchPool、打分 bonus 与 MatchCollector 共用同一口径。
+    static let preferredNodeKeys = [
         "nodejs_appv7zhuijudaren", "nodejs_libvio", "nodejs_wogg"
     ]
-    private let maxTitles = 4
-    private let maxSources = 12
+    let maxTitles = 4
+    let maxSources = 12
     /// 并发搜索上限：避免同时发起过多请求拉高内存峰值。
-    private let concurrencyLimit = 6
+    let concurrencyLimit = 6
 
     /// 单条搜索结果（task group 只返回纯值，不共享可变状态）。
     /// 所有字段均为值类型，标记 @unchecked Sendable 以适配 withTaskGroup 的子任务返回约束。
-    private struct SearchOutcome: @unchecked Sendable {
+    /// v16：由 private 提升为 internal，供 MatchCollector 复用同一结果类型。
+    struct SearchOutcome: @unchecked Sendable {
         let title: String
         let source: MaoSource
         let items: [VideoItem]
@@ -37,36 +39,50 @@ final class PlayBridgeService {
 
     /// 规范化节点 key：剥离 SourceManager.applyNodeSites 加的 "node_" 前缀。
     /// 源 key 与白名单项都经此函数比较，兼容带/不带前缀两种形态，避免再次失配。
-    private static func normalizedNodeKey(_ key: String) -> String {
+    static func normalizedNodeKey(_ key: String) -> String {
         let prefix = "node_"
         return key.hasPrefix(prefix) ? String(key.dropFirst(prefix.count)) : key
     }
 
-    /// onlyActive=true 时只搜索当前源（设置页开关，P1 可选）。
-    func bridge(media: TmdbMedia,
-                sources: [MaoSource],
-                onlyActive: Bool = false) async -> BridgeResult {
-        let candidates = candidateTitles(media)
+    /// 是否可信 node 白名单源（剥前缀比较）。
+    static func isPreferredNode(_ source: MaoSource) -> Bool {
+        let bare = normalizedNodeKey(source.key)
+        return preferredNodeKeys.contains { normalizedNodeKey($0) == bare }
+    }
 
+    /// 源优先级：可信 node=0 → 其他 node=1 → 非 node=2。
+    /// bridge() 与 MatchCollector 共用，保证两者排序/bonus 口径一致。
+    static func tier(_ source: MaoSource) -> Int {
+        guard source.isNodeSource else { return 2 }
+        return isPreferredNode(source) ? 0 : 1
+    }
+
+    /// 搜索源池（v16 从 bridge() 抽出，过滤与排序规则逐字一致）：
+    /// 可信 node 白名单源 → 其他 node 源 → 非 node 源；同 tier 按 name 升序。
+    func searchPool(_ sources: [MaoSource], onlyActive: Bool = false) -> [MaoSource] {
         var pool = sources.filter { source in
             source.searchable == 1 && !isLowQualitySource(source.name)
         }
         if onlyActive, let active = SourceManager.shared.active {
             pool = pool.filter { $0.key == active.key }
         }
-        // 可信 node 白名单源优先（实测能出 m3u8），其次其他 node 源，最后非 node 源。
-        // 原「非 node 优先」是错的：能播的恰是 node 源，被排到最后会拖慢命中。
-        func tier(_ source: MaoSource) -> Int {
-            guard source.isNodeSource else { return 2 }
-            let bare = Self.normalizedNodeKey(source.key)
-            return preferredNodeKeys.contains(where: { Self.normalizedNodeKey($0) == bare }) ? 0 : 1
-        }
         pool.sort { lhs, rhs in
-            let lt = tier(lhs)
-            let rt = tier(rhs)
+            let lt = Self.tier(lhs)
+            let rt = Self.tier(rhs)
             if lt != rt { return lt < rt }
             return lhs.name < rhs.name
         }
+        return pool
+    }
+
+    /// onlyActive=true 时只搜索当前源（设置页开关，P1 可选）。
+    /// 命中即停逻辑保持 v15 原样（base>=92 立刻 break searchLoop）。
+    func bridge(media: TmdbMedia,
+                sources: [MaoSource],
+                onlyActive: Bool = false) async -> BridgeResult {
+        let candidates = candidateTitles(media)
+
+        let pool = searchPool(sources, onlyActive: onlyActive)
         guard !pool.isEmpty else {
             return BridgeResult(
                 item: nil,
@@ -112,10 +128,7 @@ final class PlayBridgeService {
                 for item in outcome.items where !item.vod_name.isEmpty {
                     let base = matchScore(outcome.title, item.vod_name)
                     guard base > 0 else { continue }
-                    let bareKey = Self.normalizedNodeKey(outcome.source.key)
-                    let bonus = preferredNodeKeys.contains(where: {
-                        Self.normalizedNodeKey($0) == bareKey
-                    }) ? 10 : 0
+                    let bonus = Self.isPreferredNode(outcome.source) ? 10 : 0
                     let nodeBonus = outcome.source.isNodeSource ? 3 : 0
                     let total = base + bonus + nodeBonus
                     if let current = best {
@@ -144,6 +157,23 @@ final class PlayBridgeService {
             source: hit.source,
             matched: true,
             hint: "已匹配猫源条目：\(hit.item.vod_name)"
+        )
+    }
+
+    /// v16 门面：转调 MatchCollector 收集全部匹配项；bridge() 签名/行为不变。
+    /// onlyActive 固定 false；progress 用于页面「已找到 N 条」滚动提示。
+    func collectMatches(media: TmdbMedia,
+                        sources: [MaoSource],
+                        limit: Int = MatchCollector.defaultLimit,
+                        timeout: TimeInterval = MatchCollector.defaultTimeout,
+                        progress: ((Int) -> Void)? = nil) async -> MatchCollection {
+        await MatchCollector.collect(
+            media: media,
+            sources: sources,
+            limit: limit,
+            timeout: timeout,
+            preferOriginal: false,
+            progress: progress
         )
     }
 
