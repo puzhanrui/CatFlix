@@ -107,7 +107,7 @@ final class SecureHLSLoader: NSObject, AVAssetResourceLoaderDelegate {
                 text = self.rewritePlaylist(text, base: real)
                 payload = Data(text.utf8)
                 contentType = "application/vnd.apple.mpegurl"
-            } else if let ext = real.pathExtension.lowercased(), ext == "ts" {
+            } else if real.pathExtension.lowercased() == "ts" {
                 contentType = "video/mp2t"
             }
 

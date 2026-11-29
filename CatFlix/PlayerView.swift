@@ -16,11 +16,16 @@ struct PlayerView: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
 
-        // https 媒体改写为自定义 scheme，交给 SecureHLSLoader 用 trust-all 会话加载；
-        // http 媒体无需证书信任，保持原样。
+        // 全部媒体改写为自定义 scheme，交给 SecureHLSLoader 用 trust-all 会话加载，
+        // 以统一处理 http 主列表 + https 分片混合场景与旧系统证书问题。
         let asset: AVURLAsset
         if let rewritten = SecureHLSLoader.rewriteForPlayer(url.absoluteString),
-           rewritten.scheme == SecureHLSLoader.scheme {
+           rewritten.scheme == SecureHLSLoader.schemeHTTPS
+                || rewritten.scheme == SecureHLSLoader.schemeHTTP {
+            SecureHLSLoader.shared.setHeaders(referer: {
+                guard let scheme = url.scheme, let host = url.host else { return "" }
+                return scheme + "://" + host + "/"
+            }())
             asset = AVURLAsset(url: rewritten)
             asset.resourceLoader.setDelegate(SecureHLSLoader.shared, queue: .global(qos: .userInitiated))
         } else {
