@@ -36,10 +36,10 @@ struct DiscoverView: View {
             }
             .padding(.bottom, 36)
         }
-        .refreshable { await load(true) }
+        .refreshable { await load(force: true) }
         .onAppear {
             // 缓存优先：有快照时秒显并静默后台刷新；无快照时才走全屏 loading。
-            Task { await load(false) }
+            Task { await load(force: false) }
         }
     }
 
