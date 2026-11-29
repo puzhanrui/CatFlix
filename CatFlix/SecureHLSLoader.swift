@@ -28,6 +28,7 @@ final class SecureHLSLoader: NSObject, AVAssetResourceLoaderDelegate {
     // 当前播放会话的完整请求头（猫源 /play 返回的 Referer/Cookie/UA 等）。
     // 缺失 Referer 时才回退到主 URL 的 origin；绝不硬编码 douban.com（会 403）。
     private static let defaultUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 15_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.3 Mobile/15E148 Safari/604.1"
+    private let stateLock = NSLock()
     private var ua = SecureHLSLoader.defaultUA
     private var referer = ""
     private var extraHeaders: [String: String] = [:]
@@ -35,13 +36,19 @@ final class SecureHLSLoader: NSObject, AVAssetResourceLoaderDelegate {
     /// 新入口：接收猫源返回的完整 header 字典，代理转发 m3u8 / 分片 / KEY 时原样注入。
     /// Referer / User-Agent 大小写不敏感查找；缺失时用兜底 Referer 与默认 UA。
     func setHeaders(_ headers: [String: String], fallbackReferer: String = "") {
+        stateLock.lock()
+        defer { stateLock.unlock() }
         extraHeaders = headers
         referer = Self.value(headers, forKey: "Referer") ?? fallbackReferer
         ua = Self.value(headers, forKey: "User-Agent") ?? SecureHLSLoader.defaultUA
+        AppLogger.shared.log(.info, "HLS 代理更新 header：\(headers.count) 项",
+                             screen: "播放器", operation: "setHeaders")
     }
 
     /// 旧入口保留：PlayerView 等历史回放路径仍使用单一 referer，避免破坏编译与行为。
     func setHeaders(referer: String, userAgent: String? = nil) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
         extraHeaders = [:]
         self.referer = referer
         if let ua = userAgent, !ua.isEmpty { self.ua = ua }
@@ -161,17 +168,24 @@ final class SecureHLSLoader: NSObject, AVAssetResourceLoaderDelegate {
     // MARK: - 请求头
 
     private func request(for url: URL) -> URLRequest {
+        // S7：锁内取状态快照，避免与并发 setHeaders 竞态（不破坏 header 透传内容）。
+        stateLock.lock()
+        let headersSnapshot = extraHeaders
+        let uaSnapshot = ua
+        let refererSnapshot = referer
+        stateLock.unlock()
+
         var req = URLRequest(url: url)
         // 猫源 header 原样注入：Referer / Cookie / User-Agent / Accept 等全部透传。
-        for (key, val) in extraHeaders {
+        for (key, val) in headersSnapshot {
             req.setValue(val, forHTTPHeaderField: key)
         }
         // 保底：猫源未提供时沿用默认 UA / origin Referer，行为与旧版一致。
-        if Self.value(extraHeaders, forKey: "User-Agent") == nil {
-            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        if Self.value(headersSnapshot, forKey: "User-Agent") == nil {
+            req.setValue(uaSnapshot, forHTTPHeaderField: "User-Agent")
         }
-        if !referer.isEmpty, Self.value(extraHeaders, forKey: "Referer") == nil {
-            req.setValue(referer, forHTTPHeaderField: "Referer")
+        if !refererSnapshot.isEmpty, Self.value(headersSnapshot, forKey: "Referer") == nil {
+            req.setValue(refererSnapshot, forHTTPHeaderField: "Referer")
         }
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         return req

@@ -9,6 +9,8 @@ struct SettingsView: View {
     @State private var showClearAlert = false
     @State private var showDiagnostics = false
     @State private var showTmdbConfig = false
+    @State private var showLogCenter = false
+    @State private var showSubscription = false
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
@@ -100,7 +102,26 @@ struct SettingsView: View {
                         }
                         settingRow(icon: "doc.text.magnifyingglass", title: "引擎诊断日志",
                                    detail: "查看 Node 猫源引擎启动记录（排查闪退）") {
-                            showDiagnostics = true
+                            // 架构 §6.1：入口保留，改为跳转日志中心并聚合引擎细节。
+                            showLogCenter = true
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+
+                SoftCard {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("诊断与订阅")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(AppTheme.ink)
+
+                        settingRow(icon: "ladybug.fill", title: "日志中心",
+                                   detail: "崩溃堆栈 / 最后操作现场，一键复制或分享给开发者") {
+                            showLogCenter = true
+                        }
+                        settingRow(icon: "link.circle", title: "订阅地址",
+                                   detail: "填入完整订阅地址自动校验换源；内置源始终兜底") {
+                            showSubscription = true
                         }
                     }
                 }
@@ -150,6 +171,12 @@ struct SettingsView: View {
                     }
                 }
             }
+        }
+        .sheet(isPresented: $showLogCenter) {
+            LogCenterView()
+        }
+        .sheet(isPresented: $showSubscription) {
+            SubscriptionView()
         }
         .alert("清空 JS 缓存？", isPresented: $showClearAlert) {
             Button("取消", role: .cancel) {}

@@ -18,13 +18,30 @@ import AVFoundation
 enum PlayerPresenter {
 
     private static var current: PlayerSession?
-    private static let playerQueue = DispatchQueue(label: "catflix.player.present")
+
+    /// 明确禁止注入的私有 / 危险键（避免 AVURLAsset 私有 key 对异常值敏感）。
+    /// 采用「排除法」而非严格白名单：猫源 /play 可能返回自定义 CDN 验证头，
+    /// 一律保留合法键名，避免过滤掉防盗链必需头而重新引入 403（v12 核心修复）。
+    private static let blockedHeaderKeys: Set<String> = [
+        "avurlassethttpheaderfieldskey", "content-length", "host", "connection",
+        "transfer-encoding", "proxy-authorization"
+    ]
+
+    /// 合法 HTTP header 键名：非空、ASCII token（RFC 7230），不含空格/冒号/控制字符。
+    private static func isValidHeaderKey(_ key: String) -> Bool {
+        guard !key.isEmpty else { return false }
+        let allowed = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+        return key.utf8.allSatisfy { byte in allowed.utf8.contains(byte) }
+    }
 
     static func present(url: URL,
                         title: String,
                         headers: [String: String] = [:],
                         onProgress: @escaping (Double) -> Void,
                         onClose: @escaping () -> Void) {
+        AppLogger.shared.log(.info, "present 请求：\(title)，header 数=\(headers.count)",
+                             screen: "播放器", operation: "present")
+        WatchdogSnapshot.shared.mark(.playerPresent, operation: "播放器 present：\(title)")
         DispatchQueue.main.async {
             // 已有播放器时先关掉，避免叠加 present
             if let existing = current {
@@ -178,7 +195,8 @@ enum PlayerPresenter {
         func observeError() {
             statusObservation = player.currentItem?.observe(\.status, options: [.new]) { [weak self] item, _ in
                 guard let self = self, item.status == .failed else { return }
-                NSLog("[PlayerPresenter] 播放失败: %@", item.error?.localizedDescription ?? "unknown")
+                AppLogger.shared.log(.warn, "播放失败：\(item.error?.localizedDescription ?? "unknown")，尝试直连回退",
+                                     screen: "播放器", operation: "observeError")
                 self.retryFallback()
             }
             failObserver = NotificationCenter.default.addObserver(
@@ -210,7 +228,10 @@ enum PlayerPresenter {
                                                  queue: .global(qos: .userInitiated))
                 return asset
             }
-            var finalHeaders = headers
+            // S6：过滤非法键名与私有键，保留全部合法 CDN 头（Referer/Cookie/自定义验证头）。
+            var finalHeaders = headers.filter {
+                Self.isValidHeaderKey($0.key) && !Self.blockedHeaderKeys.contains($0.key.lowercased())
+            }
             if Self.headerValue(finalHeaders, forKey: "User-Agent") == nil {
                 finalHeaders["User-Agent"] = Self.defaultUserAgent
             }

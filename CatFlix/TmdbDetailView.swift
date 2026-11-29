@@ -43,7 +43,12 @@ struct TmdbDetailView: View {
             Alert(title: Text("提示"), message: Text(message.text),
                   dismissButton: .default(Text("好的")))
         }
-        .onAppear { Task { await loadDetail() } }
+        .onAppear {
+            AppLogger.shared.setScreen("TMDB详情")
+            AppLogger.shared.log(.info, "进入 TMDB 详情：\(media.displayName())",
+                                 screen: "TMDB详情", operation: "onAppear")
+            Task { await loadDetail() }
+        }
     }
 
     // MARK: - 顶部主视觉
@@ -325,6 +330,10 @@ struct TmdbDetailView: View {
         isBridging = true
         bridgeMessage = nil
 
+        AppLogger.shared.log(.info, "点播放（桥接）：\(media.displayName())",
+                             screen: "TMDB详情", operation: "play")
+        WatchdogSnapshot.shared.mark(.playTapped, operation: "TMDB 点播放：\(media.displayName())")
+
         let result = await PlayBridgeService.shared.bridge(
             media: media,
             sources: sourceManager.sources,
@@ -333,10 +342,14 @@ struct TmdbDetailView: View {
 
         isBridging = false
         guard result.matched, let item = result.item, let source = result.source else {
+            AppLogger.shared.log(.warn, "桥接未命中：\(result.hint)",
+                                 screen: "TMDB详情", operation: "play")
             bridgeMessage = result.hint
             alertMessage = result.hint
             return
         }
+        AppLogger.shared.log(.info, "桥接命中：\(source.name) / \(item.vod_name)",
+                             screen: "TMDB详情", operation: "play")
 
         // K6/K7：先关当前模态，转场结束后再设置 route 进入猫源详情。
         sourceManager.setActive(source.key)

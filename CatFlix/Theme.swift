@@ -1,22 +1,80 @@
 import SwiftUI
 import UIKit
 
-// MARK: - 全局视觉规范（参考 REX：柔和渐变背景 + 毛玻璃卡片 + 圆角海报）
+// MARK: - 全局视觉规范（柔和渐变背景 + 毛玻璃卡片 + 圆角海报）
+// T05：深浅两套协调配色。沿用品牌紫并提亮；全部用 UIColor trait provider 动态解析，
+// 随 CatFlixApp.preferredColorScheme（跟随系统/浅/深 三档）自动切换，视图主体零改。
+
+private protocol Palette {
+    var ink: UIColor { get }
+    var secondary: UIColor { get }
+    var pageBgTop: UIColor { get }
+    var pageBgMid: UIColor { get }
+    var pageBgBottom: UIColor { get }
+    var accent: UIColor { get }
+    var cardFill: UIColor { get }
+    var chipFill: UIColor { get }
+    var stroke: UIColor { get }
+}
+
+private struct LightPalette: Palette {
+    var ink = UIColor(hex: "17151B")
+    var secondary = UIColor(hex: "77717F")
+    var pageBgTop = UIColor(hex: "F8F6FC")
+    var pageBgMid = UIColor(hex: "FDEDF4")
+    var pageBgBottom = UIColor(hex: "F5F8FF")
+    var accent = UIColor(hex: "6C5CE7")
+    var cardFill = UIColor.secondarySystemBackground.withAlphaComponent(0.82)
+    var chipFill = UIColor.tertiarySystemBackground.withAlphaComponent(0.9)
+    var stroke = UIColor.white.withAlphaComponent(0.55)
+}
+
+private struct DarkPalette: Palette {
+    var ink = UIColor(hex: "F5F3F7")
+    var secondary = UIColor(hex: "A9A3B2")
+    var pageBgTop = UIColor(hex: "0E0E12")
+    var pageBgMid = UIColor(hex: "17151B")
+    var pageBgBottom = UIColor(hex: "1A1820")
+    var accent = UIColor(hex: "8B7CF6") // 品牌紫提亮
+    var cardFill = UIColor(hex: "1F1D24")
+    var chipFill = UIColor(hex: "2A2732")
+    var stroke = UIColor.white.withAlphaComponent(0.12)
+}
+
 enum AppTheme {
-    static let ink = Color(hex: "17151B")
-    static let secondary = Color(hex: "77717F")
-    static let accent = Color(hex: "6C5CE7")
-    static let pink = Color(hex: "FF6B9A")
-    static let orange = Color(hex: "FF9F43")
-    static let blue = Color(hex: "4A8CFF")
-    static let green = Color(hex: "35C78A")
+    /// 按当前 trait 选深浅色板。
+    private static func palette(_ trait: UITraitCollection) -> Palette {
+        if trait.userInterfaceStyle == .dark {
+            return DarkPalette()
+        }
+        return LightPalette()
+    }
+
+    /// 动态色：随系统/手动外观自动切换。
+    private static func dynamic(_ pick: @escaping (Palette) -> UIColor) -> Color {
+        Color(uiColor: UIColor { trait in pick(palette(trait)) })
+    }
+
+    static var ink: Color { dynamic { $0.ink } }
+    static var secondary: Color { dynamic { $0.secondary } }
+    static var accent: Color { dynamic { $0.accent } }
+    static var cardFill: Color { dynamic { $0.cardFill } }
+    static var chipFill: Color { dynamic { $0.chipFill } }
+    /// 卡片/海报描边（深色降到 0.12）。
+    static var stroke: Color { dynamic { $0.stroke } }
+
+    // 语义保留色（评分/类型标签），深色下适度提亮以保持对比。
+    static var pink: Color { Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: "FF8FB0") : UIColor(hex: "FF6B9A") }) }
+    static var orange: Color { Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: "FFB974") : UIColor(hex: "FF9F43") }) }
+    static var blue: Color { Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: "79ACFF") : UIColor(hex: "4A8CFF") }) }
+    static var green: Color { Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: "5FDCAA") : UIColor(hex: "35C78A") }) }
 
     static var pageBackground: LinearGradient {
         LinearGradient(
             colors: [
-                Color(hex: "F8F6FC"),
-                Color(hex: "FDEDF4"),
-                Color(hex: "F5F8FF")
+                dynamic { $0.pageBgTop },
+                dynamic { $0.pageBgMid },
+                dynamic { $0.pageBgBottom }
             ],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
@@ -25,18 +83,13 @@ enum AppTheme {
 
     static var placeholder: LinearGradient {
         LinearGradient(
-            colors: [Color(hex: "D9D3E8"), Color(hex: "EADCEA")],
+            colors: [
+                Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: "2A2732") : UIColor(hex: "D9D3E8") }),
+                Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: "332E3C") : UIColor(hex: "EADCEA") })
+            ],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )
-    }
-
-    static var cardFill: Color {
-        Color(uiColor: UIColor.secondarySystemBackground.withAlphaComponent(0.82))
-    }
-
-    static var chipFill: Color {
-        Color(uiColor: UIColor.tertiarySystemBackground.withAlphaComponent(0.9))
     }
 
     static func warmGradient() -> LinearGradient {
@@ -47,6 +100,33 @@ enum AppTheme {
     static func coolGradient() -> LinearGradient {
         LinearGradient(colors: [Color(hex: "6C5CE7"), Color(hex: "4A8CFF")],
                        startPoint: .leading, endPoint: .trailing)
+    }
+}
+
+extension UIColor {
+    convenience init(hex: String) {
+        let clean = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var raw: UInt64 = 0
+        Scanner(string: clean).scanHexInt64(&raw)
+        let r: CGFloat
+        let g: CGFloat
+        let b: CGFloat
+        let a: CGFloat
+        switch clean.count {
+        case 6:
+            r = CGFloat((raw >> 16) & 0xFF) / 255
+            g = CGFloat((raw >> 8) & 0xFF) / 255
+            b = CGFloat(raw & 0xFF) / 255
+            a = 1
+        case 8:
+            r = CGFloat((raw >> 24) & 0xFF) / 255
+            g = CGFloat((raw >> 16) & 0xFF) / 255
+            b = CGFloat((raw >> 8) & 0xFF) / 255
+            a = CGFloat(raw & 0xFF) / 255
+        default:
+            r = 0.5; g = 0.5; b = 0.5; a = 1
+        }
+        self.init(red: r, green: g, blue: b, alpha: a)
     }
 }
 
@@ -102,7 +182,7 @@ struct SoftCard<Content: View>: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .stroke(Color.white.opacity(0.55), lineWidth: 0.8)
+                    .stroke(AppTheme.stroke, lineWidth: 0.8)
             )
             .shadow(color: Color.black.opacity(0.06), radius: 14, x: 0, y: 6)
     }
@@ -178,7 +258,7 @@ struct PosterCard: View {
                 .cornerRadius(14)
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(Color.white.opacity(0.35), lineWidth: 0.8)
+                        .stroke(AppTheme.stroke, lineWidth: 0.8)
                 )
                 .overlay(alignment: .topTrailing) {
                     if let rating = ratingText {

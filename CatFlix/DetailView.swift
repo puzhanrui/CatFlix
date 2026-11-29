@@ -35,7 +35,13 @@ struct DetailView: View {
         )) { message in
             Alert(title: Text("提示"), message: Text(message.text), dismissButton: .default(Text("好的")))
         }
-        .onAppear { Task { await load() } }
+        .onAppear {
+            AppLogger.shared.setScreen("猫源详情")
+            AppLogger.shared.log(.info, "进入详情：\(item.vod_name)",
+                                 screen: "猫源详情", operation: "onAppear")
+            WatchdogSnapshot.shared.mark(.detailLoad, operation: "详情加载：\(item.vod_name)")
+            Task { await load() }
+        }
     }
 
     private struct AlertMessage: Identifiable {
@@ -286,6 +292,10 @@ struct DetailView: View {
         let key = sourceKey
         let lineName = groups[safe: selectedLine]?.name ?? ""
 
+        AppLogger.shared.log(.info, "点播放：\(title) / \(episodeName)",
+                             screen: "猫源详情", operation: "play")
+        WatchdogSnapshot.shared.mark(.playTapped, operation: "点播放：\(episodeName)")
+
         // 猫源的 vod_play_url 里放的是 spider 内部 token（不是 URL），
         // 必须先 POST /spider/{key}/3/play {flag:线路名, id:token} 换成真实 m3u8。
         // 之前直接把 token 丢给 AVPlayer，所以"点了没反应/不能播放"。
@@ -342,6 +352,9 @@ struct DetailView: View {
                 // P-04/P-05：播放前先让详情模态转场结束，再 UIKit 直 present，
                 // 避免 SwiftUI 模态与 UIKit present 叠加（历史崩点）。
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                    AppLogger.shared.log(.info, "播放器 present：\(title)",
+                                         screen: "猫源详情", operation: "present")
+                    WatchdogSnapshot.shared.mark(.playerPresent, operation: "播放器 present：\(title)")
                     PlayerPresenter.present(url: url, title: title, headers: headers) { progress in
                         library.updateProgress(sessionID: session.id, progress: progress)
                     } onClose: {

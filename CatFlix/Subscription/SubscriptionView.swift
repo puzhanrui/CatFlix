@@ -1,0 +1,175 @@
+import SwiftUI
+
+/// 订阅地址设置页：填入完整地址、刷新订阅、恢复内置源、展示三项状态（PRD S01/S02）。
+struct SubscriptionView: View {
+
+    @Environment(\.presentationMode) private var presentationMode
+    @ObservedObject private var manager = SubscriptionManager.shared
+
+    @State private var addressInput = SubscriptionManager.shared.state.address
+    @State private var alertMessage: String?
+    @State private var isBusy = false
+
+    private struct AlertMessage: Identifiable {
+        let id = UUID()
+        let text: String
+    }
+
+    var body: some View {
+        NavigationView {
+            ZStack {
+                AppTheme.pageBackground.ignoresSafeArea()
+
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 18) {
+                        SoftCard {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("完整订阅地址")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(AppTheme.ink)
+
+                                Text("支持 .md5 直链、index.js 直链或 JSON 订阅。填入完整地址后自动下载校验并部署。")
+                                    .font(.caption2)
+                                    .foregroundColor(AppTheme.secondary)
+
+                                TextField("https://example.com/cat/index.js.md5", text: $addressInput)
+                                    .autocapitalization(.none)
+                                    .disableAutocorrection(true)
+                                    .textFieldStyle(RoundedBorderTextFieldStyle())
+
+                                HStack(spacing: 12) {
+                                    Button {
+                                        Task { await refresh() }
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            if isBusy {
+                                                ProgressView()
+                                                    .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                                            }
+                                            Text(isBusy ? "刷新中…" : "刷新订阅")
+                                        }
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(.white)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(AppTheme.accent)
+                                        .cornerRadius(12)
+                                    }
+                                    .disabled(isBusy || addressInput.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                                    Button {
+                                        manager.restoreBuiltin()
+                                        alertMessage = "已恢复内置默认源，重启 App 后生效。"
+                                    } label: {
+                                        Text("恢复内置")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundColor(AppTheme.accent)
+                                            .padding(.vertical, 10)
+                                            .padding(.horizontal, 14)
+                                            .background(AppTheme.chipFill)
+                                            .cornerRadius(12)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+
+                        SoftCard {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("当前状态")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(AppTheme.ink)
+
+                                statusRow(title: "源模式", value: manager.state.mode == .subscription ? "订阅源" : "内置源")
+                                statusRow(title: "订阅地址", value: manager.state.address.isEmpty ? "未配置" : manager.state.address)
+                                statusRow(title: "校验状态", value: statusText)
+                                if let date = manager.state.lastUpdate {
+                                    statusRow(title: "上次更新", value: Self.displayTime(date))
+                                }
+                                if !manager.state.expectedMD5.isEmpty {
+                                    statusRow(title: "期望 MD5", value: manager.state.expectedMD5)
+                                }
+                                if !manager.state.actualMD5.isEmpty {
+                                    statusRow(title: "实际 MD5", value: manager.state.actualMD5)
+                                }
+                                if !manager.state.errorMessage.isEmpty {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Image(systemName: "exclamationmark.triangle")
+                                            .foregroundColor(AppTheme.orange)
+                                        Text(manager.state.errorMessage)
+                                            .font(.caption2)
+                                            .foregroundColor(AppTheme.secondary)
+                                    }
+                                }
+
+                                Text("换源后需重启 App 才会加载新脚本；内置源始终保留为兜底，不会删除。")
+                                    .font(.caption2)
+                                    .foregroundColor(AppTheme.secondary)
+                                    .padding(.top, 4)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                    .padding(.bottom, 36)
+                }
+            }
+            .navigationTitle("订阅地址")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { presentationMode.wrappedValue.dismiss() }
+                }
+            }
+            .alert(item: Binding(
+                get: { alertMessage.map { AlertMessage(text: $0) } },
+                set: { _ in alertMessage = nil }
+            )) { message in
+                Alert(title: Text("提示"), message: Text(message.text),
+                      dismissButton: .default(Text("好的")))
+            }
+        }
+    }
+
+    private var statusText: String {
+        switch manager.state.status {
+        case .none: return "未校验"
+        case .verifying: return "校验中…"
+        case .success: return "✓ 校验通过"
+        case .failed: return "✗ 校验失败"
+        }
+    }
+
+    private func statusRow(title: String, value: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(title)
+                .font(.caption)
+                .foregroundColor(AppTheme.secondary)
+                .frame(width: 72, alignment: .leading)
+            Text(value)
+                .font(.caption.weight(.medium))
+                .foregroundColor(AppTheme.ink)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func refresh() async {
+        guard !isBusy else { return }
+        isBusy = true
+        await manager.refresh(address: addressInput)
+        isBusy = false
+        if manager.state.status == .success {
+            alertMessage = "订阅已更新并部署。请重启 App 后生效。"
+        } else if !manager.state.errorMessage.isEmpty {
+            alertMessage = manager.state.errorMessage
+        }
+    }
+
+    private static func displayTime(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        f.timeZone = TimeZone.current
+        return f.string(from: date)
+    }
+}

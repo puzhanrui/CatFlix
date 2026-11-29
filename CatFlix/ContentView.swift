@@ -72,32 +72,38 @@ struct ContentView: View {
     }
 
     private var topCapsule: some View {
-        HStack(spacing: 2) {
-            HStack(spacing: 2) {
+        HStack(spacing: 8) {
+            // 左侧等宽占位，使中间胶囊视觉居中、与右侧搜索按钮左右对称。
+            Color.clear.frame(width: 42, height: 42)
+
+            HStack(spacing: 0) {
                 ForEach(Array(tabs.enumerated()), id: \.offset) { index, title in
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) { tab = index }
                     } label: {
                         Text(title)
-                            .font(.subheadline.weight(tab == index ? .bold : .medium))
+                            .font(.footnote.weight(tab == index ? .bold : .medium))
                             .foregroundColor(tab == index ? AppTheme.ink : AppTheme.secondary)
-                            .padding(.horizontal, 15)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 8)
                             .padding(.vertical, 8)
                             .background(
                                 Capsule()
-                                    .fill(tab == index
-                                          ? Color(uiColor: .systemBackground).opacity(0.95)
-                                          : Color.clear)
+                                    .fill(tab == index ? AppTheme.cardFill : Color.clear)
                             )
                             .shadow(color: tab == index ? Color.black.opacity(0.06) : .clear,
                                     radius: 5, x: 0, y: 2)
                     }
                     .buttonStyle(PlainButtonStyle())
+                    .frame(maxWidth: .infinity)
                 }
             }
             .padding(4)
             .background(AppTheme.cardFill)
             .cornerRadius(24)
+            .fixedSize(horizontal: false, vertical: true)
 
             Button {
                 selection.showSearch = true
@@ -110,6 +116,7 @@ struct ContentView: View {
                     .clipShape(Circle())
             }
             .buttonStyle(PlainButtonStyle())
+            .frame(width: 42, height: 42)
         }
         .shadow(color: Color.black.opacity(0.08), radius: 16, x: 0, y: 6)
         .padding(.horizontal, 16)

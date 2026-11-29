@@ -96,16 +96,26 @@ final class NodeCatClient {
     /// 解析真实播放地址。猫源 play 接口返回 {url:"...", header:{Referer, Cookie, ...}}。
     /// header 是 CDN 防盗链必需（实测不带 → 403，带完整 → 200），必须原样带回播放器。
     func playURL(site: Site, flag: String, id: String) async throws -> PlayResult? {
+        AppLogger.shared.log(.info, "play 接口请求：site=\(site.key) flag=\(flag)",
+                             screen: "猫源详情", operation: "playURL")
         let data = try await call(site, "play", ["flag": flag, "id": id])
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            AppLogger.shared.log(.warn, "play 返回非 JSON", screen: "猫源详情", operation: "playURL")
+            WatchdogSnapshot.shared.mark(.playParsed, operation: "play 返回非 JSON")
             return nil
         }
         for k in ["url", "playUrl", "jxUrl", "play_url"] {
             if let s = flex(obj[k]), !s.isEmpty {
                 // 猫影视常见前缀：jx|m3u8|mp4 等，取真正地址部分
-                return PlayResult(url: cleanPlayURL(s), headers: parsePlayHeaders(obj["header"]))
+                let result = PlayResult(url: cleanPlayURL(s), headers: parsePlayHeaders(obj["header"]))
+                AppLogger.shared.log(.info, "play 解析成功：header 数=\(result.headers.count)",
+                                     screen: "猫源详情", operation: "playURL")
+                WatchdogSnapshot.shared.mark(.playParsed, operation: "play 解析成功")
+                return result
             }
         }
+        AppLogger.shared.log(.warn, "play 未解析出地址字段", screen: "猫源详情", operation: "playURL")
+        WatchdogSnapshot.shared.mark(.playParsed, operation: "play 未解析出地址")
         return nil
     }
 
@@ -131,9 +141,19 @@ final class NodeCatClient {
     // MARK: - 底层请求
 
     private func call(_ site: Site, _ endpoint: String, _ body: [String: Any]) async throws -> Data {
-        guard await NodeRunner.shared.ensureStarted() else { throw NodeError.notReady }
+        guard await NodeRunner.shared.ensureStarted() else {
+            AppLogger.shared.log(.error, "引擎未就绪，无法请求 \(endpoint)",
+                                 screen: "引擎", operation: endpoint)
+            throw NodeError.notReady
+        }
         let path = "\(site.api)/\(endpoint)"
-        return try await post(path, body: body, method: "POST")
+        do {
+            return try await post(path, body: body, method: "POST")
+        } catch {
+            AppLogger.shared.log(.error, "猫源 \(endpoint) 请求失败：\(error.localizedDescription)",
+                                 screen: "猫源", operation: endpoint)
+            throw error
+        }
     }
 
     private func post(_ path: String, body: [String: Any], method: String) async throws -> Data {
