@@ -1,8 +1,20 @@
 import Foundation
+import Darwin
 
-#if canImport(NodeMobile)
-import NodeMobile
-#endif
+// NodeMobile 采用 dlopen 运行时加载，而非静态链接：
+// 静态 LC_LOAD_DYLIB 会在 App 启动的 dyld 阶段强制加载 framework，
+// 一旦签名/TeamID 校验不过，进程在显示界面前就被杀死（表现为"打开即闪退"，
+// 且这类失败不产生标准崩溃日志）。改成运行时按需加载后，framework 出问题
+// 只会影响猫源功能，App 本身永远能打开。
+private typealias NodeStartFunc = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32
+
+private func nodeFrameworkPath() -> String? {
+    let candidates = [
+        Bundle.main.bundleURL.appendingPathComponent("Frameworks/NodeMobile.framework/NodeMobile").path,
+        Bundle.main.bundleURL.appendingPathComponent("NodeMobile.framework/NodeMobile").path
+    ]
+    return candidates.first { FileManager.default.fileExists(atPath: $0) }
+}
 
 // Node.js 运行时管理器。
 //
@@ -85,10 +97,29 @@ final class NodeRunner {
         }
         diag("deployRuntime 完成：\(entryPath)")
 
-        // 2) 后台线程启动 node_start（它会阻塞跑事件循环，绝不能放主线程）
+        // 2) 后台线程 dlopen framework 并启动 node_start（阻塞跑事件循环，绝不能放主线程）
         let thread = Thread { [weak self] in
             guard let self = self else { return }
-            #if canImport(NodeMobile)
+
+            // 运行时加载 NodeMobile.framework：失败只影响猫源，不会导致 App 闪退。
+            guard let fwPath = nodeFrameworkPath() else {
+                self.diag("❌ 找不到 NodeMobile.framework，猫源引擎不可用（App 正常运行）")
+                return
+            }
+            guard let handle = dlopen(fwPath, RTLD_NOW | RTLD_LOCAL) else {
+                let err = String(cString: dlerror())
+                self.diag("❌ dlopen framework 失败: \(err)（App 正常运行，猫源不可用）")
+                return
+            }
+            guard let symbol = dlsym(handle, "node_start") else {
+                let err = String(cString: dlerror())
+                self.diag("❌ dlsym node_start 失败: \(err)")
+                dlclose(handle)
+                return
+            }
+            let nodeStart = unsafeBitCast(symbol, to: NodeStartFunc.self)
+            self.diag("✅ framework 加载成功，找到 node_start")
+
             setenv("PORT", String(NodeRunner.port), 1)
             setenv("HOST", "127.0.0.1", 1)
             setenv("HOME", self.nodeHome, 1)
@@ -97,25 +128,20 @@ final class NodeRunner {
             // 关掉猫源面向 Dart/终端的花哨日志，减少内存与输出开销
             setenv("NODE_NO_WARNINGS", "1", 1)
             // 限制 Node 老生代堆内存，避免移动端内存超限被 Jetsam 杀死。
-            // iPhone 上单 App 内存预算有限，Node 默认堆上限过高，Fastify 猫源
-            // 加载时容易瞬间分配数百 MB 触发系统强杀（无崩溃日志）。
             setenv("NODE_OPTIONS", "--max-old-space-size=128", 1)
-            // 猫源用 process.cwd() 读写部分数据，iOS 默认 cwd 是只读的 "/"，
-            // 先切到可写沙盒目录，避免写缓存失败导致启动异常。
+            // 猫源用 process.cwd() 读写数据，iOS 默认 cwd 只读，先切到可写沙盒。
             self.nodeHome.withCString { chdir($0) }
 
             self.diag("即将调用 node_start，argv[1]=\(self.entryPath)")
-            // node_start 签名与 main(int argc, char *argv[]) 一致：
-            // argv[0] 是程序名，argv[1] 是脚本路径，数组以 nil 结尾。
             var arg0 = strdup("node")
             var arg1 = strdup(self.entryPath)
             var args: [UnsafeMutablePointer<CChar>?] = [arg0, arg1, nil]
             let result = args.withUnsafeMutableBufferPointer { buf in
-                node_start(Int32(buf.count - 1), buf.baseAddress)
+                nodeStart(Int32(buf.count - 1), buf.baseAddress)
             }
             free(arg0); free(arg1)
             self.diag("node_start 返回 \(result)（非 0 表示 Node 异常退出）")
-            #endif
+            dlclose(handle)
         }
         thread.name = "catflix.node"
         thread.stackSize = 8 * 1024 * 1024

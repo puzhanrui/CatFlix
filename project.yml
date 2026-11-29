@@ -35,6 +35,10 @@ targets:
       - path: CatFlix/nodejs-project
         type: folder
     dependencies:
+      # 关键：link: false —— 不做静态 LC_LOAD_DYLIB 链接，避免 App 启动的 dyld 阶段
+      # 强制加载 framework 导致签名校验失败闪退。framework 仍 embed 进包，
+      # 由 NodeRunner 通过 dlopen 在用户点猫源时按需加载。
       - framework: Vendor/NodeMobile.xcframework/ios-arm64/NodeMobile.framework
         embed: true
+        link: false
         codeSign: false
