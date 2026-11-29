@@ -16,8 +16,9 @@ struct BridgeResult {
 final class PlayBridgeService {
     static let shared = PlayBridgeService()
 
-    // 实测能出 m3u8 的节点白名单（与 SourceManager.defaultNodeKey 同款）。
-    // v16：提升为 static/internal，供 searchPool、打分 bonus 与 MatchCollector 共用同一口径。
+    // 内置站点白名单：仅在 builtin 模式用于打分偏移。
+    // 订阅模式下所有站点来自订阅脚本 /config，其 key 与本白名单无关，
+    // 一律视为首选（同 tier、同 bonus），不再因内置白名单误降权。
     static let preferredNodeKeys = [
         "nodejs_appv7zhuijudaren", "nodejs_libvio", "nodejs_wogg"
     ]
@@ -37,28 +38,30 @@ final class PlayBridgeService {
 
     private init() {}
 
-    /// 规范化节点 key：剥离 SourceManager.applyNodeSites 加的 "node_" 前缀。
-    /// 源 key 与白名单项都经此函数比较，兼容带/不带前缀两种形态，避免再次失配。
+    /// 规范化节点 key：剥离历史 "node_" 前缀，兼容旧持久化形态。
     static func normalizedNodeKey(_ key: String) -> String {
         let prefix = "node_"
         return key.hasPrefix(prefix) ? String(key.dropFirst(prefix.count)) : key
     }
 
     /// 是否可信 node 白名单源（剥前缀比较）。
+    /// 订阅模式：/config 返回的 key 与内置白名单无关，一律返回 true（中性、不误降权）。
     static func isPreferredNode(_ source: MaoSource) -> Bool {
+        guard source.isNodeSource else { return false }
+        guard SubscriptionManager.shared.isBuiltin() else { return true }
         let bare = normalizedNodeKey(source.key)
         return preferredNodeKeys.contains { normalizedNodeKey($0) == bare }
     }
 
     /// 源优先级：可信 node=0 → 其他 node=1 → 非 node=2。
-    /// bridge() 与 MatchCollector 共用，保证两者排序/bonus 口径一致。
+    /// 订阅模式下所有 node 源 isPreferredNode 均为 true，故同为 0（中性化）。
     static func tier(_ source: MaoSource) -> Int {
         guard source.isNodeSource else { return 2 }
         return isPreferredNode(source) ? 0 : 1
     }
 
     /// 搜索源池（v16 从 bridge() 抽出，过滤与排序规则逐字一致）：
-    /// 可信 node 白名单源 → 其他 node 源 → 非 node 源；同 tier 按 name 升序。
+    /// 可信/订阅 node 源在前 → 其他 node 源 → 非 node 源；同 tier 按 name 升序。
     func searchPool(_ sources: [MaoSource], onlyActive: Bool = false) -> [MaoSource] {
         var pool = sources.filter { source in
             source.searchable == 1 && !isLowQualitySource(source.name)

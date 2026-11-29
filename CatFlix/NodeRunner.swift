@@ -37,6 +37,11 @@ final class NodeRunner {
     private var _state: NodeRunnerState = .idle
     private var startTask: Task<Bool, Never>?
     private var thread: Thread?
+    /// 启动代号：订阅换源时自增，使在途的旧启动结果作废，防止旧 /health 轮询把状态写回 ready。
+    private var startGeneration: UInt64 = 0
+    /// 本次 node_start 进程的启动代号；engine-boot.js 注入到所有 HTTP 响应头，
+    /// waitReady 只认同代号的 /health，杜绝旧进程仍占 19788 时误判为"新脚本已就绪"。
+    private var currentInstanceTag: String = ""
 
     /// 唯一真相：当前引擎状态。
     var state: NodeRunnerState {
@@ -44,6 +49,9 @@ final class NodeRunner {
         defer { lock.unlock() }
         return _state
     }
+
+    /// 线程安全的引擎状态查询（供 SubscriptionManager 判断能否热换源）。
+    var engineState: NodeRunnerState { state }
 
     var baseURL: String { "http://127.0.0.1:\(NodeRunner.port)" }
 
@@ -73,6 +81,21 @@ final class NodeRunner {
             parts.append("=== Node 输出（尾部）===\n" + String(nodeLog.suffix(4000)))
         }
         return parts.joined(separator: "\n\n")
+    }
+
+    /// 暴露 engine-boot.js 的探针结果供日志/诊断：状态 + [CATFLIX_PROBE] 行。
+    func engineDiagnostics() -> String {
+        var lines: [String] = [
+            "state=\(state.rawValue)  baseURL=\(baseURL)  index.js已部署=\(FileManager.default.fileExists(atPath: entryPath))"
+        ]
+        let runLog = URL(fileURLWithPath: (nodeHome as NSString).appendingPathComponent("node-stdout.log"))
+        if let text = try? String(contentsOf: runLog, encoding: .utf8) {
+            let probes = text.split(separator: "\n").filter { $0.contains("[CATFLIX_PROBE]") }
+            lines.append(probes.isEmpty ? "probe=<无 [CATFLIX_PROBE] 输出>" : probes.joined(separator: "\n"))
+        } else {
+            lines.append("probe=<node-stdout.log 不可读>")
+        }
+        return lines.joined(separator: "\n")
     }
 
     /// 内部诊断：写文件 + 转发到 AppLogger（§9 日志唯一入口）。
@@ -139,6 +162,11 @@ final class NodeRunner {
     private func performStart() async -> Bool {
         diag("ensureStarted 开始，进入 Node 启动流程（state=starting）")
 
+        // 记录本次启动代号；换源 reset 会自增，旧流程结果随即作废。
+        lock.lock()
+        let generation = startGeneration
+        lock.unlock()
+
         // 阶段 1：部署运行时（尊重订阅源）。
         WatchdogSnapshot.shared.mark(.engineDeploy, operation: "部署 Node 运行时", engineState: "starting")
         guard deployRuntime() else {
@@ -149,29 +177,59 @@ final class NodeRunner {
         diag("deployRuntime 完成：\(entryPath)")
 
         // 阶段 2：在后台线程 dlopen framework 并启动 node_start。
-        // node_start 阻塞跑事件循环，绝不能放主线程。
+        // 生成实例代号：engine-boot.js 会把它注入到所有 HTTP 响应头，
+        // waitReady 只认同代号的 /health，防止旧进程占端口时误判为启动成功。
+        let instanceTag = Self.makeInstanceTag()
+        lock.lock()
+        currentInstanceTag = instanceTag
+        lock.unlock()
+        diag("本次启动代号 instanceTag=\(instanceTag)")
+
         WatchdogSnapshot.shared.mark(.engineDlopen, operation: "加载 NodeMobile.framework", engineState: "starting")
-        startEngineThread()
+        startEngineThread(instanceTag: instanceTag)
 
         // 阶段 3：等待 /health 就绪。
-        WatchdogSnapshot.shared.mark(.engineNodeStart, operation: "node_start 解析 6.6MB 猫源", engineState: "starting")
+        WatchdogSnapshot.shared.mark(.engineNodeStart, operation: "node_start 解析猫源", engineState: "starting")
         WatchdogSnapshot.shared.mark(.engineHealthWait, operation: "等待 /health 200", engineState: "starting")
         let ok = await waitReady()
 
         lock.lock()
+        // 换源期间旧启动完成：结果作废，不覆盖新流程的状态。
+        guard generation == startGeneration else {
+            lock.unlock()
+            diag("订阅换源：旧启动流程结果作废（generation \(generation)）")
+            return false
+        }
         if ok {
             _state = .ready
             startTask = nil
             WatchdogSnapshot.shared.mark(.engineReady, operation: "引擎就绪", engineState: "ready")
-            diag("✅ Node 引擎就绪")
+            diag("✅ Node 引擎就绪（instanceTag=\(instanceTag)）")
         } else {
             _state = .failed
             startTask = nil
-            WatchdogSnapshot.shared.mark(.engineHealthWait, operation: "/health 超时", engineState: "failed")
-            diag("❌ /health 超时，引擎启动失败（已复位为 failed）")
+            WatchdogSnapshot.shared.mark(.engineHealthWait, operation: "/health 超时或代号不匹配", engineState: "failed")
+            diag("❌ /health 超时/代号不匹配，引擎启动失败（已复位为 failed）")
         }
         lock.unlock()
         return ok
+    }
+
+    /// 订阅换源前置复位（SubscriptionManager.refreshScript 调用）：
+    /// state 回 idle、清在途 startTask、自增代号断开旧 /health 轮询心跳。
+    /// 注意：node_start 同步阻塞在独立线程，Task.cancel 无法终止线程；
+    /// 因此调用方必须先确认引擎非 .ready/.starting，否则只能提示用户重启 App。
+    func resetForSourceSwap() async {
+        diag("订阅换源：复位引擎状态（清 startTask / 断开 health 心跳）")
+        lock.lock()
+        _state = .idle
+        let pending = startTask
+        startTask = nil
+        startGeneration &+= 1
+        lock.unlock()
+        pending?.cancel()
+        let probe = engineDiagnostics()
+        diag("换源后探针：\(probe)")
     }
 
     /// 失败复位后重试。已 ready 时直接返回，不重复启动。
@@ -180,6 +238,7 @@ final class NodeRunner {
         lock.lock()
         _state = .idle
         startTask = nil
+        startGeneration &+= 1
         lock.unlock()
         return await ensureStarted()
     }
@@ -205,7 +264,8 @@ final class NodeRunner {
     }
 
     /// 启动 Node 线程。全局副作用只在此处、且只在唯一启动路径内执行一次。
-    private func startEngineThread() {
+    /// - Parameter instanceTag: 本次启动代号，经环境变量交给 engine-boot.js 注入响应头。
+    private func startEngineThread(instanceTag: String) {
         let thread = Thread { [weak self] in
             guard let self = self else { return }
 
@@ -236,6 +296,9 @@ final class NodeRunner {
             setenv("NODE_PATH", self.nodeHome, 1)
             setenv("NODE_ENV", "production", 1)
             setenv("NODE_NO_WARNINGS", "1", 1)
+            // 启动代号交给 engine-boot.js：其注入 X-CatFlix-Instance-Tag 响应头，
+            // waitReady 据此区分"本次启动的进程"与"仍占端口的旧进程"。
+            setenv("CATFLIX_INSTANCE_TAG", instanceTag, 1)
             // 不设 --max-old-space-size（128MB 曾致 OOM）；用 engine-boot.js 双层保护。
             // 关键修复：绝不用 NODE_OPTIONS 注入 --require —— bootPath 含空格
             // ("Application Support")，NODE_OPTIONS 按空格分词会把路径截断成
@@ -287,19 +350,48 @@ final class NodeRunner {
         self.thread = thread
     }
 
+    /// 生成实例代号：毫秒时间戳 + 8 位随机串，同一进程内不会重复。
+    private static func makeInstanceTag() -> String {
+        let millis = Int(Date().timeIntervalSince1970 * 1000)
+        return "\(millis)-\(String(UUID().uuidString.prefix(8)))"
+    }
+
     /// 等待猫源 /health 就绪，最多 ~30 秒。
+    /// 取消感知 + 实例代号校验：只认本次 node_start 进程返回的 /health；
+    /// 旧进程仍占 19788 且响应 200 时，代号不匹配 → 继续等（最终按失败处理）。
     private func waitReady() async -> Bool {
         guard let url = URL(string: baseURL + "/health") else { return false }
+        lock.lock()
+        let expectedTag = currentInstanceTag
+        lock.unlock()
+        var loggedMismatch = false
+
         for _ in 0..<120 {
+            if Task.isCancelled { return false }
             do {
                 let (data, resp) = try await Net.session.data(from: url)
                 if let http = resp as? HTTPURLResponse, http.statusCode == 200,
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    obj["ok"] as? Bool == true {
-                    return true
+                    let actualTag = http.value(forHTTPHeaderField: "X-CatFlix-Instance-Tag") ?? ""
+                    if actualTag.isEmpty {
+                        // 兼容旧版 engine-boot（未注入代号）：按健康响应接受，避免误伤正常启动。
+                        return true
+                    }
+                    if !expectedTag.isEmpty && actualTag == expectedTag {
+                        return true
+                    }
+                    if !loggedMismatch {
+                        loggedMismatch = true
+                        diag("⚠️ /health 代号不匹配（期望 \(expectedTag)，实际 \(actualTag)）：旧进程仍占端口，继续等待本次启动")
+                    }
                 }
             } catch { /* 还没起来，继续等 */ }
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            do {
+                try await Task.sleep(nanoseconds: 500_000_000)
+            } catch {
+                return false
+            }
         }
         return false
     }
@@ -334,7 +426,7 @@ final class NodeRunner {
             let subscriptionValid = currentSourceMode == "subscription" && localSize > 0
 
             if subscriptionValid {
-                // 订阅源有效：绝不用 bundle 覆盖，内置源文件保留在 bundle 作为兜底。
+                // 订阅源有效：绝不用 bundle 覆盖（用户要求：订阅脚本是唯一猫源）。
                 diag("保留订阅源 index.js（\(localSize) bytes），跳过 bundle 覆盖")
             } else {
                 guard let srcEntry = bundled("index.js") else {
@@ -349,7 +441,7 @@ final class NodeRunner {
                 }
             }
 
-            // 部署输出/网络保护脚本 engine-boot.js。
+            // 部署输出/网络保护脚本 engine-boot.js（含顶层探针 + 分层兜底垫片）。
             let engineFiles = ["engine-boot.js"]
             for name in engineFiles {
                 guard let src = bundled(name) else {
@@ -399,10 +491,10 @@ final class NodeRunner {
         try replaceSource(data)
     }
 
-    /// 恢复内置源：删除本地脚本，下次启动 deployRuntime 从 bundle 重拷（重启生效）。
+    /// 清除订阅脚本（无内置源可回退）：下次启动若仍是 builtin 模式才会从 bundle 部署。
     func restoreBuiltinSource() {
         let pkgEntry = (nodeHome as NSString).appendingPathComponent("pkg/index.js")
         try? FileManager.default.removeItem(atPath: pkgEntry)
-        diag("已删除订阅脚本，下次启动将恢复内置源")
+        diag("已删除订阅脚本（无内置源可回退，请重新配置订阅）")
     }
 }

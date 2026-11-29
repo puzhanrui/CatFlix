@@ -92,6 +92,24 @@ struct SubscriptionView: View {
                                 if !manager.state.actualMD5.isEmpty {
                                     statusRow(title: "实际 MD5", value: manager.state.actualMD5)
                                 }
+                                if manager.state.needsRestart {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Image(systemName: "arrow.clockwise.circle")
+                                            .foregroundColor(AppTheme.orange)
+                                        Text("订阅已更新，请重启 App 生效（当前引擎运行中，未做热切换）")
+                                            .font(.caption2)
+                                            .foregroundColor(AppTheme.secondary)
+                                    }
+                                }
+                                if !manager.state.userMessage.isEmpty {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Image(systemName: "info.circle")
+                                            .foregroundColor(AppTheme.accent)
+                                        Text(manager.state.userMessage)
+                                            .font(.caption2)
+                                            .foregroundColor(AppTheme.secondary)
+                                    }
+                                }
                                 if !manager.state.errorMessage.isEmpty {
                                     HStack(alignment: .top, spacing: 8) {
                                         Image(systemName: "exclamationmark.triangle")
@@ -102,7 +120,7 @@ struct SubscriptionView: View {
                                     }
                                 }
 
-                                Text("换源后需重启 App 才会加载新脚本；内置源始终保留为兜底，不会删除。")
+                                Text("引擎运行时换源需重启 App 生效；订阅脚本为唯一猫源。")
                                     .font(.caption2)
                                     .foregroundColor(AppTheme.secondary)
                                     .padding(.top, 4)
@@ -159,8 +177,12 @@ struct SubscriptionView: View {
         isBusy = true
         await manager.refresh(address: addressInput)
         isBusy = false
-        if manager.state.status == .success {
-            alertMessage = "订阅已更新并部署。请重启 App 后生效。"
+        if manager.state.needsRestart {
+            alertMessage = "订阅已更新，请重启 App 生效。"
+        } else if !manager.state.userMessage.isEmpty {
+            alertMessage = manager.state.userMessage
+        } else if manager.state.status == .success {
+            alertMessage = "订阅已更新并部署。"
         } else if !manager.state.errorMessage.isEmpty {
             alertMessage = manager.state.errorMessage
         }

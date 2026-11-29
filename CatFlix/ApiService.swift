@@ -1,7 +1,15 @@
 import Foundation
 
-// 猫源网络层：根据源类型自动分流——苹果CMS 走 HTTP 接口，JS 源走 JavaScriptCore 引擎。
+// 猫源网络层：根据源类型自动分流——苹果CMS 走 HTTP 接口，Node 订阅源走本地 HTTP 桥接。
+// JSCore 路线已废弃：iOS15 JSCore 不支持脚本里的后行断言且无 spider 接口，
+// 任何路径遇到 isJSSource 都封死（返回空/throw），绝不加载 JS 脚本。
 final class ApiService {
+
+    /// JSCore 路线已废弃：封死 JS 源并记录日志，避免走回"未找到导出的 spider"死路。
+    private static func logDeprecatedJS(_ operation: String) {
+        AppLogger.shared.log(.warn, "JSCore 路线已废弃，忽略 JS 源请求：\(operation)",
+                             screen: "猫源", operation: "isJSSource")
+    }
 
     static func fetchList(source: MaoSource, typeId: String?, page: Int) async throws
         -> (items: [VideoItem], classes: [VodClass]?) {
@@ -15,7 +23,8 @@ final class ApiService {
             return try await NodeCatClient.shared.home(site: site)
         }
         if source.isJSSource {
-            return try await JSManager.shared.fetchHome(source: source, typeId: typeId, page: page)
+            Self.logDeprecatedJS("fetchList")
+            return ([], nil)
         }
         guard var components = URLComponents(string: source.api) else {
             throw URLError(.badURL)
@@ -39,7 +48,8 @@ final class ApiService {
             return try await NodeCatClient.shared.detail(site: site, id: id)
         }
         if source.isJSSource {
-            return try await JSManager.shared.detail(source: source, id: id)
+            Self.logDeprecatedJS("fetchDetail")
+            return nil
         }
         guard var components = URLComponents(string: source.api) else {
             throw URLError(.badURL)
@@ -61,7 +71,8 @@ final class ApiService {
             return try await NodeCatClient.shared.search(site: site, keyword: keyword)
         }
         if source.isJSSource {
-            return try await JSManager.shared.search(source: source, keyword: keyword)
+            Self.logDeprecatedJS("search")
+            return []
         }
         guard var components = URLComponents(string: source.api) else {
             throw URLError(.badURL)
@@ -77,7 +88,8 @@ final class ApiService {
         return response.list
     }
 
-    // 详情页：先取详情，优先解析 vod_play_url；JS 源为空时再调用 playerContent 兜底。
+    // 详情页：先取详情，优先解析 vod_play_url；Node 源为空时再调用 /play 兜底。
+    // JSCore 路线已废弃，不再有 playerContent 兜底。
     static func resolvePlayGroups(source: MaoSource, id: String) async throws
         -> (detail: VodDetail?, groups: [PlayGroup]) {
         let detail = try await fetchDetail(source: source, id: id)
@@ -98,12 +110,8 @@ final class ApiService {
             }
         }
 
-        if groups.isEmpty && source.isJSSource {
-            if let url = try await JSManager.shared.playUrl(source: source, flag: "", id: id),
-               let playable = URL(string: url) {
-                groups = [PlayGroup(name: "线路1",
-                                    episodes: [PlayEpisode(name: "播放", url: playable.absoluteString)])]
-            }
+        if source.isJSSource {
+            Self.logDeprecatedJS("resolvePlayGroups")
         }
 
         return (detail, groups)

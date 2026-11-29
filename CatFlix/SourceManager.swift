@@ -13,7 +13,8 @@ enum SourceParseError: LocalizedError {
     }
 }
 
-// 管理内置示例源 + 用户自行添加的猫源（持久化到 UserDefaults）。
+// 管理用户自行添加 / 订阅导入的猫源（持久化到 UserDefaults）。
+// 用户要求：不内置任何站点，订阅脚本是唯一猫源；站点清单只来自订阅 /config。
 final class SourceManager: ObservableObject {
     static let shared = SourceManager()
 
@@ -39,95 +40,32 @@ final class SourceManager: ObservableObject {
         } else {
             activeKey = sources.first?.key ?? ""
         }
-
-        // 站点清单来自内置 sites.json（从猫源 /config 固化），无需启动 Node 即可显示。
-        // 关键：绝不在 App 启动阶段拉起 Node.js 运行时。移动端 Node + Fastify 猫源
-        // 启动瞬间内存开销大，容易触发 Jetsam 被系统杀死且不留崩溃日志（表现为"打开
-        // 一两秒闪退"）。Node 只在用户真正点进某个 node:// 源请求数据时按需启动。
-        loadBundledNodeSites()
+        // 不再从 bundle sites.json 注入内置站点：订阅脚本是唯一猫源。
+        // 站点清单由 SubscriptionManager 在脚本部署成功后拉 /config 并 replaceAllSources。
     }
 
-    // 从 bundle 内的 sites.json 同步加载站点清单，纯文件读取，不触碰 Node。
-    private func loadBundledNodeSites() {
-        guard let url = Bundle.main.url(forResource: "sites", withExtension: "json",
-                                        subdirectory: "nodejs-project"),
-              let data = try? Data(contentsOf: url),
-              let sites = try? JSONDecoder().decode([NodeCatClient.Site].self, from: data),
-              !sites.isEmpty else {
-            // 兼容资源被平铺到 bundle 根目录的情况
-            guard let url = Bundle.main.url(forResource: "sites", withExtension: "json"),
-                  let data = try? Data(contentsOf: url),
-                  let sites = try? JSONDecoder().decode([NodeCatClient.Site].self, from: data),
-                  !sites.isEmpty else { return }
-            applyNodeSites(sites)
-            return
+    /// 替换语义：整体换成新源列表（不保留旧的内置 / 缓存站点）。
+    /// activeKey 重置为第一个源并立即持久化，避免指向已消失的 key。
+    func replaceAllSources(_ newSources: [MaoSource]) {
+        sources = newSources
+        activeKey = newSources.first?.key ?? ""
+        UserDefaults.standard.set(activeKey, forKey: activeKeyKey)
+        saveUserSources()
+    }
+
+    /// 清除所有废弃 JSCore 源（JSCore 路线已废弃：iOS15 不支持后行断言且无 spider 接口）。
+    /// 若当前激活源被清掉，回落到第一个可用源并持久化。
+    func purgeLegacyJSSources() {
+        let before = sources.count
+        sources.removeAll { $0.isJSSource }
+        if !sources.contains(where: { $0.key == activeKey }) {
+            activeKey = sources.first?.key ?? ""
+            UserDefaults.standard.set(activeKey, forKey: activeKeyKey)
         }
-        applyNodeSites(sites)
-    }
-
-    private func applyNodeSites(_ sites: [NodeCatClient.Site]) {
-        let nodeSources = sites.map { site in
-            MaoSource(key: "node_\(site.key)",
-                      name: site.name,
-                      api: "node://\(site.key)|\(site.api)",
-                      searchable: Int(site.searchable ?? 1),
-                      isPreset: true)
-        }
-        var merged = self.sources.filter { !$0.key.hasPrefix("node_") }
-        self.sources = nodeSources + merged
-        if self.activeKey.isEmpty {
-            self.activeKey = Self.defaultNodeKey(nodeSources)
-        }
-    }
-
-    /// 规范化节点 key：剥离 applyNodeSites 加的 "node_" 前缀。
-    /// 白名单项与站点 key 都经此函数比较，兼容带/不带前缀两种形态。
-    private static func normalizedNodeKey(_ key: String) -> String {
-        let prefix = "node_"
-        return key.hasPrefix(prefix) ? String(key.dropFirst(prefix.count)) : key
-    }
-
-    // 默认不要落在「豆瓣|首页」「日期」这类榜单聚合站——它们的详情没有
-    // 可播放直链，用户点进去只会看到"不能播放"。优先选实测能出 m3u8 的站。
-    private static func defaultNodeKey(_ sites: [MaoSource]) -> String {
-        let preferred = ["nodejs_appv7zhuijudaren", "nodejs_libvio", "nodejs_wogg"]
-        for key in preferred {
-            let bareKey = Self.normalizedNodeKey(key)
-            if let hit = sites.first(where: { Self.normalizedNodeKey($0.key) == bareKey }) {
-                return hit.key
-            }
-        }
-        // 再退而求其次：名字里不含"豆瓣/日期/网盘"的第一个站
-        if let ok = sites.first(where: { s in
-            !["豆瓣", "日期", "网盘"].contains { token in s.name.contains(token) }
-        }) { return ok.key }
-        return sites.first?.key ?? ""
-    }
-
-    // 保留：按需刷新站点（设置里可手动触发，会启动 Node）。
-    func loadNodeSites() async {
-        do {
-            let sites = try await NodeCatClient.shared.fetchSites()
-            guard !sites.isEmpty else { return }
-            let nodeSources = sites.map { site in
-                MaoSource(key: "node_\(site.key)",
-                          name: site.name,
-                          api: "node://\(site.key)|\(site.api)",
-                          searchable: Int(site.searchable ?? 1),
-                          isPreset: true)
-            }
-            await MainActor.run {
-                // 移除旧的 Node 预设再加入新的（保留用户自定义源）
-                var merged = self.sources.filter { !$0.key.hasPrefix("node_") }
-                merged = nodeSources + merged
-                self.sources = merged
-                // 首次加载默认选中第一个可用站点
-                if self.activeKey.isEmpty || self.activeKey.hasPrefix("node_") == false {
-                    self.activeKey = Self.defaultNodeKey(nodeSources)
-                }
-            }
-        } catch {
-            print("[SourceManager] Node 站点加载失败: \(error.localizedDescription)")
+        saveUserSources()
+        if before != sources.count {
+            AppLogger.shared.log(.info, "已清除 \(before - sources.count) 个废弃 JSCore 源",
+                                 screen: "源管理", operation: "purgeLegacyJSSources")
         }
     }
 
@@ -245,8 +183,7 @@ final class SourceManager: ObservableObject {
         }
     }
 
-    // 不内置任何 vod 采集源。用户只要猫源：站内站点全部来自内置 sites.json
-    // （由猫源 /config 固化），用户也可在「源管理」自行添加自己的猫源地址。
+    // 不内置任何站点：订阅脚本是唯一猫源，站内站点全部由订阅 /config 动态导入。
     static func presetSources() -> [MaoSource] { [] }
 
 }

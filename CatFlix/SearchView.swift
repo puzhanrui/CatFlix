@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 搜索页（S01）：默认 TMDB 搜索并进入 TMDB 详情；
-/// 「猫源」页签并发遍历全部内置 node 站点，聚合结果后进入真实猫源条目详情。
+/// 「猫源」页签并发遍历订阅脚本 /config 返回的 node 站点，聚合结果后进入真实猫源条目详情。
 struct SearchView: View {
     @EnvironmentObject var sourceManager: SourceManager
     @EnvironmentObject var selection: SelectionManager
@@ -126,7 +126,7 @@ struct SearchView: View {
                     Text("想看什么，搜一下")
                         .font(.headline)
                         .foregroundColor(AppTheme.ink)
-                    Text(scope == .tmdb ? "在 TMDB 海量影视里发现好剧" : "将并发搜索全部内置猫源，结果来自当前可用站点")
+                    Text(scope == .tmdb ? "在 TMDB 海量影视里发现好剧" : "将并发搜索全部订阅猫源，结果来自当前可用站点")
                         .font(.caption)
                         .foregroundColor(AppTheme.secondary)
                 }
@@ -217,7 +217,7 @@ struct SearchView: View {
                     }
                 }
             } else {
-                // 猫源：并发遍历全部内置 node 站点，不再依赖当前激活的单个（可能是坏掉的）.js 源。
+                // 猫源：并发遍历订阅脚本返回的 node 站点，不再依赖当前激活的单个（可能是坏掉的）.js 源。
                 // collect(keyword:) 内部吞掉单源异常，超时/上限/去重全部沿用匹配资源页策略。
                 let hits = await MatchCollector.collect(keyword: keyword, sources: allSources)
                 guard !Task.isCancelled else { return }
@@ -225,7 +225,7 @@ struct SearchView: View {
                     maoResults = hits
                     isLoading = false
                     if hits.isEmpty {
-                        errorMessage = "当前没有猫源搜到结果，可能是源站失效，试试换关键词或检查网络"
+                        errorMessage = "订阅猫源里没找到，试试用原名重试"
                     }
                 }
             }

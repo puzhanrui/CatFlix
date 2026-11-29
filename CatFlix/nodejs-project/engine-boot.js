@@ -7,6 +7,11 @@
  * 数百 MB 字符串，触发 Jetsam 强杀（表现为点猫源即闪退，无崩溃日志）。
  * 这里对 stdout/stderr 写入限流 + 给核心网络对象装小摘要 toJSON，
  * 从源头阻止巨型字符串产生。fail-open：任何失败都不影响猫源启动。
+ *
+ * v22 追加：顶层探针 + 分层兜底垫片（wasm stub / sql.js 内存 KV stub）。
+ * 用户要求废除内置站点，订阅脚本是唯一猫源；搜索/详情/播放为纯 HTTP+正则，
+ * 不依赖 sql.js 的 WebAssembly（其只用于 115 分享本地缓存）。垫片全程 try/catch，
+ * 任何失败都只打日志，绝不 abort 主进程。
  */
 'use strict';
 
@@ -295,18 +300,235 @@ function installNetworkSerializationGuard() {
 }
 
 
+// ============================================================================
+// CATFLIX 订阅唯一猫源：顶层探针 + 分层兜底垫片
+// 全程 fail-open：任何垫片失败都只打日志，绝不 abort 主进程。
+// ============================================================================
 
+const CATFLIX_PROBE_TAG = '[CATFLIX_PROBE]';
+const CATFLIX_LOAD_GUARD = Symbol('catflixSqlLoadGuard');
+
+/// 顶层探针：必须在注入任何垫片之前调用，反映运行时真实能力。
+/// 输出形如：[CATFLIX_PROBE] wasm=undefined node=18.20.4 arch=arm64
+function printProbeRuntime() {
+  let wasm = 'undefined';
+  try { wasm = (typeof WebAssembly === 'undefined') ? 'undefined' : 'native'; } catch (e) { wasm = 'error'; }
+  let node = 'unknown';
+  try {
+    node = (typeof process !== 'undefined' && process.versions && process.versions.node)
+      ? process.versions.node : 'unknown';
+  } catch (e) {}
+  let arch = 'unknown';
+  try { arch = (typeof process !== 'undefined' && process.arch) ? process.arch : 'unknown'; } catch (e) {}
+  try {
+    console.error(`${CATFLIX_PROBE_TAG} wasm=${wasm} node=${node} arch=${arch}`);
+  } catch (e) {}
+  return wasm;
+}
+
+/// 原生 WebAssembly 是否完整可用：缺失 instantiate/compile/validate/Module/Memory
+/// 任一关键成员都算残缺，不能只看 typeof WebAssembly !== 'undefined'。
+function isWebAssemblyUsable(wa) {
+  if (wa === null || typeof wa !== 'object') { return false; }
+  if (typeof wa.instantiate !== 'function') { return false; }
+  if (typeof wa.compile !== 'function') { return false; }
+  if (typeof wa.validate !== 'function') { return false; }
+  if (typeof wa.Module === 'undefined' || typeof wa.Memory === 'undefined') { return false; }
+  return true;
+}
+
+/// 档2：iOS15 NodeMobile 可能没有 WebAssembly 或只有残缺实现。
+/// QA 修复：残缺但存在时也必须补全；不再伪造空 exports（会让 Emscripten 的
+/// cwrap("sqlite3_open") 拿到 undefined 后抛隐蔽 TypeError），而是明确 reject，
+/// 由本文件已有的 uncaughtException / unhandledRejection 兜底隔离，主服务不受影响。
+function installWebAssemblyStubIfNeeded() {
+  try {
+    const root = (typeof globalThis !== 'undefined') ? globalThis
+      : (typeof global !== 'undefined' ? global : null);
+    if (!root) { return 'no-global'; }
+    if (isWebAssemblyUsable(root.WebAssembly)) { return 'native'; }
+    const original = root.WebAssembly || {};
+    function WasmStub() {}
+    function cleanFail() {
+      const err = new Error('[CATFLIX_PROBE] WebAssembly 不可用或残缺（iOS15 NodeMobile）：'
+        + 'sql.js wasm 初始化被明确拒绝；仅影响 115 分享本地缓存，搜索/详情/播放不受影响');
+      return Promise.reject(err);
+    }
+    root.WebAssembly = {
+      // 强制走 ArrayBuffer 路径后明确失败，绝不返回假的空 exports。
+      instantiateStreaming: undefined,
+      instantiate: cleanFail,
+      compile: cleanFail,
+      validate: function () { return false; },
+      Module: typeof original.Module !== 'undefined' ? original.Module : WasmStub,
+      Memory: typeof original.Memory !== 'undefined' ? original.Memory : WasmStub,
+      Table: typeof original.Table !== 'undefined' ? original.Table : WasmStub,
+      Global: typeof original.Global !== 'undefined' ? original.Global : WasmStub,
+      Instance: typeof original.Instance !== 'undefined' ? original.Instance : WasmStub,
+      RuntimeError: typeof original.RuntimeError !== 'undefined' ? original.RuntimeError : Error
+    };
+    return 'stubbed';
+  } catch (e) {
+    console.error(`${CATFLIX_PROBE_TAG} wasm stub 失败:`, e && (e.stack || e.message || e));
+    return 'failed';
+  }
+}
+
+/// 档3：纯 JS 内存 KV stub。方法面按 kstore fake115share 的实际调用点裁剪：
+/// new Database / run / exec / prepare(bind/step/getAsObject/free) / get / getAll /
+/// all / set / each / close / export / getRowsModified。
+/// 只用于本地缓存降级；搜索/详情/播放走纯 HTTP，不依赖它。
+function createMemoryDatabaseStub() {
+  function Statement(sql) {
+    this.sql = sql;
+    this.params = [];
+    this._done = false;
+  }
+  Statement.prototype.bind = function (params) {
+    this.params = Array.isArray(params) ? params.slice() : (params == null ? [] : [params]);
+    this._done = false;
+    return this;
+  };
+  Statement.prototype.step = function () { return false; };
+  Statement.prototype.getAsObject = function () { return null; };
+  Statement.prototype.get = function () { return []; };
+  Statement.prototype.free = function () { return true; };
+  Statement.prototype.reset = function () { this._done = false; return this; };
+  Statement.prototype.clearBindings = function () { this.params = []; return this; };
+  Statement.prototype.run = function (params) { this.bind(params); return this; };
+  Statement.prototype.getSQL = function () { return this.sql; };
+  Statement.prototype.getColumnNames = function () { return []; };
+
+  function MemoryDatabase(data) {
+    this._data = data;
+    this._rows = Object.create(null);
+    this._closed = false;
+    this.changes = 0;
+  }
+  MemoryDatabase.prototype.run = function () { this.changes = 0; return this; };
+  MemoryDatabase.prototype.exec = function (sql, params, callback) {
+    if (typeof params === 'function') { callback = params; params = undefined; }
+    if (typeof callback === 'function') {
+      try { callback(null); } catch (e) {}
+    }
+    return [];
+  };
+  MemoryDatabase.prototype.prepare = function (sql) { return new Statement(sql); };
+  MemoryDatabase.prototype.get = function () { return undefined; };
+  MemoryDatabase.prototype.getAll = function () { return []; };
+  MemoryDatabase.prototype.all = function () { return []; };
+  MemoryDatabase.prototype.set = function () { return this; };
+  MemoryDatabase.prototype.each = function (sql, params, rowCb, doneCb) {
+    if (typeof params === 'function') { doneCb = rowCb; rowCb = params; params = undefined; }
+    if (typeof doneCb === 'function') { try { doneCb(null); } catch (e) {} }
+    return this;
+  };
+  MemoryDatabase.prototype.iterateStatements = function () { return []; };
+  MemoryDatabase.prototype.export = function () { return new Uint8Array(0); };
+  MemoryDatabase.prototype.getRowsModified = function () { return 0; };
+  MemoryDatabase.prototype.handleError = function () { return this; };
+  MemoryDatabase.prototype.close = function () { this._closed = true; return true; };
+
+  // sql.js 的 initSqlJs 是可调用工厂；sqlite3 则直接用 .Database。两种形态都兼容。
+  function initSqlJsStub(config) {
+    return Promise.resolve({ Database: MemoryDatabase });
+  }
+  initSqlJsStub.Database = MemoryDatabase;
+  initSqlJsStub.default = initSqlJsStub;
+  return initSqlJsStub;
+}
+
+/// hook Module._load：仅在 require('sql.js'/'sqlite3') 时返回 stub，其他模块零影响。
+/// 幂等：sql.js 没被 require 时不触发拦截；重复安装只装一次。
+function installSQLModuleFallbackIfNeeded() {
+  try {
+    const Module = require('module');
+    if (!Module || typeof Module._load !== 'function') { return 'no-module'; }
+    if (Module._load[CATFLIX_LOAD_GUARD]) { return 'already'; }
+    const originalLoad = Module._load;
+    const stub = createMemoryDatabaseStub();
+    const guardedLoad = function (request, parent, isMain) {
+      try {
+        if (typeof request === 'string') {
+          const r = request.toLowerCase();
+          if (r === 'sql.js' || r === 'sqlite3' || r.endsWith('/sql.js') || r.endsWith('/sqlite3')) {
+            console.error(`${CATFLIX_PROBE_TAG} ${request} 降级为纯 JS 内存 KV stub（无 wasm 依赖）`);
+            return stub;
+          }
+        }
+      } catch (e) {}
+      return Reflect.apply(originalLoad, this, arguments);
+    };
+    Object.defineProperty(guardedLoad, CATFLIX_LOAD_GUARD, { value: true });
+    Module._load = guardedLoad;
+    return 'installed';
+  } catch (e) {
+    console.error(`${CATFLIX_PROBE_TAG} sql.js 兜底安装失败:`, e && (e.stack || e.message || e));
+    return 'failed';
+  }
+}
+
+
+const CATFLIX_TAG_GUARD = Symbol('catflixInstanceTagGuard');
+
+/// 把 Swift 传入的本次启动代号注入到所有 HTTP 响应头（X-CatFlix-Instance-Tag）。
+/// Swift waitReady 只认代号匹配的 /health，避免旧进程仍占 19788 时被误判为启动成功。
+/// 不改 6.6MB 猫源 index.js，只包裹 http.ServerResponse.writeHead；幂等 + fail-open。
+function installInstanceTagHeader() {
+  try {
+    const tag = process.env.CATFLIX_INSTANCE_TAG;
+    if (!tag) { return 'no-tag'; }
+    const proto = http.ServerResponse && http.ServerResponse.prototype;
+    if (!proto) { return 'no-prototype'; }
+    if (proto[CATFLIX_TAG_GUARD]) { return 'already'; }
+    const originalWriteHead = proto.writeHead;
+    if (typeof originalWriteHead !== 'function') { return 'no-writeHead'; }
+    const patchedWriteHead = function (statusCode, statusMessage, headers) {
+      try {
+        if (!this.headersSent) { this.setHeader('X-CatFlix-Instance-Tag', tag); }
+      } catch (e) {}
+      return Reflect.apply(originalWriteHead, this, arguments);
+    };
+    Object.defineProperty(patchedWriteHead, CATFLIX_TAG_GUARD, { value: true });
+    proto.writeHead = patchedWriteHead;
+    return 'installed';
+  } catch (e) {
+    console.error(`${CATFLIX_PROBE_TAG} instanceTag 注入失败:`, e && (e.stack || e.message || e));
+    return 'failed';
+  }
+}
 
 (function installAll() {
   try { installOutputGuard(process.stdout); } catch (e) {}
   try { installOutputGuard(process.stderr); } catch (e) {}
   try { installNetworkSerializationGuard(); } catch (e) {}
+
+  // 探针先打，反映垫片前的真实运行时状态。
+  try { printProbeRuntime(); } catch (e) {}
+  // 分层兜底：任一层失败都只降级打日志，不中断猫源启动。
+  let wasmStubState = 'skipped';
+  let sqlHookState = 'skipped';
+  let tagState = 'skipped';
+  try { wasmStubState = installWebAssemblyStubIfNeeded(); } catch (e) {}
+  try { sqlHookState = installSQLModuleFallbackIfNeeded(); } catch (e) {}
+  try { tagState = installInstanceTagHeader(); } catch (e) {}
   try {
+    console.error(`${CATFLIX_PROBE_TAG} shims: wasmStub=${wasmStubState} sqlLoadHook=${sqlHookState} instanceTag=${tagState}`);
+  } catch (e) {}
+
+  try {
+    // 崩溃根因可观测：uncaughtException 打完整 stack，不再吞掉错误来源。
     process.on('uncaughtException', function (err) {
-      console.error('[engine-boot] uncaughtException:', err && (err.stack || err.message));
+      try {
+        console.error('[engine-boot][CATFLIX_PROBE] uncaughtException full stack:\n'
+          + (err && (err.stack || String(err))));
+      } catch (e) {}
     });
     process.on('unhandledRejection', function (err) {
-      console.error('[engine-boot] unhandledRejection:', err && (err.stack || err.message));
+      try {
+        console.error('[engine-boot][CATFLIX_PROBE] unhandledRejection full stack:\n'
+          + (err && (err.stack || String(err))));
+      } catch (e) {}
     });
   } catch (e) {}
   if (process.env.CATFLIX_ENGINE_BOOT_LOG === '1') {

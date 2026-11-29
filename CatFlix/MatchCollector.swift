@@ -212,7 +212,7 @@ final class MatchCollector {
         collection.sourceCount = orderedGroups.count
 
         if final.isEmpty {
-            collection.hint = "《\(media.displayName())》没找到匹配的猫源，试试用原名重试或换一个源"
+            collection.hint = "订阅猫源里没找到，试试用原名重试"
         } else if truncated {
             collection.hint = "仅展示前 \(final.count) 条（共找到 \(beforeTruncate) 条）"
         } else {
@@ -224,16 +224,16 @@ final class MatchCollector {
     /// 纯关键词多源并发搜索（搜索页「猫源」标签专用，纯增量接口）。
     ///
     /// 与 collect(media:) 共享批并发 / 哨兵 deadline / 取消 / 上限策略，但不做 TMDB 打分：
-    /// 源站已按关键词过滤，这里只做「按片名 / vod_id 跨源去重 + 可信源优先排序」。
-    /// 只遍历 searchable 的 node 站点，用户手动添加且编译失败的 .js 源不参与，
-    /// 因此不会再因单个坏源抛「加载爬虫失败：未找到导出的 spider」而整页无结果。
+    /// 源站已按关键词过滤，这里只做「按片名 / vod_id 跨源去重 + 源优先排序」。
+    /// 只在订阅模式下遍历订阅 /config 返回的 searchable node 站点；JSCore 路线已废弃，
+    /// .js 源不参与，因此不会再抛「加载爬虫失败：未找到导出的 spider」而整页无结果。
     ///
     /// - Parameters:
     ///   - keyword: 用户输入的搜索词。
-    ///   - sources: 全量猫源（内部只取 node 站点）。
+    ///   - sources: 全量猫源（内部只取订阅 node 站点）。
     ///   - limit: 结果上限，默认 24。
     ///   - timeout: 总硬超时秒数，默认 15。
-    /// - Returns: 已去重、按可信源优先排序并截断的 MatchEntry 列表（携带命中源）。
+    /// - Returns: 已去重、按源优先排序并截断的 MatchEntry 列表（携带命中源）。
     static func collect(keyword: String,
                         sources: [MaoSource],
                         limit: Int = defaultLimit,
@@ -241,15 +241,19 @@ final class MatchCollector {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
+        // 用户要求：废除内置站点，订阅脚本是唯一猫源。内置模式无源可搜，直接空结果。
+        guard !SubscriptionManager.shared.isBuiltin() else { return [] }
+
         let start = Date()
         let deadline = start.addingTimeInterval(timeout)
         let bridge = PlayBridgeService.shared
 
-        // searchPool 已过滤 searchable / 低质源，并按 tier 把可信 node 排在前面。
+        // searchPool 已过滤 searchable / 低质源；订阅模式下所有 node 源同 tier，
+        // 内置白名单不再造成偏移，排序退化为 pool 位次 + 名称。
         let pool = bridge.searchPool(sources, onlyActive: false).filter { $0.isNodeSource }
         guard !pool.isEmpty else { return [] }
 
-        // 记录 pool 位次：用于去重时确定性地「优先保留可信源 / 首个命中」。
+        // 记录 pool 位次：用于去重时确定性地「优先保留首个命中」。
         var rankByKey: [String: Int] = [:]
         for (index, source) in pool.enumerated() where rankByKey[source.key] == nil {
             rankByKey[source.key] = index
@@ -307,7 +311,7 @@ final class MatchCollector {
             completedPairs += batch.count
 
             // task group 返回顺序不确定；先按 tier + pool 位次排好，再串行去重，
-            // 保证同名条目最终留下的是可信源 / 更靠前的源。
+            // 保证同名条目最终留下的是更靠前的源。
             let ordered = outcomes.compactMap { $0 }.sorted { lhs, rhs in
                 let lt = PlayBridgeService.tier(lhs.source)
                 let rt = PlayBridgeService.tier(rhs.source)
@@ -329,6 +333,7 @@ final class MatchCollector {
                     seenNames.insert(nameKey)
                     if !idKey.isEmpty { seenIDs.insert(idKey) }
 
+                    // 订阅源同 tier 同 bonus，不再因内置白名单误降权。
                     let score = 100
                         + (PlayBridgeService.isPreferredNode(outcome.source) ? 10 : 0)
                         + (outcome.source.isNodeSource ? 3 : 0)
