@@ -7,6 +7,7 @@ struct SettingsView: View {
 
     @State private var showSources = false
     @State private var showClearAlert = false
+    @State private var showDiagnostics = false
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
@@ -82,6 +83,10 @@ struct SettingsView: View {
                                    detail: cacheCleared ? "已清空，下次加载会重新下载脚本" : "脚本更新后可使用") {
                             showClearAlert = true
                         }
+                        settingRow(icon: "doc.text.magnifyingglass", title: "引擎诊断日志",
+                                   detail: "查看 Node 猫源引擎启动记录（排查闪退）") {
+                            showDiagnostics = true
+                        }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -109,6 +114,24 @@ struct SettingsView: View {
         }
         .sheet(isPresented: $showSources) {
             SourcesView()
+        }
+        .sheet(isPresented: $showDiagnostics) {
+            NavigationView {
+                ScrollView {
+                    Text(NodeRunner.shared.diagnosticLog())
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(AppTheme.ink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
+                .navigationTitle("引擎诊断日志")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("关闭") { showDiagnostics = false }
+                    }
+                }
+            }
         }
         .alert("清空 JS 缓存？", isPresented: $showClearAlert) {
             Button("取消", role: .cancel) {}

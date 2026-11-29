@@ -40,12 +40,47 @@ final class SourceManager: ObservableObject {
             activeKey = sources.first?.key ?? ""
         }
 
-        // 异步加载 Node 猫源（Fastify 服务端型）的内置站点。
-        // 这类源必须靠内嵌 Node.js 运行时才能跑，站点清单来自 /config。
-        Task { await loadNodeSites() }
+        // 站点清单来自内置 sites.json（从猫源 /config 固化），无需启动 Node 即可显示。
+        // 关键：绝不在 App 启动阶段拉起 Node.js 运行时。移动端 Node + Fastify 猫源
+        // 启动瞬间内存开销大，容易触发 Jetsam 被系统杀死且不留崩溃日志（表现为"打开
+        // 一两秒闪退"）。Node 只在用户真正点进某个 node:// 源请求数据时按需启动。
+        loadBundledNodeSites()
     }
 
-    // 从 Node 猫源拉取站点列表并合并为预设源（缓存到 UserDefaults，离线也能显示）。
+    // 从 bundle 内的 sites.json 同步加载站点清单，纯文件读取，不触碰 Node。
+    private func loadBundledNodeSites() {
+        guard let url = Bundle.main.url(forResource: "sites", withExtension: "json",
+                                        subdirectory: "nodejs-project"),
+              let data = try? Data(contentsOf: url),
+              let sites = try? JSONDecoder().decode([NodeCatClient.Site].self, from: data),
+              !sites.isEmpty else {
+            // 兼容资源被平铺到 bundle 根目录的情况
+            guard let url = Bundle.main.url(forResource: "sites", withExtension: "json"),
+                  let data = try? Data(contentsOf: url),
+                  let sites = try? JSONDecoder().decode([NodeCatClient.Site].self, from: data),
+                  !sites.isEmpty else { return }
+            applyNodeSites(sites)
+            return
+        }
+        applyNodeSites(sites)
+    }
+
+    private func applyNodeSites(_ sites: [NodeCatClient.Site]) {
+        let nodeSources = sites.map { site in
+            MaoSource(key: "node_\(site.key)",
+                      name: site.name,
+                      api: "node://\(site.key)|\(site.api)",
+                      searchable: Int(site.searchable ?? 1),
+                      isPreset: true)
+        }
+        var merged = self.sources.filter { !$0.key.hasPrefix("node_") }
+        self.sources = nodeSources + merged
+        if self.activeKey.isEmpty {
+            self.activeKey = nodeSources.first?.key ?? self.activeKey
+        }
+    }
+
+    // 保留：按需刷新站点（设置里可手动触发，会启动 Node）。
     func loadNodeSites() async {
         do {
             let sites = try await NodeCatClient.shared.fetchSites()

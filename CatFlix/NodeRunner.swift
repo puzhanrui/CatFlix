@@ -30,6 +30,34 @@ final class NodeRunner {
 
     var baseURL: String { "http://127.0.0.1:\(NodeRunner.port)" }
 
+    // 诊断日志：写到沙盒 Library/Caches/node-diagnostic.log，用户可在「设置」里查看。
+    // 移动端 Node 若被 Jetsam 杀死不产生标准崩溃日志，这是唯一能定位的手段。
+    private var diagnosticURL: URL {
+        let base = NSSearchPathForDirectoriesInDomains(.cachesDirectory, .userDomainMask, true).first ?? NSHomeDirectory()
+        return URL(fileURLWithPath: base).appendingPathComponent("node-diagnostic.log")
+    }
+
+    func diagnosticLog() -> String {
+        (try? String(contentsOf: diagnosticURL, encoding: .utf8)) ?? "（暂无诊断日志）"
+    }
+
+    private func diag(_ message: String) {
+        let ts = ISO8601DateFormatter().string(from: Date())
+        let line = "[\(ts)] \(message)\n"
+        if let handle = try? FileHandle(forWritingTo: diagnosticURL) {
+            handle.seekToEndOfFile()
+            if let data = line.data(using: .utf8) { try? handle.write(contentsOf: data) }
+            try? handle.close()
+        } else {
+            try? line.write(to: diagnosticURL, atomically: false, encoding: .utf8)
+        }
+        print("[NodeRunner] \(message)")
+    }
+
+    func clearDiagnosticLog() {
+        try? FileManager.default.removeItem(at: diagnosticURL)
+    }
+
     // 沙盒里 Node 项目根（可写）
     private var nodeHome: String {
         let paths = NSSearchPathForDirectoriesInDomains(.applicationSupportDirectory, .userDomainMask, true)
@@ -49,8 +77,13 @@ final class NodeRunner {
         if started { lock.unlock(); return await waitReady() }
         lock.unlock()
 
+        diag("ensureStarted 开始，进入 Node 启动流程")
         // 1) 部署可写运行时目录
-        guard deployRuntime() else { return false }
+        guard deployRuntime() else {
+            diag("❌ deployRuntime 失败，放弃启动 Node")
+            return false
+        }
+        diag("deployRuntime 完成：\(entryPath)")
 
         // 2) 后台线程启动 node_start（它会阻塞跑事件循环，绝不能放主线程）
         let thread = Thread { [weak self] in
@@ -63,10 +96,15 @@ final class NodeRunner {
             setenv("NODE_ENV", "production", 1)
             // 关掉猫源面向 Dart/终端的花哨日志，减少内存与输出开销
             setenv("NODE_NO_WARNINGS", "1", 1)
+            // 限制 Node 老生代堆内存，避免移动端内存超限被 Jetsam 杀死。
+            // iPhone 上单 App 内存预算有限，Node 默认堆上限过高，Fastify 猫源
+            // 加载时容易瞬间分配数百 MB 触发系统强杀（无崩溃日志）。
+            setenv("NODE_OPTIONS", "--max-old-space-size=128", 1)
             // 猫源用 process.cwd() 读写部分数据，iOS 默认 cwd 是只读的 "/"，
             // 先切到可写沙盒目录，避免写缓存失败导致启动异常。
             self.nodeHome.withCString { chdir($0) }
 
+            self.diag("即将调用 node_start，argv[1]=\(self.entryPath)")
             // node_start 签名与 main(int argc, char *argv[]) 一致：
             // argv[0] 是程序名，argv[1] 是脚本路径，数组以 nil 结尾。
             var arg0 = strdup("node")
@@ -76,7 +114,7 @@ final class NodeRunner {
                 node_start(Int32(buf.count - 1), buf.baseAddress)
             }
             free(arg0); free(arg1)
-            print("[NodeRunner] node_start returned \(result)")
+            self.diag("node_start 返回 \(result)（非 0 表示 Node 异常退出）")
             #endif
         }
         thread.name = "catflix.node"
