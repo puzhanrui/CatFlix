@@ -291,6 +291,9 @@ struct DetailView: View {
         // 之前直接把 token 丢给 AVPlayer，所以"点了没反应/不能播放"。
         Task {
             var raw = episode.url
+            // 猫源 /play 返回的防盗链头（Referer/Cookie/UA），一路透传到播放器。
+            // 兜底路径已把 headers 存在 episode；token 路径下面会再覆盖。
+            var headers = episode.headers
             let isNode = sourceManager.active?.isNodeSource == true
             if isNode, !raw.lowercased().hasPrefix("http") {
                 guard let ns = sourceManager.active?.nodeSite else {
@@ -300,16 +303,17 @@ struct DetailView: View {
                 let site = NodeCatClient.Site(key: ns.key, name: sourceManager.active?.name ?? "",
                                               type: 3, api: ns.apiPath, searchable: 1, filterable: 1)
                 do {
-                    guard let real = try await NodeCatClient.shared.playURL(site: site,
+                    guard let play = try await NodeCatClient.shared.playURL(site: site,
                                                                             flag: lineName,
                                                                             id: raw),
-                          !real.isEmpty else {
+                          !play.url.isEmpty else {
                         await MainActor.run {
                             alertMessage = "这条线路没有解析出播放地址。\n常见原因：该线路是网盘资源，需要先在源配置里登录对应网盘账号；换一条线路试试。"
                         }
                         return
                     }
-                    raw = real
+                    raw = play.url
+                    headers = play.headers
                 } catch {
                     await MainActor.run {
                         alertMessage = "解析播放地址失败：\(error.localizedDescription)\n可以换一条线路再试。"
@@ -338,7 +342,7 @@ struct DetailView: View {
                 // P-04/P-05：播放前先让详情模态转场结束，再 UIKit 直 present，
                 // 避免 SwiftUI 模态与 UIKit present 叠加（历史崩点）。
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                    PlayerPresenter.present(url: url, title: title) { progress in
+                    PlayerPresenter.present(url: url, title: title, headers: headers) { progress in
                         library.updateProgress(sessionID: session.id, progress: progress)
                     } onClose: {
                         // 播放记录已在打开时写入

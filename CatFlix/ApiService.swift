@@ -90,10 +90,11 @@ final class ApiService {
         if groups.isEmpty, source.isNodeSource, let ns = source.nodeSite {
             let site = NodeCatClient.Site(key: ns.key, name: source.name, type: 3,
                                           api: ns.apiPath, searchable: 1, filterable: 1)
-            if let url = try await NodeCatClient.shared.playURL(site: site, flag: "", id: id),
-               !url.isEmpty {
+            if let play = try await NodeCatClient.shared.playURL(site: site, flag: "", id: id),
+               !play.url.isEmpty {
                 groups = [PlayGroup(name: "线路1",
-                                    episodes: [PlayEpisode(name: "播放", url: url)])]
+                                    episodes: [PlayEpisode(name: "播放", url: play.url,
+                                                           headers: play.headers)])]
             }
         }
 

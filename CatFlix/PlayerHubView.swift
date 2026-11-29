@@ -70,7 +70,7 @@ struct PlayerHubView: View {
                     image: entry.image
                 )
                 library.record(session: session)
-                PlayerPresenter.present(url: url, title: entry.title) { progress in
+                PlayerPresenter.present(url: url, title: entry.title, headers: [:]) { progress in
                     library.updateProgress(sessionID: session.id, progress: progress)
                 } onClose: {}
             } label: {
@@ -182,7 +182,7 @@ struct PlayerHubView: View {
                                     image: entry.image
                                 )
                                 library.record(session: session)
-                                PlayerPresenter.present(url: url, title: entry.title) { progress in
+                                PlayerPresenter.present(url: url, title: entry.title, headers: [:]) { progress in
                                     library.updateProgress(sessionID: session.id, progress: progress)
                                 } onClose: {}
                             } label: {

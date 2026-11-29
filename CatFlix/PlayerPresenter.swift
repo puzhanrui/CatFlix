@@ -22,6 +22,7 @@ enum PlayerPresenter {
 
     static func present(url: URL,
                         title: String,
+                        headers: [String: String] = [:],
                         onProgress: @escaping (Double) -> Void,
                         onClose: @escaping () -> Void) {
         DispatchQueue.main.async {
@@ -30,7 +31,7 @@ enum PlayerPresenter {
                 existing.controller.dismiss(animated: false)
                 current = nil
             }
-            presentWhenReady(attempt: 0, url: url, title: title,
+            presentWhenReady(attempt: 0, url: url, title: title, headers: headers,
                              onProgress: onProgress, onClose: onClose)
         }
     }
@@ -38,6 +39,7 @@ enum PlayerPresenter {
     private static func presentWhenReady(attempt: Int,
                                          url: URL,
                                          title: String,
+                                         headers: [String: String],
                                          onProgress: @escaping (Double) -> Void,
                                          onClose: @escaping () -> Void) {
         guard attempt < 10 else {
@@ -58,13 +60,14 @@ enum PlayerPresenter {
         if busy {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                 presentWhenReady(attempt: attempt + 1, url: url, title: title,
+                                 headers: headers,
                                  onProgress: onProgress, onClose: onClose)
             }
             return
         }
 
         let controller = PlayerViewController()
-        let session = PlayerSession(url: url, controller: controller,
+        let session = PlayerSession(url: url, controller: controller, headers: headers,
                                     onProgress: onProgress, onClose: onClose)
         controller.player = session.player
         controller.title = title
@@ -111,6 +114,8 @@ enum PlayerPresenter {
         let player: AVPlayer
         let controller: PlayerViewController
         private let rawURL: URL
+        // 猫源 /play 返回的防盗链头；为空时沿用原有 UA + origin Referer 兜底。
+        private let headers: [String: String]
         private let onProgress: (Double) -> Void
         private let onClose: () -> Void
         private var timeObserver: Any?
@@ -119,19 +124,24 @@ enum PlayerPresenter {
         private var usedProxy = true
         private var failObserver: NSObjectProtocol?
 
+        private static let defaultUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 15_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.3 Mobile/15E148 Safari/604.1"
+
         init(url: URL,
              controller: PlayerViewController,
+             headers: [String: String],
              onProgress: @escaping (Double) -> Void,
              onClose: @escaping () -> Void) {
             self.rawURL = url
+            self.headers = headers
             self.controller = controller
             self.onProgress = onProgress
             self.onClose = onClose
 
             // 默认直接走 trust-all 代理。猫源 m3u8 常是 http 主列表 + https 分片，
             // 直连会让分片走系统栈触发 iOS 15.3 证书链失败（黑屏），所以先代理。
-            SecureHLSLoader.shared.setHeaders(referer: Self.referer(for: url))
-            self.player = AVPlayer(playerItem: AVPlayerItem(asset: Self.makeAsset(url, proxy: true)))
+            SecureHLSLoader.shared.setHeaders(headers,
+                                              fallbackReferer: Self.referer(for: url, headers: headers))
+            self.player = AVPlayer(playerItem: AVPlayerItem(asset: makeAsset(url, proxy: true)))
 
             self.timeObserver = player.addPeriodicTimeObserver(
                 forInterval: CMTime(value: 1, timescale: 1),
@@ -145,12 +155,24 @@ enum PlayerPresenter {
             }
         }
 
-        // Referer 取自主 m3u8 的 origin，避免硬编码 douban.com 被防盗链拒绝。
-        private static func referer(for url: URL) -> String {
+        /// Referer 优先取猫源返回的 header（大小写不敏感），缺失才从 URL origin 兜底。
+        /// 绝不能总是用播放 URL 的 origin：CDN 校验的是源站 Referer（如 libvio.io）。
+        private static func referer(for url: URL, headers: [String: String] = [:]) -> String {
+            if let value = headerValue(headers, forKey: "Referer"), !value.isEmpty {
+                return value
+            }
             guard let scheme = url.scheme, let host = url.host else { return "" }
             var port = ""
             if let p = url.port { port = ":\(p)" }
             return "\(scheme)://\(host)\(port)/"
+        }
+
+        /// header 键大小写不敏感查找（Referer / referer / REFERER 均可）。
+        private static func headerValue(_ headers: [String: String], forKey key: String) -> String? {
+            if let direct = headers[key] { return direct }
+            let target = key.lowercased()
+            for (name, value) in headers where name.lowercased() == target { return value }
+            return nil
         }
 
         func observeError() {
@@ -172,12 +194,13 @@ enum PlayerPresenter {
         private func retryFallback() {
             guard usedProxy else { return }
             usedProxy = false
-            let direct = Self.makeAsset(rawURL, proxy: false)
+            let direct = makeAsset(rawURL, proxy: false)
             player.replaceCurrentItem(with: AVPlayerItem(asset: direct))
             player.play()
         }
 
-        private static func makeAsset(_ url: URL, proxy: Bool) -> AVURLAsset {
+        /// 直连分支用猫源返回的完整 header（含 Referer/Cookie），缺失项才用默认值兜底。
+        private func makeAsset(_ url: URL, proxy: Bool) -> AVURLAsset {
             if proxy,
                let rewritten = SecureHLSLoader.rewriteForPlayer(url.absoluteString),
                rewritten.scheme == SecureHLSLoader.schemeHTTPS
@@ -187,11 +210,14 @@ enum PlayerPresenter {
                                                  queue: .global(qos: .userInitiated))
                 return asset
             }
-            let headers: [String: String] = [
-                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 15_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.3 Mobile/15E148 Safari/604.1",
-                "Referer": referer(for: url)
-            ]
-            return AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+            var finalHeaders = headers
+            if Self.headerValue(finalHeaders, forKey: "User-Agent") == nil {
+                finalHeaders["User-Agent"] = Self.defaultUserAgent
+            }
+            if Self.headerValue(finalHeaders, forKey: "Referer") == nil {
+                finalHeaders["Referer"] = Self.referer(for: url, headers: headers)
+            }
+            return AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": finalHeaders])
         }
 
         // 控制器消失时调用一次。

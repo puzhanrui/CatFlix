@@ -25,14 +25,34 @@ final class SecureHLSLoader: NSObject, AVAssetResourceLoaderDelegate {
     private let session = Net.session
     private let fetchQueue = DispatchQueue(label: "catflix.hls.fetch", attributes: .concurrent)
 
-    // 当前播放会话的浏览器头：Referer 取自主 m3u8 的 origin，
-    // 绝不硬编码 douban.com（那是早期残留，会导致防盗链 403）。
-    private var ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 15_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.3 Mobile/15E148 Safari/604.1"
+    // 当前播放会话的完整请求头（猫源 /play 返回的 Referer/Cookie/UA 等）。
+    // 缺失 Referer 时才回退到主 URL 的 origin；绝不硬编码 douban.com（会 403）。
+    private static let defaultUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 15_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.3 Mobile/15E148 Safari/604.1"
+    private var ua = SecureHLSLoader.defaultUA
     private var referer = ""
+    private var extraHeaders: [String: String] = [:]
 
+    /// 新入口：接收猫源返回的完整 header 字典，代理转发 m3u8 / 分片 / KEY 时原样注入。
+    /// Referer / User-Agent 大小写不敏感查找；缺失时用兜底 Referer 与默认 UA。
+    func setHeaders(_ headers: [String: String], fallbackReferer: String = "") {
+        extraHeaders = headers
+        referer = Self.value(headers, forKey: "Referer") ?? fallbackReferer
+        ua = Self.value(headers, forKey: "User-Agent") ?? SecureHLSLoader.defaultUA
+    }
+
+    /// 旧入口保留：PlayerView 等历史回放路径仍使用单一 referer，避免破坏编译与行为。
     func setHeaders(referer: String, userAgent: String? = nil) {
+        extraHeaders = [:]
         self.referer = referer
         if let ua = userAgent, !ua.isEmpty { self.ua = ua }
+    }
+
+    /// header 键大小写不敏感查找（Referer / referer / REFERER 均可）。
+    private static func value(_ headers: [String: String], forKey key: String) -> String? {
+        if let direct = headers[key] { return direct }
+        let target = key.lowercased()
+        for (name, val) in headers where name.lowercased() == target { return val }
+        return nil
     }
 
     // MARK: - scheme 改写
@@ -142,8 +162,15 @@ final class SecureHLSLoader: NSObject, AVAssetResourceLoaderDelegate {
 
     private func request(for url: URL) -> URLRequest {
         var req = URLRequest(url: url)
-        req.setValue(ua, forHTTPHeaderField: "User-Agent")
-        if !referer.isEmpty {
+        // 猫源 header 原样注入：Referer / Cookie / User-Agent / Accept 等全部透传。
+        for (key, val) in extraHeaders {
+            req.setValue(val, forHTTPHeaderField: key)
+        }
+        // 保底：猫源未提供时沿用默认 UA / origin Referer，行为与旧版一致。
+        if Self.value(extraHeaders, forKey: "User-Agent") == nil {
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
+        if !referer.isEmpty, Self.value(extraHeaders, forKey: "Referer") == nil {
             req.setValue(referer, forHTTPHeaderField: "Referer")
         }
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")

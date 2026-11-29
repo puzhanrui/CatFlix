@@ -206,6 +206,8 @@ struct VodDetailResponse: Codable {
 struct PlayEpisode: Identifiable, Hashable {
     var name: String
     var url: String
+    // 猫源 /play 返回的防盗链头（Referer/Cookie/UA）；默认空，兼容其他构造点。
+    var headers: [String: String] = [:]
     var id: String { url }
 }
 

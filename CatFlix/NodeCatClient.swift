@@ -1,5 +1,12 @@
 import Foundation
 
+/// 猫源 /play 解析结果：真实地址 + CDN 防盗链所需请求头。
+/// header 里的 Referer / Cookie 是播放能否成功的关键，必须原样透传到播放器。
+struct PlayResult {
+    let url: String
+    let headers: [String: String]
+}
+
 // 通过本地 HTTP 调用 Node 猫源（Fastify 服务端）的 spider 接口。
 //
 // Fastify 猫源把影视接口挂在 /spider/{siteKey}/{type} 前缀下，全部为 POST + JSON body：
@@ -86,18 +93,32 @@ final class NodeCatClient {
         return nil
     }
 
-    /// 解析真实播放地址。猫源 play 接口返回 {url:"..."} 或 {playUrl:"..."}。
-    func playURL(site: Site, flag: String, id: String) async throws -> String? {
+    /// 解析真实播放地址。猫源 play 接口返回 {url:"...", header:{Referer, Cookie, ...}}。
+    /// header 是 CDN 防盗链必需（实测不带 → 403，带完整 → 200），必须原样带回播放器。
+    func playURL(site: Site, flag: String, id: String) async throws -> PlayResult? {
         let data = try await call(site, "play", ["flag": flag, "id": id])
-        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            for k in ["url", "playUrl", "jxUrl", "play_url"] {
-                if let s = flex(obj[k]), !s.isEmpty {
-                    // 猫影视常见前缀：jx|m3u8|mp4 等，取真正地址部分
-                    return cleanPlayURL(s)
-                }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        for k in ["url", "playUrl", "jxUrl", "play_url"] {
+            if let s = flex(obj[k]), !s.isEmpty {
+                // 猫影视常见前缀：jx|m3u8|mp4 等，取真正地址部分
+                return PlayResult(url: cleanPlayURL(s), headers: parsePlayHeaders(obj["header"]))
             }
         }
         return nil
+    }
+
+    /// 解析 /play 响应里的 header 对象：键名原样保留，值转字符串；缺失/异常返回空字典。
+    private func parsePlayHeaders(_ value: Any?) -> [String: String] {
+        guard let dict = value as? [String: Any] else { return [:] }
+        var result: [String: String] = [:]
+        for (key, raw) in dict {
+            if let text = flex(raw), !text.isEmpty {
+                result[key] = text
+            }
+        }
+        return result
     }
 
     private func cleanPlayURL(_ raw: String) -> String {
