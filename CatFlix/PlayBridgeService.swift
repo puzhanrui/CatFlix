@@ -21,7 +21,17 @@ final class PlayBridgeService {
         "nodejs_appv7zhuijudaren", "nodejs_libvio", "nodejs_wogg"
     ]
     private let maxTitles = 4
-    private let maxSources = 8
+    private let maxSources = 12
+    /// 并发搜索上限：避免同时发起过多请求拉高内存峰值。
+    private let concurrencyLimit = 6
+
+    /// 单条搜索结果（task group 只返回纯值，不共享可变状态）。
+    /// 所有字段均为值类型，标记 @unchecked Sendable 以适配 withTaskGroup 的子任务返回约束。
+    private struct SearchOutcome: @unchecked Sendable {
+        let title: String
+        let source: MaoSource
+        let items: [VideoItem]
+    }
 
     private init() {}
 
@@ -44,9 +54,17 @@ final class PlayBridgeService {
         if onlyActive, let active = SourceManager.shared.active {
             pool = pool.filter { $0.key == active.key }
         }
-        // 非 node 源排在前面：优先用无需启动 Node 的源尝试，降低内存峰值触发面。
+        // 可信 node 白名单源优先（实测能出 m3u8），其次其他 node 源，最后非 node 源。
+        // 原「非 node 优先」是错的：能播的恰是 node 源，被排到最后会拖慢命中。
+        func tier(_ source: MaoSource) -> Int {
+            guard source.isNodeSource else { return 2 }
+            let bare = Self.normalizedNodeKey(source.key)
+            return preferredNodeKeys.contains(where: { Self.normalizedNodeKey($0) == bare }) ? 0 : 1
+        }
         pool.sort { lhs, rhs in
-            if lhs.isNodeSource != rhs.isNodeSource { return !lhs.isNodeSource }
+            let lt = tier(lhs)
+            let rt = tier(rhs)
+            if lt != rt { return lt < rt }
             return lhs.name < rhs.name
         }
         guard !pool.isEmpty else {
@@ -59,34 +77,56 @@ final class PlayBridgeService {
         }
 
         var best: (score: Int, item: VideoItem, source: MaoSource)?
+        // 展开所有 (标题 × 源) 任务对，分批并发执行；可信源已在 pool 前部。
+        let targets = pool.prefix(maxSources)
+        var pairs: [(title: String, source: MaoSource)] = []
+        for title in candidates {
+            for source in targets {
+                pairs.append((title, source))
+            }
+        }
 
-        searchLoop: for title in candidates {
-            for source in pool.prefix(maxSources) {
-                let items: [VideoItem]
-                do {
-                    items = try await ApiService.search(source: source, keyword: title)
-                } catch {
-                    // 单个源失败不影响其他源与候选标题（fail-soft）。
-                    continue
+        searchLoop: for batchStart in stride(from: 0, to: pairs.count, by: concurrencyLimit) {
+            let end = min(batchStart + concurrencyLimit, pairs.count)
+            let batch = Array(pairs[batchStart..<end])
+
+            // 组内只返回纯值元组，绝不共享 best —— 避免并发数据竞争。
+            let outcomes = await withTaskGroup(of: SearchOutcome.self) { group in
+                for pair in batch {
+                    let title = pair.title
+                    let source = pair.source
+                    group.addTask {
+                        let items = (try? await ApiService.search(source: source, keyword: title)) ?? []
+                        return SearchOutcome(title: title, source: source, items: items)
+                    }
                 }
-                for item in items where !item.vod_name.isEmpty {
-                    let base = matchScore(title, item.vod_name)
+                var collected: [SearchOutcome] = []
+                while let outcome = await group.next() {
+                    collected.append(outcome)
+                }
+                return collected
+            }
+
+            // 打分只在主任务（group 外）进行，串行无竞争。
+            for outcome in outcomes {
+                for item in outcome.items where !item.vod_name.isEmpty {
+                    let base = matchScore(outcome.title, item.vod_name)
                     guard base > 0 else { continue }
-                    let bareKey = Self.normalizedNodeKey(source.key)
+                    let bareKey = Self.normalizedNodeKey(outcome.source.key)
                     let bonus = preferredNodeKeys.contains(where: {
                         Self.normalizedNodeKey($0) == bareKey
                     }) ? 10 : 0
-                    let nodeBonus = source.isNodeSource ? 3 : 0
+                    let nodeBonus = outcome.source.isNodeSource ? 3 : 0
                     let total = base + bonus + nodeBonus
                     if let current = best {
                         if total > current.score {
-                            best = (score: total, item: item, source: source)
+                            best = (score: total, item: item, source: outcome.source)
                         }
                     } else {
-                        best = (score: total, item: item, source: source)
+                        best = (score: total, item: item, source: outcome.source)
                     }
-                    // 完全命中且是可信节点，立即停止后续搜索。
-                    if total >= 110 { break searchLoop }
+                    // 完全命中（标题规范化/去噪相等，base≥92）立刻停，不再搜索后续批次。
+                    if base >= 92 { break searchLoop }
                 }
             }
         }

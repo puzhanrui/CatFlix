@@ -95,6 +95,15 @@ final class WatchdogSnapshot {
         return text.trimmingCharacters(in: .whitespacesAndNewlines) == LifecycleState.active.rawValue
     }
 
+    /// 日志清空时复位快照：内存归零 + 删除落盘文件 + 写 cleanExit（防止下次误判异常退出）。
+    func reset() {
+        queue.sync {
+            state = WatchdogState()
+            try? FileManager.default.removeItem(at: stateURL)
+            Self.atomicWrite(Data(LifecycleState.cleanExit.rawValue.utf8), to: lifecycleURL)
+        }
+    }
+
     // MARK: - 内部
 
     private func persist() {

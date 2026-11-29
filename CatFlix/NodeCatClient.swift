@@ -160,7 +160,7 @@ final class NodeCatClient {
         guard let url = URL(string: baseURL + path) else { throw NodeError.badURL }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.timeoutInterval = 40
+        req.timeoutInterval = 8
         if method == "POST" {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: body)

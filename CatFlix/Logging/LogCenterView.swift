@@ -8,6 +8,8 @@ struct LogCenterView: View {
     @Environment(\.presentationMode) private var presentationMode
     @State private var text: String = ""
     @State private var copied = false
+    @State private var copyFailed = false
+    @State private var confirmClear = false
 
     var body: some View {
         NavigationView {
@@ -45,27 +47,46 @@ struct LogCenterView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     HStack(spacing: 16) {
                         Button {
-                            LogExporter.shared.copyToPasteboard()
-                            copied = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+                            if LogExporter.shared.copyToPasteboard() {
+                                copied = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+                            } else {
+                                copyFailed = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { copyFailed = false }
+                            }
                         } label: {
                             Image(systemName: copied ? "checkmark" : "doc.on.doc")
                         }
                         Button { LogExporter.shared.presentShare() } label: {
                             Image(systemName: "square.and.arrow.up")
                         }
+                        Button { confirmClear = true } label: {
+                            Image(systemName: "trash")
+                        }
                     }
                 }
             }
             .overlay(
-                Text("已复制")
+                Text(copyFailed ? "复制失败，请用分享按钮导出" : "已复制")
                     .font(.caption)
                     .padding(8)
                     .background(AppTheme.cardFill)
                     .cornerRadius(10)
-                    .opacity(copied ? 1 : 0),
+                    .opacity(copied || copyFailed ? 1 : 0),
                 alignment: .top
             )
+            .alert("清空所有日志？", isPresented: $confirmClear) {
+                Button("取消", role: .cancel) {}
+                Button("清空", role: .destructive) {
+                    LogExporter.shared.clearAll()
+                    copyFailed = false
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+                    text = LogExporter.shared.buildText()
+                }
+            } message: {
+                Text("将删除运行日志、引擎诊断、崩溃报告与现场快照，且无法恢复。")
+            }
         }
         .onAppear { text = LogExporter.shared.buildText() }
     }
