@@ -15,6 +15,14 @@ struct DetailView: View {
     @State private var errorMessage: String?
     @State private var alertMessage: String?
 
+    // 播放会话状态（页面局部，绝不使用 selection 的全局导航令牌）：
+    // playSerial 只作废本详情页更早的选集请求；其它页面跳转不会误伤正在解析的播放。
+    @State private var playSerial: UInt64 = 0
+    /// 当前选中的集（解析中或已打开播放器），用于选集按钮持久高亮。
+    @State private var playingEpisodeKey: String?
+    @State private var isResolvingPlay = false
+    @State private var playTask: Task<Void, Never>?
+
     private var sourceKey: String { sourceManager.active?.key ?? "" }
 
     var body: some View {
@@ -41,6 +49,12 @@ struct DetailView: View {
                                  screen: "猫源详情", operation: "onAppear")
             WatchdogSnapshot.shared.mark(.detailLoad, operation: "详情加载：\(item.vod_name)")
             Task { await load() }
+        }
+        .onDisappear {
+            // 离开详情页时取消在途选集解析，避免旧闭包回来 present 播放器。
+            playTask?.cancel()
+            playTask = nil
+            isResolvingPlay = false
         }
     }
 
@@ -230,20 +244,51 @@ struct DetailView: View {
                 }
             }
 
+            // 轻量解析提示：点选集后立刻出现，不用等网络回包才知道点中了。
+            if isResolvingPlay {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .progressViewStyle(CircularProgressViewStyle(tint: AppTheme.accent))
+                        .scaleEffect(0.7)
+                    Text("正在解析播放地址…")
+                        .font(.caption)
+                        .foregroundColor(AppTheme.secondary)
+                }
+            }
+
             if let group = groups[safe: selectedLine], !group.episodes.isEmpty {
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: 64, maximum: 88), spacing: 10)],
                     spacing: 10
                 ) {
                     ForEach(group.episodes) { episode in
+                        let key = episodeKey(episode, line: selectedLine)
+                        let isSelected = playingEpisodeKey == key
+                        let isResolvingThis = isSelected && isResolvingPlay
                         Button { play(episode) } label: {
-                            Text(episode.name)
-                                .font(.caption.weight(.medium))
-                                .foregroundColor(AppTheme.ink)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(AppTheme.chipFill)
-                                .cornerRadius(12)
+                            HStack(spacing: 4) {
+                                if isResolvingThis {
+                                    ProgressView()
+                                        .progressViewStyle(CircularProgressViewStyle(tint: AppTheme.accent))
+                                        .scaleEffect(0.6)
+                                }
+                                Text(episode.name)
+                                    .font(.caption.weight(isSelected ? .semibold : .medium))
+                                    .foregroundColor(isSelected ? AppTheme.accent : AppTheme.ink)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(isSelected ? AppTheme.accent.opacity(0.16) : AppTheme.chipFill)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(isSelected ? AppTheme.accent.opacity(0.65) : AppTheme.stroke,
+                                            lineWidth: isSelected ? 1.5 : 0.8)
+                            )
+                            .cornerRadius(12)
                         }
                         .buttonStyle(PlainButtonStyle())
                     }
@@ -280,19 +325,43 @@ struct DetailView: View {
             alertMessage = "该资源暂无播放地址"
             return
         }
-        play(first)
+        // 首播沿用 0.45s 转场缓冲；选集点击省略，尽快出播放器。
+        play(first, isInitial: true)
     }
 
-    private func play(_ episode: PlayEpisode) {
+    /// 选集按钮的稳定键：线路 + 集名 + token，避免不同线路或重复 URL 误高亮。
+    private func episodeKey(_ episode: PlayEpisode, line: Int) -> String {
+        "\(line)|\(episode.name)|\(episode.url)"
+    }
+
+    private func play(_ episode: PlayEpisode, isInitial: Bool = false) {
+        let key = episodeKey(episode, line: selectedLine)
+        // 同一集正在解析中：直接忽略，防止用户狂点堆叠解析与重复 present。
+        if isResolvingPlay && playingEpisodeKey == key {
+            AppLogger.shared.log(.info, "忽略重复点选：\(episode.name)",
+                                 screen: "猫源详情", operation: "play")
+            return
+        }
+
+        // 页面局部令牌：只作废本详情页更早的选集请求。
+        // 绝不调用 selection.nextNavigationSerial()——那是全局路由令牌，别的页面跳转共用。
+        playSerial += 1
+        let serial = playSerial
+
+        playTask?.cancel()
+        playTask = nil
+        // 同步反馈：立即高亮该集并显示解析中，不等任何网络回包。
+        playingEpisodeKey = key
+        isResolvingPlay = true
+
         let title = detail?.vod_name ?? item.vod_name
         let typeName = detail?.type_name ?? item.type_name
         let image = detail?.vod_pic ?? item.vod_pic
         let episodeName = episode.name
         let vodId = item.vod_id
-        let key = sourceKey
+        let sourceKey = self.sourceKey
         let lineName = groups[safe: selectedLine]?.name ?? ""
-        // 导航令牌：每次点播放都成为最新会话；同一详情页连点 A/B 时旧闭包会被作废。
-        let navSerial = selection.nextNavigationSerial()
+        let activeSource = sourceManager.active
 
         AppLogger.shared.log(.info, "点播放：\(title) / \(episodeName)",
                              screen: "猫源详情", operation: "play")
@@ -300,19 +369,22 @@ struct DetailView: View {
 
         // 猫源的 vod_play_url 里放的是 spider 内部 token（不是 URL），
         // 必须先 POST /spider/{key}/3/play {flag:线路名, id:token} 换成真实 m3u8。
-        // 之前直接把 token 丢给 AVPlayer，所以"点了没反应/不能播放"。
-        Task {
+        playTask = Task {
             var raw = episode.url
             // 猫源 /play 返回的防盗链头（Referer/Cookie/UA），一路透传到播放器。
-            // 兜底路径已把 headers 存在 episode；token 路径下面会再覆盖。
             var headers = episode.headers
-            let isNode = sourceManager.active?.isNodeSource == true
+            let isNode = activeSource?.isNodeSource == true
             if isNode, !raw.lowercased().hasPrefix("http") {
-                guard let ns = sourceManager.active?.nodeSite else {
-                    await MainActor.run { alertMessage = "当前源不是可播放的猫源站点" }
+                guard let ns = activeSource?.nodeSite else {
+                    await MainActor.run {
+                        guard serial == playSerial else { return }
+                        isResolvingPlay = false
+                        playingEpisodeKey = nil
+                        alertMessage = "当前源不是可播放的猫源站点"
+                    }
                     return
                 }
-                let site = NodeCatClient.Site(key: ns.key, name: sourceManager.active?.name ?? "",
+                let site = NodeCatClient.Site(key: ns.key, name: activeSource?.name ?? "",
                                               type: 3, api: ns.apiPath, searchable: 1, filterable: 1)
                 do {
                     guard let play = try await NodeCatClient.shared.playURL(site: site,
@@ -320,6 +392,9 @@ struct DetailView: View {
                                                                             id: raw),
                           !play.url.isEmpty else {
                         await MainActor.run {
+                            guard serial == playSerial else { return }
+                            isResolvingPlay = false
+                            playingEpisodeKey = nil
                             alertMessage = "这条线路没有解析出播放地址。\n常见原因：该线路是网盘资源，需要先在源配置里登录对应网盘账号；换一条线路试试。"
                         }
                         return
@@ -328,6 +403,9 @@ struct DetailView: View {
                     headers = play.headers
                 } catch {
                     await MainActor.run {
+                        guard serial == playSerial else { return }
+                        isResolvingPlay = false
+                        playingEpisodeKey = nil
                         alertMessage = "解析播放地址失败：\(error.localizedDescription)\n可以换一条线路再试。"
                     }
                     return
@@ -336,29 +414,44 @@ struct DetailView: View {
 
             let result = await PlayResolver.shared.resolve(raw)
             guard let url = URL(string: result.url), url.scheme != nil else {
-                await MainActor.run { alertMessage = "播放地址无效：\(result.url.prefix(120))" }
+                await MainActor.run {
+                    guard serial == playSerial else { return }
+                    isResolvingPlay = false
+                    playingEpisodeKey = nil
+                    alertMessage = "播放地址无效：\(result.url.prefix(120))"
+                }
                 return
             }
+
             await MainActor.run {
+                // 局部令牌判定过期：其它页面跳转不会改变 playSerial，播放不再被误杀。
+                guard serial == playSerial, !Task.isCancelled else {
+                    AppLogger.shared.log(.info, "丢弃过期播放：\(title) serial=\(serial) 当前=\(playSerial)",
+                                         screen: "猫源详情", operation: "present")
+                    return
+                }
                 let session = PlaybackSession(
                     id: UUID(),
                     url: url,
                     title: title,
                     vodId: vodId,
-                    sourceKey: key,
+                    sourceKey: sourceKey,
                     episodeName: episodeName,
                     typeName: typeName,
                     image: image
                 )
-                // P-04/P-05：播放前先让详情模态转场结束，再 UIKit 直 present，
-                // 避免 SwiftUI 模态与 UIKit present 叠加（历史崩点）。
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                    // 过期会话连历史记录都不能写，否则会留下用户没看过的片名。
-                    guard navSerial == selection.navigationSerial else {
-                        AppLogger.shared.log(.info, "丢弃过期播放：\(title)",
+                // 一次性 present：进入即清掉解析中标志并释放任务引用，
+                // 后续旧闭包因 serial 不匹配直接丢弃，不会二次 present。
+                let presentIfCurrent = {
+                    // isResolvingPlay 为 false 表示本页已消失或已有新请求接管；
+                    // 两者都不得再 present（覆盖首播 0.45s 延迟期间用户退出的场景）。
+                    guard serial == self.playSerial, self.isResolvingPlay else {
+                        AppLogger.shared.log(.info, "丢弃过期播放：\(title)（present 前）",
                                              screen: "猫源详情", operation: "present")
                         return
                     }
+                    self.isResolvingPlay = false
+                    self.playTask = nil
                     library.record(session: session)
                     AppLogger.shared.log(.info, "播放器 present：\(title)",
                                          screen: "猫源详情", operation: "present")
@@ -368,6 +461,13 @@ struct DetailView: View {
                     } onClose: {
                         // 播放记录已在打开时写入
                     }
+                }
+                // 首播保留 0.45s 让详情模态转场结束；选集时详情页已就位，直接 present。
+                if isInitial {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45,
+                                                  execute: presentIfCurrent)
+                } else {
+                    presentIfCurrent()
                 }
             }
         }

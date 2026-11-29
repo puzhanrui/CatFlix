@@ -18,6 +18,8 @@ struct SearchView: View {
     /// 多源搜索后先切到命中源，才能用正确的源请求详情/播放。
     @State private var maoResults: [MatchEntry] = []
     @State private var searchTask: Task<Void, Never>?
+    /// 搜索代次：增量快照通过独立 Task 回主线程，需用代次挡住上一轮搜索的迟到回调。
+    @State private var searchSerial: UInt64 = 0
     @State private var isLoading = false
     @State private var didSearch = false
     @State private var errorMessage: String?
@@ -34,6 +36,7 @@ struct SearchView: View {
             }
         }
         .onDisappear {
+            searchSerial += 1
             searchTask?.cancel()
             searchTask = nil
         }
@@ -162,6 +165,7 @@ struct SearchView: View {
     }
 
     private func clearResults() {
+        searchSerial += 1
         searchTask?.cancel()
         searchTask = nil
         results = []
@@ -175,7 +179,9 @@ struct SearchView: View {
         let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty else { return }
 
-        // 先取消上一次搜索，避免慢源回调覆盖新关键词的结果。
+        // 先取消上一次搜索并升代，避免旧批次 / 增量快照覆盖新关键词的结果。
+        searchSerial += 1
+        let serial = searchSerial
         searchTask?.cancel()
         isLoading = true
         didSearch = true
@@ -207,13 +213,26 @@ struct SearchView: View {
                 let liveSources = await MainActor.run { sourceManagerRef.sources }
                 guard !Task.isCancelled else { return }
                 // collect(keyword:) 内部吞掉单源异常，超时/上限/去重全部沿用匹配资源页策略。
-                let hits = await MatchCollector.collect(keyword: keyword, sources: liveSources)
+                // 逐批快照回主线程刷新：第一批有结果就收起 loading，列表随后继续长大。
+                let hits = await MatchCollector.collect(
+                    keyword: keyword,
+                    sources: liveSources,
+                    progress: { snapshot in
+                        // 只把值快照送回主线程；代次不符说明用户已换词 / 切页，丢弃迟到回调。
+                        Task { @MainActor in
+                            guard serial == searchSerial else { return }
+                            maoResults = snapshot
+                            if !snapshot.isEmpty { isLoading = false }
+                        }
+                    }
+                )
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard serial == searchSerial else { return }
                     maoResults = hits
                     isLoading = false
                     if hits.isEmpty {
-                        errorMessage = "订阅猫源里没找到，试试用原名重试"
+                        errorMessage = "该片名在可用猫源里没有匹配。试试用原名或别名搜索；若怀疑订阅已过期，可到「设置 → 诊断与订阅」刷新订阅后重试。"
                     }
                 }
             }

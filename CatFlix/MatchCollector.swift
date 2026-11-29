@@ -275,11 +275,14 @@ final class MatchCollector {
     ///   - sources: 全量猫源（内部只取订阅 node 站点）。
     ///   - limit: 结果上限，默认 40。
     ///   - timeout: 总硬超时秒数，默认 12。
+    ///   - progress: 每批处理完后的结果快照（已排序、已截断）。只传值类型，
+    ///     线程切换由调用方负责；nil 时行为与旧版完全一致。
     /// - Returns: 已去重、按源优先排序并截断的 MatchEntry 列表（携带命中源）。
     static func collect(keyword: String,
                         sources: [MaoSource],
                         limit: Int = defaultLimit,
-                        timeout: TimeInterval = defaultTimeout) async -> [MatchEntry] {
+                        timeout: TimeInterval = defaultTimeout,
+                        progress: (([MatchEntry]) -> Void)? = nil) async -> [MatchEntry] {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
@@ -388,12 +391,28 @@ final class MatchCollector {
                     )
                     // entry.id = source.key::vod_id：同源同 id 覆盖，跨源不互相抵消。
                     keptByID[entry.id] = entry
-                    if keptByID.count >= max(0, limit) { break searchLoop }
+                    if keptByID.count >= max(0, limit) {
+                        progress?(Self.rankedKeywordEntries(keptByID, limit: limit))
+                        break searchLoop
+                    }
                 }
             }
+
+            // 增量快照：每批收口后回调，使用与最终返回完全一致的排序，
+            // 保证列表逐批刷新时条目顺序不跳动。
+            progress?(Self.rankedKeywordEntries(keptByID, limit: limit))
         }
 
-        let ranked = keptByID.values.sorted { lhs, rhs in
+        return Self.rankedKeywordEntries(keptByID, limit: limit)
+    }
+
+    // MARK: - 工具
+
+    /// 关键词搜索的统一排序与截断：分数降序 → 片名升序 → 源 key 升序。
+    /// 增量回调与最终返回共用，避免首屏快照与最终结果的顺序不一致。
+    private static func rankedKeywordEntries(_ kept: [String: MatchEntry],
+                                             limit: Int) -> [MatchEntry] {
+        let ranked = kept.values.sorted { lhs, rhs in
             if lhs.score != rhs.score { return lhs.score > rhs.score }
             if lhs.item.vod_name != rhs.item.vod_name {
                 return lhs.item.vod_name < rhs.item.vod_name
@@ -402,8 +421,6 @@ final class MatchCollector {
         }
         return Array(ranked.prefix(max(0, limit)))
     }
-
-    // MARK: - 工具
 
     /// 源标签：去 `|`、`:`、`：`、空白后取前 8 字（如「多多|4K」→「多多4K」）。
     static func label(from name: String) -> String {
