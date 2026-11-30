@@ -20,6 +20,9 @@ struct DetailView: View {
     @State private var playSerial: UInt64 = 0
     /// 当前选中的集（解析中或已打开播放器），用于选集按钮持久高亮。
     @State private var playingEpisodeKey: String?
+    /// 续播集：依据观看历史在本剧全部线路里匹配到的「上次播放集」。
+    /// 主按钮文案 / 起播目标 / 选集高亮均以此为准；nil 表示无历史，回退第 1 集。
+    @State private var resumeMatch: ResumeMatch?
     @State private var isResolvingPlay = false
     @State private var playTask: Task<Void, Never>?
     /// 自动换线路的实时进度提示（逐条线路更新）。
@@ -77,6 +80,11 @@ struct DetailView: View {
             playTask = nil
             isResolvingPlay = false
             resolveHint = nil
+        }
+        // 历史在 present 时写入（library.record）；监听其变化，确保「选集播放 → 退出播放器」
+        // 后即使本页未重新走 load()/onAppear，主按钮也能立刻反映最新续播集。
+        .onReceive(library.$history) { history in
+            refreshResumeState(history: history)
         }
     }
 
@@ -407,6 +415,10 @@ struct DetailView: View {
     // MARK: - 行为
 
     private var firstEpisodeTitle: String {
+        // 命中续播集：主按钮改为「继续播放」，仅做展示文案清洗，不参与寻址。
+        if let resume = resumeMatch {
+            return "继续播放 \(cleanEpisodeName(resume.episode.name, index: resume.index))"
+        }
         if let group = groups[safe: selectedLine], let first = group.episodes.first {
             // 仅展示文本清洗；play(first) 仍拿原始 PlayEpisode，寻址链路不变。
             return "开始播放 \(cleanEpisodeName(first.name, index: 1))"
@@ -415,12 +427,72 @@ struct DetailView: View {
     }
 
     private func playFirstEpisode() {
+        // 命中续播集：切到其所在线路，让 play(_:) 锁定到正确的集并让列表高亮一致。
+        // selectedLine 为 @State，同一次调用内赋值后读取即生效，play(_:) 内取到的是新值。
+        if let resume = resumeMatch {
+            selectedLine = resume.line
+            play(resume.episode, isInitial: true)
+            return
+        }
         guard let group = groups[safe: selectedLine], let first = group.episodes.first else {
             alertMessage = "该资源暂无播放地址"
             return
         }
         // 首播沿用 0.45s 转场缓冲；选集点击省略，尽快出播放器。
         play(first, isInitial: true)
+    }
+
+    /// 依据 item.vod_id + sourceKey 取本剧最近一条播放历史，
+    /// 在全部线路里匹配出续播集并同步高亮。groups 未加载时安全返回空。
+    private func refreshResumeState(history: [HistoryEntry]) {
+        let match = findResumeMatch(history: history,
+                                    groups: groups,
+                                    vodId: item.vod_id,
+                                    sourceKey: sourceKey)
+        // 进度回写会频繁触发 onReceive；值未变时不重复赋值，避免无谓重绘。
+        if resumeMatch != match {
+            resumeMatch = match
+        }
+
+        // 初始加载（尚无用户点选）时，让续播集在剧集列表里高亮并切到所在线路；
+        // 用户已在解析 / 点选其它集时不覆盖其当前高亮，仅更新主按钮文案。
+        guard playingEpisodeKey == nil, let resolved = match else { return }
+        selectedLine = resolved.line
+        playingEpisodeKey = episodeKey(resolved.episode, line: resolved.line)
+    }
+
+    /// 从历史里找本剧最近一次播放，并在所有线路里匹配对应的 PlayEpisode。
+    /// 匹配优先级：episodeURL 精确 > 原始 episodeName 精确；
+    /// 换源 / node 源 token 变化导致 URL 对不上时靠集名兜底，全部落空返回 nil（回退第 1 集）。
+    private func findResumeMatch(history: [HistoryEntry],
+                                 groups: [PlayGroup],
+                                 vodId: String,
+                                 sourceKey: String) -> ResumeMatch? {
+        // 同一部剧多条历史只取最近一条（history 已按 date 降序，仍显式取 max 兜底）。
+        guard let record = history.filter({ $0.vodId == vodId && $0.sourceKey == sourceKey })
+                .max(by: { $0.date < $1.date }) else {
+            return nil
+        }
+        let targetURL = record.episodeURL
+        let targetName = record.episodeName
+
+        // ① 按 URL 跨全部线路精确匹配。
+        if !targetURL.isEmpty {
+            for (line, group) in groups.enumerated() {
+                for (idx, ep) in group.episodes.enumerated() where ep.url == targetURL {
+                    return ResumeMatch(line: line, index: idx + 1, episode: ep)
+                }
+            }
+        }
+        // ② URL 匹配不到时按原始集名匹配（红线：episodeKey 仍用原始名，这里不改寻址）。
+        if !targetName.isEmpty {
+            for (line, group) in groups.enumerated() {
+                for (idx, ep) in group.episodes.enumerated() where ep.name == targetName {
+                    return ResumeMatch(line: line, index: idx + 1, episode: ep)
+                }
+            }
+        }
+        return nil
     }
 
     /// 选集按钮的稳定键：线路 + 集名 + token，避免不同线路或重复 URL 误高亮。
@@ -775,6 +847,8 @@ struct DetailView: View {
                 groups = fetchedGroups
                 if selectedLine >= groups.count { selectedLine = 0 }
                 isLoading = false
+                // 剧集数据到位后再算续播：URL/集名匹配依赖 groups，过早计算必然落空。
+                refreshResumeState(history: library.history)
             }
         } catch {
             await MainActor.run {
@@ -783,6 +857,15 @@ struct DetailView: View {
             }
         }
     }
+}
+
+// MARK: - 续播集（详情页主按钮 / 选集高亮）
+
+/// 从观看历史匹配到的续播集：所在线路 + 1-based 序号 + 剧集本体。
+private struct ResumeMatch: Equatable {
+    let line: Int
+    let index: Int
+    let episode: PlayEpisode
 }
 
 // MARK: - 自动换线路的内部类型（纯值类型，可安全跨 Task 边界传递）
