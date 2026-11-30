@@ -103,8 +103,7 @@ final class TmdbService {
     }
 
     private func request(_ path: String, query: [URLQueryItem]) async throws -> Data {
-        // v29：数据源总开关的网络层兜底，一处拦截所有 TMDB 请求（含未来新增调用点）。
-        guard TmdbConfig.isEnabled else { throw TmdbError.disabled }
+        // v32：TMDB 请求永远照常发出；用默认还是自定义接口由 resolvedXXX 决定。
         let base = TmdbConfig.resolvedAPIBase()
         guard var components = URLComponents(string: "\(base)/\(path)") else {
             throw TmdbError.badURL

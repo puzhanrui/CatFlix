@@ -208,6 +208,9 @@ final class PlayBridgeService {
     }
 
     /// 匹配打分：0 表示不匹配，100 为完全相等。
+    /// v32：在高置信规则之后追加「核心词双向包含 + 公共前缀」弱匹配，
+    /// 修复「斗破苍穹年番」vs「斗破苍穹第三季 / 斗破苍穹4K」等变体返回 0 的问题。
+    /// 注意：这里放松的是「片名匹配」，资讯治理（SearchRanking）完全不动。
     func matchScore(_ title: String, _ candidate: String) -> Int {
         let a = normalized(title)
         let b = normalized(candidate)
@@ -219,7 +222,12 @@ final class PlayBridgeService {
         if !ca.isEmpty, ca == cb { return 92 }
         if b.contains(a) { return 70 + min(a.count, 10) }
         if a.contains(b) { return 60 + min(b.count, 10) }
-        if !ca.isEmpty, !cb.isEmpty, cb.contains(ca) { return 55 }
+        // 核心词包含（带最小长度门槛，避免 1-2 字核心词误匹配）。
+        if !ca.isEmpty, ca.count >= 3, cb.contains(ca) { return 55 }
+        if !cb.isEmpty, cb.count >= 3, ca.contains(cb) { return 50 + min(cb.count, 10) }
+        // 公共前缀兜底：覆盖「斗破苍穹年番」vs「斗破苍穹4K」这类后缀变体。
+        let prefix = commonPrefixCount(ca, cb)
+        if prefix >= 3 { return 45 + min(prefix, 10) }
         return 0
     }
 
@@ -248,6 +256,16 @@ final class PlayBridgeService {
         return out.components(separatedBy: .whitespacesAndNewlines).joined()
     }
 
+    /// 两个字符串的最长公共前缀长度（按 Character 计，兼容中文）。
+    private func commonPrefixCount(_ lhs: String, _ rhs: String) -> Int {
+        var count = 0
+        for (left, right) in zip(lhs, rhs) {
+            guard left == right else { break }
+            count += 1
+        }
+        return count
+    }
+
     private func isLowQualitySource(_ name: String) -> Bool {
         ["豆瓣", "日期", "网盘"].contains { token in name.contains(token) }
     }
@@ -258,7 +276,7 @@ final class PlayBridgeService {
 /// 关键词搜索的资讯 / 短视频降权规则（v28）。
 /// 只被 MatchCollector.collect(keyword:) 调用，与 bridge() 的命中即停语义无关。
 enum SearchRanking {
-    static let weakMatchScore: Int = 55
+    static let weakMatchScore: Int = 45
     static let shortClipSeconds: TimeInterval = 600
     static let veryShortSeconds: TimeInterval = 180
     static let maxPenalty: Int = 80

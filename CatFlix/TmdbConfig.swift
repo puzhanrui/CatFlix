@@ -26,36 +26,42 @@ final class TmdbConfig {
         static let imageFallback = "catflix_tmdb_imagefallback"
     }
 
-    // MARK: - 数据源总开关（v29；唯一 key 定义 + 唯一读取入口）
+    // MARK: - 自定义接口配置开关（v32；唯一 key 定义 + 唯一读取入口）
 
-    /// 与 OverrideKey 不同：这是数据源总开关，不参与 `clearAllOverrides()` 的"恢复默认配置"。
+    /// 与 OverrideKey 不同：这是"是否使用自定义接口配置"的开关，不参与
+    /// `clearAllOverrides()` 的"恢复默认配置"。key 沿用 v29 的设备既有值，
+    /// 语义改为：true=使用用户填的 apikey/base（没填则用内置默认），false=强制用内置默认。
     static let enabledKey = "catflix_tmdb_enabled"
 
-    /// 默认开启。必须用 `object(forKey:) != nil` 区分"未设置"与显式 false：
-    /// `bool(forKey:)` 在 key 不存在时返回 false，直接返回会导致老用户升级后 TMDB 被关闭。
-    static var isEnabled: Bool {
+    /// 是否使用用户自定义接口配置，默认 true。
+    /// 必须用 `object(forKey:) != nil` 区分"未设置"与显式 false：
+    /// `bool(forKey:)` 在 key 不存在时返回 false，直接返回会导致老用户升级后走内置默认。
+    /// 注意：本开关只决定用自定义配置还是内置默认，绝不关闭 TMDB 功能本身。
+    static var useCustomConfig: Bool {
         get {
             guard UserDefaults.standard.object(forKey: enabledKey) != nil else { return true }
             return UserDefaults.standard.bool(forKey: enabledKey)
         }
     }
 
-    // MARK: - 读取（覆盖优先）
+    // MARK: - 读取（开关关闭时强制内置默认，完全忽略 override）
 
     static func resolvedAPIKey() -> String {
-        nonEmptyOverride(OverrideKey.apiKey) ?? apiKey
+        useCustomConfig ? (nonEmptyOverride(OverrideKey.apiKey) ?? apiKey) : apiKey
     }
 
     static func resolvedAPIBase() -> String {
-        normalizedBase(nonEmptyOverride(OverrideKey.apiBase) ?? apiBase)
+        normalizedBase(useCustomConfig ? (nonEmptyOverride(OverrideKey.apiBase) ?? apiBase) : apiBase)
     }
 
     static func resolvedImageBase() -> String {
-        normalizedBase(nonEmptyOverride(OverrideKey.imageBase) ?? imageBase)
+        normalizedBase(useCustomConfig ? (nonEmptyOverride(OverrideKey.imageBase) ?? imageBase) : imageBase)
     }
 
     static func resolvedImageFallbackBase() -> String {
-        normalizedBase(nonEmptyOverride(OverrideKey.imageFallback) ?? imageFallbackBase)
+        normalizedBase(useCustomConfig
+            ? (nonEmptyOverride(OverrideKey.imageFallback) ?? imageFallbackBase)
+            : imageFallbackBase)
     }
 
     // MARK: - 写入 / 恢复

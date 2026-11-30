@@ -4,7 +4,9 @@ struct SettingsView: View {
     @EnvironmentObject var sourceManager: SourceManager
     @AppStorage("appearanceMode") private var appearanceMode = 0
     @AppStorage("catflix_cache_cleared") private var cacheCleared = false
-    /// v29：TMDB 数据源总开关的唯一可写点；key 与 TmdbConfig.enabledKey 逐字一致。
+    /// TMDB 自定义接口配置开关的唯一可写点；key 与 TmdbConfig.enabledKey 逐字一致。
+    /// true=使用下面接口配置页填的 apikey/代理（没填则用内置默认）；false=强制内置默认接口。
+    /// 注意：只切换"用不用自定义配置"，TMDB 功能（首页/搜索/详情/日历）始终可用。
     @AppStorage(TmdbConfig.enabledKey) private var tmdbEnabled = true
 
     @State private var showSources = false
@@ -98,7 +100,7 @@ struct SettingsView: View {
                                         Text("接口配置")
                                             .font(.subheadline.weight(.medium))
                                             .foregroundColor(AppTheme.ink)
-                                        Text("apikey / API 代理 / 图片域名；开启后使用 TMDB 接口数据")
+                                        Text("apikey / API 代理 / 图片域名；关闭则使用内置默认接口")
                                             .font(.caption2)
                                             .foregroundColor(AppTheme.secondary)
                                             .lineLimit(2)

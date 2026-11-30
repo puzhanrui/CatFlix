@@ -301,9 +301,12 @@ final class MatchCollector {
         // searchPool 已过滤 searchable / 低质源；订阅模式下所有 node 源同 tier，
         // 内置白名单不再造成偏移，排序退化为 pool 位次 + 名称。
         // 失败冷却的源（403 / 超时）暂时跳过，60 秒后自动恢复尝试。
-        let pool = bridge.searchPool(sources, onlyActive: false)
+        let allNodeSources = bridge.searchPool(sources, onlyActive: false)
             .filter { $0.isNodeSource }
-            .filter { !SearchCooldown.shared.isCooling($0.key) }
+        let cooled = allNodeSources.filter { !SearchCooldown.shared.isCooling($0.key) }
+        // v32：冷却过滤后剩余源不足 8 个时，忽略冷却重新用全量 node 源，
+        // 避免连续搜索时 403/超时源冷却导致「越搜越少」，只剩 1-2 个源。
+        let pool = cooled.count < 8 ? allNodeSources : cooled
         guard !pool.isEmpty else { return [] }
 
         // 记录 pool 位次：仅用于批次内 outcomes 的确定性排序（可信源在前）。

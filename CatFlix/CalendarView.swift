@@ -335,8 +335,6 @@ struct CalendarView: View {
 
     @MainActor
     private func enrichTMDBMeta() async {
-        // v29：TMDB 关闭时跳过元数据补全，主日历（B 站接口）与本地标题/猫源海报不受影响。
-        guard TmdbConfig.isEnabled else { return }
         let entries = Array((library.watchlist + library.favorites)
             .filter { $0.tmdbId != nil }
             .prefix(12))

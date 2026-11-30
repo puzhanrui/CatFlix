@@ -12,8 +12,6 @@ struct DiscoverView: View {
     @State private var heroIndex = 0
     @State private var isLoading = true
     @State private var errorMessage: String?
-    /// v29：TMDB 数据源总开关（唯一写入点在设置页，此处只读 + 联动）。
-    @AppStorage(TmdbConfig.enabledKey) private var tmdbEnabled = true
 
     private struct Feed: Identifiable {
         let id: String
@@ -42,10 +40,6 @@ struct DiscoverView: View {
         .onAppear {
             // 缓存优先：有快照时秒显并静默后台刷新；无快照时才走全屏 loading。
             Task { await load(force: false) }
-        }
-        .onChange(of: tmdbEnabled) { _ in
-            // 开关即时生效：关闭走空态分支，开启重新拉取。
-            Task { await load(force: true) }
         }
     }
 
@@ -79,17 +73,7 @@ struct DiscoverView: View {
 
     @ViewBuilder
     private var content: some View {
-        // v29：TMDB 关闭态与"加载失败"区分——标题/文案专门提示，且不显示重试按钮。
-        if !tmdbEnabled {
-            EmptyStateView(
-                systemImage: "tv.slash",
-                title: "TMDB 已关闭",
-                message: "可在 设置 → TMDB 数据 重新开启，也可以直接用「搜索」页的猫源 tab 找片",
-                buttonTitle: nil,
-                action: nil
-            )
-            .padding(.horizontal, 8)
-        } else if isLoading && heroItems.isEmpty {
+        if isLoading && heroItems.isEmpty {
             ProgressView("正在从 TMDB 整理推荐…")
                 .foregroundColor(AppTheme.secondary)
                 .frame(maxWidth: .infinity)
@@ -264,16 +248,6 @@ struct DiscoverView: View {
 
     @MainActor
     private func load(force: Bool = false) async {
-        // v29：TMDB 已关闭 → 清空 feed/hero、置空态，不发任何 TMDB 请求（缓存快照保留不清）。
-        guard tmdbEnabled else {
-            feeds = Feed.blankFeeds
-            heroItems = []
-            heroIndex = 0
-            isLoading = false
-            errorMessage = nil
-            return
-        }
-
         // 1) 缓存优先：命中则秒显缓存内容，isLoading 立即为 false（后台静默刷新）。
         var restored = false
         if !force, let snapshot = CacheStore.shared.loadHome() {
@@ -355,7 +329,6 @@ struct DiscoverView: View {
 
     @MainActor
     private func reloadSection(_ id: String) async {
-        guard tmdbEnabled else { return }
         guard let index = feeds.firstIndex(where: { $0.id == id }) else { return }
         feeds[index].loading = true
         feeds[index].error = nil
