@@ -12,6 +12,8 @@ final class MatchLoadState: ObservableObject {
     @Published var collection = MatchCollection()
     @Published var phase: MatchLoadPhase = .loading
     @Published var foundCount: Int = 0
+    /// 引擎启动失败时展示可重试空态；成功加载或重新发起加载时清空。
+    @Published var engineFailure: String? = nil
 }
 
 /// 匹配资源列表页（v16 / T02）。
@@ -110,7 +112,9 @@ struct MatchResourcesView: View {
 
     @ViewBuilder
     private var content: some View {
-        if loadState.phase == .loading {
+        if let msg = loadState.engineFailure {
+            engineFailureView(msg)
+        } else if loadState.phase == .loading {
             loadingView
         } else if loadState.collection.entries.isEmpty {
             emptyView
@@ -187,6 +191,7 @@ struct MatchResourcesView: View {
     /// 加载：先取消旧任务；延迟块/Task 只捕获 loadState、SelectionManager、SourceManager 引用。
     private func startLoad(preferOriginal: Bool) {
         loadTask?.cancel()
+        loadState.engineFailure = nil
         loadState.phase = .loading
         loadState.foundCount = 0
 
@@ -198,6 +203,16 @@ struct MatchResourcesView: View {
         // 直接走 MatchCollector，以便透传 preferOriginal（「用原名重试」）。
         // 延迟块只捕获 MatchLoadState 实例 + 值类型，不捕获 View 的 @State 大对象。
         loadTask = Task {
+            // v35 gate：先确保站点已注入（内部幂等、并发复用），再做透明 fan-out 匹配。
+            await SubscriptionManager.shared.ensureSubscriptionSourcesReady()
+            let engine = NodeRunner.shared.engineState
+            if engine == .failed {
+                await MainActor.run {
+                    state.engineFailure = "猫源引擎启动失败，站点列表暂不可用。"
+                    state.phase = .loaded
+                }
+                return
+            }
             let result = await MatchCollector.collect(
                 media: targetMedia,
                 sources: allSources,
@@ -210,6 +225,20 @@ struct MatchResourcesView: View {
             await MainActor.run {
                 state.collection = result
                 state.phase = .loaded
+            }
+        }
+    }
+
+    /// 引擎启动失败的可重试空态；沿用当前「是否用原名」偏好重走完整加载流程。
+    private func engineFailureView(_ msg: String) -> some View {
+        SoftCard {
+            EmptyStateView(
+                systemImage: "exclamationmark.triangle",
+                title: "引擎未就绪",
+                message: msg,
+                buttonTitle: "重试"
+            ) {
+                startLoad(preferOriginal: preferOriginal)
             }
         }
     }

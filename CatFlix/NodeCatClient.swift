@@ -22,6 +22,28 @@ final class NodeCatClient {
 
     static let shared = NodeCatClient()
 
+    /// v35：引擎未就绪日志节流。fan-out 下大量请求会同时撞上未启动的引擎，
+    /// 5s 内只写一条 debug，防止日志刷屏；每个请求仍照常抛 NodeError.notReady。
+    private let notReadyLogLock = NSLock()
+    private var lastNotReadyLogUptime: UInt64 = 0
+    private static let notReadyLogIntervalNs: UInt64 = 5 * 1_000_000_000
+
+    private func logEngineNotReadyOnce(_ endpoint: String) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        notReadyLogLock.lock()
+        let shouldLog: Bool
+        if lastNotReadyLogUptime == 0 || now - lastNotReadyLogUptime >= Self.notReadyLogIntervalNs {
+            lastNotReadyLogUptime = now
+            shouldLog = true
+        } else {
+            shouldLog = false
+        }
+        notReadyLogLock.unlock()
+        guard shouldLog else { return }
+        AppLogger.shared.log(.debug, "引擎未就绪，跳过 \(endpoint) 请求（5s 内仅记一次）",
+                             screen: "引擎", operation: endpoint)
+    }
+
     private var baseURL: String { NodeRunner.shared.baseURL }
 
     // MARK: - 站点清单
@@ -263,8 +285,7 @@ final class NodeCatClient {
                       _ body: [String: Any],
                       timeout: TimeInterval = 8) async throws -> Data {
         guard await NodeRunner.shared.ensureStarted() else {
-            AppLogger.shared.log(.error, "引擎未就绪，无法请求 \(endpoint)",
-                                 screen: "引擎", operation: endpoint)
+            logEngineNotReadyOnce(endpoint)
             throw NodeError.notReady
         }
         let path = "\(site.api)/\(endpoint)"

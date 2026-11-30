@@ -252,6 +252,44 @@ func parsePlayUrl(_ raw: String, from: String? = nil, isNodeSource: Bool = false
     return groups
 }
 
+/// 剧集名清洗（v35）：仅用于胶囊 / 首播按钮等展示文案，绝不参与播放寻址。
+/// 流水线顺序即下方代码顺序；pattern 使用 ASCII 直引号，NSRegularExpression 在 iOS 15.3 可用。
+func cleanEpisodeName(_ raw: String, index: Int? = nil) -> String {
+    // 1) 去首尾空白与换行
+    var result = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    /// 按正则移除命中片段，并清掉移除后残留的空白。
+    func remove(_ pattern: String, from text: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return text
+        }
+        let full = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: full, withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // 2) 去行首体积前缀：[12.3MB] / [8.7 GB] / [512KB]
+    result = remove("^\\[\\s*\\d+(?:\\.\\d+)?\\s*(?:MB|GB|KB)\\s*\\]", from: result)
+    // 3) 去行尾扩展名（2-5 位字母数字）：.mp4 / .mkv
+    result = remove("\\.[A-Za-z0-9]{2,5}$", from: result)
+    // 4) 去水印【...】：任意位置、可多次
+    result = remove("【[^】]*】", from: result)
+
+    // 5) 纯数字按数值归一化：01 → 第1集，152 → 第152集
+    if !result.isEmpty, result.allSatisfy(\.isNumber), let number = Int(result) {
+        return "第\(number)集"
+    }
+    // 6) 片头 / 片尾 / 预告 / 花絮 / 彩蛋等语义词不是纯数字，自然保留。
+
+    // 7) 空值兜底：有下标用下标，无下标返回「播放」
+    if result.isEmpty {
+        if let index = index { return "第\(index)集" }
+        return "播放"
+    }
+    // 8) 按 Character 截断，中文安全（不用 prefix 的 UTF-16 字节下标）
+    return String(result.prefix(10))
+}
+
 // MARK: - 本地片单 / 历史 / 播放会话
 
 struct LibraryEntry: Codable, Identifiable, Hashable {

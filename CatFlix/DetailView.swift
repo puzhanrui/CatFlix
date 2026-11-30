@@ -23,6 +23,10 @@ struct DetailView: View {
     @State private var isResolvingPlay = false
     @State private var playTask: Task<Void, Never>?
 
+    // 剧集列表弹层（竞品改版）：纯本地 UI 状态，不参与播放寻址。
+    @State private var showEpisodeList = false
+    @State private var episodeListAscending = true
+
     private var sourceKey: String { sourceManager.active?.key ?? "" }
 
     var body: some View {
@@ -42,6 +46,9 @@ struct DetailView: View {
             set: { _ in alertMessage = nil }
         )) { message in
             Alert(title: Text("提示"), message: Text(message.text), dismissButton: .default(Text("好的")))
+        }
+        .sheet(isPresented: $showEpisodeList) {
+            episodeListSheet
         }
         .onAppear {
             AppLogger.shared.setScreen("猫源详情")
@@ -242,6 +249,22 @@ struct DetailView: View {
                         .cornerRadius(16)
                     }
                 }
+                // 剧集列表入口：仿竞品「更多」，点击弹出底部纵向剧集列表。
+                Button {
+                    showEpisodeList = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "list.bullet")
+                        Text("剧集列表")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(AppTheme.accent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(AppTheme.chipFill)
+                    .cornerRadius(16)
+                }
+                .buttonStyle(PlainButtonStyle())
             }
 
             // 轻量解析提示：点选集后立刻出现，不用等网络回包才知道点中了。
@@ -257,42 +280,9 @@ struct DetailView: View {
             }
 
             if let group = groups[safe: selectedLine], !group.episodes.isEmpty {
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 64, maximum: 88), spacing: 10)],
-                    spacing: 10
-                ) {
-                    ForEach(group.episodes) { episode in
-                        let key = episodeKey(episode, line: selectedLine)
-                        let isSelected = playingEpisodeKey == key
-                        let isResolvingThis = isSelected && isResolvingPlay
-                        Button { play(episode) } label: {
-                            HStack(spacing: 4) {
-                                if isResolvingThis {
-                                    ProgressView()
-                                        .progressViewStyle(CircularProgressViewStyle(tint: AppTheme.accent))
-                                        .scaleEffect(0.6)
-                                }
-                                Text(episode.name)
-                                    .font(.caption.weight(isSelected ? .semibold : .medium))
-                                    .foregroundColor(isSelected ? AppTheme.accent : AppTheme.ink)
-                                    .lineLimit(1)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(isSelected ? AppTheme.accent.opacity(0.16) : AppTheme.chipFill)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .stroke(isSelected ? AppTheme.accent.opacity(0.65) : AppTheme.stroke,
-                                            lineWidth: isSelected ? 1.5 : 0.8)
-                            )
-                            .cornerRadius(12)
-                        }
-                        .buttonStyle(PlainButtonStyle())
-                    }
-                }
+                Text("共 \(group.episodes.count) 集 · 点「剧集列表」选集")
+                    .font(.caption)
+                    .foregroundColor(AppTheme.secondary)
             } else {
                 SoftCard {
                     VStack(spacing: 8) {
@@ -311,11 +301,100 @@ struct DetailView: View {
         }
     }
 
+    // MARK: - 剧集列表弹层
+
+    /// 底部弹出的纵向剧集列表。排序 / 高亮 / 名称清洗均为纯本地 UI 行为，
+    /// 不修改数据源、不触碰 play(_:) 与 episodeKey(_:line:) 播放链路。
+    private var episodeListSheet: some View {
+        NavigationView {
+            Group {
+                if let group = groups[safe: selectedLine], !group.episodes.isEmpty {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVStack(spacing: 10) {
+                            HStack {
+                                Text(groups[safe: selectedLine]?.name ?? "线路1")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(AppTheme.secondary)
+                                Spacer()
+                                Text("共 \(group.episodes.count) 集")
+                                    .font(.caption)
+                                    .foregroundColor(AppTheme.secondary)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.top, 6)
+
+                            // 用 enumerated 原始序号兜底，保证倒序时集名依然稳定。
+                            let ordered = episodeListAscending
+                                ? Array(group.episodes.enumerated())
+                                : Array(group.episodes.enumerated().reversed())
+                            ForEach(ordered, id: \.element.id) { idx, ep in
+                                let key = episodeKey(ep, line: selectedLine)
+                                let isSelected = playingEpisodeKey == key
+                                Button {
+                                    showEpisodeList = false
+                                    // 先关弹层再起播，留一点缓冲避免 sheet 遮挡播放器 present。
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                        play(ep)
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if isSelected && isResolvingPlay {
+                                            ProgressView()
+                                                .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                                                .scaleEffect(0.6)
+                                        }
+                                        Text(cleanEpisodeName(ep.name, index: idx + 1))
+                                            .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                                            .foregroundColor(isSelected ? .white : AppTheme.ink)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 12)
+                                    .background(Capsule().fill(isSelected ? AppTheme.accent : AppTheme.chipFill))
+                                    .overlay(
+                                        Capsule().stroke(
+                                            isSelected ? AppTheme.accent.opacity(0.65) : AppTheme.stroke,
+                                            lineWidth: isSelected ? 1.5 : 0.8
+                                        )
+                                    )
+                                }
+                                .buttonStyle(PlainButtonStyle())
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 24)
+                    }
+                } else {
+                    EmptyStateView(systemImage: "rectangle.and.play.rectangle",
+                                   title: "暂无剧集",
+                                   message: "该线路没有返回可用剧集，请切换线路或返回重试。")
+                }
+            }
+            .navigationTitle("剧集列表")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("完成") { showEpisodeList = false }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        episodeListAscending.toggle()
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                    }
+                }
+            }
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
+    }
+
     // MARK: - 行为
 
     private var firstEpisodeTitle: String {
         if let group = groups[safe: selectedLine], let first = group.episodes.first {
-            return "开始播放 \(first.name)"
+            // 仅展示文本清洗；play(first) 仍拿原始 PlayEpisode，寻址链路不变。
+            return "开始播放 \(cleanEpisodeName(first.name, index: 1))"
         }
         return "开始播放"
     }
