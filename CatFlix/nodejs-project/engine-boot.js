@@ -514,15 +514,9 @@ function installInstanceTagHeader() {
 const CATFLIX_TLS_BYPASS_GUARD = Symbol.for('catflix.tls.bypass.guard');
 const CATFLIX_TIMEOUT_FLOOR_GUARD = Symbol.for('catflix.timeout.floor.guard');
 const CATFLIX_TIMEOUT_FLOOR_MS = 30_000;
-// v31：全局 setTimeout hook 的幂等守卫 + axios 超时延时白名单。
-// axios 1.x Node adapter 设置 timeout 时先调用全局 setTimeout(qe, 15000)
-// （v30 只 hook 了 req.setTimeout，漏掉这条路径，故仍报 15000ms），
-// 再调用 req.setTimeout(je, qe)。这里用整千毫秒白名单精准识别 axios 超时，
-// 避免误伤猫源轮询（100/1000ms）、keepalive（60s）、指数退避等非白名单定时器。
-const CATFLIX_GLOBAL_TIMER_GUARD = Symbol.for('catflix.globalTimer.guard');
-const AXIOS_TIMEOUT_DELAYS = [5000, 6000, 8000, 10000, 12000, 15000, 20000];
-let catflixGlobalTimerState = 'skipped';
-let catflixGlobalTimerLiftCount = 0;
+// v33：删除路径A（globalThis.setTimeout 白名单 hook）——真机证实被静态绑定绕过、
+// 且有误伤源站自身定时器的风险。搜索超时已下沉到 Swift URLSession 每源独立 12s。
+// 仅保留路径B（ClientRequest/Socket.prototype.setTimeout floor 30s）作兜底。
 
 /// v30-1：为订阅猫源绕过 TLS 证书校验。
 /// 这是用户为使用过期 / 自签名证书源站主动选择的行为，与 MiraPlay 的
@@ -626,7 +620,8 @@ function installHTTPTimeoutFloor() {
     }
 
     let installed = 0;
-    // 路径B（v30 已有）：ClientRequest / Socket.setTimeout。
+    // 路径B（v30 保留）：ClientRequest / Socket.setTimeout。搜索不再依赖它，
+    // 但对未打包源及详情/播放链路的慢请求仍有兜底价值，且无误伤记录。
     try {
       const httpMod = require('http');
       if (patchSetTimeout(httpMod.ClientRequest && httpMod.ClientRequest.prototype)) { installed += 1; }
@@ -636,56 +631,10 @@ function installHTTPTimeoutFloor() {
       if (patchSetTimeout(netMod.Socket && netMod.Socket.prototype)) { installed += 1; }
     } catch (e) {}
 
-    // 路径A（v31 新增）：全局 setTimeout。axios 1.x 的 Node adapter 先执行
-    // `pe = setTimeout(qe, je)` 再执行 `re.setTimeout(je, qe)`，v30 只 hook 了后者，
-    // 前者 15000ms 先到点触发 abort，故日志仍报 15000ms。这里 hook 全局 setTimeout，
-    // 用「整千毫秒白名单」精准识别 axios 超时定时器并放大，绝不误伤其他定时器。
-    let globalLifted = 0;
-    try {
-      const root = (typeof globalThis !== 'undefined') ? globalThis
-        : (typeof global !== 'undefined' ? global : null);
-      if (!root || typeof root.setTimeout !== 'function') {
-        catflixGlobalTimerState = 'no-global';
-      } else if (root.setTimeout[CATFLIX_GLOBAL_TIMER_GUARD]) {
-        catflixGlobalTimerState = 'already';
-      } else {
-        const originalSetTimeout = root.setTimeout;
-        const patchedSetTimeout = function () {
-          const args = Array.prototype.slice.call(arguments);
-          try {
-            // delay 位于白名单（典型 axios 超时值）且 callback 是函数才放大。
-            // 猫源其他定时器：重试退避非整千、轮询 100/1000ms、keepalive 60s，
-            // 均不落在白名单 → 零误伤。
-            const delay = args[1];
-            if (typeof args[0] === 'function'
-                && typeof delay === 'number' && Number.isFinite(delay)
-                && AXIOS_TIMEOUT_DELAYS.indexOf(delay) >= 0) {
-              args[1] = CATFLIX_TIMEOUT_FLOOR_MS;
-              globalLifted += 1;
-              catflixGlobalTimerLiftCount += 1;
-              // 只在首个放大时打一条日志：证明路径A生效且可诊断，避免每次搜索刷屏。
-              if (catflixGlobalTimerLiftCount === 1) {
-                console.error(`${CATFLIX_PROBE_TAG} 全局 setTimeout 首个 axios 超时定时器已放大`
-                  + ` ${delay}ms → ${CATFLIX_TIMEOUT_FLOOR_MS}ms（后续不再逐条打印）`);
-              }
-            }
-          } catch (e) {}
-          return Reflect.apply(originalSetTimeout, this, args);
-        };
-        Object.defineProperty(patchedSetTimeout, CATFLIX_GLOBAL_TIMER_GUARD, { value: true });
-        root.setTimeout = patchedSetTimeout;
-        catflixGlobalTimerState = 'installed';
-      }
-    } catch (e) {
-      catflixGlobalTimerState = 'failed';
-      console.error(`${CATFLIX_PROBE_TAG} 全局 setTimeout hook 安装失败:`,
-        e && (e.stack || e.message || e));
-    }
-
     if (globalThis) { globalThis[CATFLIX_TIMEOUT_FLOOR_GUARD] = true; }
     console.error(`${CATFLIX_PROBE_TAG} 出站请求超时下限 ${CATFLIX_TIMEOUT_FLOOR_MS}ms 已安装`
-      + `（路径B ${installed}/2 个原型，路径A globalTimer=${catflixGlobalTimerState}）`
-      + `；本次放大 ${globalLifted} 次；本地 /health 不经此路径，不受影响`);
+      + `（路径B ${installed}/2 个原型；搜索超时已下沉 Swift 12s）`
+      + `；本地 /health 不经此路径，不受影响`);
     return installed > 0 ? 'installed' : 'no-prototype';
   } catch (e) {
     console.error(`${CATFLIX_PROBE_TAG} 超时下限安装失败:`, e && (e.stack || e.message || e));
@@ -714,7 +663,7 @@ function installHTTPTimeoutFloor() {
   try { sqlHookState = installSQLModuleFallbackIfNeeded(); } catch (e) {}
   try { tagState = installInstanceTagHeader(); } catch (e) {}
   try {
-    console.error(`${CATFLIX_PROBE_TAG} shims: wasmStub=${wasmStubState} sqlLoadHook=${sqlHookState} instanceTag=${tagState} tlsBypass=${tlsBypassState} timeoutFloor=${timeoutFloorState} globalTimer=${catflixGlobalTimerState} lifted=${catflixGlobalTimerLiftCount}`);
+    console.error(`${CATFLIX_PROBE_TAG} shims: wasmStub=${wasmStubState} sqlLoadHook=${sqlHookState} instanceTag=${tagState} tlsBypass=${tlsBypassState} timeoutFloor=${timeoutFloorState}`);
   } catch (e) {}
 
   try {

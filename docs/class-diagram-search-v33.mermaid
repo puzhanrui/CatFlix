@@ -1,0 +1,163 @@
+classDiagram
+    %% ============ 视图层 ============
+    class SearchView {
+        -query: String
+        -maoResults: [MatchEntry]
+        -searchSerial: UInt64
+        -searchTask: Task
+        -isLoading: Bool
+        +runSearch() Void
+        +progress(snapshot: [MatchEntry]) Void
+        +openMaoDetail(entry: MatchEntry) Void
+    }
+    note for SearchView "progress 回调经代次 serial 保护\n回主线程增量刷新 maoResults"
+
+    class MatchGroupedResultsView {
+        -collection: MatchCollection
+        -collapseThreshold: Int
+        +groupedList() View
+        +filterBar() View
+    }
+    note for MatchGroupedResultsView "collapseThreshold 6→8（可选）\n按 groupKey 分组展示"
+
+    %% ============ 收集器内核 ============
+    class MatchCollector {
+        <<static>>
+        +defaultLimit: Int = 240
+        +perSourceLimit: Int = 3
+        +perSourceBucketCap: Int = 8
+        +defaultTimeout: TimeInterval = 30
+        +collect(keyword, sources, limit, timeout, perSourceLimit, progress) [MatchEntry]
+        +collect(media, sources, limit, timeout, preferOriginal, progress) MatchCollection
+        -ingest(outcome, into, bridge) Void
+        -rankedKeywordEntries(buckets, fallback, perSourceLimit, limit) [MatchEntry]
+        -label(from: String) String
+    }
+    note for MatchCollector "v33: 删除 guard base>=45\n删除哨兵/cancelAll/BatchResult\ngroup.next() 逐源入桶+增量\n全并发 fan-out"
+
+    class KeywordAccumulator {
+        <<new v33>>
+        -buckets: [String: [MatchEntry]]
+        -fallbackByKey: [String: MatchEntry]
+        -searchedSiteKeys: Set~String~
+        -searchedSiteCount: Int
+        -batchID: UInt64
+    }
+    note for KeywordAccumulator "@unchecked Sendable 引用类型\ngroup body 串行写入\n对齐 MiraPlay searchedSiteKeys/_searchedSiteCount/searchBatchID"
+
+    class ConcurrencyGate {
+        <<actor, optional>>
+        -inFlight: Int
+        -limit: Int
+        -waiters: [CheckedContinuation]
+        +acquire() async
+        +release()
+    }
+
+    class BatchResult {
+        <<deleted v33>>
+    }
+    note for BatchResult "原批级哨兵包装(outcome=nil)\n已删除"
+
+    %% ============ 桥接 / 评分 / 治理 ============
+    class PlayBridgeService {
+        -maxTitles: Int = 4
+        -maxSources: Int = 12
+        -concurrencyLimit: Int = 12
+        +searchPool(sources, onlyActive) [MaoSource]
+        +matchScore(title, candidate) Int
+        +candidateTitles(media) [String]
+        +bridge(media, sources, onlyActive) BridgeResult
+        +isPreferredNode(source) Bool
+        +tier(source) Int
+    }
+    note for PlayBridgeService "matchScore 本体/bridge() 零改动\n仅作为组内排序信号参与搜索"
+
+    class SearchOutcome {
+        -title: String
+        -source: MaoSource
+        -items: [VideoItem]
+    }
+    note for SearchOutcome "@unchecked Sendable\n子任务只回传纯值"
+
+    class SearchRanking {
+        <<enum, unchanged>>
+        +weakMatchScore: Int = 45
+        +shortClipSeconds: TimeInterval = 600
+        +veryShortSeconds: TimeInterval = 180
+        +maxPenalty: Int = 80
+        +seconds(remarks) TimeInterval?
+        +penalty(title, remarks) Int
+        +isHardFiltered(title, remarks) Bool
+    }
+    note for SearchRanking "资讯治理全字段/方法保留\n防预告灌水；weakMatchScore 不再作准入"
+
+    class SearchCooldown {
+        <<singleton>>
+        -window: TimeInterval = 60
+        -failedAt: [String: Date]
+        +isCooling(key) Bool
+        +markFailure(key) Void
+        +clear(key) Void
+    }
+
+    %% ============ 网络层 ============
+    class ApiService {
+        <<static>>
+        +search(source, keyword, page) [VideoItem]
+        +fetchDetail(source, id) VodDetail?
+        +resolvePlayGroups(...) (VodDetail, [PlayGroup])
+    }
+    note for ApiService "search 转发保持原样\n非 search 方法零改动"
+
+    class NodeCatClient {
+        <<singleton>>
+        +search(site, keyword) [VideoItem]
+        +playURL(site, flag, id) PlayResult?
+        +fetchSites() [Site]
+        -call(site, endpoint, body, timeout) Data
+        -post(path, body, method, timeout) Data
+    }
+    note for NodeCatClient "search timeout 32s→12s\nplay/detail/config 仍 8s"
+
+    %% ============ 数据模型 ============
+    class MatchEntry {
+        +source: MaoSource
+        +item: VideoItem
+        +score: Int
+        +sourceLabel: String
+        +groupKey: String
+        +id: String
+    }
+
+    class MatchCollection {
+        +entries: [MatchEntry]
+        +hint: String
+        +truncated: Bool
+        +duration: TimeInterval
+        +sourceCount: Int
+        +groupedModels() [MatchGroup]
+    }
+
+    class MaoSource
+    class VideoItem
+
+    %% ============ 关系 ============
+    SearchView --> MatchCollector : collect(keyword:)
+    SearchView --> MatchGroupedResultsView : 提供 collection
+    MatchCollector ..> KeywordAccumulator : 创建并串行写入
+    MatchCollector ..> ConcurrencyGate : 可选并发闸门
+    MatchCollector ..> BatchResult : 已删除
+    MatchCollector --> PlayBridgeService : searchPool/matchScore(排序)/tier
+    MatchCollector --> SearchRanking : isHardFiltered/penalty（保留）
+    MatchCollector --> SearchCooldown : markFailure/clear/isCooling
+    MatchCollector --> ApiService : search(source, keyword)
+    MatchCollector --> MatchEntry : 产出
+    ApiService --> NodeCatClient : node 源 search 转发
+    NodeCatClient --> MaoSource : Site(key, name, type, apiPath)
+    PlayBridgeService --> SearchOutcome : 产出纯值
+    SearchOutcome "1" *-- "n" VideoItem
+    MatchEntry "1" *-- "1" MaoSource
+    MatchEntry "1" *-- "1" VideoItem
+    MatchCollection "1" o-- "n" MatchEntry
+    MatchGroupedResultsView ..> MatchCollection : 消费

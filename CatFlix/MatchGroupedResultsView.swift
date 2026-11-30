@@ -19,7 +19,8 @@ struct MatchGroupedResultsView: View {
     var progressText: String? = nil
 
     /// 超过该组数时筛选栏折叠，显示「还有 M 个源」。
-    private let collapseThreshold = 6
+    /// v33：默认展开源数 6→8，让更多源直接出现在筛选栏（配合全量结果）。
+    private let collapseThreshold = 8
 
     @State private var filterGroupKey: String?
     @State private var filterExpanded = false

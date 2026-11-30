@@ -1,0 +1,66 @@
+sequenceDiagram
+    autonumber
+    actor U as 用户
+    participant SV as SearchView
+    participant MC as MatchCollector
+    participant ACC as KeywordAccumulator
+    participant GATE as ConcurrencyGate(actor)
+    participant API as ApiService
+    participant NC as NodeCatClient
+    participant NODE as Node引擎/spider
+    participant CD as SearchCooldown
+
+    U->>SV: 输入「斗破苍穹年番」/ 提交
+    SV->>SV: searchSerial += 1（代次保护）
+    SV->>SV: searchTask?.cancel()（取消上一轮）
+    SV->>SV: 清空 maoResults / isLoading=true
+    SV->>MC: collect(keyword, sources, progress 闭包)
+
+    MC->>MC: trimmed 归一化
+    MC->>MC: searchPool(sources).filter(isNodeSource) + 冷却过滤（不足8源忽略冷却）
+    MC->>ACC: 创建累加器(batchID, 空 buckets)
+    Note over MC,ACC: v33 删除哨兵/BatchResult/deadline-cancelAll
+
+    rect rgb(232, 245, 233)
+    Note over MC,NODE: 全并发 fan-out 所有源（v33：无分批串行）
+    loop 每个 source in pool
+        MC->>GATE: acquire()（软上限32，可选）
+        GATE-->>MC: 获名额
+        MC->>API: search(source, keyword=trimmed)
+        API->>NC: node 源 → search(site, keyword)
+        NC->>NODE: POST /spider/{key}/3/search {kw}
+        NODE-->>NC: 200 + list（源站已按关键词搜好）
+    end
+    end
+
+    par 快源（0.3~3s）
+        NODE-->>NC: list A（斗破苍穹第三季）
+        NC-->>API: [VideoItem]
+        API-->>MC: SearchOutcome(A)
+        MC->>ACC: searchedSiteCount+1, ingest(透传,无片名准入; 资讯治理照常)
+        MC-->>SV: progress(snapshot)
+        SV->>SV: MainActor: serial 校验 → maoResults=snapshot → 收起 loading
+    and 慢源（≤12s 超时）
+        NODE-->>NC: 超时 / 403
+        NC-->>API: throw
+        API-->>MC: error
+        MC->>CD: markFailure(source.key)（仅该源冷却）
+        MC-->>MC: return nil（放弃该源，无 cancelAll）
+    end
+
+    loop group.next() 逐源接收（按完成顺序）
+        MC->>ACC: ingest → buckets/fallback 更新
+        MC-->>SV: progress(ranked 快照, 每源一次)
+        SV->>SV: MainActor 增量刷新列表
+        MC->>GATE: release()（defer）
+    end
+
+    MC->>ACC: rankedKeywordEntries(buckets, limit=240, perSource=3)
+    ACC-->>MC: 最终 [MatchEntry]（几十源全覆盖）
+    MC-->>SV: return hits
+    SV->>SV: MainActor: serial 校验 → maoResults=hits → isLoading=false
+
+    U->>SV: 点某源条目
+    SV->>SV: setActive(entry.source.key) → commit(.detail)
+
+    Note over NODE: 播放链路 DetailView/PlayResolver/PlayerPresenter/HLSProxy 零改动

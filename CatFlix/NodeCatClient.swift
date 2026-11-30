@@ -65,11 +65,15 @@ final class NodeCatClient {
         return decodeList(data)
     }
 
+    /// v33：单源搜索超时（秒）。透传式搜索 + 全并发 + 逐源增量：
+    /// 快源 0.3-3s 先出，慢源最多 12s 自行放弃，不再依赖 Node hook。
+    /// 真机若慢源误伤明显可调到 15s（仅此常量）。仅用于 search，
+    /// 详情 /play /config 走 call/post 默认 8s，播放链路不受影响。
+    private static let searchTimeout: TimeInterval = 12
+
     func search(site: Site, keyword: String) async throws -> [VideoItem] {
-        // v31：搜索超时 20s → 32s。Node 出站超时下限 30s、批级预算 34s，
-        // 单源 32s 夹在中间才不会"Node 还在等、Swift 已放弃"。
-        // call/post 默认值仍为 8s，详情 /play /config 不变。
-        let data = try await call(site, "search", ["kw": keyword, "key": keyword], timeout: 32)
+        let data = try await call(site, "search", ["kw": keyword, "key": keyword],
+                                  timeout: Self.searchTimeout)
         return decodeList(data).items
     }
 

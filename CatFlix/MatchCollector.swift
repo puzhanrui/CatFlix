@@ -48,19 +48,34 @@ final class MatchCollector {
 
     // MARK: - 集中常量（真机可按体感调，不散落硬编码）
 
-    /// 收集上限：80 条 ≈ 6 条/源 × 13 源，配合按源分桶避免单源灌满列表。
-    static let defaultLimit = 80
+    /// v33：收集上限 80→240。perSourceLimit=3 时 240 可覆盖约 80 个源，
+    /// 实现「几十个源全覆盖」（旧 80÷6≈13 源远不够）。
+    static let defaultLimit = 240
     /// 单个源最多贡献的条目数（按分数取 top-N，非先到先得）。
-    static let perSourceLimit = 6
+    /// v33：6→3，用户要「源全」不是「单源条数多」。
+    static let perSourceLimit = 3
     /// 单源临时候选池上限，控内存；排序阶段再截到 perSourceLimit。
-    static let perSourceBucketCap = 18
-    /// 总硬超时（秒）：单源 search 32s（v31）后需要更大全局预算才跑得到多批；
-    /// Node 出站超时下限 30s、Swift search 32s，批级 34s 才真正对齐。
-    /// 配合增量快照与 60s 失败冷却兜底体感。不再设提前收口门槛。
-    static let defaultTimeout: TimeInterval = 34
+    /// v33：18→8，配合 perSourceLimit=3。
+    static let perSourceBucketCap = 8
+    /// 全局预算（秒）：v33 仅作诊断语义，不再触发任何 deadline 取消。
+    /// 单源生命周期由 NodeCatClient.search 的 12s URLSession 超时独立掌控。
+    static let defaultTimeout: TimeInterval = 30
 
-    /// 批级任务结果：哨兵的 outcome 为 nil（批级 deadline 到点）。
-    /// 用包装类型规避 Optional<Optional<...>> 的解包歧义。
+    /// v33 新增：透传搜索的逐源累加器。子任务只回传纯值 `SearchOutcome?`，
+    /// 由 group body（非 @Sendable）串行写入本引用容器；用 `@unchecked Sendable`
+    /// 引用类型规避「捕获 var 并在并发代码修改」的 Swift 5.9 编译风险。
+    private final class KeywordAccumulator: @unchecked Sendable {
+        var buckets: [String: [MatchEntry]] = [:]
+        var fallbackByKey: [String: MatchEntry] = [:]
+        var searchedSiteKeys: Set<String> = []
+        var searchedSiteCount: Int = 0
+        let batchID: UInt64
+
+        init(batchID: UInt64) { self.batchID = batchID }
+    }
+
+    /// 批级任务结果（collect(media:) 专用，v33 未改动该链路）：
+    /// 哨兵的 outcome 为 nil（批级 deadline 到点）。keyword 搜索链路已不再使用。
     private struct BatchResult: @unchecked Sendable {
         let outcome: PlayBridgeService.SearchOutcome?
     }
@@ -276,12 +291,12 @@ final class MatchCollector {
     /// - Parameters:
     ///   - keyword: 用户输入的搜索词。
     ///   - sources: 全量猫源（内部只取订阅 node 站点）。
-    ///   - limit: 结果上限，默认 80。
-    ///   - timeout: 总硬超时秒数，默认 34。
-    ///   - perSourceLimit: 单个源最多贡献几条，默认 6。
-    ///   - progress: 每批处理完后的结果快照（已排序、已截断）。只传值类型，
+    ///   - limit: 结果上限，默认 240（v33，覆盖几十个源）。
+    ///   - timeout: 全局预算秒数，默认 30（v33，仅诊断用，不再触发取消）。
+    ///   - perSourceLimit: 单个源最多贡献几条，默认 3。
+    ///   - progress: 每源完成后的增量结果快照（已排序、已截断）。只传值类型，
     ///     线程切换由调用方负责；nil 时行为与旧版完全一致。
-    /// - Returns: 已打分过滤、按源限额排序并截断的 MatchEntry 列表（携带命中源）。
+    /// - Returns: 透传入桶、资讯治理、按源限额排序并截断的 MatchEntry 列表（携带命中源）。
     static func collect(keyword: String,
                         sources: [MaoSource],
                         limit: Int = defaultLimit,
@@ -309,151 +324,112 @@ final class MatchCollector {
         let pool = cooled.count < 8 ? allNodeSources : cooled
         guard !pool.isEmpty else { return [] }
 
-        // 记录 pool 位次：仅用于批次内 outcomes 的确定性排序（可信源在前）。
-        var rankByKey: [String: Int] = [:]
-        for (index, source) in pool.enumerated() where rankByKey[source.key] == nil {
-            rankByKey[source.key] = index
-        }
+        // v33：逐源累加器（引用类型），group body 内串行写入，规避并发捕获 var 编译风险。
+        let acc = KeywordAccumulator(batchID: UInt64(Date().timeIntervalSince1970 * 1000))
 
-        // 去重键 = MatchEntry.id（source.key::vod_id）：同一源内同 id 只留一条，
-        // 跨源同名 / 同 vod_id 全部保留。buckets 按源分桶，桶内取 top-N 后再全局截断。
-        var buckets: [String: [MatchEntry]] = [:]
-        // 保底：某源有 base 达标的候选却全被硬过滤时，留其原始最高分 1 条，不整源消失。
-        var fallbackByKey: [String: MatchEntry] = [:]
-
-        searchLoop: for batchStart in stride(from: 0, to: pool.count, by: bridge.concurrencyLimit) {
-            // 只由取消 / deadline / limit / 搜完全部源收口；不做「首批拿到几条就返回」。
-            // 上限判断用分桶后的实际条数，避免单源候选过多提前占满计数。
-            if Task.isCancelled { break }
-            if Date() >= deadline { break }
-            if Self.rankedKeywordEntries(buckets,
-                                         fallback: fallbackByKey,
-                                         perSourceLimit: perSourceLimit,
-                                         limit: limit).count >= max(0, limit) { break }
-
-            let end = min(batchStart + bridge.concurrencyLimit, pool.count)
-            let batch = Array(pool[batchStart..<end])
-            let remaining = max(0, deadline.timeIntervalSinceNow)
-
-            // 与 collect(media:) 同款批级 deadline 竞速：慢源不会拖死整次搜索。
-            let outcomes: [PlayBridgeService.SearchOutcome?] =
-                await withTaskGroup(of: BatchResult.self) { group in
-                    for source in batch {
-                        group.addTask {
-                            do {
-                                let items = try await ApiService.search(source: source,
-                                                                       keyword: trimmed)
-                                SearchCooldown.shared.clear(source.key)
-                                return BatchResult(outcome: PlayBridgeService.SearchOutcome(
-                                    title: trimmed, source: source, items: items
-                                ))
-                            } catch {
-                                // 批级 deadline 主动取消不算失败，只有真实 403 / 超时才冷却。
-                                if !Task.isCancelled {
-                                    SearchCooldown.shared.markFailure(source.key)
-                                }
-                                return BatchResult(outcome: PlayBridgeService.SearchOutcome(
-                                    title: trimmed, source: source, items: []
-                                ))
-                            }
-                        }
+        // v33 透传式搜索：一次性 fan-out 全部源，无分批 / 无哨兵 / 无 cancelAll。
+        // 每源按自己的 URLSession 12s 超时独立生死；group.next() 按完成顺序接收，
+        // 快源先入桶先上屏，慢源后到不丢。deadline 只用于停止继续接收，不 cancel 在途源。
+        await withTaskGroup(of: PlayBridgeService.SearchOutcome?.self) { group in
+            for source in pool {
+                group.addTask {
+                    do {
+                        let items = try await ApiService.search(source: source, keyword: trimmed)
+                        SearchCooldown.shared.clear(source.key)
+                        return PlayBridgeService.SearchOutcome(
+                            title: trimmed, source: source, items: items
+                        )
+                    } catch {
+                        // 只有该源真实失败（403/超时）才冷却；绝无批级取消误伤。
+                        if !Task.isCancelled { SearchCooldown.shared.markFailure(source.key) }
+                        return nil
                     }
-                    group.addTask {
-                        if remaining > 0 {
-                            try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
-                        }
-                        return BatchResult(outcome: nil)
-                    }
-                    var collected: [PlayBridgeService.SearchOutcome?] = []
-                    while let result = await group.next() {
-                        if result.outcome == nil {
-                            group.cancelAll()
-                            break
-                        }
-                        collected.append(result.outcome)
-                    }
-                    return collected
-                }
-
-            // task group 返回顺序不确定；先按 tier + pool 位次排好，再串行打分写入。
-            let ordered = outcomes.compactMap { $0 }.sorted { lhs, rhs in
-                let lt = PlayBridgeService.tier(lhs.source)
-                let rt = PlayBridgeService.tier(rhs.source)
-                if lt != rt { return lt < rt }
-                let li = rankByKey[lhs.source.key] ?? Int.max
-                let ri = rankByKey[rhs.source.key] ?? Int.max
-                return li < ri
-            }
-
-            for outcome in ordered {
-                let bonus = PlayBridgeService.isPreferredNode(outcome.source) ? 10 : 0
-                let nodeBonus = outcome.source.isNodeSource ? 3 : 0
-                let label = Self.label(from: outcome.source.name)
-
-                for item in outcome.items where !item.vod_name.isEmpty {
-                    let nameKey = item.vod_name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !nameKey.isEmpty else { continue }
-
-                    // 弱匹配过滤：复用 bridge() 的 matchScore，不改动其行为。
-                    let base = bridge.matchScore(trimmed, item.vod_name)
-                    guard base >= SearchRanking.weakMatchScore else { continue }
-
-                    let rawScore = base + bonus + nodeBonus
-                    let fallback = MatchEntry(source: outcome.source,
-                                              item: item,
-                                              score: max(1, rawScore),
-                                              sourceLabel: label,
-                                              groupKey: outcome.source.key)
-                    // 保底取该源未罚分的最高分候选，防止整源被硬过滤后消失。
-                    if let current = fallbackByKey[fallback.groupKey] {
-                        if fallback.score > current.score { fallbackByKey[fallback.groupKey] = fallback }
-                    } else {
-                        fallbackByKey[fallback.groupKey] = fallback
-                    }
-
-                    if SearchRanking.isHardFiltered(title: item.vod_name,
-                                                    remarks: item.vod_remarks) { continue }
-
-                    let penalty = SearchRanking.penalty(title: item.vod_name,
-                                                        remarks: item.vod_remarks)
-                    let score = max(1, rawScore - penalty)
-                    let entry = MatchEntry(source: outcome.source,
-                                           item: item,
-                                           score: score,
-                                           sourceLabel: label,
-                                           groupKey: outcome.source.key)
-
-                    // 分桶内按 entry.id 去重（source.key::vod_id），同源同 id 留高分。
-                    var bucket = buckets[entry.groupKey] ?? []
-                    if let index = bucket.firstIndex(where: { $0.id == entry.id }) {
-                        if bucket[index].score >= score { continue }
-                        bucket[index] = entry
-                    } else {
-                        bucket.append(entry)
-                    }
-                    // 临时候选池只留分数最高的 perSourceBucketCap 条，控内存。
-                    if bucket.count > Self.perSourceBucketCap {
-                        bucket.sort { lhs, rhs in
-                            if lhs.score != rhs.score { return lhs.score > rhs.score }
-                            return lhs.item.vod_name < rhs.item.vod_name
-                        }
-                        bucket = Array(bucket.prefix(Self.perSourceBucketCap))
-                    }
-                    buckets[entry.groupKey] = bucket
                 }
             }
 
-            // 增量快照：progress 与最终返回共用同一函数，保证逐批刷新顺序不跳动。
-            progress?(Self.rankedKeywordEntries(buckets,
-                                                fallback: fallbackByKey,
-                                                perSourceLimit: perSourceLimit,
-                                                limit: limit))
+            // 逐源接收：每收到一个源立即入桶 + 回调一次增量快照。
+            while let maybe = await group.next() {
+                if Date() >= deadline { break }   // 仅停止接收，绝不 cancelAll
+                guard let outcome = maybe else { continue }
+                acc.searchedSiteKeys.insert(outcome.source.key)
+                acc.searchedSiteCount += 1
+                Self.ingest(outcome: outcome, into: acc, keyword: trimmed,
+                            bridge: bridge, perSourceBucketCap: Self.perSourceBucketCap)
+                // 真正增量：每源完成即回快照（快源 <3s 即上屏）。
+                progress?(Self.rankedKeywordEntries(acc.buckets,
+                                                    fallback: acc.fallbackByKey,
+                                                    perSourceLimit: perSourceLimit,
+                                                    limit: limit))
+            }
         }
 
-        return Self.rankedKeywordEntries(buckets,
-                                         fallback: fallbackByKey,
+        return Self.rankedKeywordEntries(acc.buckets,
+                                         fallback: acc.fallbackByKey,
                                          perSourceLimit: perSourceLimit,
                                          limit: limit)
+    }
+
+    /// v33：把单个源的结果透传入桶。
+    /// 片名分数仅作排序信号（0 也照常入桶），绝不作为准入；资讯治理照常保留。
+    private static func ingest(outcome: PlayBridgeService.SearchOutcome,
+                               into acc: KeywordAccumulator,
+                               keyword: String,
+                               bridge: PlayBridgeService,
+                               perSourceBucketCap: Int) {
+        let bonus = PlayBridgeService.isPreferredNode(outcome.source) ? 10 : 0
+        let nodeBonus = outcome.source.isNodeSource ? 3 : 0
+        let label = Self.label(from: outcome.source.name)
+
+        for item in outcome.items where !item.vod_name.isEmpty {
+            let nameKey = item.vod_name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !nameKey.isEmpty else { continue }
+
+            // v33：删除二次片名准入 guard。源站蜘蛛已按 kw 搜索，返回即相关；
+            // matchScore 降级为「同组内排序信号」，分数低也照常入桶，只是排后面。
+            let rankingHint = bridge.matchScore(keyword, item.vod_name)  // 0...100，仅排序用
+            let rawScore = rankingHint + bonus + nodeBonus
+            let fallback = MatchEntry(source: outcome.source,
+                                      item: item,
+                                      score: max(1, rawScore),
+                                      sourceLabel: label,
+                                      groupKey: outcome.source.key)
+            // 保底取该源未罚分的最高分候选，防止整源被硬过滤后消失。
+            if let current = acc.fallbackByKey[fallback.groupKey] {
+                if fallback.score > current.score { acc.fallbackByKey[fallback.groupKey] = fallback }
+            } else {
+                acc.fallbackByKey[fallback.groupKey] = fallback
+            }
+
+            if SearchRanking.isHardFiltered(title: item.vod_name,
+                                            remarks: item.vod_remarks) { continue }
+
+            let penalty = SearchRanking.penalty(title: item.vod_name,
+                                                remarks: item.vod_remarks)
+            let score = max(1, rawScore - penalty)
+            let entry = MatchEntry(source: outcome.source,
+                                   item: item,
+                                   score: score,
+                                   sourceLabel: label,
+                                   groupKey: outcome.source.key)
+
+            // 分桶内按 entry.id 去重（source.key::vod_id），同源同 id 留高分。
+            var bucket = acc.buckets[entry.groupKey] ?? []
+            if let index = bucket.firstIndex(where: { $0.id == entry.id }) {
+                if bucket[index].score >= score { continue }
+                bucket[index] = entry
+            } else {
+                bucket.append(entry)
+            }
+            // 临时候选池只留分数最高的 perSourceBucketCap 条，控内存。
+            if bucket.count > perSourceBucketCap {
+                bucket.sort { lhs, rhs in
+                    if lhs.score != rhs.score { return lhs.score > rhs.score }
+                    return lhs.item.vod_name < rhs.item.vod_name
+                }
+                bucket = Array(bucket.prefix(perSourceBucketCap))
+            }
+            acc.buckets[entry.groupKey] = bucket
+        }
     }
 
     // MARK: - 工具
