@@ -3,15 +3,26 @@ import SwiftUI
 /// 首页（DiscoverView）—— TMDB 内容发现（P-01 / K8）。
 /// 启动期唯一数据源是 TmdbService（Net.session HTTP）；
 /// 全文件不得出现 ApiService.fetchList / NodeCatClient / NodeRunner.ensureStarted。
+/// v38：按竞品图2改造——顶部悬浮「源 / 分类」胶囊下拉、大幅轮播海报、
+/// 「TMDB 每周趋势」/「今日趋势」横滑栏目与安全的页内「查看更多」展开。
 struct DiscoverView: View {
     @EnvironmentObject var selection: SelectionManager
-    @EnvironmentObject var library: LibraryStore
+    /// 顶部源胶囊：切换 active key 只改 SourceManager.activeKey，不触发任何 Node 启动。
+    @EnvironmentObject var sourceManager: SourceManager
 
     @State private var feeds: [Feed] = Feed.blankFeeds
     @State private var heroItems: [TmdbMedia] = []
     @State private var heroIndex = 0
     @State private var isLoading = true
     @State private var errorMessage: String?
+    /// 右侧分类下拉（真实筛选首页 feed 与轮播）。
+    @State private var category: String = "全部"
+    /// 「查看更多」：页内展开条目，不触发会启动 Node 的遗留猫源 CatalogView。
+    @State private var expandedFeedId: String?
+
+    private let categories = ["全部", "电影", "剧集"]
+    private let movieFeedIDs: Set<String> = ["now_playing", "popular_movies", "top_rated"]
+    private let tvFeedIDs: Set<String> = ["popular_tv"]
 
     private struct Feed: Identifiable {
         let id: String
@@ -20,18 +31,18 @@ struct DiscoverView: View {
         var error: String?
         var loading: Bool = true
 
+        /// 标题只做本地展示，缓存按 id 匹配，改动标题不影响历史快照反序列化。
         static let blankFeeds: [Feed] = [
-            Feed(id: "now_playing", title: "正在热映"),
-            Feed(id: "popular_movies", title: "热门电影"),
-            Feed(id: "popular_tv", title: "热门剧集"),
-            Feed(id: "top_rated", title: "高分榜")
+            Feed(id: "now_playing", title: "TMDB 每周趋势"),
+            Feed(id: "popular_movies", title: "今日趋势"),
+            Feed(id: "popular_tv", title: "热播剧集"),
+            Feed(id: "top_rated", title: "高分电影")
         ]
     }
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 22) {
-                header
                 content
             }
             .padding(.bottom, 36)
@@ -41,44 +52,114 @@ struct DiscoverView: View {
             // 缓存优先：有快照时秒显并静默后台刷新；无快照时才走全屏 loading。
             Task { await load(force: false) }
         }
+        // iOS 15 单参数闭包；切分类后轮播从头开始，避免越界索引。
+        .onChange(of: category) { _ in heroIndex = 0 }
     }
 
-    private var header: some View {
-        HStack(alignment: .firstTextBaseline) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("专属好剧")
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                    .foregroundColor(AppTheme.ink)
-                Text("TMDB 每日精选 · 海报 / 评分 / 简介自动刮削")
-                    .font(.caption)
-                    .foregroundColor(AppTheme.secondary)
-            }
-            Spacer()
-            // v16：日历入口并入「视频」Tab 顶部；只设 route，不引入任何猫源/Node 调用。
+    // MARK: - 顶部悬浮胶囊（图2）
+
+    private var topControls: some View {
+        HStack(spacing: 8) {
+            sourceMenu
+            categoryMenu
+            Spacer(minLength: 0)
+            // 保留日历入口：只设 route，不引入任何猫源/Node 调用。
             Button {
                 selection.showCalendar = true
             } label: {
                 Image(systemName: "calendar")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(AppTheme.accent)
-                    .frame(width: 40, height: 40)
-                    .background(AppTheme.chipFill)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Color(hex: "1F1D24").opacity(0.68))
                     .clipShape(Circle())
+                    .overlay(Circle().stroke(Color.white.opacity(0.28), lineWidth: 0.8))
             }
             .buttonStyle(PlainButtonStyle())
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 4)
     }
+
+    private var sourceMenu: some View {
+        Menu {
+            if sourceManager.sources.isEmpty {
+                Text("暂无可用源，请到「设置 → 诊断与订阅」刷新订阅")
+            } else {
+                ForEach(sourceManager.sources, id: \.key) { source in
+                    Button {
+                        sourceManager.setActive(source.key)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(source.name)
+                            if source.key == sourceManager.activeKey {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            capsuleLabel {
+                HStack(spacing: 6) {
+                    Image(systemName: "rectangle.stack")
+                    Text(sourceManager.active?.name ?? "选择源")
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.caption2)
+                }
+            }
+        }
+    }
+
+    private var categoryMenu: some View {
+        Menu {
+            ForEach(categories, id: \.self) { item in
+                Button {
+                    category = item
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(item)
+                        if item == category {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            capsuleLabel {
+                HStack(spacing: 6) {
+                    Image(systemName: "square.stack.3d.up")
+                    Text(category == "全部" ? "TMDB" : "TMDB · \(category)")
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.caption2)
+                }
+            }
+        }
+    }
+
+    /// 半透明深色胶囊 + 白字 + 细描边，悬浮覆盖在大图上。
+    @ViewBuilder
+    private func capsuleLabel<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .font(.subheadline.weight(.semibold))
+            .foregroundColor(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Color(hex: "1F1D24").opacity(0.68))
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 0.8))
+    }
+
+    // MARK: - 主体
 
     @ViewBuilder
     private var content: some View {
-        if isLoading && heroItems.isEmpty {
+        if isLoading && visibleHeroItems.isEmpty {
             ProgressView("正在从 TMDB 整理推荐…")
                 .foregroundColor(AppTheme.secondary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 120)
-        } else if heroItems.isEmpty {
+        } else if visibleHeroItems.isEmpty {
             EmptyStateView(
                 systemImage: "wifi.exclamationmark",
                 title: errorMessage == nil ? "暂时没有内容" : "加载失败",
@@ -87,82 +168,75 @@ struct DiscoverView: View {
             ) { Task { await load() } }
             .padding(.horizontal, 8)
         } else {
-            heroCarousel
+            heroSection
             pageDots
-            ForEach(feeds) { feed in
+            ForEach(filteredFeeds) { feed in
                 sectionView(feed)
             }
         }
     }
 
+    private var heroSection: some View {
+        ZStack(alignment: .top) {
+            heroCarousel
+            topControls
+                .padding(.horizontal, 14)
+                .padding(.top, 14)
+        }
+    }
+
     private var heroCarousel: some View {
-        TabView(selection: $heroIndex) {
-            ForEach(Array(heroItems.enumerated()), id: \.offset) { index, media in
+        TabView(selection: Binding(
+            get: { safeHeroIndex },
+            set: { heroIndex = $0 }
+        )) {
+            ForEach(Array(visibleHeroItems.enumerated()), id: \.offset) { index, media in
                 Button {
                     openDetail(media)
                 } label: {
                     ZStack(alignment: .bottomLeading) {
                         TmdbBackdrop(path: media.backdropPath.isEmpty
                                      ? media.posterPath : media.backdropPath)
-                            .frame(height: 420)
+                            .frame(height: 460)
 
                         LinearGradient(
                             colors: [
-                                Color.black.opacity(0.02),
-                                Color.black.opacity(0.22),
-                                Color.black.opacity(0.88)
+                                Color.black.opacity(0.04),
+                                Color.black.opacity(0.25),
+                                Color.black.opacity(0.92)
                             ],
                             startPoint: .top,
                             endPoint: .bottom
                         )
-                        .frame(height: 420)
+                        .frame(height: 460)
 
-                        VStack(alignment: .leading, spacing: 10) {
+                        // 图2：只保留大号艺术字片名 + 年份·评分，去掉「找资源 / 我在追的」按钮。
+                        VStack(alignment: .leading, spacing: 12) {
                             Text(media.displayName())
-                                .font(.system(size: 28, weight: .bold, design: .rounded))
+                                .font(.system(size: 38, weight: .black, design: .rounded))
                                 .foregroundColor(.white)
                                 .lineLimit(2)
-
-                            HStack(spacing: 8) {
-                                if media.voteAverage > 0 {
-                                    InfoTag(rating: media.voteAverage, color: AppTheme.orange)
-                                }
-                                InfoTag(text: media.year(), color: AppTheme.blue)
-                                InfoTag(text: media.isMovie() ? "电影" : "剧集", color: AppTheme.pink)
-                            }
-
-                            if !media.overview.isEmpty {
-                                Text(media.overview)
-                                    .font(.footnote)
-                                    .foregroundColor(.white.opacity(0.82))
-                                    .lineLimit(2)
-                            }
+                                .shadow(color: Color.black.opacity(0.55), radius: 8, x: 0, y: 3)
 
                             HStack(spacing: 10) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "play.fill")
-                                        .font(.caption)
-                                    Text("找资源")
-                                        .font(.subheadline.weight(.semibold))
+                                if media.voteAverage > 0 {
+                                    Text(String(format: "★ %.1f", media.voteAverage))
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundColor(.white)
                                 }
-                                .foregroundColor(.black)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 9)
-                                .background(Capsule().fill(Color.white))
-
-                                HStack(spacing: 5) {
-                                    Image(systemName: library.isInWatchlist(media) ? "bookmark.fill" : "bookmark")
-                                    Text("我在追的")
-                                }
-                                .font(.subheadline.weight(.medium))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 9)
-                                .background(Capsule().fill(Color.white.opacity(0.18)))
+                                Text(media.year())
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundColor(.white.opacity(0.9))
+                                Text(media.isMovie() ? "电影" : "剧集")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundColor(.white.opacity(0.86))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(Color.white.opacity(0.18)))
                             }
-                            .padding(.top, 4)
                         }
                         .padding(20)
+                        .padding(.bottom, 22)
                     }
                 }
                 .buttonStyle(PlainButtonStyle())
@@ -170,32 +244,35 @@ struct DiscoverView: View {
             }
         }
         .tabViewStyle(PageTabViewStyle(indexDisplayMode: .never))
-        .frame(height: 420)
+        .frame(height: 460)
         .clipped()
-        .cornerRadius(30)
+        .cornerRadius(28)
         .shadow(color: Color.black.opacity(0.18), radius: 18, x: 0, y: 10)
         .padding(.horizontal, 14)
     }
 
     private var pageDots: some View {
         HStack(spacing: 6) {
-            ForEach(Array(heroItems.prefix(8).indices), id: \.self) { index in
+            ForEach(Array(visibleHeroItems.prefix(8).indices), id: \.self) { index in
                 Circle()
-                    .fill(index == heroIndex ? AppTheme.accent : Color.gray.opacity(0.35))
-                    .frame(width: index == heroIndex ? 8 : 6,
-                           height: index == heroIndex ? 8 : 6)
-                    .animation(.easeInOut, value: heroIndex)
+                    .fill(index == safeHeroIndex ? AppTheme.accent : Color.gray.opacity(0.35))
+                    .frame(width: index == safeHeroIndex ? 8 : 6,
+                           height: index == safeHeroIndex ? 8 : 6)
+                    .animation(.easeInOut, value: safeHeroIndex)
             }
         }
+        .frame(maxWidth: .infinity)
     }
 
     private func sectionView(_ feed: Feed) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            // P0：隐藏「更多」入口，避免触发遗留猫源 CatalogView（会启动 Node）。
             SectionHeader(title: feed.title,
                           subtitle: "\(feed.items.count) 部作品",
-                          actionTitle: nil,
-                          action: nil)
+                          actionTitle: "查看更多",
+                          action: {
+                              // 页内展开：绝不进入遗留猫源 CatalogView（会启动 Node）。
+                              expandedFeedId = (expandedFeedId == feed.id) ? nil : feed.id
+                          })
 
             if feed.loading && feed.items.isEmpty {
                 ProgressView()
@@ -219,13 +296,21 @@ struct DiscoverView: View {
                 }
                 .padding(.horizontal, 16)
             } else {
+                let items = expandedFeedId == feed.id ? feed.items : Array(feed.items.prefix(14))
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 14) {
-                        ForEach(feed.items.prefix(14)) { media in
+                        ForEach(items) { media in
                             Button {
                                 openDetail(media)
                             } label: {
-                                PosterCard(tmdb: media, width: 112)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    PosterCard(tmdb: media, width: 112)
+                                    // 图2：海报下方补一行「年份 · 评分」（片名已在卡片内）。
+                                    Text("\(media.year()) · \(ratingText(media))")
+                                        .font(.caption2)
+                                        .foregroundColor(AppTheme.secondary)
+                                        .lineLimit(1)
+                                }
                             }
                             .buttonStyle(PlainButtonStyle())
                         }
@@ -235,6 +320,34 @@ struct DiscoverView: View {
                 }
             }
         }
+    }
+
+    // MARK: - 分类筛选 / 轮播兜底
+
+    private var filteredFeeds: [Feed] {
+        switch category {
+        case "电影": return feeds.filter { movieFeedIDs.contains($0.id) }
+        case "剧集": return feeds.filter { tvFeedIDs.contains($0.id) }
+        default: return feeds
+        }
+    }
+
+    /// 筛选后轮播只取当前可见栏目的条目；优先带剧照的，缺失时用可见栏目第一条兜底。
+    private var visibleHeroItems: [TmdbMedia] {
+        guard category != "全部" else { return heroItems }
+        let candidates = filteredFeeds.flatMap { $0.items }
+        guard !candidates.isEmpty else { return heroItems }
+        let withBackdrop = candidates.filter { !$0.backdropPath.isEmpty }
+        return Array((withBackdrop.isEmpty ? candidates : withBackdrop).prefix(6))
+    }
+
+    private var safeHeroIndex: Int {
+        guard !visibleHeroItems.isEmpty else { return 0 }
+        return min(max(heroIndex, 0), visibleHeroItems.count - 1)
+    }
+
+    private func ratingText(_ media: TmdbMedia) -> String {
+        media.voteAverage > 0 ? String(format: "★ %.1f", media.voteAverage) : "暂无评分"
     }
 
     // MARK: - 行为（启动期只走 TMDB / Net.session）
