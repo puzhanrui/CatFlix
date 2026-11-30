@@ -117,11 +117,7 @@ jobs:
             REL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/${{ github.repository }}/releases/tags/$RELEASE_TAG")
-            RELEASE_ID=$(echo "$REL" | python3 -c "import json,sys
-try:
- print(json.load(sys.stdin)['id'])
-except Exception:
- pass" 2>/dev/null || true)
+            RELEASE_ID=$(echo "$REL" | python3 -c "import json,sys; d=json.loads(sys.stdin.read(),strict=False); print(d.get('id',''))" 2>/dev/null || true)
             if [ -n "$RELEASE_ID" ]; then echo "release_id=$RELEASE_ID"; break; fi
             echo "release-id retry $i"
             sleep 8
