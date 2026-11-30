@@ -15,6 +15,9 @@ on:
         default: 'CatFlix-release.ipa'
         type: string
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-latest
@@ -108,6 +111,29 @@ jobs:
           fi
           echo "Uploading to release tag: $RELEASE_TAG as $IPA_NAME"
           cp build/CatFlix.ipa "build/$IPA_NAME"
-          gh release upload "$RELEASE_TAG" "build/$IPA_NAME" \
-            --repo "${{ github.repository }}" --clobber
-          echo "Release upload done."
+          # 先拿 release id（带重试，规避间歇 502）
+          RELEASE_ID=""
+          for i in 1 2 3 4 5 6 7 8; do
+            REL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/releases/tags/$RELEASE_TAG")
+            RELEASE_ID=$(echo "$REL" | python3 -c "import json,sys
+try:
+ print(json.load(sys.stdin)['id'])
+except Exception:
+ pass" 2>/dev/null || true)
+            if [ -n "$RELEASE_ID" ]; then echo "release_id=$RELEASE_ID"; break; fi
+            echo "release-id retry $i"
+            sleep 8
+          done
+          if [ -z "$RELEASE_ID" ]; then echo "ERROR: cannot resolve release id"; exit 1; fi
+          UPLOAD_URL="https://uploads.github.com/repos/${{ github.repository }}/releases/$RELEASE_ID/assets?name=$IPA_NAME"
+          for i in 1 2 3 4 5 6; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+              --data-binary @"build/$IPA_NAME" "$UPLOAD_URL")
+            echo "upload attempt $i: http=$code"
+            if [ "$code" = "201" ]; then echo "Release upload done."; exit 0; fi
+            sleep 10
+          done
+          echo "ERROR: release upload failed after retries"; exit 1
