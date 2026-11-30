@@ -229,25 +229,54 @@ struct PosterCard: View {
     var width: CGFloat = 112
     // 非空时图片走 TmdbImage 双域名回退（K4）；为空则沿用猫源原图。
     private let tmdbPath: String?
+    /// 角标样式：TMDB 走「★评分」，猫源走「vod_remarks 原文」，无角标则标题下补一行。
+    private let badgeStyle: BadgeStyle
+
+    private enum BadgeStyle {
+        case rating
+        case remarks
+        case none
+    }
 
     init(item: VideoItem, width: CGFloat = 112) {
         self.item = item
         self.width = width
         self.tmdbPath = nil
+        // 猫源海报：remarks 非空即在右上角展示原文胶囊（如「更新至218」「55集」）。
+        self.badgeStyle = (item.vod_remarks?.isEmpty == false) ? .remarks : .none
     }
 
     /// TMDB 适配重载：仅展示用 VideoItem（K5），图片与评角标来自 TmdbMedia。
+    /// 角标行为（黑色半透明 ★评分胶囊）保持原样，不受猫源新角标影响。
     init(tmdb: TmdbMedia, width: CGFloat = 112) {
         self.item = tmdb.toVideoItem()
         self.width = width
         self.tmdbPath = tmdb.posterPath
+        self.badgeStyle = .rating
     }
 
     /// TMDB 映射的 vod_remarks 形如 "★ 8.7"，用作右上角评分角标。
     private var ratingText: String? {
-        guard let remarks = item.vod_remarks, remarks.hasPrefix("★") else { return nil }
+        guard case .rating = badgeStyle,
+              let remarks = item.vod_remarks, remarks.hasPrefix("★") else { return nil }
         let value = String(remarks.dropFirst()).trimmingCharacters(in: .whitespaces)
         return value.isEmpty ? nil : value
+    }
+
+    /// 猫源海报右上角角标：直接展示 vod_remarks 原文（如「更新至218」「55集」）。
+    private var badgeRemarksText: String? {
+        guard case .remarks = badgeStyle,
+              let remarks = item.vod_remarks, !remarks.isEmpty else { return nil }
+        return remarks
+    }
+
+    /// 角标已占用时，标题下方不再重复显示 remarks。
+    private var hasOverlayBadge: Bool {
+        switch badgeStyle {
+        case .rating: return ratingText != nil
+        case .remarks: return badgeRemarksText != nil
+        case .none: return false
+        }
     }
 
     var body: some View {
@@ -261,15 +290,7 @@ struct PosterCard: View {
                         .stroke(AppTheme.stroke, lineWidth: 0.8)
                 )
                 .overlay(alignment: .topTrailing) {
-                    if let rating = ratingText {
-                        Text(rating)
-                            .font(.caption2.weight(.bold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Capsule().fill(Color.black.opacity(0.62)))
-                            .padding(6)
-                    }
+                    badgeOverlay
                 }
                 .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 4)
 
@@ -278,7 +299,7 @@ struct PosterCard: View {
                 .foregroundColor(AppTheme.ink)
                 .lineLimit(1)
 
-            if ratingText == nil, let remarks = item.vod_remarks, !remarks.isEmpty {
+            if !hasOverlayBadge, let remarks = item.vod_remarks, !remarks.isEmpty {
                 Text(remarks)
                     .font(.caption2)
                     .foregroundColor(AppTheme.secondary)
@@ -286,6 +307,35 @@ struct PosterCard: View {
             }
         }
         .frame(width: width, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var badgeOverlay: some View {
+        switch badgeStyle {
+        case .rating:
+            if let rating = ratingText {
+                Text(rating)
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.black.opacity(0.62)))
+                    .padding(6)
+            }
+        case .remarks:
+            if let remarks = badgeRemarksText {
+                Text(remarks)
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(AppTheme.orange))
+                    .padding(6)
+            }
+        case .none:
+            EmptyView()
+        }
     }
 
     @ViewBuilder

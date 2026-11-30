@@ -122,6 +122,9 @@ struct ContentView: View {
                 .padding(.trailing, 16)
             }
             .background(AppTheme.pageBackground)
+
+        case .sourceConfig:
+            SourceConfigView()
         }
     }
 }

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject var sourceManager: SourceManager
+    @EnvironmentObject var selection: SelectionManager
     @AppStorage("appearanceMode") private var appearanceMode = 0
     @AppStorage("catflix_cache_cleared") private var cacheCleared = false
     /// TMDB 自定义接口配置开关的唯一可写点；key 与 TmdbConfig.enabledKey 逐字一致。
@@ -137,6 +138,11 @@ struct SettingsView: View {
                                    detail: "查看 Node 猫源引擎启动记录（排查闪退）") {
                             // 架构 §6.1：入口保留，改为跳转日志中心并聚合引擎细节。
                             showLogCenter = true
+                        }
+                        settingRow(icon: "globe", title: "源配置中心",
+                                   detail: "打开源引擎自带的 /website 页面配置猫源与订阅") {
+                            let serial = selection.nextNavigationSerial()
+                            selection.commit(.sourceConfig, for: serial)
                         }
                     }
                 }

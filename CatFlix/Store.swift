@@ -161,6 +161,8 @@ enum AppRoute: Identifiable {
     // v16：匹配资源页（可返回的 fullScreenCover）与日历入口。
     case matchResources(TmdbMedia)
     case calendar
+    // v34：源配置中心（WKWebView 打开源引擎自带的 /website 页面）。
+    case sourceConfig
 
     var id: String {
         switch self {
@@ -170,6 +172,7 @@ enum AppRoute: Identifiable {
         case .player(let session): return "player-\(session.id.uuidString)"
         case .matchResources(let media): return "match-\(media.mediaType)-\(media.id)"
         case .calendar: return "calendar"
+        case .sourceConfig: return "source-config"
         }
     }
 }

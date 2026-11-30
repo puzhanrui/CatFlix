@@ -126,9 +126,9 @@ struct SearchView: View {
                 .padding(.vertical, 120)
             }
         } else if scope == .mao {
-            // UI 改造第 2 批：猫源结果按源分组展示（进度 / 筛选 / 换平台由共享组件负责）。
-            // 点条目走第 1 批已改好的 openMaoDetail：切命中源 → 同步提交真实猫源详情。
-            MatchGroupedResultsView(
+            // v34：猫源结果改为「左侧分类栏 + 双列海报网格」；
+            // 点条目仍走 openMaoDetail：切命中源 → 同步提交真实猫源详情。
+            MaoSearchBoardView(
                 collection: MatchCollection(entries: maoResults),
                 onPick: { entry in openMaoDetail(entry) },
                 searchingSiteCount: sourceManager.sources.count

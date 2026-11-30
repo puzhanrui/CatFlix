@@ -71,6 +71,12 @@ final class NodeCatClient {
     /// 详情 /play /config 走 call/post 默认 8s，播放链路不受影响。
     private static let searchTimeout: TimeInterval = 12
 
+    // v34：仅详情接口提高超时并做一次瞬时失败重试；搜索 / 播放 / 站点清单全部沿用原策略。
+    /// 详情单请求超时（秒）：慢源详情解析常比 8s 略长，放宽到 15s。
+    private static let detailTimeout: TimeInterval = 15
+    /// 两次详情请求之间的退避（纳秒）：0.3s，给瞬时抖动留恢复窗口。
+    private static let retryDelayNs: UInt64 = 300_000_000
+
     func search(site: Site, keyword: String) async throws -> [VideoItem] {
         let data = try await call(site, "search", ["kw": keyword, "key": keyword],
                                   timeout: Self.searchTimeout)
@@ -78,7 +84,8 @@ final class NodeCatClient {
     }
 
     func detail(site: Site, id: String) async throws -> VodDetail? {
-        let data = try await call(site, "detail", ["id": id, "ids": id])
+        // v34：仅这里走「15s 超时 + 单次瞬时失败重试」，下方宽容解析逻辑完全不动。
+        let data = try await callDetailWithRetry(site, id)
         let dec = JSONDecoder()
         if let resp = try? dec.decode(VodDetailResponse.self, from: data) {
             return resp.list.first
@@ -98,6 +105,64 @@ final class NodeCatClient {
             if !d.vod_name.isEmpty { return d }
         }
         return nil
+    }
+
+    /// v34：详情专用请求——15s 超时，瞬时失败（5xx / 网络抖动）退避 0.3s 后重试一次。
+    /// 非瞬时错误立即抛出；第 2 次失败记 error 并抛出。与 call()/post() 默认 8s 完全隔离。
+    private func callDetailWithRetry(_ site: Site, _ id: String) async throws -> Data {
+        // 与原 call(site,"detail") 行为一致：请求前确保引擎就绪。
+        guard await NodeRunner.shared.ensureStarted() else {
+            throw NodeError.notReady
+        }
+        let path = "\(site.api)/detail"
+        let body: [String: Any] = ["id": id, "ids": id]
+        do {
+            return try await post(path, body: body, method: "POST", timeout: Self.detailTimeout)
+        } catch {
+            guard Self.isRetryableTransient(error) else { throw error }
+            AppLogger.shared.log(.warn,
+                                 "detail 瞬时失败，重试1次：\(Self.briefError(error))",
+                                 screen: "猫源详情", operation: "detailRetry")
+            try await Task.sleep(nanoseconds: Self.retryDelayNs)
+            do {
+                return try await post(path, body: body, method: "POST", timeout: Self.detailTimeout)
+            } catch {
+                AppLogger.shared.log(.error,
+                                     "detail 重试仍失败：\(Self.briefError(error))",
+                                     screen: "猫源详情", operation: "detailRetry")
+                throw error
+            }
+        }
+    }
+
+    /// 仅把明确的瞬时错误判定为可重试：5xx 服务端错误 + 常见网络抖动 URLError。
+    /// Swift 5.9 / iOS 15.3 兼容写法：URLError.Code 用 == 逐项比较，不用 @unknown。
+    private static func isRetryableTransient(_ error: Error) -> Bool {
+        if case NodeError.http(let code, _, _) = error {
+            return code == 500 || code == 502 || code == 503 || code == 504
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut, .networkConnectionLost, .secureConnectionFailed,
+                 .serverCertificateUntrusted, .notConnectedToInternet,
+                 .cannotConnectToHost, .cannotFindHost, .cannotLoadFromNetwork:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    /// 日志里只保留错误类型 + code / path，绝不含响应体、Cookie、凭证。
+    private static func briefError(_ error: Error) -> String {
+        if case NodeError.http(let code, let path, _) = error {
+            return "http(\(code),\(path))"
+        }
+        if let urlError = error as? URLError {
+            return "URLError(\(urlError.code.rawValue))"
+        }
+        return "\(type(of: error))"
     }
 
     /// 解析真实播放地址。猫源 play 接口返回 {url:"...", header:{Referer, Cookie, ...}}。
