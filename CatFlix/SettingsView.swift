@@ -82,31 +82,37 @@ struct SettingsView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(AppTheme.ink)
 
-                        // v29：数据源总开关（唯一写入点）；"接口配置"入口保留，关闭态仍可改代理 / API。
+                        // v31：把数据源开关合并进「接口配置」这一行——
+                        // 左半区 Button 点击进入配置页，右半区 Toggle 独立切换启用状态。
+                        // 两者是 HStack 内并列的兄弟视图，点击区不重叠，互不触发。
                         HStack(spacing: 12) {
-                            Image(systemName: "power")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundColor(AppTheme.accent)
-                                .frame(width: 28)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("启用 TMDB 数据源")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundColor(AppTheme.ink)
-                                Text("关闭后首页显示空态、搜索仅保留猫源；缓存保留不清除")
-                                    .font(.caption2)
-                                    .foregroundColor(AppTheme.secondary)
+                            Button {
+                                showTmdbConfig = true
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "network")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundColor(AppTheme.accent)
+                                        .frame(width: 28)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("接口配置")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundColor(AppTheme.ink)
+                                        Text("apikey / API 代理 / 图片域名；开启后使用 TMDB 接口数据")
+                                            .font(.caption2)
+                                            .foregroundColor(AppTheme.secondary)
+                                            .lineLimit(2)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
                             }
-                            Spacer()
+                            .buttonStyle(PlainButtonStyle())
+
                             Toggle("", isOn: $tmdbEnabled)
                                 .labelsHidden()
                                 .toggleStyle(SwitchToggleStyle(tint: AppTheme.accent))
                         }
                         .padding(.vertical, 8)
-
-                        settingRow(icon: "network", title: "接口配置",
-                                   detail: "apikey / API 代理 / 图片域名，代理失效时可替换") {
-                            showTmdbConfig = true
-                        }
                     }
                 }
                 .padding(.horizontal, 16)

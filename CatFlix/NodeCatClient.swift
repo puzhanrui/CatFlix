@@ -66,10 +66,10 @@ final class NodeCatClient {
     }
 
     func search(site: Site, keyword: String) async throws -> [VideoItem] {
-        // v30：搜索超时 8s → 20s，与 MatchCollector.defaultTimeout=20s 全局预算对齐；
-        // Node 引擎层已把出站请求超时下限提到 30s（axios 硬编码 15s → 30s），
-        // Swift 侧不再提前 12s 放弃。call/post 默认值仍为 8s，详情 /play /config 不变。
-        let data = try await call(site, "search", ["kw": keyword, "key": keyword], timeout: 20)
+        // v31：搜索超时 20s → 32s。Node 出站超时下限 30s、批级预算 34s，
+        // 单源 32s 夹在中间才不会"Node 还在等、Swift 已放弃"。
+        // call/post 默认值仍为 8s，详情 /play /config 不变。
+        let data = try await call(site, "search", ["kw": keyword, "key": keyword], timeout: 32)
         return decodeList(data).items
     }
 

@@ -54,9 +54,10 @@ final class MatchCollector {
     static let perSourceLimit = 6
     /// 单源临时候选池上限，控内存；排序阶段再截到 perSourceLimit。
     static let perSourceBucketCap = 18
-    /// 总硬超时（秒）：单源 search 8s 后需要更大全局预算才跑得到多批；
+    /// 总硬超时（秒）：单源 search 32s（v31）后需要更大全局预算才跑得到多批；
+    /// Node 出站超时下限 30s、Swift search 32s，批级 34s 才真正对齐。
     /// 配合增量快照与 60s 失败冷却兜底体感。不再设提前收口门槛。
-    static let defaultTimeout: TimeInterval = 20
+    static let defaultTimeout: TimeInterval = 34
 
     /// 批级任务结果：哨兵的 outcome 为 nil（批级 deadline 到点）。
     /// 用包装类型规避 Optional<Optional<...>> 的解包歧义。
@@ -73,7 +74,7 @@ final class MatchCollector {
     ///   - media: TMDB 展示条目（仅提取标题，不进播放链路）。
     ///   - sources: 全量猫源。
     ///   - limit: 条目上限，默认 80。
-    ///   - timeout: 总超时秒数，默认 20。
+    ///   - timeout: 总超时秒数，默认 34。
     ///   - preferOriginal: 原名候选提到最前（「用原名重试」）。
     ///   - progress: 每批后回调当前已收集条数，供页面「已找到 N 条」提示。
     /// - Returns: MatchCollection（值类型，已分组排序并截断）。
@@ -276,7 +277,7 @@ final class MatchCollector {
     ///   - keyword: 用户输入的搜索词。
     ///   - sources: 全量猫源（内部只取订阅 node 站点）。
     ///   - limit: 结果上限，默认 80。
-    ///   - timeout: 总硬超时秒数，默认 20。
+    ///   - timeout: 总硬超时秒数，默认 34。
     ///   - perSourceLimit: 单个源最多贡献几条，默认 6。
     ///   - progress: 每批处理完后的结果快照（已排序、已截断）。只传值类型，
     ///     线程切换由调用方负责；nil 时行为与旧版完全一致。
