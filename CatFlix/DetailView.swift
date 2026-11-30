@@ -22,12 +22,19 @@ struct DetailView: View {
     @State private var playingEpisodeKey: String?
     @State private var isResolvingPlay = false
     @State private var playTask: Task<Void, Never>?
+    /// 自动换线路的实时进度提示（逐条线路更新）。
+    @State private var resolveHint: String?
 
     // 剧集列表弹层（竞品改版）：纯本地 UI 状态，不参与播放寻址。
     @State private var showEpisodeList = false
     @State private var episodeListAscending = true
 
     private var sourceKey: String { sourceManager.active?.key ?? "" }
+
+    /// 单条线路解析的竞速上限：超时即放弃该线路，继续下一条。
+    private static let lineResolveTimeout: TimeInterval = 15
+    /// /play 错误文案里代表「需要登录 / 去配置中心」的关键词（小写比较）。
+    private static let loginKeywords = ["登录", "未登录", "配置中心", "请先去配置中心", "login"]
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -45,7 +52,14 @@ struct DetailView: View {
             get: { alertMessage.map { AlertMessage(text: $0) } },
             set: { _ in alertMessage = nil }
         )) { message in
-            Alert(title: Text("提示"), message: Text(message.text), dismissButton: .default(Text("好的")))
+            Alert(title: Text("提示"), message: Text(message.text),
+                  primaryButton: .default(Text("好的")),
+                  secondaryButton: .default(Text("去配置中心")) {
+                      // 与设置页「源配置中心」入口完全一致的导航写法：
+                      // 只走 selection 令牌提交，不触碰 SourceConfigView。
+                      let serial = selection.nextNavigationSerial()
+                      selection.commit(.sourceConfig, for: serial)
+                  })
         }
         .sheet(isPresented: $showEpisodeList) {
             episodeListSheet
@@ -62,6 +76,7 @@ struct DetailView: View {
             playTask?.cancel()
             playTask = nil
             isResolvingPlay = false
+            resolveHint = nil
         }
     }
 
@@ -267,13 +282,13 @@ struct DetailView: View {
                 .buttonStyle(PlainButtonStyle())
             }
 
-            // 轻量解析提示：点选集后立刻出现，不用等网络回包才知道点中了。
+            // 轻量解析提示：点选集后立刻出现，自动换线路时显示当前尝试的线路。
             if isResolvingPlay {
                 HStack(spacing: 6) {
                     ProgressView()
                         .progressViewStyle(CircularProgressViewStyle(tint: AppTheme.accent))
                         .scaleEffect(0.7)
-                    Text("正在解析播放地址…")
+                    Text(resolveHint ?? "正在解析播放地址…")
                         .font(.caption)
                         .foregroundColor(AppTheme.secondary)
                 }
@@ -413,6 +428,7 @@ struct DetailView: View {
         "\(line)|\(episode.name)|\(episode.url)"
     }
 
+    /// 选集起播：锁定一份线路快照，从当前线路开始环形尝试，任一条成功即 present。
     private func play(_ episode: PlayEpisode, isInitial: Bool = false) {
         let key = episodeKey(episode, line: selectedLine)
         // 同一集正在解析中：直接忽略，防止用户狂点堆叠解析与重复 present。
@@ -429,9 +445,19 @@ struct DetailView: View {
 
         playTask?.cancel()
         playTask = nil
-        // 同步反馈：立即高亮该集并显示解析中，不等任何网络回包。
+
+        // 同步 UI：先高亮、先给反馈，不等任何网络回包。
         playingEpisodeKey = key
         isResolvingPlay = true
+        resolveHint = nil
+
+        // 锁快照：后续环形尝试只读这份不可变数据，用户中途切线路不影响本次寻址。
+        let snapshot = groups
+        let n = snapshot.count
+        let startLine = selectedLine
+        let lockedIdx = snapshot[safe: startLine]?.episodes.firstIndex(of: episode)
+            ?? snapshot[safe: startLine]?.episodes.firstIndex(where: { $0.url == episode.url })
+            ?? 0
 
         let title = detail?.vod_name ?? item.vod_name
         let typeName = detail?.type_name ?? item.type_name
@@ -439,116 +465,294 @@ struct DetailView: View {
         let episodeName = episode.name
         let vodId = item.vod_id
         let sourceKey = self.sourceKey
-        let lineName = groups[safe: selectedLine]?.name ?? ""
         let activeSource = sourceManager.active
+        let isNode = activeSource?.isNodeSource == true
+        let site: NodeCatClient.Site? = activeSource?.nodeSite.map { ns in
+            NodeCatClient.Site(key: ns.key,
+                               name: activeSource?.name ?? "",
+                               type: 3,
+                               api: ns.apiPath,
+                               searchable: 1,
+                               filterable: 1)
+        }
+        let ctx = PlayContext(site: site,
+                              isNode: isNode,
+                              title: title,
+                              typeName: typeName,
+                              image: image,
+                              episodeName: episodeName,
+                              vodId: vodId,
+                              sourceKey: sourceKey,
+                              isInitial: isInitial)
 
         AppLogger.shared.log(.info, "点播放：\(title) / \(episodeName)",
                              screen: "猫源详情", operation: "play")
         WatchdogSnapshot.shared.mark(.playTapped, operation: "点播放：\(episodeName)")
 
-        // 猫源的 vod_play_url 里放的是 spider 内部 token（不是 URL），
-        // 必须先 POST /spider/{key}/3/play {flag:线路名, id:token} 换成真实 m3u8。
         playTask = Task {
-            var raw = episode.url
-            // 猫源 /play 返回的防盗链头（Referer/Cookie/UA），一路透传到播放器。
-            var headers = episode.headers
-            let isNode = activeSource?.isNodeSource == true
-            if isNode, !raw.lowercased().hasPrefix("http") {
-                guard let ns = activeSource?.nodeSite else {
-                    await MainActor.run {
-                        guard serial == playSerial else { return }
-                        isResolvingPlay = false
-                        playingEpisodeKey = nil
-                        alertMessage = "当前源不是可播放的猫源站点"
-                    }
-                    return
-                }
-                let site = NodeCatClient.Site(key: ns.key, name: activeSource?.name ?? "",
-                                              type: 3, api: ns.apiPath, searchable: 1, filterable: 1)
-                do {
-                    guard let play = try await NodeCatClient.shared.playURL(site: site,
-                                                                            flag: lineName,
-                                                                            id: raw),
-                          !play.url.isEmpty else {
-                        await MainActor.run {
-                            guard serial == playSerial else { return }
-                            isResolvingPlay = false
-                            playingEpisodeKey = nil
-                            alertMessage = "这条线路没有解析出播放地址。\n常见原因：该线路是网盘资源，需要先在源配置里登录对应网盘账号；换一条线路试试。"
-                        }
-                        return
-                    }
-                    raw = play.url
-                    headers = play.headers
-                } catch {
-                    await MainActor.run {
-                        guard serial == playSerial else { return }
-                        isResolvingPlay = false
-                        playingEpisodeKey = nil
-                        alertMessage = "解析播放地址失败：\(error.localizedDescription)\n可以换一条线路再试。"
-                    }
-                    return
-                }
-            }
+            var failures: [PlayFailure] = []
+            var skipped = 0
 
-            let result = await PlayResolver.shared.resolve(raw)
-            guard let url = URL(string: result.url), url.scheme != nil else {
+            guard n > 0 else {
                 await MainActor.run {
-                    guard serial == playSerial else { return }
-                    isResolvingPlay = false
-                    playingEpisodeKey = nil
-                    alertMessage = "播放地址无效：\(result.url.prefix(120))"
+                    finishAllLinesFailed(serial: serial, totalLines: n,
+                                         skipped: skipped, failures: failures)
                 }
                 return
             }
 
-            await MainActor.run {
-                // 局部令牌判定过期：其它页面跳转不会改变 playSerial，播放不再被误杀。
+            // 环形编排：从用户点选的线路开始，依次尝试全部 n 条线路（含起点）。
+            for step in 0..<n {
                 guard serial == playSerial, !Task.isCancelled else {
-                    AppLogger.shared.log(.info, "丢弃过期播放：\(title) serial=\(serial) 当前=\(playSerial)",
-                                         screen: "猫源详情", operation: "present")
+                    AppLogger.shared.log(.info, "自动换线路丢弃过期请求：\(title) serial=\(serial) 当前=\(playSerial)",
+                                         screen: "猫源详情", operation: "play")
                     return
                 }
-                let session = PlaybackSession(
-                    id: UUID(),
-                    url: url,
-                    title: title,
-                    vodId: vodId,
-                    sourceKey: sourceKey,
-                    episodeName: episodeName,
-                    typeName: typeName,
-                    image: image
-                )
-                // 一次性 present：进入即清掉解析中标志并释放任务引用，
-                // 后续旧闭包因 serial 不匹配直接丢弃，不会二次 present。
-                let presentIfCurrent = {
-                    // isResolvingPlay 为 false 表示本页已消失或已有新请求接管；
-                    // 两者都不得再 present（覆盖首播 0.45s 延迟期间用户退出的场景）。
-                    guard serial == self.playSerial, self.isResolvingPlay else {
-                        AppLogger.shared.log(.info, "丢弃过期播放：\(title)（present 前）",
-                                             screen: "猫源详情", operation: "present")
-                        return
-                    }
-                    self.isResolvingPlay = false
-                    self.playTask = nil
-                    library.record(session: session)
-                    AppLogger.shared.log(.info, "播放器 present：\(title)",
-                                         screen: "猫源详情", operation: "present")
-                    WatchdogSnapshot.shared.mark(.playerPresent, operation: "播放器 present：\(title)")
-                    PlayerPresenter.present(url: url, title: title, headers: headers) { progress in
-                        library.updateProgress(sessionID: session.id, progress: progress)
-                    } onClose: {
-                        // 播放记录已在打开时写入
-                    }
+
+                let cursor = (startLine + step) % n
+                guard let group = snapshot[safe: cursor] else { continue }
+                // 同一集在不同线路的位置可能不同：优先按锁定的下标，其次按原始 URL 兜底。
+                guard let ep = group.episodes[safe: lockedIdx] ?? group.episodes.last else {
+                    failures.append(PlayFailure(reason: .emptyAddress,
+                                                lineIndex: cursor,
+                                                lineName: group.name,
+                                                detail: "该线路没有可用剧集"))
+                    skipped += 1
+                    continue
                 }
-                // 首播保留 0.45s 让详情模态转场结束；选集时详情页已就位，直接 present。
-                if isInitial {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45,
-                                                  execute: presentIfCurrent)
-                } else {
-                    presentIfCurrent()
+
+                await MainActor.run {
+                    guard serial == playSerial, !Task.isCancelled else { return }
+                    let suffix = skipped > 0 ? "（已跳过\(skipped)条）" : ""
+                    resolveHint = "正在尝试线路 \(step + 1)/\(n)：\(group.name)…" + suffix
+                }
+
+                let outcome = await resolveLine(cursor, episode: ep,
+                                                lineName: group.name, ctx: ctx)
+                switch outcome {
+                case .success(let url, let headers):
+                    await MainActor.run {
+                        guard serial == playSerial, !Task.isCancelled else {
+                            AppLogger.shared.log(.info, "丢弃过期播放：\(title) serial=\(serial) 当前=\(playSerial)",
+                                                 screen: "猫源详情", operation: "present")
+                            return
+                        }
+                        let session = PlaybackSession(
+                            id: UUID(),
+                            url: url,
+                            title: title,
+                            vodId: vodId,
+                            sourceKey: sourceKey,
+                            episodeName: episodeName,
+                            typeName: typeName,
+                            image: image
+                        )
+                        presentIfCurrent(session: session, url: url, headers: headers,
+                                         serial: serial, isInitial: ctx.isInitial)
+                    }
+                    // 成功分支唯一 present 出口，立即退出环形循环。
+                    return
+
+                case .failure(let failure):
+                    failures.append(failure)
+                    skipped += 1
+
+                case .cancelled:
+                    return
                 }
             }
+
+            await MainActor.run {
+                finishAllLinesFailed(serial: serial, totalLines: n,
+                                     skipped: skipped, failures: failures)
+            }
+        }
+    }
+
+    /// 单条线路纯解析：不含任何 UI 状态读写 / alert / MainActor.run。
+    /// node 源的 spider token 先经 /play 换成真实地址，再统一走 PlayResolver。
+    private func tryLine(_ lineIndex: Int,
+                         episode: PlayEpisode,
+                         lineName: String,
+                         ctx: PlayContext) async -> LineOutcome {
+        var raw = episode.url
+        // 猫源 /play 返回的防盗链头（Referer/Cookie/UA），一路透传到播放器。
+        var headers = episode.headers
+
+        if ctx.isNode, !raw.lowercased().hasPrefix("http") {
+            guard let site = ctx.site else {
+                return .failure(PlayFailure(reason: .nonNodeSource,
+                                            lineIndex: lineIndex,
+                                            lineName: lineName,
+                                            detail: "当前源不是可播放的猫源站点"))
+            }
+            do {
+                guard let play = try await NodeCatClient.shared.playURL(site: site,
+                                                                        flag: lineName,
+                                                                        id: raw),
+                      !play.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .failure(PlayFailure(reason: .emptyAddress,
+                                                lineIndex: lineIndex,
+                                                lineName: lineName,
+                                                detail: "/play 未返回播放地址"))
+                }
+                raw = play.url
+                headers = play.headers
+            } catch {
+                if Self.isNeedsLogin(error) {
+                    return .failure(PlayFailure(reason: .needsLogin,
+                                                lineIndex: lineIndex,
+                                                lineName: lineName,
+                                                detail: error.localizedDescription))
+                }
+                if case NodeError.http(let code, _, _) = error, code == 403 {
+                    return .failure(PlayFailure(reason: .forbidden,
+                                                lineIndex: lineIndex,
+                                                lineName: lineName,
+                                                detail: "HTTP 403"))
+                }
+                return .failure(PlayFailure(reason: .network,
+                                            lineIndex: lineIndex,
+                                            lineName: lineName,
+                                            detail: error.localizedDescription))
+            }
+        }
+
+        if Task.isCancelled { return .cancelled }
+
+        let result = await PlayResolver.shared.resolve(raw)
+        if Task.isCancelled { return .cancelled }
+
+        guard let url = URL(string: result.url), url.scheme != nil else {
+            return .failure(PlayFailure(reason: .invalidURL,
+                                        lineIndex: lineIndex,
+                                        lineName: lineName,
+                                        detail: String(result.url.prefix(80))))
+        }
+        return .success(url: url, headers: headers)
+    }
+
+    /// 15s 竞速：解析子任务与超时子任务赛跑，先返回的非 nil 结果胜出。
+    private func resolveLine(_ lineIndex: Int,
+                             episode: PlayEpisode,
+                             lineName: String,
+                             ctx: PlayContext) async -> LineOutcome {
+        // 只把 Sendable 值类型捕获进子任务闭包，避免 @Sendable 闭包捕获页面状态。
+        let timeoutNs = UInt64(Self.lineResolveTimeout * 1_000_000_000)
+        let timeoutText = "超过 \(Int(Self.lineResolveTimeout)) 秒"
+        return await withTaskGroup(of: LineOutcome?.self) { group in
+            defer { group.cancelAll() }
+
+            group.addTask {
+                let outcome = await tryLine(lineIndex, episode: episode,
+                                            lineName: lineName, ctx: ctx)
+                return Task.isCancelled ? LineOutcome.cancelled : outcome
+            }
+
+            group.addTask {
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                guard !Task.isCancelled else { return nil }
+                return LineOutcome.failure(PlayFailure(
+                    reason: .timeout,
+                    lineIndex: lineIndex,
+                    lineName: lineName,
+                    detail: timeoutText
+                ))
+            }
+
+            while let outcome = await group.next() {
+                if let outcome { return outcome }
+            }
+            return .cancelled
+        }
+    }
+
+    /// 全部线路失败的统一收尾：只弹一次 alert，并释放解析中状态与任务引用。
+    @MainActor
+    private func finishAllLinesFailed(serial: UInt64,
+                                      totalLines: Int,
+                                      skipped: Int,
+                                      failures: [PlayFailure]) {
+        guard serial == playSerial, !Task.isCancelled else {
+            AppLogger.shared.log(.info, "自动换线路丢弃过期请求（收尾）",
+                                 screen: "猫源详情", operation: "play")
+            return
+        }
+        isResolvingPlay = false
+        resolveHint = nil
+        playTask = nil
+        playingEpisodeKey = nil
+        let lines = failures.map { Self.failureText($0) }.joined(separator: "\n")
+        alertMessage = "已尝试全部\(totalLines)条线路，仍无法播放（已跳过\(skipped)条）：\n"
+            + lines
+            + "\n\n建议前往「设置 → 源配置中心」检查登录状态、防盗链 Referer 与线路配置后重试。"
+    }
+
+    /// 一次性 present：校验放在真正弹出的那一刻，覆盖首播 0.45s 延迟期间退出的场景。
+    @MainActor
+    private func presentIfCurrent(session: PlaybackSession,
+                                  url: URL,
+                                  headers: [String: String],
+                                  serial: UInt64,
+                                  isInitial: Bool) {
+        let title = session.title
+        let presentBody = {
+            // isResolvingPlay 为 false 表示本页已消失或已有新请求接管，两者都不得再 present。
+            guard serial == self.playSerial, self.isResolvingPlay, !Task.isCancelled else {
+                AppLogger.shared.log(.info, "丢弃过期播放：\(title)（present 前）",
+                                     screen: "猫源详情", operation: "present")
+                return
+            }
+            self.isResolvingPlay = false
+            self.resolveHint = nil
+            self.playTask = nil
+            library.record(session: session)
+            AppLogger.shared.log(.info, "播放器 present：\(title)",
+                                 screen: "猫源详情", operation: "present")
+            WatchdogSnapshot.shared.mark(.playerPresent, operation: "播放器 present：\(title)")
+            PlayerPresenter.present(url: url, title: title, headers: headers) { progress in
+                library.updateProgress(sessionID: session.id, progress: progress)
+            } onClose: {
+                // 播放记录已在打开时写入
+            }
+        }
+
+        // 首播保留 0.45s 让详情模态转场结束；选集时详情页已就位，直接 present。
+        if isInitial {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: presentBody)
+        } else {
+            presentBody()
+        }
+    }
+
+    /// 失败原因归一化文案：每条线路一行，含线路序号 + 线路名 + 具体原因。
+    private static func failureText(_ f: PlayFailure) -> String {
+        let tag = "线路\(f.lineIndex + 1)「\(f.lineName)」"
+        let detail = (f.detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = detail.isEmpty ? "" : "（\(String(detail.prefix(120)))）"
+        switch f.reason {
+        case .timeout:
+            return "\(tag)：解析超时（超过 \(Int(lineResolveTimeout)) 秒），已跳过。"
+        case .needsLogin:
+            return "\(tag)：需要先登录网盘 / 站点账号" + suffix + "，已跳过。"
+        case .emptyAddress:
+            return "\(tag)：没有解析出播放地址（可能是网盘资源）" + suffix + "，已跳过。"
+        case .forbidden:
+            return "\(tag)：播放地址拒绝访问（403），请检查 Referer / Cookie" + suffix + "，已跳过。"
+        case .invalidURL:
+            return "\(tag)：播放地址无效" + suffix + "，已跳过。"
+        case .nonNodeSource:
+            return "\(tag)：当前源不是可播放的猫源站点" + suffix + "，已跳过。"
+        case .network:
+            return "\(tag)：网络或接口请求失败" + suffix + "，已跳过。"
+        }
+    }
+
+    /// need-login 关键词匹配：统一小写后比较，兼容中英文错误文案。
+    private static func isNeedsLogin(_ error: Error) -> Bool {
+        let text = error.localizedDescription.lowercased()
+        return loginKeywords.contains { keyword in
+            text.contains(keyword.lowercased())
         }
     }
 
@@ -579,6 +783,43 @@ struct DetailView: View {
             }
         }
     }
+}
+
+// MARK: - 自动换线路的内部类型（纯值类型，可安全跨 Task 边界传递）
+
+private enum LineOutcome: Sendable {
+    case success(url: URL, headers: [String: String])
+    case failure(PlayFailure)
+    case cancelled
+}
+
+private struct PlayFailure: Sendable {
+    enum Reason: String, Sendable {
+        case timeout
+        case needsLogin
+        case emptyAddress
+        case forbidden
+        case invalidURL
+        case nonNodeSource
+        case network
+    }
+
+    let reason: Reason
+    let lineIndex: Int
+    let lineName: String
+    let detail: String?
+}
+
+private struct PlayContext: Sendable {
+    let site: NodeCatClient.Site?
+    let isNode: Bool
+    let title: String
+    let typeName: String?
+    let image: String
+    let episodeName: String
+    let vodId: String
+    let sourceKey: String
+    let isInitial: Bool
 }
 
 private extension Array {
