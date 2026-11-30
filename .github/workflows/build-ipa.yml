@@ -4,6 +4,16 @@ on:
   push:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to upload IPA to (leave empty to skip)'
+        required: false
+        type: string
+      asset_name:
+        description: 'IPA asset filename in the release'
+        required: false
+        default: 'CatFlix-release.ipa'
+        type: string
 
 jobs:
   build:
@@ -81,3 +91,23 @@ jobs:
           path: build/CatFlix.ipa
           if-no-files-found: error
           retention-days: 30
+
+      # 直接把 IPA 推到 Release，规避 artifact 下载端点间歇性 502。
+      # release_tag 由 workflow_dispatch 输入指定；push 触发时读仓库变量 CATFLIX_RELEASE_TAG。
+      - name: Upload IPA to Release (best effort)
+        if: ${{ github.event_name == 'workflow_dispatch' || vars.CATFLIX_RELEASE_TAG != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || vars.CATFLIX_RELEASE_TAG }}
+          IPA_NAME: ${{ inputs.asset_name || 'CatFlix-release.ipa' }}
+        run: |
+          set -e
+          if [ -z "$RELEASE_TAG" ]; then
+            echo "No release tag configured, skip."
+            exit 0
+          fi
+          echo "Uploading to release tag: $RELEASE_TAG as $IPA_NAME"
+          cp build/CatFlix.ipa "build/$IPA_NAME"
+          gh release upload "$RELEASE_TAG" "build/$IPA_NAME" \
+            --repo "${{ github.repository }}" --clobber
+          echo "Release upload done."
