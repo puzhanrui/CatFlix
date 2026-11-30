@@ -4,6 +4,8 @@ struct SettingsView: View {
     @EnvironmentObject var sourceManager: SourceManager
     @AppStorage("appearanceMode") private var appearanceMode = 0
     @AppStorage("catflix_cache_cleared") private var cacheCleared = false
+    /// v29：TMDB 数据源总开关的唯一可写点；key 与 TmdbConfig.enabledKey 逐字一致。
+    @AppStorage(TmdbConfig.enabledKey) private var tmdbEnabled = true
 
     @State private var showSources = false
     @State private var showClearAlert = false
@@ -79,6 +81,27 @@ struct SettingsView: View {
                         Text("TMDB 数据（P1）")
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(AppTheme.ink)
+
+                        // v29：数据源总开关（唯一写入点）；"接口配置"入口保留，关闭态仍可改代理 / API。
+                        HStack(spacing: 12) {
+                            Image(systemName: "power")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundColor(AppTheme.accent)
+                                .frame(width: 28)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("启用 TMDB 数据源")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundColor(AppTheme.ink)
+                                Text("关闭后首页显示空态、搜索仅保留猫源；缓存保留不清除")
+                                    .font(.caption2)
+                                    .foregroundColor(AppTheme.secondary)
+                            }
+                            Spacer()
+                            Toggle("", isOn: $tmdbEnabled)
+                                .labelsHidden()
+                                .toggleStyle(SwitchToggleStyle(tint: AppTheme.accent))
+                        }
+                        .padding(.vertical, 8)
 
                         settingRow(icon: "network", title: "接口配置",
                                    detail: "apikey / API 代理 / 图片域名，代理失效时可替换") {

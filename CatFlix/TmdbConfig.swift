@@ -26,6 +26,20 @@ final class TmdbConfig {
         static let imageFallback = "catflix_tmdb_imagefallback"
     }
 
+    // MARK: - 数据源总开关（v29；唯一 key 定义 + 唯一读取入口）
+
+    /// 与 OverrideKey 不同：这是数据源总开关，不参与 `clearAllOverrides()` 的"恢复默认配置"。
+    static let enabledKey = "catflix_tmdb_enabled"
+
+    /// 默认开启。必须用 `object(forKey:) != nil` 区分"未设置"与显式 false：
+    /// `bool(forKey:)` 在 key 不存在时返回 false，直接返回会导致老用户升级后 TMDB 被关闭。
+    static var isEnabled: Bool {
+        get {
+            guard UserDefaults.standard.object(forKey: enabledKey) != nil else { return true }
+            return UserDefaults.standard.bool(forKey: enabledKey)
+        }
+    }
+
     // MARK: - 读取（覆盖优先）
 
     static func resolvedAPIKey() -> String {

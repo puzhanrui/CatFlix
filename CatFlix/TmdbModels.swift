@@ -43,6 +43,7 @@ enum TmdbError: LocalizedError {
     case http(Int)
     case decoding
     case noData
+    case disabled
 
     var errorDescription: String? {
         switch self {
@@ -50,6 +51,7 @@ enum TmdbError: LocalizedError {
         case .http(let code): return "TMDB 接口返回 \(code)"
         case .decoding: return "TMDB 数据格式异常"
         case .noData: return "TMDB 返回空数据"
+        case .disabled: return "TMDB 数据源已关闭"
         }
     }
 }

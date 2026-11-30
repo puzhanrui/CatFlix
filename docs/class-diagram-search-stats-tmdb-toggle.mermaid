@@ -1,0 +1,87 @@
+classDiagram
+    class TmdbConfig {
+        +static let shared
+        +static let enabledKey : String
+        +static var isEnabled : Bool
+        +static func resolvedAPIKey() String
+        +static func resolvedAPIBase() String
+        +static func setOverride(key:value)
+        +static func clearAllOverrides()
+    }
+    class TmdbError {
+        <<enum>>
+        +badURL
+        +http(Int)
+        +decoding
+        +noData
+        +disabled
+    }
+    class TmdbService {
+        +static let shared
+        +fetchNowPlaying(page) async
+        +fetchPopularMovies(page) async
+        +fetchPopularTV(page) async
+        +fetchTopRated(page) async
+        +search(query) async
+        +fetchDetail(media) async
+        -request(path:query) async
+    }
+    class SettingsView {
+        -@AppStorage tmdbEnabled : Bool
+        +body
+    }
+    class DiscoverView {
+        -@AppStorage tmdbEnabled : Bool
+        -feeds : [Feed]
+        -heroItems : [TmdbMedia]
+        -load(force:) async
+        -reloadSection(id) async
+    }
+    class SearchView {
+        -@AppStorage tmdbEnabled : Bool
+        -scope : Scope
+        -runSearch()
+        -clearResults()
+    }
+    class TmdbDetailView {
+        -loadDetail() async
+    }
+    class CalendarView {
+        -load() async
+        -enrichTMDBMeta() async
+    }
+    class CalendarService {
+        +fetch() async
+    }
+    class MatchCollector {
+        +collect(keyword:sources:...) [MatchEntry]
+        +collect(media:sources:...) MatchCollection
+    }
+    class SearchRanking {
+        +static let weakMatchScore : Int
+        +static let shortClipSeconds : TimeInterval
+        +static let veryShortSeconds : TimeInterval
+        -static let durationPattern : String
+        -static let strongInfoWords : [String]
+        +static func seconds(from:) TimeInterval?
+        +static func penalty(title:remarks:) Int
+        +static func isHardFiltered(title:remarks:) Bool
+    }
+    class LibraryView {
+        -dateFormatter : DateFormatter
+        +body
+    }
+
+    TmdbService ..> TmdbConfig : isEnabled / resolved*
+    TmdbService ..> TmdbError : throws disabled
+    SettingsView ..> TmdbConfig : enabledKey + @AppStorage
+    DiscoverView ..> TmdbService : 关闭时拦截
+    DiscoverView ..> TmdbConfig : @AppStorage
+    SearchView ..> TmdbService : TMDB tab（关闭时隐藏）
+    SearchView ..> MatchCollector : 猫源 tab（关闭后唯一）
+    SearchView ..> TmdbConfig : @AppStorage
+    TmdbDetailView ..> TmdbService : 详情（可关闭态）
+    CalendarView ..> CalendarService : 主数据（B站，不受影响）
+    CalendarView ..> TmdbService : 元数据补全（关闭时跳过）
+    CalendarView ..> TmdbConfig : isEnabled
+    MatchCollector ..> SearchRanking : 硬过滤 + 罚分

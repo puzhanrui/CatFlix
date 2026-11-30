@@ -167,7 +167,7 @@ struct TmdbDetailView: View {
                         HStack(spacing: 10) {
                             Image(systemName: "exclamationmark.triangle")
                                 .foregroundColor(AppTheme.orange)
-                            Text("详情补全失败：\(error)")
+                            Text(error)
                                 .font(.footnote)
                                 .foregroundColor(AppTheme.secondary)
                             Spacer()
@@ -288,6 +288,14 @@ struct TmdbDetailView: View {
     // MARK: - 行为
 
     private func loadDetail() async {
+        // v29：网络层已 guard，这里再做一层 UI 防御，避免旧路由进入时显示误导文案。
+        guard TmdbConfig.isEnabled else {
+            await MainActor.run {
+                errorMessage = "TMDB 数据源已关闭，可在 设置 → TMDB 数据 重新开启"
+                isLoading = false
+            }
+            return
+        }
         do {
             let fetched = try await TmdbService.shared.fetchDetail(media)
             await MainActor.run {
@@ -297,7 +305,11 @@ struct TmdbDetailView: View {
             }
         } catch {
             await MainActor.run {
-                errorMessage = error.localizedDescription
+                if case TmdbError.disabled = error {
+                    errorMessage = "TMDB 数据源已关闭，可在 设置 → TMDB 数据 重新开启"
+                } else {
+                    errorMessage = "详情补全失败：\(error.localizedDescription)"
+                }
                 isLoading = false
             }
         }

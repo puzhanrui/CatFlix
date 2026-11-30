@@ -23,6 +23,8 @@ struct SearchView: View {
     @State private var isLoading = false
     @State private var didSearch = false
     @State private var errorMessage: String?
+    /// v29：TMDB 数据源总开关；关闭时隐藏 scopePicker 并强制猫源。
+    @AppStorage(TmdbConfig.enabledKey) private var tmdbEnabled = true
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -31,7 +33,8 @@ struct SearchView: View {
 
             VStack(spacing: 0) {
                 searchBar
-                scopePicker
+                // v29：TMDB 关闭时隐藏整个 scopePicker，仅保留猫源 tab。
+                if tmdbEnabled { scopePicker }
                 content
             }
         }
@@ -39,6 +42,11 @@ struct SearchView: View {
             searchSerial += 1
             searchTask?.cancel()
             searchTask = nil
+        }
+        .onChange(of: tmdbEnabled) { _ in
+            guard !tmdbEnabled else { return }
+            scope = .mao
+            clearResults()
         }
     }
 
@@ -190,7 +198,8 @@ struct SearchView: View {
         maoResults = []
 
         // 只捕获值类型快照（Bool / 引用），不把 View / @State 大对象带进异步闭包。
-        let isTmdbScope = scope == .tmdb
+        // v29：TMDB 关闭时即使残留 scope 也强制走猫源，绝不发出 TMDB 请求。
+        let isTmdbScope = tmdbEnabled && scope == .tmdb
         let sourceManagerRef = sourceManager
 
         searchTask = Task {
@@ -241,6 +250,7 @@ struct SearchView: View {
 
     /// 搜索已内嵌为 tab，无需 dismiss，同步取令牌并提交单一模态路由。
     private func openTmdbDetail(_ media: TmdbMedia) {
+        guard tmdbEnabled else { return }
         let serial = selection.nextNavigationSerial()
         selection.commit(.tmdbDetail(media), for: serial)
     }

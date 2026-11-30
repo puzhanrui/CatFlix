@@ -270,18 +270,24 @@ enum SearchRanking {
         "预告", "海报", "花絮", "幕后", "解说", "评测", "测评", "点评", "盘点",
         "混剪", "剪辑", "片段", "纯享", "开箱", "手办", "模型", "玩具", "剧透",
         "定档", "立项", "票房", "新闻", "资讯", "曝光", "杀青", "采访", "彩蛋",
-        "封面", "先导", "特辑", "榜单", "排行", "mv", "top10", "hot toys", "ign"
+        "封面", "先导", "特辑", "榜单", "排行", "mv", "top10", "hot toys", "ign",
+        "造势", "映前", "补课", "周边", "预热", "物料"
     ]
     private static let weakInfoWords = ["官方", "独家", "抢先", "先看", "发布"]
 
-    /// 严格 M:SS / MM:SS / H:MM:SS 才解析为秒；剧集标记与其他格式一律返回 nil。
+    /// 时长正则（v29 核心修复）：秒/分位由 `[0-5]\d` 放宽为 `[0-5]?\d`，
+    /// 兼容 `2:1` / `4:0` / `1:1` 这类单秒位资讯时长；三段 H:MM:SS 同样放宽。
+    /// 剧集标记守卫与换算逻辑保持不变，bridge() 及所有现有方法零改动。
+    private static let durationPattern = #"^(\d{1,2}):([0-5]?\d)(?::([0-5]?\d))?$"#
+
+    /// 严格 M:S / M:SS / H:M:S / H:MM:SS 才解析为秒；剧集标记与其他格式一律返回 nil。
+    /// v29：秒/分位放宽为 1~2 位，修复单秒位资讯时长解析失败导致硬过滤 / 罚分失效。
     static func seconds(from remarks: String?) -> TimeInterval? {
         guard let text = remarks?.trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty else { return nil }
         guard !episodeMarkers.contains(where: { text.contains($0) }) else { return nil }
 
-        let pattern = #"^(\d{1,2}):([0-5]\d)(?::([0-5]\d))?$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
+        guard let regex = try? NSRegularExpression(pattern: durationPattern),
               let match = regex.firstMatch(in: text,
                                            range: NSRange(text.startIndex..., in: text))
         else { return nil }

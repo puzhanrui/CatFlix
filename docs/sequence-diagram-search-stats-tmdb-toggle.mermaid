@@ -1,0 +1,55 @@
+sequenceDiagram
+    actor U as 用户
+    participant SV as SearchView
+    participant MC as MatchCollector
+    participant SR as SearchRanking
+    participant API as ApiService(猫源)
+    participant ST as SettingsView
+    participant CFG as TmdbConfig / UserDefaults
+    participant TS as TmdbService
+    participant DV as DiscoverView
+    participant CV as CalendarView
+
+    Note over U,SR: 需求① 关键词搜索资讯治理
+    U->>SV: 输入「复仇者联盟5」并搜索
+    SV->>MC: collect(keyword:, sources:, progress:)
+    MC->>API: 并发 search（订阅 node 源）
+    API-->>MC: items（vod_name / vod_remarks）
+    loop 每条 item
+        MC->>SR: isHardFiltered(title, remarks)
+        SR->>SR: seconds(from:) 新正则解析 M:S / M:SS / H:MM:SS
+        SR-->>MC: true（如 2:1 + 造势）→ continue
+        MC->>SR: penalty(title, remarks)
+        SR-->>MC: 罚分（时长 40 + 强资讯 30）
+        MC->>MC: score = max(1, rawScore - penalty)，按源分桶取 top-N
+    end
+    MC-->>SV: [MatchEntry]（资讯下沉，正片保底 1 条/源）
+    SV-->>U: 分组结果列表
+
+    Note over U,CFG: 需求③ 关闭 TMDB 数据源
+    U->>ST: Toggle「启用 TMDB 数据源」关闭
+    ST->>CFG: @AppStorage 写入 catflix_tmdb_enabled = false
+    ST-->>U: 开关立即更新
+
+    U->>DV: 切到「视频」tab
+    DV->>CFG: @AppStorage 读取 false
+    DV->>DV: load(force:) guard → 清空 feeds/hero，置关闭态文案，return
+    Note over DV,TS: 不调用 fetchNowPlaying / fetchPopular* / fetchTopRated
+    DV-->>U: 空态「TMDB 已关闭」+ 引导去搜索猫源
+
+    U->>SV: 切到「搜索」tab
+    SV->>CFG: @AppStorage 读取 false
+    SV->>SV: 隐藏 scopePicker，scope = .mao，clearResults()
+    SV->>TS: 不调用 search()
+    U->>SV: 搜索关键词
+    SV->>MC: collect(keyword:) → 猫源结果（复用需求①治理）
+
+    U->>CV: 打开追剧日历
+    CV->>CV: CalendarService.fetch()（B站，正常）
+    CV->>CFG: isEnabled == false
+    CV->>CV: enrichTMDBMeta() 跳过，沿用本地标题/猫源海报
+    CV-->>U: 日历完整可用
+
+    Note over TS,CFG: 兜底：任何遗漏的 TMDB 调用
+    TS->>CFG: request() 内 guard isEnabled
+    TS-->>TS: throw TmdbError.disabled（不发出网络请求）
