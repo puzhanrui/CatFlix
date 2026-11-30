@@ -5,6 +5,8 @@ struct LibraryView: View {
     @EnvironmentObject var selection: SelectionManager
 
     @State private var showClearHistoryConfirm = false
+    /// v30：待确认删除的单条历史 id；nil 表示无待确认项。
+    @State private var pendingDeleteID: UUID?
 
     // v16：同一视图承载「收藏」与「历史」两个 Tab；旧调用 LibraryView() 仍编译。
     var mode: LibraryMode = .favorites
@@ -182,6 +184,18 @@ struct LibraryView: View {
                                     .foregroundColor(AppTheme.accent)
                             }
                             .buttonStyle(PlainButtonStyle())
+
+                            // v30：每条记录都有明确可见的删除入口，不再只依赖隐藏的左滑手势。
+                            Button {
+                                pendingDeleteID = entry.id
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 17, weight: .medium))
+                                    .foregroundColor(AppTheme.orange)
+                                    .frame(width: 32, height: 40)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(PlainButtonStyle())
                         }
                         .padding(12)
                         .background(
@@ -199,6 +213,18 @@ struct LibraryView: View {
                 }
                 .padding(.horizontal, 16)
             }
+        }
+        .alert("删除这条观看记录？", isPresented: Binding(
+            get: { pendingDeleteID != nil },
+            set: { presented in if !presented { pendingDeleteID = nil } }
+        )) {
+            Button("取消", role: .cancel) { pendingDeleteID = nil }
+            Button("删除", role: .destructive) {
+                if let id = pendingDeleteID { library.removeHistory(id: id) }
+                pendingDeleteID = nil
+            }
+        } message: {
+            Text("只删除这一条观看记录，不影响其他历史。")
         }
     }
 }

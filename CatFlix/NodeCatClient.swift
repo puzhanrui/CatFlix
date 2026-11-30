@@ -66,9 +66,10 @@ final class NodeCatClient {
     }
 
     func search(site: Site, keyword: String) async throws -> [VideoItem] {
-        // 搜索超时 8s（v28 与全局 20s 预算配套）；call/post 默认值同为 8s，
-        // 详情页与 /play 调用点不变，播放链路不受影响。
-        let data = try await call(site, "search", ["kw": keyword, "key": keyword], timeout: 8)
+        // v30：搜索超时 8s → 20s，与 MatchCollector.defaultTimeout=20s 全局预算对齐；
+        // Node 引擎层已把出站请求超时下限提到 30s（axios 硬编码 15s → 30s），
+        // Swift 侧不再提前 12s 放弃。call/post 默认值仍为 8s，详情 /play /config 不变。
+        let data = try await call(site, "search", ["kw": keyword, "key": keyword], timeout: 20)
         return decodeList(data).items
     }
 
@@ -214,7 +215,7 @@ final class NodeCatClient {
         guard let url = URL(string: baseURL + path) else { throw NodeError.badURL }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        // 默认 8s 供详情 / 播放 / 站点清单复用；搜索显式传 5s。
+        // 默认 8s 供详情 / 播放 / 站点清单复用；搜索显式传 20s（v30）。
         req.timeoutInterval = timeout
         if method == "POST" {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")

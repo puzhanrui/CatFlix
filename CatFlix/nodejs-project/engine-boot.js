@@ -498,6 +498,144 @@ function installInstanceTagHeader() {
   }
 }
 
+// ============================================================================
+// v30：订阅猫源出站请求保护——TLS 证书校验绕过 + 最小超时下限
+// 用户已确认猫源可用（同一订阅在别催了 / MiraPlay 正常），失败根因在引擎层：
+//   1) 源站证书过期 → NodeMobile 内置 CA 拒接 → CERT_HAS_EXPIRED
+//   2) 猫源 index.js 内 axios 硬编码 15s → 源站稍慢即 ECONNABORTED / 请求超时
+// 两项都只对 Node 出站请求生效：本地 /health 是 Swift URLSession 轮询的本机
+// HTTP 服务（Node 侧为 ServerResponse），既不走 TLS 校验，也不经过
+// ClientRequest/Socket.prototype.setTimeout，故就绪判定完全不受影响。
+// 全程 fail-open + Symbol 幂等守卫：任一环节失败只打日志，绝不 abort 猫源启动。
+// ============================================================================
+
+// 用 Symbol.for 全局注册表：即使 engine-boot 被重复 require（模块重新执行），
+// 守卫仍是同一个 Symbol，跨加载也保持幂等，绝不重复包裹原型方法。
+const CATFLIX_TLS_BYPASS_GUARD = Symbol.for('catflix.tls.bypass.guard');
+const CATFLIX_TIMEOUT_FLOOR_GUARD = Symbol.for('catflix.timeout.floor.guard');
+const CATFLIX_TIMEOUT_FLOOR_MS = 30_000;
+
+/// v30-1：为订阅猫源绕过 TLS 证书校验。
+/// 这是用户为使用过期 / 自签名证书源站主动选择的行为，与 MiraPlay 的
+/// NODE_TLS_REJECT_UNAUTHORIZED=0 等价；否则 axios 请求源站直接 CERT_HAS_EXPIRED。
+/// 三重保险：全局环境变量 → Agent.prototype / globalAgent 默认 options →
+/// https.request / https.get 入参兜底（覆盖 axios 显式传 agent 的情况）。
+function installTLSVerificationBypass() {
+  try {
+    if (globalThis && globalThis[CATFLIX_TLS_BYPASS_GUARD]) { return 'already'; }
+
+    // 1) Node 全局开关：tls.connect 读取该变量后跳过证书链 / 有效期校验。
+    try { process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'; } catch (e) {}
+
+    // 2) 双保险：globalAgent 与 Agent 原型上的默认 options 不校验。
+    try {
+      const https = require('https');
+      const httpMod = require('http');
+      [https && https.globalAgent, httpMod && httpMod.globalAgent].forEach(function (agent) {
+        try {
+          if (agent && agent.options && typeof agent.options.rejectUnauthorized !== 'boolean') {
+            agent.options.rejectUnauthorized = false;
+          }
+        } catch (e) {}
+      });
+      const agentProto = https && https.Agent && https.Agent.prototype;
+      if (agentProto && !Object.prototype.hasOwnProperty.call(agentProto, 'rejectUnauthorized')) {
+        Object.defineProperty(agentProto, 'rejectUnauthorized', {
+          configurable: true, writable: true, value: false
+        });
+      }
+    } catch (e) {}
+
+    // 3) 出站请求兜底：https.request / get 入参补默认 rejectUnauthorized=false，
+    //    并同步修正显式传入的 agent.options。只做一次 Reflect.apply，绝不重复发请求。
+    try {
+      const https = require('https');
+      ['request', 'get'].forEach(function (name) {
+        const original = https[name];
+        if (typeof original !== 'function' || original[CATFLIX_TLS_BYPASS_GUARD]) { return; }
+        const patched = function () {
+          const args = Array.prototype.slice.call(arguments);
+          try {
+            const first = args[0];
+            const firstIsURL = (typeof URL !== 'undefined') && (first instanceof URL);
+            if (first && typeof first === 'object' && !firstIsURL) {
+              if (typeof first.rejectUnauthorized !== 'boolean') { first.rejectUnauthorized = false; }
+              const agent = first.agent;
+              if (agent && agent.options && typeof agent.options.rejectUnauthorized !== 'boolean') {
+                agent.options.rejectUnauthorized = false;
+              }
+            } else if (typeof first === 'string' && args.length > 1) {
+              const opts = args[1];
+              const optsIsURL = (typeof URL !== 'undefined') && (opts instanceof URL);
+              if (opts && typeof opts === 'object' && !optsIsURL
+                  && typeof opts.rejectUnauthorized !== 'boolean') {
+                opts.rejectUnauthorized = false;
+              }
+            }
+          } catch (e) {}
+          return Reflect.apply(original, this, args);
+        };
+        Object.defineProperty(patched, CATFLIX_TLS_BYPASS_GUARD, { value: true });
+        https[name] = patched;
+      });
+    } catch (e) {}
+
+    if (globalThis) { globalThis[CATFLIX_TLS_BYPASS_GUARD] = true; }
+    console.error(`${CATFLIX_PROBE_TAG} ⚠️ 已为订阅猫源绕过 TLS 证书校验`
+      + '（NODE_TLS_REJECT_UNAUTHORIZED=0 + rejectUnauthorized=false）：'
+      + '用户主动选择使用证书过期 / 自签名源站；仅影响出站请求，本地 /health 不受影响');
+    return 'installed';
+  } catch (e) {
+    console.error(`${CATFLIX_PROBE_TAG} TLS 绕过安装失败:`, e && (e.stack || e.message || e));
+    return 'failed';
+  }
+}
+
+/// v30-2：给 Node 出站请求的最小超时设下限（30s）。
+/// 猫源 index.js 内 axios 硬编码 15s，源站稍慢即 ECONNABORTED；
+/// hook ClientRequest / Socket 的 setTimeout：0 < t < 30000 → 提升到 30000。
+/// 0 / undefined / 非数 / 非有限值原样保留（0 表示调用方显式不设超时）。
+function installHTTPTimeoutFloor() {
+  try {
+    if (globalThis && globalThis[CATFLIX_TIMEOUT_FLOOR_GUARD]) { return 'already'; }
+
+    function lift(msecs) {
+      if (typeof msecs !== 'number' || !Number.isFinite(msecs) || msecs <= 0) { return msecs; }
+      return msecs < CATFLIX_TIMEOUT_FLOOR_MS ? CATFLIX_TIMEOUT_FLOOR_MS : msecs;
+    }
+    function patchSetTimeout(proto) {
+      if (!proto || typeof proto.setTimeout !== 'function') { return false; }
+      if (proto.setTimeout[CATFLIX_TIMEOUT_FLOOR_GUARD]) { return false; }
+      const original = proto.setTimeout;
+      const patched = function () {
+        const args = Array.prototype.slice.call(arguments);
+        try { args[0] = lift(args[0]); } catch (e) {}
+        return Reflect.apply(original, this, args);
+      };
+      Object.defineProperty(patched, CATFLIX_TIMEOUT_FLOOR_GUARD, { value: true });
+      try { proto.setTimeout = patched; return true; } catch (e) { return false; }
+    }
+
+    let installed = 0;
+    try {
+      const httpMod = require('http');
+      if (patchSetTimeout(httpMod.ClientRequest && httpMod.ClientRequest.prototype)) { installed += 1; }
+    } catch (e) {}
+    try {
+      const netMod = require('net');
+      if (patchSetTimeout(netMod.Socket && netMod.Socket.prototype)) { installed += 1; }
+    } catch (e) {}
+
+    if (globalThis) { globalThis[CATFLIX_TIMEOUT_FLOOR_GUARD] = true; }
+    console.error(`${CATFLIX_PROBE_TAG} 出站请求超时下限 ${CATFLIX_TIMEOUT_FLOOR_MS}ms 已安装`
+      + `（${installed}/2 个原型）；本地 /health 不经此路径，不受影响`);
+    return installed > 0 ? 'installed' : 'no-prototype';
+  } catch (e) {
+    console.error(`${CATFLIX_PROBE_TAG} 超时下限安装失败:`, e && (e.stack || e.message || e));
+    return 'failed';
+  }
+}
+
 (function installAll() {
   try { installOutputGuard(process.stdout); } catch (e) {}
   try { installOutputGuard(process.stderr); } catch (e) {}
@@ -505,6 +643,12 @@ function installInstanceTagHeader() {
 
   // 探针先打，反映垫片前的真实运行时状态。
   try { printProbeRuntime(); } catch (e) {}
+  // v30：出站请求保护（TLS 绕过 + 超时下限），fail-open + Symbol 幂等。
+  // 由 --require 预执行顺序保证在猫源 index.js 加载前生效。
+  let tlsBypassState = 'skipped';
+  let timeoutFloorState = 'skipped';
+  try { tlsBypassState = installTLSVerificationBypass(); } catch (e) {}
+  try { timeoutFloorState = installHTTPTimeoutFloor(); } catch (e) {}
   // 分层兜底：任一层失败都只降级打日志，不中断猫源启动。
   let wasmStubState = 'skipped';
   let sqlHookState = 'skipped';
@@ -513,7 +657,7 @@ function installInstanceTagHeader() {
   try { sqlHookState = installSQLModuleFallbackIfNeeded(); } catch (e) {}
   try { tagState = installInstanceTagHeader(); } catch (e) {}
   try {
-    console.error(`${CATFLIX_PROBE_TAG} shims: wasmStub=${wasmStubState} sqlLoadHook=${sqlHookState} instanceTag=${tagState}`);
+    console.error(`${CATFLIX_PROBE_TAG} shims: wasmStub=${wasmStubState} sqlLoadHook=${sqlHookState} instanceTag=${tagState} tlsBypass=${tlsBypassState} timeoutFloor=${timeoutFloorState}`);
   } catch (e) {}
 
   try {
