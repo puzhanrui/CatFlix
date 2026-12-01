@@ -21,6 +21,9 @@ struct SubscriptionView: View {
     @State private var selectingID: UUID?
     /// 删源二次确认：失败路径绝不删源，只有这次显式确认才调用 restoreBuiltin()。
     @State private var showClearConfirm = false
+    /// 左滑重命名：当前正在改名的记录 + 输入框文本（iOS 15 Alert+TextField 写法）。
+    @State private var renamingEntry: SubscriptionEntry?
+    @State private var renameText: String = ""
 
     private struct AlertMessage: Identifiable {
         let id = UUID()
@@ -68,6 +71,23 @@ struct SubscriptionView: View {
                         alertMessage = "已清除订阅源与站点列表。"
                     },
                     secondaryButton: .cancel(Text("取消"))
+                )
+            }
+            .alert(item: Binding(
+                get: { renamingEntry },
+                set: { _ in renamingEntry = nil }
+            )) { entry in
+                Alert(
+                    title: Text("重命名订阅"),
+                    message: Text(verbatim: "给「\(entry.displayName)」换个名字"),
+                    textField: Alert.TextField("订阅名称", text: $renameText),
+                    primaryButton: .default(Text("确定")) {
+                        manager.renameEntry(id: entry.id, to: renameText)
+                        renameText = ""
+                    },
+                    secondaryButton: .cancel(Text("取消")) {
+                        renameText = ""
+                    }
                 )
             }
         }
@@ -234,6 +254,13 @@ struct SubscriptionView: View {
             } label: {
                 Label("删除", systemImage: "trash")
             }
+            Button {
+                renameText = entry.displayName
+                renamingEntry = entry
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            .tint(.blue)
         }
     }
 

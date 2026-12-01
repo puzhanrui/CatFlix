@@ -204,8 +204,14 @@ final class NodeRunner {
         lock.lock()
         switch _state {
         case .ready:
+            // 进入 switch 前已持锁（NSLock 非递归，禁止重复 lock），直接读 tag 后解锁。
+            let expectedTag = currentInstanceTag
             lock.unlock()
-            // 就绪后仍做一次轻量 health 探测（命中即返回），兼容引擎被回收的情况。
+            // 轻量探针：只做一次 /config 判活（isConfigReady 不写 diag、不打 /health）。
+            // 命中立即返回，避免每次搜索前 /health(404)+/config(200) 刷屏；失败再回退完整 waitReady。
+            if await isConfigReady(expectedTag: expectedTag) {
+                return true
+            }
             return await waitReady()
 
         case .starting:

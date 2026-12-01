@@ -331,7 +331,10 @@ final class NodeCatClient {
                       method: String,
                       timeout: TimeInterval = 8,
                       session: URLSession = Net.session) async throws -> Data {
-        guard let url = URL(string: baseURL + path) else { throw NodeError.badURL }
+        // 站点 api 来自 /config，可能含空格 / 中文 / 特殊字符，直接 URL(string:) 会返回 nil → badURL。
+        // 按 path 规则编码并保留 "/"（urlPathAllowed 含斜杠），search/detail/play 全部受益。
+        let encodedPath = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
+        guard let url = URL(string: baseURL + encodedPath) else { throw NodeError.badURL }
         var req = URLRequest(url: url)
         req.httpMethod = method
         // 默认 8s 供详情 / 播放 / 站点清单复用；搜索显式传 20s（v51，与 searchTimeout 一致）。

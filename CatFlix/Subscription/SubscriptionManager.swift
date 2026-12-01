@@ -283,6 +283,20 @@ final class SubscriptionManager: ObservableObject {
         persistEntries()
     }
 
+    /// 重命名一条历史记录（空名回退为从地址派生的名称，保持 displayName 逻辑）。
+    /// 只改列表里的 name，不触碰 state.address / 部署链路 / 源列表 / 引擎。
+    @MainActor
+    func renameEntry(id: UUID, to name: String) {
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = trimmed.isEmpty
+            ? SubscriptionEntry.derivedName(from: entries[index].address)
+            : trimmed
+        guard entries[index].name != finalName else { return }
+        entries[index].name = finalName
+        persistEntries()
+    }
+
     /// 从 UserDefaults 恢复列表：过滤空地址、按地址去重（大小写不敏感），保持原有顺序。
     private func loadEntries() {
         guard let data = UserDefaults.standard.data(forKey: entriesKey),
@@ -389,6 +403,10 @@ final class SubscriptionManager: ObservableObject {
         guard enterReload() else { throw SubscriptionError.reloadBusy }
         defer { exitReload() }
 
+        // 缓存 key 用当前地址（小写）。refresh(address:) 已把 state.address 置为入参。
+        let address = state.address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cache = SubscriptionScriptCache.shared
+
         // 1) 期望 MD5（.md5 直链必须；index.js 直链尝试同路径 .md5）
         var expected: String? = nil
         if let murl = md5URL {
@@ -401,7 +419,17 @@ final class SubscriptionManager: ObservableObject {
                     if hex != nil { expected = hex }
                 }
             } catch {
-                if requireMD5 { throw SubscriptionError.downloadFailed("校验文件下载失败") }
+                // .md5 下载失败：交给下面的本地缓存兜底，暂不抛错。
+            }
+        }
+        // md5Missing 兜底：.md5 下载失败 / 内容无校验值时，查该地址缓存索引里已知 MD5，
+        // 并要求本地缓存文件自证（文件实际 MD5 == 已知 MD5）。仅当缓存也没有才抛 md5Missing。
+        // 只对 requireMD5 生效；index.js 直链保持原有"无校验下载"语义。
+        if expected == nil && requireMD5 {
+            if let known = cache.knownMD5(for: address),
+               cache.validatedData(forMD5: known) != nil {
+                expected = known
+                log("[订阅提交] .md5 下载失败，改用本地缓存校验值：\(known)", level: .warn)
             }
         }
         if requireMD5 && expected == nil {
@@ -409,16 +437,27 @@ final class SubscriptionManager: ObservableObject {
         }
         log("[订阅提交] 期望 MD5=\(expected ?? "未取得")", level: .info)
 
-        // 2) 下载 index.js（约 6.6MB，耗时数秒属正常）
-        log("[订阅提交] 开始下载配置（约 6.6MB），请稍候", level: .info)
-        let (data, response) = try await Net.session.data(from: jsURL)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw SubscriptionError.downloadFailed("脚本下载返回异常状态")
+        // 2) 缓存命中判定：索引值 == expected 且缓存文件实际 MD5 == expected → 秒切，跳过 11MB 下载。
+        var scriptData: Data? = nil
+        if let expected = expected, let cached = cache.cachedData(for: address, expectedMD5: expected) {
+            scriptData = cached
+            log("[订阅提交] 缓存命中，跳过下载（秒切）", level: .info)
         }
-        guard !data.isEmpty else { throw SubscriptionError.downloadFailed("脚本内容为空") }
-        log("[订阅提交] 配置下载完成：\(data.count) bytes", level: .info)
 
-        // 3) 校验
+        // 2b) 缓存未命中 → 原网络下载（约 6.6MB，耗时数秒属正常）
+        if scriptData == nil {
+            log("[订阅提交] 开始下载配置（约 6.6MB），请稍候", level: .info)
+            let (downloaded, response) = try await Net.session.data(from: jsURL)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw SubscriptionError.downloadFailed("脚本下载返回异常状态")
+            }
+            guard !downloaded.isEmpty else { throw SubscriptionError.downloadFailed("脚本内容为空") }
+            log("[订阅提交] 配置下载完成：\(downloaded.count) bytes", level: .info)
+            scriptData = downloaded
+        }
+        guard let data = scriptData else { throw SubscriptionError.downloadFailed("脚本内容为空") }
+
+        // 3) 校验（缓存命中同样保留，成本极低）
         let actual = Self.md5Hex(data)
         if let expected = expected {
             guard expected.lowercased() == actual.lowercased() else {
@@ -426,6 +465,10 @@ final class SubscriptionManager: ObservableObject {
             }
         }
         log("[订阅提交] MD5 校验通过：\(actual)", level: .info)
+
+        // 3b) 只写成功路径：下载/命中且校验通过后才落缓存；任何失败分支都不写、不删已有缓存。
+        cache.store(data: data, md5: actual, for: address)
+
         let previousMD5 = state.actualMD5
 
         // 4) 只写暂存脚本 pkg/index.next.js；主 index.js 保持不变作为回滚基准。
