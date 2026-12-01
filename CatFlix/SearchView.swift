@@ -87,7 +87,7 @@ struct SearchView: View {
             if didSearch {
                 EmptyStateView(systemImage: "magnifyingglass",
                                title: "没有找到结果",
-                               message: errorMessage ?? "换个关键词试试，或到「设置 → 诊断与订阅」确认订阅站点是否可用。",
+                               message: errorMessage ?? "换个关键词试试，或到「设置 → 猫源」确认订阅站点是否可用。",
                                buttonTitle: "重试") { runSearch() }
             } else {
                 VStack(spacing: 12) {
@@ -171,7 +171,7 @@ struct SearchView: View {
                 maoResults = hits
                 isLoading = false
                 if hits.isEmpty {
-                    errorMessage = "该片名在可用猫源里没有匹配。试试用原名或别名搜索；若怀疑订阅已过期，可到「设置 → 诊断与订阅」刷新订阅后重试。"
+                    errorMessage = "该片名在可用猫源里没有匹配。试试用原名或别名搜索；若怀疑订阅已过期，可到「设置 → 猫源」刷新订阅后重试。"
                 }
             }
         }

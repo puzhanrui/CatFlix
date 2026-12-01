@@ -82,7 +82,7 @@ struct DiscoverView: View {
     private var sourceMenu: some View {
         Menu {
             if sourceManager.sources.isEmpty {
-                Text("暂无可用源，请到「设置 → 诊断与订阅」刷新订阅")
+                Text("暂无可用源，请到「设置 → 猫源」刷新订阅")
             } else {
                 ForEach(sourceManager.sources, id: \.key) { source in
                     Button {

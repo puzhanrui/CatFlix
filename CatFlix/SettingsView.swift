@@ -12,7 +12,6 @@ struct SettingsView: View {
 
     @State private var showSources = false
     @State private var showClearAlert = false
-    @State private var showDiagnostics = false
     @State private var showTmdbConfig = false
     @State private var showLogCenter = false
     @State private var showSubscription = false
@@ -130,14 +129,9 @@ struct SettingsView: View {
                                    detail: "粘贴 JSON、单个地址或订阅地址") {
                             showSources = true
                         }
-                        settingRow(icon: "trash", title: "清空 JS 缓存",
-                                   detail: cacheCleared ? "已清空，下次加载会重新下载脚本" : "脚本更新后可使用") {
-                            showClearAlert = true
-                        }
-                        settingRow(icon: "doc.text.magnifyingglass", title: "引擎诊断日志",
-                                   detail: "查看 Node 猫源引擎启动记录（排查闪退）") {
-                            // 架构 §6.1：入口保留，改为跳转日志中心并聚合引擎细节。
-                            showLogCenter = true
+                        settingRow(icon: "link.circle", title: "订阅地址",
+                                   detail: "填入完整订阅地址自动校验换源；内置源始终兜底") {
+                            showSubscription = true
                         }
                         settingRow(icon: "globe", title: "源配置中心",
                                    detail: "打开源引擎自带的 /website 页面配置猫源与订阅") {
@@ -176,6 +170,10 @@ struct SettingsView: View {
                                    detail: "只清首页推荐缓存，不影响 JS 脚本缓存 / 猫源订阅 / 播放记录") {
                             showClearHomeAlert = true
                         }
+                        settingRow(icon: "trash", title: "清空 JS 缓存",
+                                   detail: cacheCleared ? "已清空，下次加载会重新下载脚本" : "脚本更新后可使用") {
+                            showClearAlert = true
+                        }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -189,10 +187,6 @@ struct SettingsView: View {
                         settingRow(icon: "ladybug.fill", title: "日志中心",
                                    detail: "崩溃堆栈 / 最后操作现场，一键复制或分享给开发者") {
                             showLogCenter = true
-                        }
-                        settingRow(icon: "link.circle", title: "订阅地址",
-                                   detail: "填入完整订阅地址自动校验换源；内置源始终兜底") {
-                            showSubscription = true
                         }
                     }
                 }
@@ -224,24 +218,6 @@ struct SettingsView: View {
         }
         .sheet(isPresented: $showTmdbConfig) {
             TmdbConfigView()
-        }
-        .sheet(isPresented: $showDiagnostics) {
-            NavigationView {
-                ScrollView {
-                    Text(NodeRunner.shared.diagnosticLog())
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(AppTheme.ink)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding()
-                }
-                .navigationTitle("引擎诊断日志")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("关闭") { showDiagnostics = false }
-                    }
-                }
-            }
         }
         .sheet(isPresented: $showLogCenter) {
             LogCenterView()
