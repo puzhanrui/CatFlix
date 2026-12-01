@@ -8,7 +8,7 @@
  * 这里对 stdout/stderr 写入限流 + 给核心网络对象装小摘要 toJSON，
  * 从源头阻止巨型字符串产生。fail-open：任何失败都不影响猫源启动。
  *
- * v22 追加：顶层探针 + 分层兜底垫片（wasm stub / sql.js 内存 KV stub）。
+ * v22 追加：顶层探针 + 分层兜底垫片（wasm 能力检测 / sql.js 内存 KV stub）。
  * 用户要求废除内置站点，订阅脚本是唯一猫源；搜索/详情/播放为纯 HTTP+正则，
  * 不依赖 sql.js 的 WebAssembly（其只用于 115 分享本地缓存）。垫片全程 try/catch，
  * 任何失败都只打日志，绝不 abort 主进程。
@@ -338,38 +338,22 @@ function isWebAssemblyUsable(wa) {
 }
 
 /// 档2：iOS15 NodeMobile 可能没有 WebAssembly 或只有残缺实现。
-/// QA 修复：残缺但存在时也必须补全；不再伪造空 exports（会让 Emscripten 的
-/// cwrap("sqlite3_open") 拿到 undefined 后抛隐蔽 TypeError），而是明确 reject，
-/// 由本文件已有的 uncaughtException / unhandledRejection 兜底隔离，主服务不受影响。
+/// v45 修复：绝不伪造 / 替换 globalThis.WebAssembly。Node 18 内置 undici 的
+/// llhttp 解析器走 WASM，其能力检测会被“半残对象”骗过而误选 wasm 路径，
+/// 旧 stub 的 instantiate 明确 reject → unhandledRejection → 引擎启动崩溃。
+/// 保持原生 undefined / 残缺对象，undici 与 sql.js 会自行回退到纯 JS 路径。
 function installWebAssemblyStubIfNeeded() {
   try {
     const root = (typeof globalThis !== 'undefined') ? globalThis
       : (typeof global !== 'undefined' ? global : null);
     if (!root) { return 'no-global'; }
+    // 原生缺失：保持 undefined，不做任何赋值。
+    if (typeof root.WebAssembly === 'undefined') { return 'native-absent'; }
+    // 原生存在但残缺：同样不替换，保留残缺对象让上层自行 fallback。
     if (isWebAssemblyUsable(root.WebAssembly)) { return 'native'; }
-    const original = root.WebAssembly || {};
-    function WasmStub() {}
-    function cleanFail() {
-      const err = new Error('[CATFLIX_PROBE] WebAssembly 不可用或残缺（iOS15 NodeMobile）：'
-        + 'sql.js wasm 初始化被明确拒绝；仅影响 115 分享本地缓存，搜索/详情/播放不受影响');
-      return Promise.reject(err);
-    }
-    root.WebAssembly = {
-      // 强制走 ArrayBuffer 路径后明确失败，绝不返回假的空 exports。
-      instantiateStreaming: undefined,
-      instantiate: cleanFail,
-      compile: cleanFail,
-      validate: function () { return false; },
-      Module: typeof original.Module !== 'undefined' ? original.Module : WasmStub,
-      Memory: typeof original.Memory !== 'undefined' ? original.Memory : WasmStub,
-      Table: typeof original.Table !== 'undefined' ? original.Table : WasmStub,
-      Global: typeof original.Global !== 'undefined' ? original.Global : WasmStub,
-      Instance: typeof original.Instance !== 'undefined' ? original.Instance : WasmStub,
-      RuntimeError: typeof original.RuntimeError !== 'undefined' ? original.RuntimeError : Error
-    };
-    return 'stubbed';
+    return 'native-partial';
   } catch (e) {
-    console.error(`${CATFLIX_PROBE_TAG} wasm stub 失败:`, e && (e.stack || e.message || e));
+    console.error(`${CATFLIX_PROBE_TAG} wasm 能力检测失败:`, e && (e.stack || e.message || e));
     return 'failed';
   }
 }

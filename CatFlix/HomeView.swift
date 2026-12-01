@@ -80,29 +80,27 @@ struct DiscoverView: View {
     }
 
     private var sourceMenu: some View {
-        Menu {
-            if sourceManager.sources.isEmpty {
-                Text("暂无可用源，请到「设置 → 猫源」刷新订阅")
+        // MiraPlay 对齐：当前激活源固定第 1 项，配置入口固定第 2 项。
+        let primaryKey = sourceManager.active?.key ?? ""
+        return Menu {
+            if let primary = sourceManager.active {
+                sourceRow(primary)
             } else {
-                ForEach(sourceManager.sources, id: \.key) { source in
-                    Button {
-                        sourceManager.setActive(source.key)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text(source.name)
-                            if source.key == sourceManager.activeKey {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
+                Text("暂无可用源，请到「设置 → 猫源」刷新订阅")
             }
-            Divider()
             Button {
                 let serial = selection.nextNavigationSerial()
                 selection.commit(.sourceConfig, for: serial)
             } label: {
-                Label("配置", systemImage: "gearshape")
+                HStack(spacing: 6) {
+                    Text("「设」")
+                    Text("配置")
+                }
+            }
+            Divider()
+            // 其余源保持原有名称与勾选逻辑，只把当前源提前到第 1 项。
+            ForEach(sourceManager.sources.filter { $0.key != primaryKey }, id: \.key) { source in
+                sourceRow(source)
             }
         } label: {
             capsuleLabel {
@@ -112,6 +110,21 @@ struct DiscoverView: View {
                         .lineLimit(1)
                     Image(systemName: "chevron.down")
                         .font(.caption2)
+                }
+            }
+        }
+    }
+
+    /// 源条目统一渲染：名称 + 激活勾选，与原 ForEach 完全一致。
+    @ViewBuilder
+    private func sourceRow(_ source: MaoSource) -> some View {
+        Button {
+            sourceManager.setActive(source.key)
+        } label: {
+            HStack(spacing: 8) {
+                Text(source.name)
+                if source.key == sourceManager.activeKey {
+                    Image(systemName: "checkmark")
                 }
             }
         }
