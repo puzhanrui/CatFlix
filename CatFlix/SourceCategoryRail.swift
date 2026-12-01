@@ -60,7 +60,8 @@ struct SourceCategoryRail: View {
                     // 左栏底色固定近黑，文字也固定白色系，避免浅色主题下黑字黑底不可见。
                     .foregroundColor(Color.white.opacity(0.92))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    // v51：0.8→0.65，长源名优先整体缩小而非截断（配合 railWidth 132 + label 前 6 字）。
+                    .minimumScaleFactor(0.65)
                     .multilineTextAlignment(.leading)
 
                 if selected {

@@ -34,14 +34,16 @@ enum Net {
         return URLSession(configuration: cfg, delegate: TrustAllDelegate.shared, delegateQueue: nil)
     }()
 
-    /// 搜索专用会话（v50）：请求 10s / 整体资源 30s，慢源不再拖满 30s 拖慢整批。
+    /// 搜索专用会话（v51）：请求 20s / 整体资源 45s。
+    /// v50 的 10s 请求超时会把网盘 / 直链类正片源在返回前判超时 → 60s 冷却 → 不入桶，
+    /// 结果只剩秒回无关内容的直播源；放宽到 20s 让慢正片源有机会返回。
     /// ephemeral + 无缓存，避免命中过期快照；证书放行必须复用 TrustAllDelegate.shared，
     /// 否则自签名 / 新证书链猫源在 iOS 15.3 上连不上。
     /// 订阅下载 / 详情 / 播放仍用 Net.session 的 30s / 300s 长超时，互不干扰。
     static let searchSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 10
-        cfg.timeoutIntervalForResource = 30
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 45
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: cfg, delegate: TrustAllDelegate.shared, delegateQueue: nil)

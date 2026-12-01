@@ -71,8 +71,9 @@ final class MatchCollector {
     /// v50：8→24，需 ≥ perSourceLimit 才能取满 top-20。
     static let perSourceBucketCap = 24
     /// 全局预算（秒）：仅作诊断语义，不再触发任何 deadline 取消。
-    /// 单源生命周期由搜索专用会话 Net.searchSession 的 10s 请求超时独立掌控
-    /// （node 源 search 也切到该会话；详情 / 播放仍走 Net.session 的长超时）。
+    /// 单源生命周期由搜索专用会话 Net.searchSession 的 20s 请求超时独立掌控
+    /// （v51：10s→20s，正片源 / 网盘 / 直链类慢源 10s 内常来不及返回就被冷却，
+    ///  只剩秒回无关内容的直播源灌满结果；详情 / 播放仍走 Net.session 的长超时）。
     static let defaultTimeout: TimeInterval = 30
 
     /// v33 新增：透传搜索的逐源累加器。子任务只回传纯值 `SearchOutcome?`，
@@ -356,8 +357,10 @@ final class MatchCollector {
         let acc = KeywordAccumulator(batchID: UInt64(Date().timeIntervalSince1970 * 1000))
 
         // v50 透传式搜索：一次性 fan-out 全部源，无分批 / 无哨兵 / 无 cancelAll。
-        // 每源按搜索会话 Net.searchSession 的 10s 请求超时独立生死；group.next() 按完成顺序接收，
-        // 快源先入桶先上屏，慢源后到不丢。deadline 只用于停止继续接收，不 cancel 在途源。
+        // 每源按搜索会话 Net.searchSession 的 20s 请求超时独立生死（v51：10s→20s）；
+        // group.next() 按完成顺序接收，快源先入桶先上屏，慢源后到不丢。
+        // deadline 只用于停止继续接收，不 cancel 在途源；速度体验靠逐源增量 progress +
+        // 「全部 X/Y」反馈解决，不靠砍超时。
         await withTaskGroup(of: PlayBridgeService.SearchOutcome?.self) { group in
             for source in pool {
                 group.addTask {
@@ -408,9 +411,11 @@ final class MatchCollector {
         return final
     }
 
-    /// v50：把单个源的结果透传入桶。
-    /// 片名分数仅作排序信号（0 也照常入桶），绝不作为准入；
-    /// 资讯治理改为「只降权不硬删」，保证结果全、正片仍优先。
+    /// v51：把单个源的结果透传入桶（先准入、再降权、再分桶）。
+    /// P0 回归修复：v33 起删除的片名准入在此恢复——虎牙这类源不按 kw 过滤，
+    /// 秒回热门直播列表，历史版本把无关条目当相关结果入桶，正片被淹没。
+    /// 准入用 MatchCollector 私有判定（不改 PlayBridgeService.matchScore），
+    /// matchScore 仍只作组内排序信号；资讯治理保持「只降权不硬删」，按源分桶 top-N 不变。
     private static func ingest(outcome: PlayBridgeService.SearchOutcome,
                                into acc: KeywordAccumulator,
                                keyword: String,
@@ -424,8 +429,13 @@ final class MatchCollector {
             let nameKey = item.vod_name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !nameKey.isEmpty else { continue }
 
-            // v33：删除二次片名准入 guard。源站蜘蛛已按 kw 搜索，返回即相关；
-            // matchScore 降级为「同组内排序信号」，分数低也照常入桶，只是排后面。
+            // v51 P0 核心修复：不相关条目既入不了 buckets 也入不了 fallbackByKey，
+            // 从源头杜绝无关直播源占满结果（纯公共前缀不算命中，见 isKeywordAdmissible）。
+            guard Self.isKeywordAdmissible(keyword: keyword, candidate: item.vod_name) else {
+                continue
+            }
+
+            // matchScore 只用于同组内排序，绝不作为准入（准入已由上面的独立判定完成）。
             let rankingHint = bridge.matchScore(keyword, item.vod_name)  // 0...100，仅排序用
             let rawScore = rankingHint + bonus + nodeBonus
             let fallback = MatchEntry(source: outcome.source,
@@ -528,11 +538,86 @@ final class MatchCollector {
         return Array(ranked.prefix(max(0, limit)))
     }
 
-    /// 源标签：去 `|`、`:`、`：`、空白后取前 8 字（如「多多|4K」→「多多4K」）。
+    // MARK: - 关键词准入（v51 P0 回归修复）
+
+    /// 关键词搜索专用准入判定，**MatchCollector 私有**。
+    ///
+    /// 设计红线：不改 PlayBridgeService.matchScore（详情页 bridge 播放链路依赖它的
+    /// 「公共前缀」弱匹配）。matchScore 含公共前缀兜底，会把「欢迎来龙餐馆」与
+    /// 「欢迎来到黑猫」判成相关（公共前缀「欢迎来」3 字 → 48 分），搜索准入必须更严。
+    ///
+    /// 归一化会去掉空白 / 标点 / 常见虚词「到、的、了、之」，
+    /// 使用户搜「欢迎来到龙餐馆」与正片「欢迎来龙餐馆」视为同一核心词而命中。
+    ///
+    /// 命中规则（满足其一即准入）：
+    ///   1. a == b；
+    ///   2. a.contains(b) / b.contains(a)；
+    ///   3. 长度 ≥ 3 的核心词相互包含（去掉季 / 集 / 年份 / 画质后缀后再判包含）。
+    /// 明确不做公共前缀兜底：纯公共前缀不算命中。
+    ///
+    /// - Parameters:
+    ///   - keyword: 用户搜索词。
+    ///   - candidate: 条目片名（vod_name）。
+    /// - Returns: true 表示该条目与关键词相关，可入桶；false 直接丢弃。
+    private static func isKeywordAdmissible(keyword: String, candidate: String) -> Bool {
+        let a = normalizedForAdmission(keyword)
+        let b = normalizedForAdmission(candidate)
+        guard !a.isEmpty, !b.isEmpty else { return false }
+
+        // 规则 1：归一化后完全相等。
+        if a == b { return true }
+        // 规则 2：双向包含（关键词是片名的前缀或子串，或反之）。
+        if a.contains(b) || b.contains(a) { return true }
+
+        // 规则 3：长度 ≥ 3 的核心词相互包含，覆盖片名带季 / 集 / 年份 / 画质后缀的变体。
+        // 只做「包含」，绝不退回公共前缀匹配。
+        let coreA = coreForAdmission(a)
+        let coreB = coreForAdmission(b)
+        if coreA.count >= 3, coreB.contains(coreA) { return true }
+        if coreB.count >= 3, coreA.contains(coreB) { return true }
+
+        return false
+    }
+
+    /// 准入归一化：小写化 → 去空白 / 标点（保留中日韩文字与数字）→ 去虚词「到、的、了、之」。
+    /// `CharacterSet.alphanumerics` 覆盖 Unicode 字母数字，中文汉字会被保留。
+    private static func normalizedForAdmission(_ value: String) -> String {
+        let noPunctuation = value.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .joined()
+        var result = noPunctuation
+        for particle in ["到", "的", "了", "之"] {
+            result = result.replacingOccurrences(of: particle, with: "")
+        }
+        return result
+    }
+
+    /// 提取核心词：在已归一化字符串上去掉季 / 集 / 年份 / 画质等修饰后缀，
+    /// 供「长度 ≥ 3 核心词相互包含」规则使用（如「钢铁侠第二季」→「钢铁侠」）。
+    private static func coreForAdmission(_ normalized: String) -> String {
+        var core = normalized
+        let patterns = [
+            "第[0-9一二三四五六七八九十百]+季",
+            "第[0-9]+集",
+            "season[0-9]+",
+            "(19|20)[0-9]{2}",
+            "完整版", "高清", "超清", "蓝光", "4k", "1080p", "720p", "2160p"
+        ]
+        for pattern in patterns {
+            core = core.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        }
+        return core
+    }
+
+    /// 源标签：去 `|`、`:`、`：`、空白及包裹括号后取前 6 字（v51：8→6）。
+    /// 括号前缀（如「(盘)多多」「[直]荐片20」「「盘」多多」）只去括号符号、保留角标字与源名，
+    /// 避免前缀占位导致有效名字被截掉、只剩一个「直」/「盘」（如「(直)荐片20」→「直荐片20」）。
     static func label(from name: String) -> String {
         let filtered = name.filter { character in
             character != "|" && character != ":" && character != "：" && !character.isWhitespace
         }
-        return String(filtered.prefix(8))
+        let brackets: [Character] = ["(", ")", "（", "）", "[", "]", "【", "】", "「", "」", "〈", "〉"]
+        let withoutBrackets = filtered.filter { !brackets.contains($0) }
+        return String(withoutBrackets.prefix(6))
     }
 }
