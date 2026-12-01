@@ -65,6 +65,57 @@ struct SubscriptionState: Codable {
     }
 }
 
+/// 一条可持久化的订阅记录（名称 + 地址）。
+/// 引擎是单脚本实例：列表只负责管理与快速切换，任何时刻只有 state.address 那一条处于部署状态。
+struct SubscriptionEntry: Identifiable, Codable, Hashable {
+    var id: UUID = UUID()
+    var name: String = ""
+    var address: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, address
+    }
+
+    init(id: UUID = UUID(), name: String = "", address: String = "") {
+        self.id = id
+        self.name = name
+        self.address = address
+    }
+
+    /// 自定义解码：旧数据缺字段时逐字段兜底，避免整条记录丢失。
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
+        name = (try? c.decode(String.self, forKey: .name)) ?? ""
+        address = (try? c.decode(String.self, forKey: .address)) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(address, forKey: .address)
+    }
+
+    /// 列表展示名：用户名称优先，为空时从 URL 派生。
+    var displayName: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? Self.derivedName(from: address) : trimmed
+    }
+
+    /// 从地址派生可读名称：优先取路径末段（去掉 .md5 / .js），否则用 host。
+    static func derivedName(from address: String) -> String {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), let host = url.host, !host.isEmpty else {
+            return trimmed.isEmpty ? "未命名订阅" : trimmed
+        }
+        var last = url.lastPathComponent
+        if last.lowercased().hasSuffix(".md5") { last = String(last.dropLast(4)) }
+        if last.lowercased().hasSuffix(".js") { last = String(last.dropLast(3)) }
+        return last.isEmpty ? host : last
+    }
+}
+
 /// 订阅地址分类结果。
 struct SubscriptionDescriptor {
     enum Kind {
@@ -108,9 +159,12 @@ final class SubscriptionManager: ObservableObject {
     static let defaultSubscriptionAddress = "https://9280.kstore.vip/cat/index.js.md5"
 
     @Published var state: SubscriptionState
+    /// 多条订阅记录（名称 + 地址），独立持久化，不参与单地址部署链路。
+    @Published var entries: [SubscriptionEntry] = []
 
     private let stateKey = "catflix_subscription_state"
     private let modeKey = "catflix_source_mode"
+    private let entriesKey = "catflix_subscription_entries"
 
     /// 启动期 / 搜索期补偿拉 /config 的并发合并任务，避免重复拉源、重复重启引擎。
     private var sourcesReadyTask: Task<Void, Never>?
@@ -121,6 +175,21 @@ final class SubscriptionManager: ObservableObject {
             state = decoded
         } else {
             state = SubscriptionState()
+        }
+
+        // 必须在 loadEntries() 之前取原始 data 判断 key 是否存在：
+        // 只有 entries key 从未写入过（真老用户）才把 state.address 迁成一条历史记录。
+        // key 已存在但值为空数组 = 用户主动删空，绝不迁移，否则删除记录会在重启后"复活"。
+        let hasStoredEntries = UserDefaults.standard.data(forKey: entriesKey) != nil
+        loadEntries()
+        // 覆盖安装迁移：老版本只有单地址（state.address），自动生成一条历史记录，
+        // 保证升级后历史不丢；state.address 本身及其驱动的部署链路保持不变。
+        if !hasStoredEntries && entries.isEmpty {
+            let savedAddress = state.address.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !savedAddress.isEmpty {
+                entries = [SubscriptionEntry(name: "我的订阅", address: savedAddress)]
+                persistEntries()
+            }
         }
     }
 
@@ -158,6 +227,62 @@ final class SubscriptionManager: ObservableObject {
         }
         // 其余按 JSON 订阅处理（可能无扩展名 / .json 订阅地址）。
         return SubscriptionDescriptor(kind: .json, md5URL: nil, jsURL: nil, jsonURL: url)
+    }
+
+    // MARK: - 多订阅列表管理（不触碰单地址部署流水线）
+
+    /// 新增一条订阅；同地址已存在时不重复添加（名称非空则更新名称）。
+    /// - Returns: 地址合法且已落入列表返回 true；地址为空或非法返回 false。
+    @MainActor
+    @discardableResult
+    func addEntry(name: String, address: String) -> Bool {
+        let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAddress.isEmpty, Self.classify(address: trimmedAddress) != nil else { return false }
+
+        let key = trimmedAddress.lowercased()
+        if let index = entries.firstIndex(where: { $0.address.lowercased() == key }) {
+            if !trimmedName.isEmpty, entries[index].name != trimmedName {
+                entries[index].name = trimmedName
+                persistEntries()
+            }
+            return true
+        }
+        entries.append(SubscriptionEntry(name: trimmedName, address: trimmedAddress))
+        persistEntries()
+        return true
+    }
+
+    /// 删除一条历史记录。若删除的是当前激活地址，不动 state.address / 引擎 / 源列表，
+    /// 当前部署的订阅继续可用，仅从历史中移除。
+    @MainActor
+    func removeEntry(id: UUID) {
+        guard entries.contains(where: { $0.id == id }) else { return }
+        entries.removeAll { $0.id == id }
+        persistEntries()
+    }
+
+    /// 从 UserDefaults 恢复列表：过滤空地址、按地址去重（大小写不敏感），保持原有顺序。
+    private func loadEntries() {
+        guard let data = UserDefaults.standard.data(forKey: entriesKey),
+              let decoded = try? JSONDecoder().decode([SubscriptionEntry].self, from: data) else { return }
+        var seen = Set<String>()
+        var normalized: [SubscriptionEntry] = []
+        for item in decoded {
+            let address = item.address.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !address.isEmpty else { continue }
+            guard seen.insert(address.lowercased()).inserted else { continue }
+            var entry = item
+            entry.address = address
+            normalized.append(entry)
+        }
+        entries = normalized
+    }
+
+    private func persistEntries() {
+        if let data = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(data, forKey: entriesKey)
+        }
     }
 
     // MARK: - 刷新

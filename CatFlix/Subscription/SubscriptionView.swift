@@ -1,18 +1,24 @@
 import SwiftUI
 
-/// 订阅地址设置页：填入完整地址、刷新订阅、恢复内置源、展示三项状态（PRD S01/S02）。
+/// 订阅地址设置页（多订阅管理）：新增 / 切换 / 左滑删除订阅记录，并展示当前部署状态。
+/// 引擎是单脚本实例：点击任意历史记录即通过 refresh(address:) 部署为当前订阅。
+@MainActor
 struct SubscriptionView: View {
 
     @Environment(\.presentationMode) private var presentationMode
     @ObservedObject private var manager = SubscriptionManager.shared
 
-    /// 预填用户的订阅链接（仅 UI 默认值，点「刷新订阅」才会真正下载 6.6MB 配置）。
+    /// 仅作 UI 预填，绝不自动下载；必须点「提交」才触发部署。
+    /// 优先预填当前激活地址，老用户无地址时才用默认值。
     @State private var addressInput: String = {
         let saved = SubscriptionManager.shared.state.address
         return saved.isEmpty ? SubscriptionManager.defaultSubscriptionAddress : saved
     }()
+    @State private var nameInput: String = ""
     @State private var alertMessage: String?
     @State private var isBusy = false
+    /// 正在部署的历史条目（nil 表示正在提交新地址），用于区分行内与按钮的 loading。
+    @State private var selectingID: UUID?
 
     private struct AlertMessage: Identifiable {
         let id = UUID()
@@ -25,127 +31,21 @@ struct SubscriptionView: View {
                 AppTheme.pageBackground.ignoresSafeArea()
 
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 18) {
-                        SoftCard {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text("完整订阅地址")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundColor(AppTheme.ink)
-
-                                Text("已预填你的订阅链接。点「刷新订阅」才会下载约 6.6MB 配置、校验 MD5 并部署；也可改成其它 .md5 / index.js / JSON 地址。")
-                                    .font(.caption2)
-                                    .foregroundColor(AppTheme.secondary)
-
-                                TextField(SubscriptionManager.defaultSubscriptionAddress, text: $addressInput)
-                                    .autocapitalization(.none)
-                                    .disableAutocorrection(true)
-                                    .textFieldStyle(RoundedBorderTextFieldStyle())
-
-                                HStack(spacing: 12) {
-                                    Button {
-                                        Task { await refresh() }
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            if isBusy {
-                                                ProgressView()
-                                                    .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                                            }
-                                            Text(isBusy ? "正在下载配置…" : "刷新订阅")
-                                        }
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundColor(.white)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 10)
-                                        .background(AppTheme.accent)
-                                        .cornerRadius(12)
-                                    }
-                                    .disabled(isBusy || addressInput.trimmingCharacters(in: .whitespaces).isEmpty)
-
-                                    Button {
-                                        manager.restoreBuiltin()
-                                        alertMessage = "已恢复内置默认源，重启 App 后生效。"
-                                    } label: {
-                                        Text("恢复内置")
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundColor(AppTheme.accent)
-                                            .padding(.vertical, 10)
-                                            .padding(.horizontal, 14)
-                                            .background(AppTheme.chipFill)
-                                            .cornerRadius(12)
-                                    }
-                                }
-                                if isBusy {
-                                    Text("正在下载约 6.6MB 配置并校验 MD5，请稍候…")
-                                        .font(.caption2)
-                                        .foregroundColor(AppTheme.secondary)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 16)
-
-                        SoftCard {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text("当前状态")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundColor(AppTheme.ink)
-
-                                statusRow(title: "源模式", value: manager.state.mode == .subscription ? "订阅源" : "内置源")
-                                statusRow(title: "订阅地址", value: manager.state.address.isEmpty ? "未配置" : manager.state.address)
-                                statusRow(title: "校验状态", value: statusText)
-                                if let date = manager.state.lastUpdate {
-                                    statusRow(title: "上次更新", value: Self.displayTime(date))
-                                }
-                                if !manager.state.expectedMD5.isEmpty {
-                                    statusRow(title: "期望 MD5", value: manager.state.expectedMD5)
-                                }
-                                if !manager.state.actualMD5.isEmpty {
-                                    statusRow(title: "实际 MD5", value: manager.state.actualMD5)
-                                }
-                                if manager.state.needsRestart {
-                                    HStack(alignment: .top, spacing: 8) {
-                                        Image(systemName: "arrow.clockwise.circle")
-                                            .foregroundColor(AppTheme.orange)
-                                        Text("订阅已更新，请重启 App 生效（当前引擎运行中，未做热切换）")
-                                            .font(.caption2)
-                                            .foregroundColor(AppTheme.secondary)
-                                    }
-                                }
-                                if !manager.state.userMessage.isEmpty {
-                                    HStack(alignment: .top, spacing: 8) {
-                                        Image(systemName: "info.circle")
-                                            .foregroundColor(AppTheme.accent)
-                                        Text(manager.state.userMessage)
-                                            .font(.caption2)
-                                            .foregroundColor(AppTheme.secondary)
-                                    }
-                                }
-                                if !manager.state.errorMessage.isEmpty {
-                                    HStack(alignment: .top, spacing: 8) {
-                                        Image(systemName: "exclamationmark.triangle")
-                                            .foregroundColor(AppTheme.orange)
-                                        Text(manager.state.errorMessage)
-                                            .font(.caption2)
-                                            .foregroundColor(AppTheme.secondary)
-                                    }
-                                }
-
-                                Text("引擎运行时换源需重启 App 生效；订阅脚本为唯一猫源。")
-                                    .font(.caption2)
-                                    .foregroundColor(AppTheme.secondary)
-                                    .padding(.top, 4)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .padding(.horizontal, 16)
+                    VStack(spacing: 22) {
+                        inputCard
+                        historySection
+                        statusCard
                     }
+                    .padding(.horizontal, 16)
                     .padding(.bottom, 36)
                 }
             }
-            .navigationTitle("订阅地址")
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("设置视频源")
+            .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") { presentationMode.wrappedValue.dismiss() }
+                    Button("关闭") { presentationMode.wrappedValue.dismiss() }
+                        .tint(AppTheme.blue)
                 }
             }
             .alert(item: Binding(
@@ -156,6 +56,258 @@ struct SubscriptionView: View {
                       dismissButton: .default(Text("好的")))
             }
         }
+    }
+
+    // MARK: - 顶部输入卡片
+
+    private var inputCard: some View {
+        SoftCard {
+            VStack(spacing: 0) {
+                TextField("视频源地址", text: $addressInput)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                    .textFieldStyle(PlainTextFieldStyle())
+                    .font(.body)
+                    .foregroundColor(AppTheme.ink)
+                    .padding(.vertical, 14)
+
+                Divider()
+
+                TextField("视频源名称，可不填", text: $nameInput)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                    .textFieldStyle(PlainTextFieldStyle())
+                    .font(.body)
+                    .foregroundColor(AppTheme.ink)
+                    .padding(.vertical, 14)
+
+                Divider()
+
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await submit() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isBusy && selectingID == nil {
+                                ProgressView()
+                                    .progressViewStyle(CircularProgressViewStyle(tint: AppTheme.accent))
+                            }
+                            Text(isBusy && selectingID == nil ? "提交中…" : "提交")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundColor(AppTheme.accent)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    .disabled(isBusy || addressInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if isBusy && selectingID == nil {
+                        Text("下载约 6.6MB 配置并校验 MD5…")
+                            .font(.caption2)
+                            .foregroundColor(AppTheme.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.top, 14)
+            }
+        }
+    }
+
+    // MARK: - 历史记录
+
+    private var historySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("历史记录")
+                .font(.caption)
+                .foregroundColor(AppTheme.secondary)
+                .padding(.leading, 4)
+
+            if manager.entries.isEmpty {
+                Text("暂无历史记录，添加订阅后会显示在这里")
+                    .font(.footnote)
+                    .foregroundColor(AppTheme.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 72, alignment: .center)
+                    .background(historyCardBackground)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(manager.entries) { entry in
+                        historyRow(entry)
+                        if entry.id != manager.entries.last?.id {
+                            Divider()
+                                .padding(.leading, 16)
+                        }
+                    }
+                }
+                .background(historyCardBackground)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+        }
+    }
+
+    private var historyCardBackground: some View {
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .fill(AppTheme.cardFill)
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(AppTheme.stroke, lineWidth: 0.8)
+            )
+    }
+
+    private func historyRow(_ entry: SubscriptionEntry) -> some View {
+        // 大小写不敏感比较：去重按 lowercase 命中，但部署用新输入大小写覆盖 state.address，
+        // 若按大小写敏感比较会导致同地址不同大小写提交后高亮丢失。
+        let currentAddress = manager.state.address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isActive = entry.address.lowercased() == currentAddress
+        let isSelecting = isBusy && selectingID == entry.id
+
+        return Button {
+            guard !isBusy else { return }
+            Task { await select(entry) }
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text(entry.displayName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(AppTheme.ink)
+                        .lineLimit(1)
+
+                    if isActive {
+                        Text("当前")
+                            .font(.caption2.weight(.medium))
+                            .foregroundColor(AppTheme.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(AppTheme.accent.opacity(0.12))
+                            .cornerRadius(6)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    if isSelecting {
+                        ProgressView()
+                            .progressViewStyle(CircularProgressViewStyle(tint: AppTheme.accent))
+                            .scaleEffect(0.8)
+                    }
+                }
+
+                Text(entry.address)
+                    .font(.caption)
+                    .foregroundColor(AppTheme.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+            .background(isActive ? AppTheme.accent.opacity(0.08) : Color.clear)
+            .overlay(alignment: .leading) {
+                if isActive {
+                    Rectangle()
+                        .fill(AppTheme.accent)
+                        .frame(width: 3)
+                        .padding(.vertical, 8)
+                }
+            }
+        }
+        .buttonStyle(PlainButtonStyle())
+        .disabled(isBusy)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) {
+                withAnimation { manager.removeEntry(id: entry.id) }
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
+    }
+
+    // MARK: - 当前状态
+
+    private var statusCard: some View {
+        SoftCard {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("当前状态")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(AppTheme.ink)
+
+                statusRows
+                statusNotes
+
+                Divider()
+                restoreButton
+
+                Text("引擎运行时换源需重启 App 生效；订阅脚本为唯一猫源。")
+                    .font(.caption2)
+                    .foregroundColor(AppTheme.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var statusRows: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            statusRow(title: "源模式", value: manager.state.mode == .subscription ? "订阅源" : "内置源")
+            statusRow(title: "订阅地址", value: manager.state.address.isEmpty ? "未配置" : manager.state.address)
+            statusRow(title: "校验状态", value: statusText)
+            if let date = manager.state.lastUpdate {
+                statusRow(title: "上次更新", value: Self.displayTime(date))
+            }
+            if !manager.state.expectedMD5.isEmpty {
+                statusRow(title: "期望 MD5", value: manager.state.expectedMD5)
+            }
+            if !manager.state.actualMD5.isEmpty {
+                statusRow(title: "实际 MD5", value: manager.state.actualMD5)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusNotes: some View {
+        if manager.state.needsRestart {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "arrow.clockwise.circle")
+                    .foregroundColor(AppTheme.orange)
+                Text("订阅已更新，请重启 App 生效（当前引擎运行中，未做热切换）")
+                    .font(.caption2)
+                    .foregroundColor(AppTheme.secondary)
+            }
+        }
+        if !manager.state.userMessage.isEmpty {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "info.circle")
+                    .foregroundColor(AppTheme.accent)
+                Text(manager.state.userMessage)
+                    .font(.caption2)
+                    .foregroundColor(AppTheme.secondary)
+            }
+        }
+        if !manager.state.errorMessage.isEmpty {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle")
+                    .foregroundColor(AppTheme.orange)
+                Text(manager.state.errorMessage)
+                    .font(.caption2)
+                    .foregroundColor(AppTheme.secondary)
+            }
+        }
+    }
+
+    private var restoreButton: some View {
+        Button {
+            manager.restoreBuiltin()
+            alertMessage = "已清除订阅源并停止引擎，重启 App 后生效。"
+        } label: {
+            Text("恢复内置")
+                .font(.subheadline.weight(.medium))
+                .foregroundColor(AppTheme.accent)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(AppTheme.chipFill)
+                .cornerRadius(12)
+        }
+        .buttonStyle(PlainButtonStyle())
+        .disabled(isBusy)
     }
 
     private var statusText: String {
@@ -181,11 +333,34 @@ struct SubscriptionView: View {
         }
     }
 
-    private func refresh() async {
+    // MARK: - 动作
+
+    /// 提交即添加 + 部署（多订阅的核心交互：添加后立刻成为当前订阅）。
+    private func submit() async {
+        guard !isBusy else { return }
+        let address = addressInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = nameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard manager.addEntry(name: name, address: address) else {
+            alertMessage = "订阅地址无效，请填写完整的 http(s) 链接。"
+            return
+        }
+        nameInput = ""
+        await deploy(address: address)
+    }
+
+    private func select(_ entry: SubscriptionEntry) async {
+        await deploy(address: entry.address, entryID: entry.id)
+    }
+
+    /// 部署统一走既有 refresh(address:) 流水线；状态字段由它负责更新。
+    private func deploy(address: String, entryID: UUID? = nil) async {
         guard !isBusy else { return }
         isBusy = true
-        await manager.refresh(address: addressInput)
+        selectingID = entryID
+        await manager.refresh(address: address)
+        selectingID = nil
         isBusy = false
+
         if manager.state.needsRestart {
             alertMessage = "订阅已更新，请重启 App 生效。"
         } else if !manager.state.userMessage.isEmpty {
