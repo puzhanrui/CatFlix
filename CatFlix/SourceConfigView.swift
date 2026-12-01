@@ -27,10 +27,12 @@ struct SourceConfigView: View {
     @State private var progress: Double = 0
     /// 刷新 / 重试时递增，强制重建 WKWebView，避免旧页面残留状态。
     @State private var webViewID: UInt64 = 0
+    /// 配置页路径：内置源在 /website，部分新源改到根路径 "/"；引擎就绪后自动探测确定。
+    @State private var configPath: String = "/website"
 
-    /// 唯一配置入口：端口来自 NodeRunner.baseURL，绝不硬编码。
+    /// 唯一配置入口：端口来自 NodeRunner.baseURL，路径由就绪后的探测决定，绝不硬编码端口。
     private var configURL: URL {
-        URL(string: NodeRunner.shared.baseURL + "/website")!
+        URL(string: NodeRunner.shared.baseURL + configPath)!
     }
 
     var body: some View {
@@ -106,8 +108,35 @@ struct SourceConfigView: View {
             phase = .failed("源引擎启动失败，请重试")
             return
         }
+        // 引擎已就绪：先探测配置页实际路径，再进入 .loading 把 URL 交给 WKWebView。
+        configPath = await detectConfigPath()
         phase = .loading
         webViewID &+= 1
+    }
+
+    /// 依次探测 /website 与 /，取第一个返回 200 且为 HTML 配置页的路径。
+    /// 都不命中时沿用默认 /website（保持旧行为，不轻易报 failed）。
+    /// 只做路径选择与透传，不解析、不注入任何配置内容。
+    private func detectConfigPath() async -> String {
+        let base = NodeRunner.shared.baseURL
+        for path in ["/website", "/"] {
+            guard let url = URL(string: base + path) else { continue }
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            do {
+                let (data, resp) = try await Net.session.data(for: request)
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { continue }
+                let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+                guard contentType.localizedCaseInsensitiveContains("text/html") else { continue }
+                // 少量 body 再确认是 HTML 文档，避免把 JSON/纯文本误判为配置页。
+                let head = String(decoding: data.prefix(4096), as: UTF8.self).lowercased()
+                if head.contains("<!doctype") || head.contains("<html") {
+                    return path
+                }
+            } catch { /* 该路径不可用，继续下一个候选 */ }
+        }
+        return "/website"
     }
 
     private func reload() {

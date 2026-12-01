@@ -291,6 +291,8 @@ final class NodeRunner {
             self.diag("✅ framework 加载成功，找到 node_start")
 
             setenv("PORT", String(NodeRunner.port), 1)
+            // 新源只认 DEV_HTTP_PORT（DEV_HTTP_PORT||PORT||9988 的旧源也认它），两边统一到同一端口。
+            setenv("DEV_HTTP_PORT", String(NodeRunner.port), 1)
             setenv("HOST", "127.0.0.1", 1)
             setenv("HOME", self.nodeHome, 1)
             setenv("NODE_PATH", self.nodeHome, 1)
@@ -360,7 +362,7 @@ final class NodeRunner {
     /// 取消感知 + 实例代号校验：只认本次 node_start 进程返回的 /health；
     /// 旧进程仍占 19788 且响应 200 时，代号不匹配 → 继续等（最终按失败处理）。
     private func waitReady() async -> Bool {
-        guard let url = URL(string: baseURL + "/health") else { return false }
+        guard let healthURL = URL(string: baseURL + "/health") else { return false }
         lock.lock()
         let expectedTag = currentInstanceTag
         lock.unlock()
@@ -368,8 +370,10 @@ final class NodeRunner {
 
         for _ in 0..<120 {
             if Task.isCancelled { return false }
+
+            // 首选 /health：内置源返回 {"ok":true}，成功路径与行为完全不变。
             do {
-                let (data, resp) = try await Net.session.data(from: url)
+                let (data, resp) = try await Net.session.data(from: healthURL)
                 if let http = resp as? HTTPURLResponse, http.statusCode == 200,
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    obj["ok"] as? Bool == true {
@@ -387,6 +391,15 @@ final class NodeRunner {
                     }
                 }
             } catch { /* 还没起来，继续等 */ }
+
+            // 兜底：新源没有 /health 服务端路由，改认根路径 200 + 实例代号匹配。
+            // 代号由 engine-boot 注入所有响应头，能匹配即说明是本次启动的进程在服务，
+            // 旧进程占端口时代号不匹配，不会被误判为就绪。
+            if await isRootReady(expectedTag: expectedTag) {
+                diag("✅ /health 不可用，根路径兜底就绪（instanceTag=\(expectedTag)）")
+                return true
+            }
+
             do {
                 try await Task.sleep(nanoseconds: 500_000_000)
             } catch {
@@ -394,6 +407,20 @@ final class NodeRunner {
             }
         }
         return false
+    }
+
+    /// 就绪兜底探测：根路径返回 200 且实例代号与本次启动一致才视为就绪。
+    /// 代号为空（旧版 engine-boot 未注入）时不接受，避免把占端口的旧进程当成新引擎。
+    private func isRootReady(expectedTag: String) async -> Bool {
+        guard !expectedTag.isEmpty, let url = URL(string: baseURL + "/") else { return false }
+        do {
+            let (_, resp) = try await Net.session.data(from: url)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return false }
+            let actualTag = http.value(forHTTPHeaderField: "X-CatFlix-Instance-Tag") ?? ""
+            return actualTag == expectedTag
+        } catch {
+            return false
+        }
     }
 
     // MARK: - 部署运行时
