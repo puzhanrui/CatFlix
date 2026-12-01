@@ -30,6 +30,56 @@ struct SubscriptionView: View {
         let text: String
     }
 
+    // MARK: - Alert 绑定与构造（从 body 拆出，避免 SwiftUI 类型检查超时）
+
+    private var alertMessageBinding: Binding<AlertMessage> {
+        Binding(
+            get: { alertMessage.map { AlertMessage(text: $0) } },
+            set: { _ in alertMessage = nil }
+        )
+    }
+
+    private var renameBinding: Binding<SubscriptionEntry?> {
+        Binding(
+            get: { renamingEntry },
+            set: { _ in renamingEntry = nil }
+        )
+    }
+
+    private func hintAlert(_ message: AlertMessage) -> Alert {
+        Alert(title: Text("提示"), message: Text(message.text),
+              dismissButton: .default(Text("好的")))
+    }
+
+    private func clearConfirmAlert() -> Alert {
+        Alert(
+            title: Text("清除订阅"),
+            message: Text("将删除已订阅脚本，App 将暂无视频源，确定清除？"),
+            primaryButton: .destructive(Text("确定清除")) {
+                // 护栏：仅用户显式二次确认才允许删源；失败分支永不走到这里。
+                guard SourceSwapGuard.mayClearSubscription(userConfirmed: true) else { return }
+                manager.restoreBuiltin()
+                alertMessage = "已清除订阅源与站点列表。"
+            },
+            secondaryButton: .cancel(Text("取消"))
+        )
+    }
+
+    private func renameAlert(_ entry: SubscriptionEntry) -> Alert {
+        Alert(
+            title: Text("重命名订阅"),
+            message: Text(verbatim: "给「\(entry.displayName)」换个名字"),
+            textField: Alert.TextField("订阅名称", text: $renameText),
+            primaryButton: .default(Text("确定")) {
+                manager.renameEntry(id: entry.id, to: renameText)
+                renameText = ""
+            },
+            secondaryButton: .cancel(Text("取消")) {
+                renameText = ""
+            }
+        )
+    }
+
     var body: some View {
         NavigationView {
             ZStack {
@@ -53,43 +103,9 @@ struct SubscriptionView: View {
                         .tint(AppTheme.blue)
                 }
             }
-            .alert(item: Binding(
-                get: { alertMessage.map { AlertMessage(text: $0) } },
-                set: { _ in alertMessage = nil }
-            )) { message in
-                Alert(title: Text("提示"), message: Text(message.text),
-                      dismissButton: .default(Text("好的")))
-            }
-            .alert(isPresented: $showClearConfirm) {
-                Alert(
-                    title: Text("清除订阅"),
-                    message: Text("将删除已订阅脚本，App 将暂无视频源，确定清除？"),
-                    primaryButton: .destructive(Text("确定清除")) {
-                        // 护栏：仅用户显式二次确认才允许删源；失败分支永不走到这里。
-                        guard SourceSwapGuard.mayClearSubscription(userConfirmed: true) else { return }
-                        manager.restoreBuiltin()
-                        alertMessage = "已清除订阅源与站点列表。"
-                    },
-                    secondaryButton: .cancel(Text("取消"))
-                )
-            }
-            .alert(item: Binding(
-                get: { renamingEntry },
-                set: { _ in renamingEntry = nil }
-            )) { entry in
-                Alert(
-                    title: Text("重命名订阅"),
-                    message: Text(verbatim: "给「\(entry.displayName)」换个名字"),
-                    textField: Alert.TextField("订阅名称", text: $renameText),
-                    primaryButton: .default(Text("确定")) {
-                        manager.renameEntry(id: entry.id, to: renameText)
-                        renameText = ""
-                    },
-                    secondaryButton: .cancel(Text("取消")) {
-                        renameText = ""
-                    }
-                )
-            }
+            .alert(item: alertMessageBinding) { message in hintAlert(message) }
+            .alert(isPresented: $showClearConfirm) { clearConfirmAlert() }
+            .alert(item: renameBinding) { entry in renameAlert(entry) }
         }
     }
 
