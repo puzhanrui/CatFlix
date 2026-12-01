@@ -41,7 +41,7 @@ struct SourceConfigView: View {
                 AppTheme.pageBackground.ignoresSafeArea()
                 content
             }
-            .navigationTitle("源配置中心")
+            .navigationTitle("配置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
@@ -81,7 +81,7 @@ struct SourceConfigView: View {
                 }
             case .failed(let message):
                 EmptyStateView(systemImage: "exclamationmark.triangle",
-                               title: "源配置中心不可用",
+                               title: "配置页不可用",
                                message: message,
                                buttonTitle: "重试") {
                     reload()

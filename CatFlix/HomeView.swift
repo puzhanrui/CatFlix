@@ -80,29 +80,15 @@ struct DiscoverView: View {
     }
 
     private var sourceMenu: some View {
-        // MiraPlay 对齐：当前激活源固定第 1 项，配置入口固定第 2 项。
-        let primaryKey = sourceManager.active?.key ?? ""
-        return Menu {
-            if let primary = sourceManager.active {
-                sourceRow(primary)
-            } else {
+        Menu {
+            if sourceManager.sources.isEmpty {
                 Text("暂无可用源，请到「设置 → 猫源」刷新订阅")
-            }
-            Button {
-                let serial = selection.nextNavigationSerial()
-                selection.commit(.sourceConfig, for: serial)
-            } label: {
-                HStack(spacing: 6) {
-                    Text("「设」")
-                    Text("配置")
+            } else {
+                ForEach(sourceManager.sources, id: \.key) { source in
+                    sourceRow(source)
                 }
             }
-            Divider()
-            // 其余源保持原有名称与勾选逻辑，只把当前源提前到第 1 项。
-            ForEach(sourceManager.sources.filter { $0.key != primaryKey }, id: \.key) { source in
-                sourceRow(source)
-            }
-        } label: {
+        } label {
             capsuleLabel {
                 HStack(spacing: 6) {
                     Image(systemName: "rectangle.stack")
@@ -115,12 +101,17 @@ struct DiscoverView: View {
         }
     }
 
-    /// 源条目统一渲染：名称 + 激活勾选，与原 ForEach 完全一致。
+    /// 原样渲染订阅源：配置站点点开配置页，其余切换 active。
     @ViewBuilder
     private func sourceRow(_ source: MaoSource) -> some View {
         Button {
-            sourceManager.setActive(source.key)
-        } label: {
+            if source.name.contains("配置") {
+                let serial = selection.nextNavigationSerial()
+                selection.commit(.sourceConfig, for: serial)
+            } else {
+                sourceManager.setActive(source.key)
+            }
+        } label {
             HStack(spacing: 8) {
                 Text(source.name)
                 if source.key == sourceManager.activeKey {

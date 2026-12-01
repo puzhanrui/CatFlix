@@ -483,6 +483,82 @@ function installInstanceTagHeader() {
 }
 
 // ============================================================================
+// v46：宿主 API 注入 + 入口模块 start() 自动调用
+// 豆儿源是 CommonJS 模块（module.exports={start,...}），不导出即自启动不成立；
+// 宿主（MiraPlay）注入 catServerFactory/catDartServerPort/messageToDart 并调用
+// start()。CatFlix 用 --require 直接跑 index.js，缺注入且不调 start → 进程
+// 执行到 module.exports 即退出（node_start=0）→ 无监听 → /health 超时。
+// 老源是自启动脚本、不导出 start → 不触发本 hook → 保持单实例监听，杜绝双监听。
+// 全程 fail-open + 全局标志幂等：任何异常只打日志，绝不 abort 主进程。
+// 由 installAll 保证在 installInstanceTagHeader（writeHead 包裹）之后调用。
+// ============================================================================
+function installHostBridge() {
+  try {
+    const root = (typeof globalThis !== 'undefined') ? globalThis
+      : (typeof global !== 'undefined' ? global : null);
+    if (!root) { return 'no-global'; }
+    if (root.__CATFLIX_HOST_BRIDGE__) { return 'already'; }
+
+    // 宿主 API 注入：不覆盖宿主已注入的同名成员（|| 短路语义）。
+    if (!root.catServerFactory) {
+      root.catServerFactory = function (handler, opts) {
+        const httpMod = require('http');
+        // Fastify serverFactory 签名为 (handler, opts)；http.createServer 支持
+        // (opts, handler) 与 (handler)，按实参类型归一，两种顺序都稳妥处理。
+        if (typeof handler === 'function') {
+          return opts ? httpMod.createServer(opts, handler) : httpMod.createServer(handler);
+        }
+        if (handler && typeof handler === 'object') {
+          return typeof opts === 'function'
+            ? httpMod.createServer(handler, opts)
+            : httpMod.createServer(handler);
+        }
+        return typeof opts === 'function' ? httpMod.createServer(opts) : httpMod.createServer();
+      };
+    }
+    if (!root.catDartServerPort) {
+      root.catDartServerPort = function () { return 0; };
+    }
+    if (!root.messageToDart) {
+      root.messageToDart = async function () { return null; };
+    }
+
+    // hook Module._load：仅入口模块（isMain）导出 start 且未启动时调用。
+    // engine-boot.js 自身由 --require 加载，isMain=false，不会误触发 start。
+    const Module = require('module');
+    if (!Module || typeof Module._load !== 'function') { return 'no-module'; }
+    const originalLoad = Module._load;
+    const bridgedLoad = function (request, parent, isMain) {
+      const m = Reflect.apply(originalLoad, this, arguments);
+      try {
+        if (isMain && m && typeof m.start === 'function' && !root.__CATFLIX_STARTED__) {
+          root.__CATFLIX_STARTED__ = true;
+          Promise.resolve(m.start()).catch(function (e) {
+            console.error(`${CATFLIX_PROBE_TAG} start() 失败:`,
+              e && (e.stack || e.message || e));
+          });
+        }
+      } catch (e) {
+        console.error(`${CATFLIX_PROBE_TAG} hostBridge:`,
+          e && (e.stack || e.message || e));
+      }
+      return m; // fail-open：任何异常都不阻断模块返回。
+    };
+    Module._load = bridgedLoad;
+    root.__CATFLIX_HOST_BRIDGE__ = true;
+    try {
+      console.error(`${CATFLIX_PROBE_TAG} hostBridge=installed`
+        + '（宿主 API 已注入，入口模块 start() 自动调用已挂载）');
+    } catch (e) {}
+    return 'installed';
+  } catch (e) {
+    console.error(`${CATFLIX_PROBE_TAG} hostBridge 安装失败:`,
+      e && (e.stack || e.message || e));
+    return 'failed';
+  }
+}
+
+// ============================================================================
 // v30：订阅猫源出站请求保护——TLS 证书校验绕过 + 最小超时下限
 // 用户已确认猫源可用（同一订阅在别催了 / MiraPlay 正常），失败根因在引擎层：
 //   1) 源站证书过期 → NodeMobile 内置 CA 拒接 → CERT_HAS_EXPIRED
@@ -646,6 +722,8 @@ function installHTTPTimeoutFloor() {
   try { wasmStubState = installWebAssemblyStubIfNeeded(); } catch (e) {}
   try { sqlHookState = installSQLModuleFallbackIfNeeded(); } catch (e) {}
   try { tagState = installInstanceTagHeader(); } catch (e) {}
+  // v46：宿主 API 注入 + 入口 start() 自动调用，必须在 writeHead 包裹之后。
+  try { installHostBridge(); } catch (e) {}
   try {
     console.error(`${CATFLIX_PROBE_TAG} shims: wasmStub=${wasmStubState} sqlLoadHook=${sqlHookState} instanceTag=${tagState} tlsBypass=${tlsBypassState} timeoutFloor=${timeoutFloorState}`);
   } catch (e) {}
