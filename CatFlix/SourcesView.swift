@@ -125,6 +125,9 @@ struct SourcesView: View {
                     )
                     .contentShape(Rectangle())
                     .onTapGesture {
+                        // 配置站点不参与激活（与 HomeView.sourceRow 同一判定），
+                        // 它的入口在首页顶部源菜单里点击后打开配置 WebView。
+                        guard !source.isConfigSite else { return }
                         sourceManager.setActive(source.key)
                         JSManager.shared.clearCache()
                     }

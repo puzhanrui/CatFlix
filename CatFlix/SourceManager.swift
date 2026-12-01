@@ -39,10 +39,11 @@ final class SourceManager: ObservableObject {
         sources.removeAll { $0.isJSSource }
         let removed = before - sources.count
         let saved = UserDefaults.standard.string(forKey: activeKeyKey)
-        if let saved = saved, sources.contains(where: { $0.key == saved }) {
+        if let saved = saved, sources.contains(where: { $0.key == saved }),
+           !(sources.first(where: { $0.key == saved })?.isConfigSite ?? true) {
             activeKey = saved
         } else {
-            activeKey = sources.first?.key ?? ""
+            activeKey = firstActivatableKey(in: sources)
         }
         if removed > 0 {
             UserDefaults.standard.set(activeKey, forKey: activeKeyKey)
@@ -53,12 +54,18 @@ final class SourceManager: ObservableObject {
     }
 
     /// 替换语义：整体换成新源列表（不保留旧的内置 / 缓存站点）。
-    /// activeKey 重置为第一个源并立即持久化，避免指向已消失的 key。
+    /// 全量站点里配置站点可能排第一（baseset 常在前面），激活源必须跳过它，
+    /// 否则首页会把配置页当视频源，播放异常。
     func replaceAllSources(_ newSources: [MaoSource]) {
         sources = newSources
-        activeKey = newSources.first?.key ?? ""
+        activeKey = firstActivatableKey(in: newSources)
         UserDefaults.standard.set(activeKey, forKey: activeKeyKey)
         saveUserSources()
+    }
+
+    /// 统一的激活源选择：跳过配置站点；全是配置站点时才退到第一个（不为空）。
+    private func firstActivatableKey(in sources: [MaoSource]) -> String {
+        sources.first(where: { !$0.isConfigSite })?.key ?? sources.first?.key ?? ""
     }
 
     /// 清除所有废弃 JSCore 源（JSCore 路线已废弃：iOS15 不支持后行断言且无 spider 接口）。
@@ -67,7 +74,7 @@ final class SourceManager: ObservableObject {
         let before = sources.count
         sources.removeAll { $0.isJSSource }
         if !sources.contains(where: { $0.key == activeKey }) {
-            activeKey = sources.first?.key ?? ""
+            activeKey = firstActivatableKey(in: sources)
             UserDefaults.standard.set(activeKey, forKey: activeKeyKey)
         }
         saveUserSources()
@@ -113,7 +120,7 @@ final class SourceManager: ObservableObject {
         guard !source.isPreset else { return }
         sources.removeAll { $0.key == source.key }
         if activeKey == source.key {
-            activeKey = sources.first?.key ?? ""
+            activeKey = firstActivatableKey(in: sources)
             UserDefaults.standard.set(activeKey, forKey: activeKeyKey)
         }
         saveUserSources()

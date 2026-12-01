@@ -137,3 +137,128 @@ classDiagram
     SelectionManager --> ContentView : drives route
     LibraryStore --> VideoItem : stores
     TmdbMedia ..> VideoItem : mapped to (display only)
+
+%% ============================================================
+%% 图4：换源失效 & 配置站点缺失修复（arch-source-swap-fix.md §4）
+%% ============================================================
+classDiagram
+    class NodeRunnerState {
+        <<enumeration>>
+        idle
+        starting
+        ready
+        failed
+    }
+
+    class NodeRunner {
+        +static port: Int = 19788
+        +static controlPort: Int = 19789
+        +baseURL: String
+        +controlBaseURL: String
+        +engineState: NodeRunnerState
+        -currentInstanceTag: String
+        -reloadGeneration: UInt64
+        +ensureStarted() async Bool
+        +startEngineThread(instanceTag: String)
+        +reload(scriptPath: String, generation: UInt64) async ReloadResult
+        +resetForSourceSwap() async
+        +waitReady() async Bool
+        +stageScript(_ data: Data) throws
+        +commitScript() throws
+    }
+
+    class ReloadResult {
+        +ok: Bool
+        +generation: UInt64
+        +instanceTag: String
+        +error: String?
+    }
+
+    class NodeCatClient {
+        +shared: NodeCatClient
+        +fetchAllSites() async throws [Site]
+        +fetchSites() async throws [Site]
+        -post(path: String, body: [String:Any], method: String) async throws Data
+        +call(site: Site, type: String, body: [String:Any]) async throws Data
+    }
+
+    class Site {
+        +key: String
+        +name: String
+        +type: Int
+        +api: String
+        +searchable: Int?
+        +filterable: Int?
+        +id: String
+    }
+
+    class MaoSource {
+        +key: String
+        +name: String
+        +api: String
+        +searchable: Int
+        +isPreset: Bool
+        +isNodeSource: Bool
+        +isConfigSite: Bool
+        +nodeSite: (String, String)?
+    }
+
+    class SourceManager {
+        +shared: SourceManager
+        +sources: [MaoSource]
+        +activeKey: String
+        +replaceAllSources(_ newSources: [MaoSource])
+        +setActive(_ key: String)
+    }
+
+    class SubscriptionManager {
+        +shared: SubscriptionManager
+        -state: SubscriptionState
+        +refreshScript(md5URL: URL?, jsURL: URL?, requireMD5: Bool) async throws
+        +ensureSubscriptionSourcesReady() async
+        -stageScript(_ data: Data) throws
+        -commitScript() throws
+        -nodeSources(from sites: [Site]) [MaoSource]
+    }
+
+    class SubscriptionState {
+        +needsRestart: Bool
+        +userMessage: String
+        +actualMD5: String
+        +status: SubscriptionStatus
+    }
+
+    class engineBoot {
+        <<JavaScript --require>>
+        +installAll()
+        +installInstanceTagHeader()
+        +installHostBridge()
+        +installHotReload()
+        +bootstrap(scriptPath: String) Promise
+        +closeSourceServers() Promise
+        +clearScriptRequireCache()
+        +controlServer: http.Server
+        +sourceServers: Set
+        +liveSockets: Set
+        +reloadGeneration: Int
+    }
+
+    class PlayBridgeService {
+        +searchPool(_ sources: [MaoSource], onlyActive: Bool) [MaoSource]
+    }
+
+    class DoubanSiteResolver {
+        +resolve(from sources: [MaoSource]) [MaoSource]
+    }
+
+    NodeRunner "1" --> "1" engineBoot : dlopen/node_start + 控制端口 HTTP
+    NodeRunner ..> ReloadResult : returns
+    SubscriptionManager --> NodeRunner : stage/reload/commit
+    SubscriptionManager --> NodeCatClient : fetchAllSites
+    SubscriptionManager --> SourceManager : replaceAllSources
+    SubscriptionManager *-- SubscriptionState
+    NodeCatClient ..> Site : decodes from /config
+    SourceManager "1" o-- "0..*" MaoSource
+    PlayBridgeService ..> MaoSource : searchable==1 && !isConfigSite
+    DoubanSiteResolver ..> MaoSource : searchable!=0 && !isConfigSite
+    engineBoot ..> MaoSource : 新脚本经 /config 提供站点

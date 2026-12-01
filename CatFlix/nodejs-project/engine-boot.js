@@ -702,6 +702,349 @@ function installHTTPTimeoutFloor() {
   }
 }
 
+// ============================================================================
+// v47：进程内热重载（换源不重启 App / 不二次 node_start）
+//
+// nodejs-mobile 的 node_start 是单进程单运行时阻塞线程：杀进程 = 杀 App。
+// 唯一能"换源"的办法是保留 Node 进程，只替换它 require 的那份脚本模块。
+// 本段只用 Node 内置 API（http / net / require.cache / Module._load），
+// 不依赖 server.closeAllConnections()（nodejs-mobile 可能没有）。
+// 全程 Symbol 幂等 + fail-open：任何失败只打日志，绝不影响猫源启动。
+// ============================================================================
+const CATFLIX_HOT_RELOAD_GUARD = Symbol.for('catflix.hot.reload.guard');
+const CATFLIX_SERVER_GUARD = Symbol.for('catflix.hot.reload.server.guard');
+const HOT_RELOAD_PING_PATH = '/__catflix_ping';
+const HOT_RELOAD_RELOAD_PATH = '/__catflix_reload';
+const SOURCE_LISTEN_TIMEOUT_MS = 5000;
+const SERVER_CLOSE_TIMEOUT_MS = 2000;
+
+// 启动时快照：engine-boot 自身 + Node 核心模块。reload 只清 nodeHome 下
+// 且不在本集合的键，避免把 engine-boot / http / net 的补丁一起清掉。
+const preservedCacheKeys = new Set(Object.keys(require.cache || {}));
+const nodePath = require('path');
+
+let controlServer = null;
+let sourcePort = 19788;
+let reloadGeneration = 0;
+let reloadInProgress = false;
+let listenWaiter = null;
+const sourceServers = new Set();
+const liveSockets = new Set();
+
+function hotLog(message) {
+  try { console.error(`${CATFLIX_PROBE_TAG} [hotReload] ${message}`); } catch (e) {}
+}
+
+function describeHotError(err) {
+  try {
+    const text = (err && (err.message || String(err))) || 'unknown';
+    return text.length > 500 ? text.slice(0, 500) : text;
+  } catch (e) {
+    return 'unknown';
+  }
+}
+
+function extractListenPort(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const value = args[i];
+    if (typeof value === 'number' && Number.isFinite(value)) { return value; }
+    if (value && typeof value === 'object' && typeof value.port === 'number') { return value.port; }
+  }
+  return null;
+}
+
+function clearListenWaiter() {
+  if (!listenWaiter) { return; }
+  try { clearTimeout(listenWaiter.timer); } catch (e) {}
+  listenWaiter = null;
+}
+
+function createListenWaiter(timeoutMs) {
+  clearListenWaiter();
+  return new Promise(function (resolve, reject) {
+    const state = { resolve: resolve, reject: reject, timer: null, settled: false };
+    state.timer = setTimeout(function () {
+      if (state.settled) { return; }
+      state.settled = true;
+      if (listenWaiter === state) { listenWaiter = null; }
+      reject(new Error('source server did not listen within ' + timeoutMs + 'ms'));
+    }, timeoutMs);
+    listenWaiter = state;
+  });
+}
+
+function resolveListenWaiter() {
+  const waiter = listenWaiter;
+  if (!waiter || waiter.settled) { return; }
+  waiter.settled = true;
+  try { clearTimeout(waiter.timer); } catch (e) {}
+  if (listenWaiter === waiter) { listenWaiter = null; }
+  waiter.resolve(true);
+}
+
+function rejectListenWaiter(err) {
+  const waiter = listenWaiter;
+  if (!waiter || waiter.settled) { return; }
+  waiter.settled = true;
+  try { clearTimeout(waiter.timer); } catch (e) {}
+  if (listenWaiter === waiter) { listenWaiter = null; }
+  waiter.reject(err);
+}
+
+function registerSourceServer(server) {
+  if (!server || server[CATFLIX_SERVER_GUARD]) { return; }
+  Object.defineProperty(server, CATFLIX_SERVER_GUARD, { value: true });
+  sourceServers.add(server);
+  try {
+    server.on('connection', function (socket) {
+      liveSockets.add(socket);
+      socket.once('close', function () { liveSockets.delete(socket); });
+    });
+    server.once('close', function () { sourceServers.delete(server); });
+  } catch (e) {
+    hotLog('登记 server 事件失败: ' + describeHotError(e));
+  }
+}
+
+/// 包裹 net.Server.prototype.listen：http.Server 继承它，因此猫源自启动的
+/// Fastify 与 hostBridge 注入的 catServerFactory 都能被登记。控制端口 server
+/// 用引用排除（赋值在 listen 之前完成），永不登记、永不关闭。
+function wrapServerListen() {
+  try {
+    const proto = net.Server && net.Server.prototype;
+    if (!proto || typeof proto.listen !== 'function') { return false; }
+    if (proto.listen[CATFLIX_HOT_RELOAD_GUARD]) { return false; }
+    const originalListen = proto.listen;
+    const wrappedListen = function () {
+      const args = Array.prototype.slice.call(arguments);
+      const result = Reflect.apply(originalListen, this, args);
+      try {
+        if (this !== controlServer) {
+          registerSourceServer(this);
+          if (extractListenPort(args) === sourcePort) {
+            const bound = this;
+            bound.once('listening', function () { resolveListenWaiter(); });
+          }
+        }
+      } catch (e) {
+        hotLog('listen 登记失败: ' + describeHotError(e));
+      }
+      return result;
+    };
+    Object.defineProperty(wrappedListen, CATFLIX_HOT_RELOAD_GUARD, { value: true });
+    proto.listen = wrappedListen;
+    return true;
+  } catch (e) {
+    hotLog('listen 包裹失败（fail-open）: ' + describeHotError(e));
+    return false;
+  }
+}
+
+/// 关闭旧业务 server：先 destroy 全部 keep-alive socket 让 close() 不被挂起，
+/// 2s 超时后强推。绝不调用 closeAllConnections()（高版本 API）。
+async function closeSourceServers() {
+  const servers = Array.from(sourceServers);
+  const sockets = Array.from(liveSockets);
+  for (const socket of sockets) {
+    try { socket.destroy(); } catch (e) {}
+  }
+  liveSockets.clear();
+  if (servers.length === 0) { return; }
+  await Promise.race([
+    Promise.all(servers.map(function (server) {
+      return new Promise(function (resolve) {
+        try {
+          server.close(function () { resolve(); });
+        } catch (e) {
+          resolve();
+        }
+      });
+    })),
+    new Promise(function (resolve) { setTimeout(resolve, SERVER_CLOSE_TIMEOUT_MS); })
+  ]);
+  for (const server of servers) {
+    try { if (server.listening) { server.close(); } } catch (e) {}
+  }
+  for (const socket of Array.from(liveSockets)) {
+    try { socket.destroy(); } catch (e) {}
+  }
+  liveSockets.clear();
+  sourceServers.clear();
+}
+
+/// 清 nodeHome 下所有脚本相关 require.cache（保留 engine-boot 自身与核心模块）。
+function clearScriptRequireCache() {
+  let removed = 0;
+  const home = process.env.HOME;
+  const cache = require.cache || {};
+  for (const key of Object.keys(cache)) {
+    if (!key || preservedCacheKeys.has(key)) { continue; }
+    if (!home || key.indexOf(home) !== 0) { continue; }
+    try {
+      delete cache[key];
+      removed += 1;
+    } catch (e) {}
+  }
+  return removed;
+}
+
+/// 统一启动入口：清 cache → 解冻 __CATFLIX_STARTED__ → 重新 require 脚本。
+/// 老源（无 exports.start）require 即自启动；豆儿源由 hostBridge 的
+/// bridgedLoad hook 自动 start()——不改猫源脚本一个字节。
+/// 返回的 promise 在新 server 监听业务端口时 resolve，5s 未监听则 reject。
+function bootstrapScript(scriptPath) {
+  const removed = clearScriptRequireCache();
+  hotLog('bootstrap 清 cache ' + removed + ' 项，script=' + String(scriptPath));
+  globalThis.__CATFLIX_STARTED__ = false;
+  const ready = createListenWaiter(SOURCE_LISTEN_TIMEOUT_MS);
+  let loadError = null;
+  try {
+    const Module = require('module');
+    Module._load(scriptPath, null, true);
+  } catch (e) {
+    loadError = e;
+  }
+  if (loadError) {
+    // ready 与抛出的错误是同一个 promise，交给调用方统一 catch，避免 unhandledRejection。
+    rejectListenWaiter(loadError);
+  }
+  return ready;
+}
+
+function currentHotTag() {
+  try { return process.env.CATFLIX_INSTANCE_TAG || ''; } catch (e) { return ''; }
+}
+
+function sendControlJSON(res, status, payload) {
+  try {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('X-CatFlix-Reload-Generation', String(reloadGeneration));
+    res.writeHead(status);
+    res.end(JSON.stringify(payload));
+  } catch (e) {
+    try { res.end(); } catch (e2) {}
+  }
+}
+
+/// reload 主流程：关旧 server → bootstrap 新脚本 → 等 listen → 回 generation。
+/// 任何失败都回滚到 pkg/index.js（唯一回滚基准）并诚实返回 ok:false。
+async function processReloadRequest(res, raw) {
+  let params = {};
+  try { params = JSON.parse(raw || '{}'); } catch (e) {}
+  const scriptPath = (params && typeof params.scriptPath === 'string' && params.scriptPath)
+    ? params.scriptPath : null;
+  if (!scriptPath) {
+    sendControlJSON(res, 400, {
+      ok: false, generation: reloadGeneration, tag: currentHotTag(), error: 'missing scriptPath'
+    });
+    return;
+  }
+  if (typeof params.expectedGeneration === 'number'
+      && params.expectedGeneration !== reloadGeneration) {
+    // 旧请求 / 重试：仅记录，不拒绝，避免"引擎已换但响应丢失"时谎称失败。
+    hotLog('expectedGeneration=' + params.expectedGeneration
+      + ' 与当前 ' + reloadGeneration + ' 不一致，按当前代继续');
+  }
+  if (reloadInProgress) {
+    sendControlJSON(res, 409, {
+      ok: false, generation: reloadGeneration, tag: currentHotTag(),
+      error: 'reload already in progress'
+    });
+    return;
+  }
+  reloadInProgress = true;
+  try {
+    await closeSourceServers();
+    await bootstrapScript(scriptPath);
+    reloadGeneration += 1;
+    hotLog('热重载成功 generation=' + reloadGeneration);
+    sendControlJSON(res, 200, {
+      ok: true, generation: reloadGeneration, tag: currentHotTag()
+    });
+  } catch (e) {
+    hotLog('热重载失败，回滚旧源: ' + describeHotError(e));
+    try {
+      await closeSourceServers();
+      const fallback = nodePath.join(process.env.HOME || '', 'pkg', 'index.js');
+      await bootstrapScript(fallback);
+      hotLog('回滚旧源完成 generation=' + reloadGeneration);
+    } catch (e2) {
+      hotLog('回滚失败: ' + describeHotError(e2));
+    }
+    sendControlJSON(res, 500, {
+      ok: false, generation: reloadGeneration, tag: currentHotTag(), error: describeHotError(e)
+    });
+  } finally {
+    reloadInProgress = false;
+  }
+}
+
+function handleControlRequest(req, res) {
+  let pathname = '';
+  try {
+    pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+  } catch (e) {
+    pathname = String(req.url || '').split('?')[0];
+  }
+  if (pathname === HOT_RELOAD_PING_PATH && req.method === 'GET') {
+    sendControlJSON(res, 200, {
+      ok: true, generation: reloadGeneration, tag: currentHotTag()
+    });
+    return;
+  }
+  if (pathname !== HOT_RELOAD_RELOAD_PATH || req.method !== 'POST') {
+    sendControlJSON(res, 404, { ok: false, error: 'not found' });
+    return;
+  }
+  let raw = '';
+  req.on('data', function (chunk) {
+    if (raw.length < 1024 * 1024) { raw += chunk.toString(); }
+  });
+  req.on('error', function () { try { res.end(); } catch (e) {} });
+  req.on('end', function () {
+    processReloadRequest(res, raw).catch(function (e) {
+      hotLog('reload 端点异常: ' + describeHotError(e));
+      sendControlJSON(res, 500, {
+        ok: false, generation: reloadGeneration, tag: currentHotTag(), error: describeHotError(e)
+      });
+    });
+  });
+}
+
+/// 安装控制端点 + listen 包裹。Swift 只连 19789，baseURL 始终指向 19788 不变。
+function installHotReload() {
+  try {
+    if (globalThis && globalThis.__CATFLIX_HOT_RELOAD__) { return 'already'; }
+    const configuredPort = Number(process.env.CATFLIX_CONTROL_PORT || 19789);
+    const controlPort = (Number.isFinite(configuredPort) && configuredPort > 0)
+      ? configuredPort : 19789;
+    const configuredSource = Number(process.env.PORT || process.env.DEV_HTTP_PORT || 19788);
+    sourcePort = (Number.isFinite(configuredSource) && configuredSource > 0)
+      ? configuredSource : 19788;
+
+    wrapServerListen();
+
+    // 先赋值再 listen：包裹层据此把控制端口 server 排除在 sourceServers 之外。
+    controlServer = http.createServer(handleControlRequest);
+    controlServer.on('clientError', function (err, socket) {
+      try { socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch (e) {}
+    });
+    controlServer.on('error', function (e) {
+      // R4 兜底：端口被占用只降级打日志，fail-open 不影响猫源启动。
+      hotLog('控制端点绑定失败（降级为不换源）: ' + describeHotError(e));
+    });
+    controlServer.listen(controlPort, '127.0.0.1', function () {
+      hotLog('控制端点已监听 127.0.0.1:' + controlPort);
+    });
+
+    if (globalThis) { globalThis.__CATFLIX_HOT_RELOAD__ = true; }
+    return 'installed';
+  } catch (e) {
+    hotLog('安装失败（fail-open）: ' + describeHotError(e));
+    return 'failed';
+  }
+}
+
 (function installAll() {
   try { installOutputGuard(process.stdout); } catch (e) {}
   try { installOutputGuard(process.stderr); } catch (e) {}
@@ -724,8 +1067,12 @@ function installHTTPTimeoutFloor() {
   try { tagState = installInstanceTagHeader(); } catch (e) {}
   // v46：宿主 API 注入 + 入口 start() 自动调用，必须在 writeHead 包裹之后。
   try { installHostBridge(); } catch (e) {}
+  // v47：进程内热重载控制端点，必须在 hostBridge（start() hook）之后安装，
+  // 这样 reload 重新 require 脚本时 bridgedLoad 才会自动调 start()。
+  let hotReloadState = 'skipped';
+  try { hotReloadState = installHotReload(); } catch (e) {}
   try {
-    console.error(`${CATFLIX_PROBE_TAG} shims: wasmStub=${wasmStubState} sqlLoadHook=${sqlHookState} instanceTag=${tagState} tlsBypass=${tlsBypassState} timeoutFloor=${timeoutFloorState}`);
+    console.error(`${CATFLIX_PROBE_TAG} shims: wasmStub=${wasmStubState} sqlLoadHook=${sqlHookState} instanceTag=${tagState} tlsBypass=${tlsBypassState} timeoutFloor=${timeoutFloorState} hotReload=${hotReloadState}`);
   } catch (e) {}
 
   try {

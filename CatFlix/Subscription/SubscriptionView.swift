@@ -237,7 +237,7 @@ struct SubscriptionView: View {
                 Divider()
                 restoreButton
 
-                Text("引擎运行时换源需重启 App 生效；订阅脚本为唯一猫源。")
+                Text("提交新地址后会立刻切换到新源；订阅脚本为唯一猫源。")
                     .font(.caption2)
                     .foregroundColor(AppTheme.secondary)
             }
@@ -264,11 +264,12 @@ struct SubscriptionView: View {
 
     @ViewBuilder
     private var statusNotes: some View {
+        // 兼容旧版本持久化的 needsRestart：热重载已是默认路径，此处只做诚实兜底。
         if manager.state.needsRestart {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "arrow.clockwise.circle")
                     .foregroundColor(AppTheme.orange)
-                Text("订阅已更新，请重启 App 生效（当前引擎运行中，未做热切换）")
+                Text("已切换到新源；若站点未变化，请重新提交一次。")
                     .font(.caption2)
                     .foregroundColor(AppTheme.secondary)
             }
@@ -296,7 +297,7 @@ struct SubscriptionView: View {
     private var restoreButton: some View {
         Button {
             manager.restoreBuiltin()
-            alertMessage = "已清除订阅源并停止引擎，重启 App 后生效。"
+            alertMessage = "已清除订阅源与站点列表。"
         } label: {
             Text("恢复内置")
                 .font(.subheadline.weight(.medium))
@@ -362,7 +363,7 @@ struct SubscriptionView: View {
         isBusy = false
 
         if manager.state.needsRestart {
-            alertMessage = "订阅已更新，请重启 App 生效。"
+            alertMessage = "已切换到新源。"
         } else if !manager.state.userMessage.isEmpty {
             alertMessage = manager.state.userMessage
         } else if manager.state.status == .success {

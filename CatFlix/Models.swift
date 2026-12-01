@@ -19,6 +19,13 @@ struct MaoSource: Identifiable, Codable, Hashable {
     // 走内嵌 Node.js 运行时 + 本地 HTTP 桥接（NodeCatClient）。
     var isNodeSource: Bool { api.lowercased().hasPrefix("node://") }
 
+    // 配置站点：脚本自带配置入口（searchable=0），只进菜单不进搜索/播放。
+    // MaoSource 没有 type 字段，用名字与 key 判定；node:// 源带 node_ 前缀，
+    // 因此额外比对解析出的原始 siteKey，避免 "node_baseset" 漏判。
+    var isConfigSite: Bool {
+        name.contains("配置") || key == "baseset" || nodeSite?.key == "baseset"
+    }
+
     // 解析 node:// 源，返回 (siteKey, spiderApiPath)
     var nodeSite: (key: String, apiPath: String)? {
         guard isNodeSource else { return nil }

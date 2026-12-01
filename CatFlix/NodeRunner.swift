@@ -23,6 +23,46 @@ enum NodeRunnerState: String {
     case failed
 }
 
+/// 一次热重载的结果（engine-boot.js `POST /__catflix_reload` 的响应）。
+/// `instanceTag` 映射引擎返回的 `tag` 字段；同一 Node 进程内它恒定不变。
+struct ReloadResult: Decodable {
+    var ok: Bool = false
+    var generation: UInt64 = 0
+    var instanceTag: String = ""
+    var error: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case ok, generation, error
+        case instanceTag = "tag"
+    }
+
+    init(ok: Bool, generation: UInt64, instanceTag: String, error: String?) {
+        self.ok = ok
+        self.generation = generation
+        self.instanceTag = instanceTag
+        self.error = error
+    }
+
+    /// 宽容解码：字段缺失 / 类型异常一律走默认值，绝不因脏响应抛出。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? container.decode(Bool.self, forKey: .ok)) ?? false
+        generation = (try? container.decode(UInt64.self, forKey: .generation)) ?? 0
+        instanceTag = (try? container.decode(String.self, forKey: .instanceTag)) ?? ""
+        error = try? container.decode(String.self, forKey: .error)
+    }
+}
+
+enum NodeRunnerError: LocalizedError {
+    case stagingMissing
+
+    var errorDescription: String? {
+        switch self {
+        case .stagingMissing: return "暂存脚本不存在，无法提交热重载"
+        }
+    }
+}
+
 /// Node.js 运行时管理器。
 /// 全局副作用（dlopen/setenv/chdir/freopen/setvbuf）收敛进唯一启动 Task，只执行一次；
 /// ensureStarted 并发调用 await 同一 Task（single-flight），彻底消除双份 V8 / 端口争抢。
@@ -32,6 +72,8 @@ final class NodeRunner {
 
     /// 猫源监听端口（本地回环，不对外）。冷门高端口降低冲突概率。
     static let port: Int = 19788
+    /// engine-boot.js 控制端点端口：只做 reload/ping，Swift baseURL 始终指向 19788。
+    static let controlPort: Int = 19789
 
     private let lock = NSLock()
     private var _state: NodeRunnerState = .idle
@@ -42,6 +84,11 @@ final class NodeRunner {
     /// 本次 node_start 进程的启动代号；engine-boot.js 注入到所有 HTTP 响应头，
     /// waitReady 只认同代号的 /health，杜绝旧进程仍占 19788 时误判为"新脚本已就绪"。
     private var currentInstanceTag: String = ""
+    /// 进程内换源代数（与 instanceTag 进程代数正交），成功 reload 后 +1。
+    private var _reloadGeneration: UInt64 = 0
+    /// node_start 在本进程是否已被调用过。控制端点常驻会让 node_start 永不返回，
+    /// 二次调用必然造成双份 V8；因此最多调用一次，后续复用控制端点重载脚本。
+    private var nodeLaunchGuard: Bool = false
 
     /// 唯一真相：当前引擎状态。
     var state: NodeRunnerState {
@@ -54,6 +101,14 @@ final class NodeRunner {
     var engineState: NodeRunnerState { state }
 
     var baseURL: String { "http://127.0.0.1:\(NodeRunner.port)" }
+    var controlBaseURL: String { "http://127.0.0.1:\(NodeRunner.controlPort)" }
+
+    /// 当前进程内换源代数（线程安全）。
+    var reloadGeneration: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _reloadGeneration
+    }
 
     // 源模式读自 UserDefaults，避免与 SubscriptionManager 循环依赖。
     private var currentSourceMode: String {
@@ -129,6 +184,11 @@ final class NodeRunner {
         (nodeHome as NSString).appendingPathComponent("pkg/index.js")
     }
 
+    /// 热重载暂存脚本：与主 index.js 同目录（相对依赖一致），确认成功前绝不覆盖主脚本。
+    private var stagedPath: String {
+        (nodeHome as NSString).appendingPathComponent("pkg/index.next.js")
+    }
+
     // MARK: - 启动（状态机 + single-flight）
 
     /// 确保引擎启动。并发调用 await 同一 Task，只有一个真正执行全局副作用。
@@ -163,8 +223,11 @@ final class NodeRunner {
         diag("ensureStarted 开始，进入 Node 启动流程（state=starting）")
 
         // 记录本次启动代号；换源 reset 会自增，旧流程结果随即作废。
+        // nodeLaunchGuard 只由真正调用 node_start 的后台线程置位（见 startEngineThread），
+        // dlopen/dlsym 失败时保持 false，下次可重新冷启动而非误入控制端点 reload。
         lock.lock()
         let generation = startGeneration
+        let alreadyLaunched = nodeLaunchGuard
         lock.unlock()
 
         // 阶段 1：部署运行时（尊重订阅源）。
@@ -176,17 +239,32 @@ final class NodeRunner {
         }
         diag("deployRuntime 完成：\(entryPath)")
 
-        // 阶段 2：在后台线程 dlopen framework 并启动 node_start。
-        // 生成实例代号：engine-boot.js 会把它注入到所有 HTTP 响应头，
-        // waitReady 只认同代号的 /health，防止旧进程占端口时误判为启动成功。
-        let instanceTag = Self.makeInstanceTag()
-        lock.lock()
-        currentInstanceTag = instanceTag
-        lock.unlock()
-        diag("本次启动代号 instanceTag=\(instanceTag)")
-
-        WatchdogSnapshot.shared.mark(.engineDlopen, operation: "加载 NodeMobile.framework", engineState: "starting")
-        startEngineThread(instanceTag: instanceTag)
+        // 阶段 2：node_start 已在本进程调用过时绝不二次调用。
+        // 控制端点常驻让 node_start 永不返回（事件循环非空），二次 dlopen+node_start
+        // 会产生双份 V8 堆并争抢全局状态。改为让同一进程 reload 主脚本复用。
+        var instanceTag: String = ""
+        if alreadyLaunched {
+            diag("node_start 已调用过（进程常驻）：跳过二次 node_start，改用控制端点重载主脚本")
+            let result = await reload(scriptPath: entryPath, generation: 0)
+            if !result.ok {
+                fail("控制端点重载主脚本失败：\(result.error ?? "未知错误")")
+                return false
+            }
+            // 进程未变：currentInstanceTag 保持原值，waitReady 仍校验同一代号。
+            lock.lock()
+            instanceTag = currentInstanceTag
+            lock.unlock()
+        } else {
+            // 在后台线程 dlopen framework 并启动 node_start。生成实例代号：
+            // engine-boot.js 注入所有 HTTP 响应头，waitReady 据此区分本次进程与占端口的旧进程。
+            instanceTag = Self.makeInstanceTag()
+            lock.lock()
+            currentInstanceTag = instanceTag
+            lock.unlock()
+            diag("本次启动代号 instanceTag=\(instanceTag)")
+            WatchdogSnapshot.shared.mark(.engineDlopen, operation: "加载 NodeMobile.framework", engineState: "starting")
+            startEngineThread(instanceTag: instanceTag)
+        }
 
         // 阶段 3：等待 /health 就绪。
         WatchdogSnapshot.shared.mark(.engineNodeStart, operation: "node_start 解析猫源", engineState: "starting")
@@ -215,10 +293,9 @@ final class NodeRunner {
         return ok
     }
 
-    /// 订阅换源前置复位（SubscriptionManager.refreshScript 调用）：
+    /// 订阅换源前置复位：仅用于引擎 idle/failed（无存活进程）的冷换源路径。
     /// state 回 idle、清在途 startTask、自增代号断开旧 /health 轮询心跳。
-    /// 注意：node_start 同步阻塞在独立线程，Task.cancel 无法终止线程；
-    /// 因此调用方必须先确认引擎非 .ready/.starting，否则只能提示用户重启 App。
+    /// ready/starting 走 NodeRunner.reload() 进程内热重载，不调用本方法。
     func resetForSourceSwap() async {
         diag("订阅换源：复位引擎状态（清 startTask / 断开 health 心跳）")
         lock.lock()
@@ -293,6 +370,8 @@ final class NodeRunner {
             setenv("PORT", String(NodeRunner.port), 1)
             // 新源只认 DEV_HTTP_PORT（DEV_HTTP_PORT||PORT||9988 的旧源也认它），两边统一到同一端口。
             setenv("DEV_HTTP_PORT", String(NodeRunner.port), 1)
+            // engine-boot.js 热重载控制端点端口；Swift 只连它，baseURL 始终指向 19788。
+            setenv("CATFLIX_CONTROL_PORT", String(NodeRunner.controlPort), 1)
             setenv("HOST", "127.0.0.1", 1)
             setenv("HOME", self.nodeHome, 1)
             setenv("NODE_PATH", self.nodeHome, 1)
@@ -339,6 +418,11 @@ final class NodeRunner {
                 }
             }
             self.diag("即将调用 node_start，argv=[\(argvDesc)]")
+            // 只在 node_start 真正被调用后置位：framework 缺失 / dlopen / dlsym 失败
+            // 都会提前 return，标志保持 false，下次仍可重新冷启动。
+            self.lock.lock()
+            self.nodeLaunchGuard = true
+            self.lock.unlock()
             let result = args.withUnsafeMutableBufferPointer { buf in
                 nodeStart(Int32(buf.count - 1), buf.baseAddress)
             }
@@ -486,6 +570,8 @@ final class NodeRunner {
             if fm.fileExists(atPath: legacyEntry) { try? fm.removeItem(atPath: legacyEntry) }
             let legacySource = (nodeHome as NSString).appendingPathComponent("source")
             if fm.fileExists(atPath: legacySource) { try? fm.removeItem(atPath: legacySource) }
+            // 冷启动不读 staging；清掉上次异常中断残留的 index.next.js。
+            if fm.fileExists(atPath: stagedPath) { try? fm.removeItem(atPath: stagedPath) }
 
             // .cache 目录（猫源写缓存）。
             let parent = (nodeHome as NSString).deletingLastPathComponent
@@ -499,6 +585,92 @@ final class NodeRunner {
             diag("❌ 部署失败: \(error)")
             return false
         }
+    }
+
+    // MARK: - 热重载控制通道（19789）
+
+    /// 请求 engine-boot.js 进程内换源：POST /__catflix_reload。
+    /// 15s 超时；generation 以响应头 X-CatFlix-Reload-Generation 为准（响应体兜底）。
+    /// 本方法不改变引擎状态、不覆盖主脚本——成功确认由 SubscriptionManager 负责。
+    func reload(scriptPath: String, generation: UInt64) async -> ReloadResult {
+        guard let url = URL(string: controlBaseURL + "/__catflix_reload") else {
+            return ReloadResult(ok: false, generation: generation,
+                                instanceTag: "", error: "控制端点地址无效")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 15
+        let body: [String: Any] = [
+            "scriptPath": scriptPath,
+            "expectedGeneration": generation
+        ]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        do {
+            let (data, response) = try await Net.session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                return ReloadResult(ok: false, generation: generation,
+                                    instanceTag: "", error: "控制端点返回异常响应")
+            }
+            var result = (try? JSONDecoder().decode(ReloadResult.self, from: data))
+                ?? ReloadResult(ok: false, generation: generation,
+                                instanceTag: "", error: "控制端点响应解析失败")
+            if let header = http.value(forHTTPHeaderField: "X-CatFlix-Reload-Generation"),
+               let parsed = UInt64(header) {
+                result.generation = parsed
+            }
+            if let tag = http.value(forHTTPHeaderField: "X-CatFlix-Instance-Tag"), !tag.isEmpty {
+                result.instanceTag = tag
+            }
+            result.ok = result.ok && (200..<300).contains(http.statusCode)
+            if result.ok {
+                lock.lock()
+                _reloadGeneration = result.generation
+                lock.unlock()
+                diag("热重载成功：generation=\(result.generation) tag=\(result.instanceTag)")
+            } else {
+                diag("热重载失败：generation=\(result.generation) error=\(result.error ?? "未知")")
+            }
+            return result
+        } catch {
+            diag("热重载请求失败：\(error.localizedDescription)")
+            return ReloadResult(ok: false, generation: generation,
+                                instanceTag: "", error: error.localizedDescription)
+        }
+    }
+
+    /// 把下载好的脚本写到 pkg/index.next.js（暂存，不动主 index.js）。
+    func stageScript(_ data: Data) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(
+            atPath: (stagedPath as NSString).deletingLastPathComponent,
+            withIntermediateDirectories: true
+        )
+        try data.write(to: URL(fileURLWithPath: stagedPath), options: .atomic)
+    }
+
+    /// 暂存脚本路径（供 reload 请求体使用）。
+    func stagedScriptPath() -> String { stagedPath }
+
+    /// 确认新源生效后，用暂存脚本原子覆盖主 index.js（唯一回滚基准前移）。
+    func commitScript() throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: stagedPath) else { throw NodeRunnerError.stagingMissing }
+        if fm.fileExists(atPath: entryPath) {
+            _ = try fm.replaceItemAt(
+                URL(fileURLWithPath: entryPath),
+                withItemAt: URL(fileURLWithPath: stagedPath)
+            )
+        } else {
+            try fm.moveItem(atPath: stagedPath, toPath: entryPath)
+        }
+        diag("已提交新脚本到 pkg/index.js")
+    }
+
+    /// 回滚：删除暂存脚本；主 index.js 保持上一版成功脚本不变。
+    func discardStagedScript() {
+        try? FileManager.default.removeItem(atPath: stagedPath)
     }
 
     // MARK: - 源替换（订阅）

@@ -65,7 +65,9 @@ final class PlayBridgeService {
     /// 可信/订阅 node 源在前 → 其他 node 源 → 非 node 源；同 tier 按 name 升序。
     func searchPool(_ sources: [MaoSource], onlyActive: Bool = false) -> [MaoSource] {
         var pool = sources.filter { source in
-            source.searchable == 1 && !isLowQualitySource(source.name)
+            source.searchable == 1
+                && !source.isConfigSite
+                && !isLowQualitySource(source.name)
         }
         if onlyActive, let active = SourceManager.shared.active {
             pool = pool.filter { $0.key == active.key }

@@ -24,8 +24,8 @@ struct SubscriptionState: Codable {
     var actualMD5: String = ""
     var mode: SourceMode = .builtin
     var errorMessage: String = ""
-    /// 引擎正在运行时换源无法热加载（node_start 阻塞线程、旧进程仍占端口），
-    /// 脚本已部署但需用户重启 App 才生效。UI 据此显示明确提示。
+    /// 兼容旧版本持久化的字段：热重载是默认路径，新流程恒为 false。
+    /// UI 保留该分支仅为兼容历史状态，不再产生新的提示。
     var needsRestart: Bool = false
     /// 用户可见的换源结果说明（部署成功但站点列表拉取失败等场景）。
     var userMessage: String = ""
@@ -134,6 +134,7 @@ enum SubscriptionError: LocalizedError {
     case downloadFailed(String)
     case md5Missing
     case md5Mismatch(expected: String, actual: String)
+    case reloadBusy
 
     var errorDescription: String? {
         switch self {
@@ -145,6 +146,8 @@ enum SubscriptionError: LocalizedError {
             return "未找到校验文件，已按未校验模式部署。若播放异常请换用 .md5 完整地址。"
         case .md5Mismatch(let expected, let actual):
             return "校验未通过（期望 \(expected)，实际 \(actual)）。订阅源未变更，可稍后重试。"
+        case .reloadBusy:
+            return "上一次换源仍在进行中，请稍后再试。"
         }
     }
 }
@@ -168,6 +171,24 @@ final class SubscriptionManager: ObservableObject {
 
     /// 启动期 / 搜索期补偿拉 /config 的并发合并任务，避免重复拉源、重复重启引擎。
     private var sourcesReadyTask: Task<Void, Never>?
+
+    /// 热重载串行门（R6）：只做同步置位/复位，绝不跨 await 持有 NSLock。
+    private let reloadGate = NSLock()
+    private var reloadInFlight = false
+
+    private func enterReload() -> Bool {
+        reloadGate.lock()
+        defer { reloadGate.unlock() }
+        if reloadInFlight { return false }
+        reloadInFlight = true
+        return true
+    }
+
+    private func exitReload() {
+        reloadGate.lock()
+        reloadInFlight = false
+        reloadGate.unlock()
+    }
 
     private init() {
         if let data = UserDefaults.standard.data(forKey: stateKey),
@@ -353,9 +374,12 @@ final class SubscriptionManager: ObservableObject {
         log("JSON 订阅导入成功，共 \(sources.count) 个源", level: .info)
     }
 
-    /// 脚本订阅（.md5 / index.js）：下载 → 校验 → 原子替换 index.js → 标记 subscription。
+    /// 脚本订阅（.md5 / index.js）：下载 → 校验 → 暂存 → 热重载/冷启动 → 提交或回滚。
+    /// 主 index.js 在 reload 成功确认前绝不覆盖，永远是唯一回滚基准。
     private func refreshScript(md5URL: URL?, jsURL: URL?, requireMD5: Bool) async throws {
         guard let jsURL = jsURL else { throw SubscriptionError.invalidAddress }
+        guard enterReload() else { throw SubscriptionError.reloadBusy }
+        defer { exitReload() }
 
         // 1) 期望 MD5（.md5 直链必须；index.js 直链尝试同路径 .md5）
         var expected: String? = nil
@@ -365,12 +389,10 @@ final class SubscriptionManager: ObservableObject {
                 let (mdata, mresp) = try await Net.session.data(from: murl)
                 if let mh = mresp as? HTTPURLResponse, (200..<300).contains(mh.statusCode),
                    let raw = String(data: mdata, encoding: .utf8) {
-                    // 取第一段 32 位十六进制
                     let hex = Self.firstMD5Hex(in: raw)
                     if hex != nil { expected = hex }
                 }
             } catch {
-                // index.js 直链场景：.md5 拉取失败按未校验处理
                 if requireMD5 { throw SubscriptionError.downloadFailed("校验文件下载失败") }
             }
         }
@@ -396,15 +418,136 @@ final class SubscriptionManager: ObservableObject {
             }
         }
         log("[订阅提交] MD5 校验通过：\(actual)", level: .info)
+        let previousMD5 = state.actualMD5
 
-        // 4) 部署（原子替换），并设置 sourceMode=subscription
+        // 4) 只写暂存脚本 pkg/index.next.js；主 index.js 保持不变作为回滚基准。
         do {
-            try NodeRunner.shared.replaceSource(data)
+            try NodeRunner.shared.stageScript(data)
         } catch {
             throw SubscriptionError.downloadFailed("写入本地脚本失败：\(error.localizedDescription)")
         }
         UserDefaults.standard.set(SourceMode.subscription.rawValue, forKey: modeKey)
+        let staged = NodeRunner.shared.stagedScriptPath()
+        let engineState = NodeRunner.shared.engineState
 
+        // 5) 引擎在跑：进程内热重载（不杀进程、不重启 App、不二次 node_start）。
+        if engineState == .ready || engineState == .starting {
+            // 先记下旧 /config 的 key 集合，用于识别"引擎报成功但脚本未生效"。
+            let oldKeys: Set<String>
+            if let oldSites = try? await NodeCatClient.shared.fetchAllSites() {
+                oldKeys = Set(oldSites.map { $0.key })
+            } else {
+                oldKeys = Set()
+            }
+
+            let result = await NodeRunner.shared.reload(
+                scriptPath: staged,
+                generation: NodeRunner.shared.reloadGeneration
+            )
+            guard result.ok else {
+                NodeRunner.shared.discardStagedScript()
+                let message = "新源加载失败，已保持当前源不变"
+                updateState { s in
+                    s.status = .failed
+                    s.mode = .subscription
+                    s.expectedMD5 = expected ?? ""
+                    s.actualMD5 = previousMD5
+                    s.needsRestart = false
+                    s.userMessage = message
+                    s.errorMessage = result.error ?? message
+                }
+                log("[订阅提交] 热重载失败，丢弃暂存脚本：\(result.error ?? "未知错误")", level: .error)
+                return
+            }
+
+            let newSites: [NodeCatClient.Site]
+            do {
+                newSites = try await NodeCatClient.shared.fetchAllSites()
+            } catch {
+                try? NodeRunner.shared.commitScript()
+                let message = "新源已加载但未返回站点，请检查订阅"
+                updateState { s in
+                    s.status = .success
+                    s.mode = .subscription
+                    s.expectedMD5 = expected ?? ""
+                    s.actualMD5 = actual
+                    s.needsRestart = false
+                    s.userMessage = message
+                    s.errorMessage = ""
+                }
+                log("[订阅提交] 热重载成功但 /config 拉取失败：\(error.localizedDescription)", level: .warn)
+                return
+            }
+
+            // reload 前后站点 key 完全相同且脚本 MD5 也没变 → 判定未生效，回滚。
+            let suspiciousUnchanged = !oldKeys.isEmpty
+                && oldKeys == Set(newSites.map { $0.key })
+                && !previousMD5.isEmpty
+                && actual.lowercased() == previousMD5.lowercased()
+            if suspiciousUnchanged {
+                NodeRunner.shared.discardStagedScript()
+                let message = "该源未能热切换，已保持当前源不变"
+                updateState { s in
+                    s.status = .failed
+                    s.mode = .subscription
+                    s.expectedMD5 = expected ?? ""
+                    s.actualMD5 = previousMD5
+                    s.needsRestart = false
+                    s.userMessage = message
+                    s.errorMessage = message
+                }
+                log("[订阅提交] reload 前后站点集合与脚本 MD5 均未变，判定未生效并回滚", level: .warn)
+                return
+            }
+
+            guard !newSites.isEmpty else {
+                try? NodeRunner.shared.commitScript()
+                let message = "新源已加载但未返回站点，请检查订阅"
+                updateState { s in
+                    s.status = .success
+                    s.mode = .subscription
+                    s.expectedMD5 = expected ?? ""
+                    s.actualMD5 = actual
+                    s.needsRestart = false
+                    s.userMessage = message
+                    s.errorMessage = ""
+                }
+                log("[订阅提交] 热重载成功但 /config 返回 0 个站点", level: .warn)
+                return
+            }
+
+            let nodeSources = Self.nodeSources(from: newSites)
+            do {
+                try NodeRunner.shared.commitScript()
+            } catch {
+                NodeRunner.shared.discardStagedScript()
+                throw SubscriptionError.downloadFailed("提交新脚本失败：\(error.localizedDescription)")
+            }
+            await MainActor.run {
+                SourceManager.shared.replaceAllSources(nodeSources)
+                SourceManager.shared.setActive(Self.firstActivatableKey(nodeSources))
+            }
+            updateState { s in
+                s.status = .success
+                s.mode = .subscription
+                s.lastUpdate = Date()
+                s.expectedMD5 = expected ?? ""
+                s.actualMD5 = actual
+                s.errorMessage = ""
+                s.needsRestart = false
+                s.userMessage = "已切换到新源；\(nodeSources.count) 个站点"
+            }
+            log("[订阅提交] 热重载成功：generation=\(result.generation)，站点 \(nodeSources.count) 个", level: .info)
+            return
+        }
+
+        // 6) 引擎未运行（idle/failed）：先提交脚本，再走原冷启动流水线。
+        do {
+            try NodeRunner.shared.commitScript()
+        } catch {
+            NodeRunner.shared.discardStagedScript()
+            throw SubscriptionError.downloadFailed("写入本地脚本失败：\(error.localizedDescription)")
+        }
         updateState { s in
             s.status = .success
             s.mode = .subscription
@@ -413,101 +556,62 @@ final class SubscriptionManager: ObservableObject {
             s.actualMD5 = actual
             s.errorMessage = ""
         }
-        log("[订阅提交] 脚本部署成功（MD5=\(actual)），正在加载订阅站点清单", level: .info)
 
-        // 5) 热换源可行性判断（必修1）：
-        // node_start 同步阻塞在独立 Thread，Task.cancel 无法终止，旧进程仍占 19788 且
-        // /health 仍返回 200 → 二次 node_start 必然 EADDRINUSE 且被误判为成功。
-        // 因此仅当引擎处于 idle/failed（确定无存活线程）时才自动换源；
-        // .ready/.starting 一律只落盘脚本 + 明确提示用户重启 App。
-        let engineState = NodeRunner.shared.engineState
-        if engineState == .ready || engineState == .starting {
-            // 不能重启引擎（node_start 阻塞线程、旧进程仍占端口），但必须先用当前就绪引擎
-            // 拉一次 /config 填充源列表，否则首次订阅会永久零源（重启后也没有代码再拉）。
-            // bundle 脚本与订阅脚本是同一个 kstore 程序，此刻站点与新脚本等价。
-            var siteLoadFailed = false
-            do {
-                let sites = try await NodeCatClient.shared.fetchSites()
-                if !sites.isEmpty {
-                    log("[订阅提交] 从 /config 加载 \(sites.count) 个订阅站点", level: .info)
-                    let nodeSources = sites.map { site in
-                        MaoSource(key: "node_\(site.key)",
-                                  name: site.name,
-                                  api: "node://\(site.key)|\(site.api)",
-                                  searchable: Int(site.searchable ?? 1),
-                                  isPreset: false)
-                    }
-                    await MainActor.run {
-                        SourceManager.shared.replaceAllSources(nodeSources)
-                        if let first = nodeSources.first {
-                            SourceManager.shared.setActive(first.key)
-                        }
-                    }
-                } else {
-                    siteLoadFailed = true
-                }
-            } catch {
-                siteLoadFailed = true
-                log("复用就绪引擎拉取 /config 失败（已部署脚本保留）：\(error.localizedDescription)", level: .warn)
-            }
-            updateState { s in
-                s.needsRestart = true
-                s.userMessage = siteLoadFailed
-                    ? "订阅脚本已部署，站点列表将在重启后加载"
-                    : "已加载 \(SourceManager.shared.sources.count) 个猫源；脚本重启后完全生效"
-            }
-            log("订阅脚本已部署；引擎 state=\(engineState.rawValue)，跳过热换源并提示重启", level: .info)
-            return
-        }
-
-        // 6) 冷换源流水线：清废弃 JSCore 源 → 复位引擎 → 启动 → 拉 /config → 替换源列表。
-        //    整段失败都不回滚已部署脚本（脚本已 MD5 校验通过），只写用户可见提示 + 日志。
         do {
             SourceManager.shared.purgeLegacyJSSources()
-
             await NodeRunner.shared.resetForSourceSwap()
             let started = await NodeRunner.shared.ensureStarted()
             guard started else {
                 updateState { s in
-                    s.userMessage = "订阅脚本已部署，但引擎启动失败，请重启 App 后重试"
+                    s.needsRestart = false
+                    s.userMessage = "新源加载失败，已保持当前源不变（引擎启动失败）"
                 }
-                log("订阅引擎启动失败，站点清单暂未加载（已部署脚本保留）", level: .warn)
+                log("订阅引擎启动失败，站点清单暂未加载（已提交脚本保留）", level: .warn)
                 return
             }
 
-            let sites = try await NodeCatClient.shared.fetchSites()
+            let sites = try await NodeCatClient.shared.fetchAllSites()
             guard !sites.isEmpty else {
                 updateState { s in
-                    s.userMessage = "订阅脚本已部署，但站点列表获取失败，请重启 App 或检查订阅"
+                    s.needsRestart = false
+                    s.userMessage = "新源已加载但未返回站点，请检查订阅"
                 }
-                log("订阅 /config 未返回可用站点（已部署脚本保留）", level: .warn)
+                log("订阅 /config 未返回可用站点（已提交脚本保留）", level: .warn)
                 return
             }
-            let nodeSources = sites.map { site in
-                MaoSource(key: "node_\(site.key)",
-                          name: site.name,
-                          api: "node://\(site.key)|\(site.api)",
-                          searchable: Int(site.searchable ?? 1),
-                          isPreset: false)
-            }
+            let nodeSources = Self.nodeSources(from: sites)
             await MainActor.run {
                 SourceManager.shared.replaceAllSources(nodeSources)
-                if let first = nodeSources.first {
-                    SourceManager.shared.setActive(first.key)
-                }
+                SourceManager.shared.setActive(Self.firstActivatableKey(nodeSources))
             }
             updateState { s in
                 s.needsRestart = false
-                s.userMessage = "订阅站点已加载：\(nodeSources.count) 个源"
+                s.userMessage = "已切换到新源；\(nodeSources.count) 个站点"
             }
-            log("[订阅提交] 从 /config 加载 \(nodeSources.count) 个订阅站点，当前激活 \(nodeSources.first?.name ?? "")",
-                level: .info)
+            log("[订阅提交] 冷启动换源完成：\(nodeSources.count) 个订阅站点", level: .info)
         } catch {
             updateState { s in
-                s.userMessage = "订阅脚本已部署，但站点列表获取失败，请重启 App 或检查订阅"
+                s.needsRestart = false
+                s.userMessage = "新源加载失败，已保持当前源不变"
             }
-            log("订阅站点加载失败（已部署脚本保留）：\(error.localizedDescription)", level: .warn)
+            log("订阅站点加载失败（已提交脚本保留）：\(error.localizedDescription)", level: .warn)
         }
+    }
+
+    /// /config 站点 → node:// 源。全量站点含 searchable=0 的配置站点。
+    private static func nodeSources(from sites: [NodeCatClient.Site]) -> [MaoSource] {
+        sites.map { site in
+            MaoSource(key: "node_\(site.key)",
+                      name: site.name,
+                      api: "node://\(site.key)|\(site.api)",
+                      searchable: Int(site.searchable ?? 1),
+                      isPreset: false)
+        }
+    }
+
+    /// 激活源必须跳过配置站点，否则首页播放异常。
+    private static func firstActivatableKey(_ sources: [MaoSource]) -> String {
+        sources.first(where: { !$0.isConfigSite })?.key ?? sources.first?.key ?? ""
     }
 
     /// 恢复内置：无内置源可回退——清订阅标记、停引擎、清空源列表。
@@ -566,23 +670,15 @@ final class SubscriptionManager: ObservableObject {
                 log("启动补偿：引擎未就绪，未拉 /config（脚本可能尚未部署）", level: .warn)
                 return
             }
-            let sites = try await NodeCatClient.shared.fetchSites()
+            let sites = try await NodeCatClient.shared.fetchAllSites()
             guard !sites.isEmpty else {
                 // 区分"脚本没跑"（上面 started=false）与"脚本跑了但 /config 无站点"。
                 log("启动补偿：脚本已运行但 /config 返回 0 个站点", level: .warn)
                 return
             }
-            let nodeSources = sites.map { site in
-                MaoSource(key: "node_\(site.key)",
-                          name: site.name,
-                          api: "node://\(site.key)|\(site.api)",
-                          searchable: Int(site.searchable ?? 1),
-                          isPreset: false)
-            }
+            let nodeSources = Self.nodeSources(from: sites)
             SourceManager.shared.replaceAllSources(nodeSources)
-            if let first = nodeSources.first {
-                SourceManager.shared.setActive(first.key)
-            }
+            SourceManager.shared.setActive(Self.firstActivatableKey(nodeSources))
             log("启动补偿：从 /config 加载 \(nodeSources.count) 个订阅站点", level: .info)
         } catch {
             log("启动补偿：/config 拉取失败（保留现有源）：\(error.localizedDescription)", level: .warn)

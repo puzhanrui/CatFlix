@@ -63,15 +63,31 @@ final class NodeCatClient {
         struct Video: Codable { let sites: [Site]? }
     }
 
-    /// 拉取猫源内置的所有站点，转成 CatFlix 源列表。
+    /// 可搜索站点（搜索 / 豆瓣 / 播放链路专用）。配置站点 searchable=0 会被剔除。
     func fetchSites() async throws -> [Site] {
         guard await NodeRunner.shared.ensureStarted() else {
             throw NodeError.notReady
         }
         let data = try await post("/config", body: [:], method: "GET")
+        return try Self.decodeSites(data, filterSearchable: true)
+    }
+
+    /// /config 全量站点（菜单 / 源列表专用），含 searchable=0 的「配置|中心」。
+    /// 调用方必须自行保证不把配置站点当视频源（激活源选择、搜索池均已硬化）。
+    func fetchAllSites() async throws -> [Site] {
+        guard await NodeRunner.shared.ensureStarted() else {
+            throw NodeError.notReady
+        }
+        let data = try await post("/config", body: [:], method: "GET")
+        return try Self.decodeSites(data, filterSearchable: false)
+    }
+
+    /// 唯一解码口：fetchSites / fetchAllSites 共用，避免两处过滤规则跑偏。
+    /// internal 而非 private 是为了让单测能直接喂 mock /config JSON。
+    static func decodeSites(_ data: Data, filterSearchable: Bool) throws -> [Site] {
         let cfg = try JSONDecoder().decode(ConfigResponse.self, from: data)
-        let sites = (cfg.video?.sites ?? []).filter { $0.searchable != 0 }
-        return sites
+        let all = cfg.video?.sites ?? []
+        return filterSearchable ? all.filter { $0.searchable != 0 } : all
     }
 
     // MARK: - 内容接口

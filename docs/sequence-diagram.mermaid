@@ -67,3 +67,56 @@ sequenceDiagram
     Cal->>TS: （P1）按 tmdbId 补全海报/评分，失败跳过
     TS-->>Cal: 元数据 / 占位
     Cal->>Cal: 标题匹配 → 标注「已追」；失败态可重试
+
+%% 图4：换源提交 → engine-boot 进程内热重载 → 配置站点显示（arch-source-swap-fix.md §5）
+sequenceDiagram
+    autonumber
+    participant U as 用户
+    participant SM as SubscriptionManager
+    participant NR as NodeRunner
+    participant EB as engine-boot.js(控制端口19789)
+    participant OLD as 旧猫源 server(19788)
+    participant NEW as 新猫源 server(19788)
+    participant NC as NodeCatClient
+    participant SMgr as SourceManager
+    participant HV as HomeView
+
+    U->>SM: 提交新 .js.md5 地址
+    SM->>SM: 下载脚本 + MD5 校验
+    SM->>NR: stageScript(data) → pkg/index.next.js（保留主 index.js）
+    Note over NR: 引擎 state=ready（5s 预热后恒 ready）
+    SM->>NR: reload(index.next.js, generation+1)
+    NR->>EB: POST /__catflix_reload {scriptPath, expectedGeneration}
+
+    rect rgb(245,245,245)
+    Note over EB,OLD: engine-boot 进程内热重载（node 进程不重启）
+    EB->>OLD: server.close() + destroy 全部 liveSockets
+    EB->>EB: 删除 pkg/* 的 require.cache（保留 engine-boot/核心模块）
+    EB->>EB: root.__CATFLIX_STARTED__ = false
+    EB->>EB: Module._load(next, null, isMain=true)
+    alt 老源（自启动 Fastify）
+        EB->>NEW: require 即 listen(19788)
+    else 豆儿源（exports.start）
+        EB->>NEW: hostBridge hook 调 start(catServerFactory, catDartServerPort, messageToDart)
+        NEW->>NEW: listen(19788)
+    end
+    EB->>EB: 等新 server listen 成功（5s 超时）
+    end
+
+    alt reload 成功
+        EB-->>NR: 200 {ok:true, generation+1, tag} + X-CatFlix-Reload-Generation
+        NR->>NC: fetchAllSites()
+        NC->>NEW: GET /config
+        NEW-->>NC: video.sites[]（含 searchable=0 的配置站点）
+        SM->>NR: commitScript()（next 原子覆盖 index.js）
+        SM->>SMgr: replaceAllSources(全量；active 跳过配置站点)
+        SMgr-->>HV: @Published sources 刷新
+        HV->>HV: sourceMenu 立即显示新源 + 「配置|中心」
+        HV->>HV: 点击配置站点 → commit(.sourceConfig) → 打开配置 WebView
+        SM-->>U: "已切换到新源；N 个站点"（needsRestart=false）
+    else reload 失败 / 超时 / 新 /config 未生效
+        EB->>EB: 关部分启动的 server → bootstrap(pkg/index.js) 恢复旧源
+        EB-->>NR: {ok:false, error}
+        SM->>SM: 删 staging，保留旧 index.js 与旧源列表
+        SM-->>U: "新源加载失败，已保持当前源不变"
+    end
