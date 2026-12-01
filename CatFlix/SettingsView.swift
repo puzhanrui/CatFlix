@@ -2,7 +2,6 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject var sourceManager: SourceManager
-    @EnvironmentObject var selection: SelectionManager
     @AppStorage("appearanceMode") private var appearanceMode = 0
     @AppStorage("catflix_cache_cleared") private var cacheCleared = false
     /// TMDB 自定义接口配置开关的唯一可写点；key 与 TmdbConfig.enabledKey 逐字一致。
@@ -132,11 +131,6 @@ struct SettingsView: View {
                         settingRow(icon: "link.circle", title: "订阅地址",
                                    detail: "填入完整订阅地址自动校验换源；内置源始终兜底") {
                             showSubscription = true
-                        }
-                        settingRow(icon: "globe", title: "源配置中心",
-                                   detail: "打开源引擎自带的 /website 页面配置猫源与订阅") {
-                            let serial = selection.nextNavigationSerial()
-                            selection.commit(.sourceConfig, for: serial)
                         }
                     }
                 }

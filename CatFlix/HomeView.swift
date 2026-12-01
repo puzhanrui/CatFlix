@@ -97,6 +97,13 @@ struct DiscoverView: View {
                     }
                 }
             }
+            Divider()
+            Button {
+                let serial = selection.nextNavigationSerial()
+                selection.commit(.sourceConfig, for: serial)
+            } label: {
+                Label("配置", systemImage: "gearshape")
+            }
         } label: {
             capsuleLabel {
                 HStack(spacing: 6) {
