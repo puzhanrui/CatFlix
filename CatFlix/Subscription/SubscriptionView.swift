@@ -21,7 +21,7 @@ struct SubscriptionView: View {
     @State private var selectingID: UUID?
     /// 删源二次确认：失败路径绝不删源，只有这次显式确认才调用 restoreBuiltin()。
     @State private var showClearConfirm = false
-    /// 左滑重命名：当前正在改名的记录 + 输入框文本（iOS 15 Alert+TextField 写法）。
+    /// 左滑重命名：当前正在改名的记录 + 输入框文本（iOS 15 用自定义 sheet 承载输入框）。
     @State private var renamingEntry: SubscriptionEntry?
     @State private var renameText: String = ""
 
@@ -30,19 +30,49 @@ struct SubscriptionView: View {
         let text: String
     }
 
+    /// 重命名弹层：iOS 15 的 Alert 不支持 TextField，改用自定义 sheet。
+    private struct RenameSheet: View {
+        let entry: SubscriptionEntry
+        @Binding var text: String
+        let onConfirm: () -> Void
+        @Environment(\.presentationMode) private var presentationMode
+
+        var body: some View {
+            NavigationView {
+                VStack(spacing: 16) {
+                    TextField("订阅名称", text: $text)
+                        .textFieldStyle(RoundedBorderTextFieldStyle())
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                    Text("给「\(entry.displayName)」换个名字")
+                        .font(.caption)
+                        .foregroundColor(AppTheme.secondary)
+                    Spacer()
+                }
+                .padding()
+                .navigationTitle("重命名订阅")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Button("取消") { presentationMode.wrappedValue.dismiss() }
+                    }
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("确定") {
+                            onConfirm()
+                            presentationMode.wrappedValue.dismiss()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - Alert 绑定与构造（从 body 拆出，避免 SwiftUI 类型检查超时）
 
-    private var alertMessageBinding: Binding<AlertMessage> {
+    private var alertMessageBinding: Binding<AlertMessage?> {
         Binding(
             get: { alertMessage.map { AlertMessage(text: $0) } },
             set: { _ in alertMessage = nil }
-        )
-    }
-
-    private var renameBinding: Binding<SubscriptionEntry?> {
-        Binding(
-            get: { renamingEntry },
-            set: { _ in renamingEntry = nil }
         )
     }
 
@@ -62,21 +92,6 @@ struct SubscriptionView: View {
                 alertMessage = "已清除订阅源与站点列表。"
             },
             secondaryButton: .cancel(Text("取消"))
-        )
-    }
-
-    private func renameAlert(_ entry: SubscriptionEntry) -> Alert {
-        Alert(
-            title: Text("重命名订阅"),
-            message: Text(verbatim: "给「\(entry.displayName)」换个名字"),
-            textField: Alert.TextField("订阅名称", text: $renameText),
-            primaryButton: .default(Text("确定")) {
-                manager.renameEntry(id: entry.id, to: renameText)
-                renameText = ""
-            },
-            secondaryButton: .cancel(Text("取消")) {
-                renameText = ""
-            }
         )
     }
 
@@ -105,7 +120,12 @@ struct SubscriptionView: View {
             }
             .alert(item: alertMessageBinding) { message in hintAlert(message) }
             .alert(isPresented: $showClearConfirm) { clearConfirmAlert() }
-            .alert(item: renameBinding) { entry in renameAlert(entry) }
+            .sheet(item: $renamingEntry) { entry in
+                RenameSheet(entry: entry, text: $renameText) {
+                    manager.renameEntry(id: entry.id, to: renameText)
+                    renameText = ""
+                }
+            }
         }
     }
 
