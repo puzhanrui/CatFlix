@@ -111,11 +111,10 @@ final class NodeCatClient {
         return decodeList(data)
     }
 
-    /// v33：单源搜索超时（秒）。透传式搜索 + 全并发 + 逐源增量：
-    /// 快源 0.3-3s 先出，慢源最多 12s 自行放弃，不再依赖 Node hook。
-    /// 真机若慢源误伤明显可调到 15s（仅此常量）。仅用于 search，
-    /// 详情 /play /config 走 call/post 默认 8s，播放链路不受影响。
-    private static let searchTimeout: TimeInterval = 12
+    /// v50：单源搜索超时（秒）。透传式搜索 + 全并发 + 逐源增量：
+    /// 快源 0.3-3s 先出，慢源最多 10s 自行放弃，与 Net.searchSession 的请求超时一致。
+    /// 仅用于 search；详情 /play /config 走 call/post 默认 8s，播放链路不受影响。
+    private static let searchTimeout: TimeInterval = 10
 
     // v34：仅详情接口提高超时并做一次瞬时失败重试；搜索 / 播放 / 站点清单全部沿用原策略。
     /// 详情单请求超时（秒）：慢源详情解析常比 8s 略长，放宽到 15s。
@@ -123,9 +122,11 @@ final class NodeCatClient {
     /// 两次详情请求之间的退避（纳秒）：0.3s，给瞬时抖动留恢复窗口。
     private static let retryDelayNs: UInt64 = 300_000_000
 
-    func search(site: Site, keyword: String) async throws -> [VideoItem] {
+    /// - session: 由 ApiService.search 传入 Net.searchSession；默认 Net.session 兼容其他调用方。
+    func search(site: Site, keyword: String,
+                session: URLSession = Net.session) async throws -> [VideoItem] {
         let data = try await call(site, "search", ["kw": keyword, "key": keyword],
-                                  timeout: Self.searchTimeout)
+                                  timeout: Self.searchTimeout, session: session)
         return decodeList(data).items
     }
 
@@ -307,14 +308,16 @@ final class NodeCatClient {
     private func call(_ site: Site,
                       _ endpoint: String,
                       _ body: [String: Any],
-                      timeout: TimeInterval = 8) async throws -> Data {
+                      timeout: TimeInterval = 8,
+                      session: URLSession = Net.session) async throws -> Data {
         guard await NodeRunner.shared.ensureStarted() else {
             logEngineNotReadyOnce(endpoint)
             throw NodeError.notReady
         }
         let path = "\(site.api)/\(endpoint)"
         do {
-            return try await post(path, body: body, method: "POST", timeout: timeout)
+            return try await post(path, body: body, method: "POST", timeout: timeout,
+                                  session: session)
         } catch {
             AppLogger.shared.log(.error, "猫源 \(endpoint) 请求失败：\(error.localizedDescription)",
                                  screen: "猫源", operation: endpoint)
@@ -325,17 +328,19 @@ final class NodeCatClient {
     private func post(_ path: String,
                       body: [String: Any],
                       method: String,
-                      timeout: TimeInterval = 8) async throws -> Data {
+                      timeout: TimeInterval = 8,
+                      session: URLSession = Net.session) async throws -> Data {
         guard let url = URL(string: baseURL + path) else { throw NodeError.badURL }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        // 默认 8s 供详情 / 播放 / 站点清单复用；搜索显式传 20s（v30）。
+        // 默认 8s 供详情 / 播放 / 站点清单复用；搜索显式传 10s（v50）。
         req.timeoutInterval = timeout
         if method == "POST" {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         }
-        let (data, resp) = try await Net.session.data(for: req)
+        // v50：搜索由调用方传入 Net.searchSession；其余接口用默认 Net.session，行为不变。
+        let (data, resp) = try await session.data(for: req)
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             let msg = String(data: data.prefix(300), encoding: .utf8) ?? ""
             throw NodeError.http(http.statusCode, path, msg)

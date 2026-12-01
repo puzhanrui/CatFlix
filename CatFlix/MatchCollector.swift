@@ -1,5 +1,18 @@
 import Foundation
 
+/// 关键词搜索的增量进度快照（值类型）。
+/// - entries: 当前已排序、按源限额并截断的结果快照。
+/// - searchedSiteCount: 已成功响应的源数（含空结果）。
+/// - totalSiteCount: 本次实际进入搜索池的源数。
+/// - finished: 本次搜索即将返回时为 true；此前每源完成回调一次 false。
+/// 字段均为值类型；标 `@unchecked Sendable` 以便在并发回调 / 主线程 Task 间安全传递。
+struct SearchProgress: @unchecked Sendable {
+    let entries: [MatchEntry]
+    let searchedSiteCount: Int
+    let totalSiteCount: Int
+    let finished: Bool
+}
+
 /// 进程内搜索失败冷却表：search 抛错（403 / 超时）的源，60 秒内不再进入搜索池。
 /// - 只被 MatchCollector 的搜索遍历使用，与详情 / 播放链路完全隔离；
 ///   用户点某源播放时仍走该源 /detail /play，不受冷却影响。
@@ -48,17 +61,18 @@ final class MatchCollector {
 
     // MARK: - 集中常量（真机可按体感调，不散落硬编码）
 
-    /// v33：收集上限 80→240。perSourceLimit=3 时 240 可覆盖约 80 个源，
-    /// 实现「几十个源全覆盖」（旧 80÷6≈13 源远不够）。
-    static let defaultLimit = 240
+    /// v50：收集上限 240→1200，覆盖约 95 源 × 每源多条（对齐竞品「全部 835」量级）。
+    /// 旧 240 在 perSourceLimit 放大后会被全局截断，故同步上调。
+    static let defaultLimit = 1200
     /// 单个源最多贡献的条目数（按分数取 top-N，非先到先得）。
-    /// v33：6→3，用户要「源全」不是「单源条数多」。
-    static let perSourceLimit = 3
+    /// v50：3→20，竞品单源角标可达 13/50/63，旧上限 3 是「结果少」主因。
+    static let perSourceLimit = 20
     /// 单源临时候选池上限，控内存；排序阶段再截到 perSourceLimit。
-    /// v33：18→8，配合 perSourceLimit=3。
-    static let perSourceBucketCap = 8
-    /// 全局预算（秒）：v33 仅作诊断语义，不再触发任何 deadline 取消。
-    /// 单源生命周期由 NodeCatClient.search 的 12s URLSession 超时独立掌控。
+    /// v50：8→24，需 ≥ perSourceLimit 才能取满 top-20。
+    static let perSourceBucketCap = 24
+    /// 全局预算（秒）：仅作诊断语义，不再触发任何 deadline 取消。
+    /// 单源生命周期由搜索专用会话 Net.searchSession 的 10s 请求超时独立掌控
+    /// （node 源 search 也切到该会话；详情 / 播放仍走 Net.session 的长超时）。
     static let defaultTimeout: TimeInterval = 30
 
     /// v33 新增：透传搜索的逐源累加器。子任务只回传纯值 `SearchOutcome?`，
@@ -88,8 +102,8 @@ final class MatchCollector {
     /// - Parameters:
     ///   - media: TMDB 展示条目（仅提取标题，不进播放链路）。
     ///   - sources: 全量猫源。
-    ///   - limit: 条目上限，默认 80。
-    ///   - timeout: 总超时秒数，默认 34。
+    ///   - limit: 条目上限，默认 1200（v50，与 collect(keyword:) 共用集中常量）。
+    ///   - timeout: 总超时秒数，默认 30（仅诊断用）。
     ///   - preferOriginal: 原名候选提到最前（「用原名重试」）。
     ///   - progress: 每批后回调当前已收集条数，供页面「已找到 N 条」提示。
     /// - Returns: MatchCollection（值类型，已分组排序并截断）。
@@ -291,23 +305,32 @@ final class MatchCollector {
     /// - Parameters:
     ///   - keyword: 用户输入的搜索词。
     ///   - sources: 全量猫源（内部只取订阅 node 站点）。
-    ///   - limit: 结果上限，默认 240（v33，覆盖几十个源）。
-    ///   - timeout: 全局预算秒数，默认 30（v33，仅诊断用，不再触发取消）。
-    ///   - perSourceLimit: 单个源最多贡献几条，默认 3。
-    ///   - progress: 每源完成后的增量结果快照（已排序、已截断）。只传值类型，
-    ///     线程切换由调用方负责；nil 时行为与旧版完全一致。
-    /// - Returns: 透传入桶、资讯治理、按源限额排序并截断的 MatchEntry 列表（携带命中源）。
+    ///   - limit: 结果上限，默认 1200（v50，覆盖约 95 源 × 每源多条）。
+    ///   - timeout: 全局预算秒数，默认 30（仅诊断用，不再触发取消）。
+    ///   - perSourceLimit: 单个源最多贡献几条，默认 20。
+    ///   - progress: 每源完成后回调一次 SearchProgress（结果快照 + 已响应源数 /
+    ///     总源数 / 是否结束）；函数返回前再回调一次 finished=true。
+    ///     只传值类型，线程切换由调用方负责。
+    /// - Returns: 透传入桶、资讯降权、按源限额排序并截断的 MatchEntry 列表（携带命中源）。
     static func collect(keyword: String,
                         sources: [MaoSource],
                         limit: Int = defaultLimit,
                         timeout: TimeInterval = defaultTimeout,
                         perSourceLimit: Int = MatchCollector.perSourceLimit,
-                        progress: (([MatchEntry]) -> Void)? = nil) async -> [MatchEntry] {
+                        progress: ((SearchProgress) -> Void)? = nil) async -> [MatchEntry] {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
+        guard !trimmed.isEmpty else {
+            progress?(SearchProgress(entries: [], searchedSiteCount: 0,
+                                     totalSiteCount: 0, finished: true))
+            return []
+        }
 
         // 用户要求：废除内置站点，订阅脚本是唯一猫源。内置模式无源可搜，直接空结果。
-        guard !SubscriptionManager.shared.isBuiltin() else { return [] }
+        guard !SubscriptionManager.shared.isBuiltin() else {
+            progress?(SearchProgress(entries: [], searchedSiteCount: 0,
+                                     totalSiteCount: 0, finished: true))
+            return []
+        }
 
         let start = Date()
         let deadline = start.addingTimeInterval(timeout)
@@ -323,13 +346,17 @@ final class MatchCollector {
         // v32：冷却过滤后剩余源不足 8 个时，忽略冷却重新用全量 node 源，
         // 避免连续搜索时 403/超时源冷却导致「越搜越少」，只剩 1-2 个源。
         let pool = cooled.count < 8 ? allNodeSources : cooled
-        guard !pool.isEmpty else { return [] }
+        guard !pool.isEmpty else {
+            progress?(SearchProgress(entries: [], searchedSiteCount: 0,
+                                     totalSiteCount: 0, finished: true))
+            return []
+        }
 
         // v33：逐源累加器（引用类型），group body 内串行写入，规避并发捕获 var 编译风险。
         let acc = KeywordAccumulator(batchID: UInt64(Date().timeIntervalSince1970 * 1000))
 
-        // v33 透传式搜索：一次性 fan-out 全部源，无分批 / 无哨兵 / 无 cancelAll。
-        // 每源按自己的 URLSession 12s 超时独立生死；group.next() 按完成顺序接收，
+        // v50 透传式搜索：一次性 fan-out 全部源，无分批 / 无哨兵 / 无 cancelAll。
+        // 每源按搜索会话 Net.searchSession 的 10s 请求超时独立生死；group.next() 按完成顺序接收，
         // 快源先入桶先上屏，慢源后到不丢。deadline 只用于停止继续接收，不 cancel 在途源。
         await withTaskGroup(of: PlayBridgeService.SearchOutcome?.self) { group in
             for source in pool {
@@ -356,22 +383,34 @@ final class MatchCollector {
                 acc.searchedSiteCount += 1
                 Self.ingest(outcome: outcome, into: acc, keyword: trimmed,
                             bridge: bridge, perSourceBucketCap: Self.perSourceBucketCap)
-                // 真正增量：每源完成即回快照（快源 <3s 即上屏）。
-                progress?(Self.rankedKeywordEntries(acc.buckets,
-                                                    fallback: acc.fallbackByKey,
-                                                    perSourceLimit: perSourceLimit,
-                                                    limit: limit))
+                // 真正增量：每源完成即回快照（快源 <3s 即上屏），finished=false。
+                progress?(SearchProgress(
+                    entries: Self.rankedKeywordEntries(acc.buckets,
+                                                       fallback: acc.fallbackByKey,
+                                                       perSourceLimit: perSourceLimit,
+                                                       limit: limit),
+                    searchedSiteCount: acc.searchedSiteCount,
+                    totalSiteCount: pool.count,
+                    finished: false
+                ))
             }
         }
 
-        return Self.rankedKeywordEntries(acc.buckets,
-                                         fallback: acc.fallbackByKey,
-                                         perSourceLimit: perSourceLimit,
-                                         limit: limit)
+        let final = Self.rankedKeywordEntries(acc.buckets,
+                                              fallback: acc.fallbackByKey,
+                                              perSourceLimit: perSourceLimit,
+                                              limit: limit)
+        // 函数返回前补一次 finished=true：页面据此切成「已搜完 Y 个源 · 共 N 条结果」。
+        progress?(SearchProgress(entries: final,
+                                 searchedSiteCount: acc.searchedSiteCount,
+                                 totalSiteCount: pool.count,
+                                 finished: true))
+        return final
     }
 
-    /// v33：把单个源的结果透传入桶。
-    /// 片名分数仅作排序信号（0 也照常入桶），绝不作为准入；资讯治理照常保留。
+    /// v50：把单个源的结果透传入桶。
+    /// 片名分数仅作排序信号（0 也照常入桶），绝不作为准入；
+    /// 资讯治理改为「只降权不硬删」，保证结果全、正片仍优先。
     private static func ingest(outcome: PlayBridgeService.SearchOutcome,
                                into acc: KeywordAccumulator,
                                keyword: String,
@@ -401,12 +440,13 @@ final class MatchCollector {
                 acc.fallbackByKey[fallback.groupKey] = fallback
             }
 
-            if SearchRanking.isHardFiltered(title: item.vod_name,
-                                            remarks: item.vod_remarks) { continue }
-
+            // v50：资讯类不再硬删（旧 continue 是「结果少」的次因），改为额外降权 30 分。
+            // 双信号资讯仍排在同组正片之后，但不会再整条消失；SearchRanking 工具本身不动。
             let penalty = SearchRanking.penalty(title: item.vod_name,
                                                 remarks: item.vod_remarks)
-            let score = max(1, rawScore - penalty)
+            let infoPenalty = SearchRanking.isHardFiltered(title: item.vod_name,
+                                                           remarks: item.vod_remarks) ? 30 : 0
+            let score = max(1, rawScore - penalty - infoPenalty)
             let entry = MatchEntry(source: outcome.source,
                                    item: item,
                                    score: score,
@@ -435,8 +475,8 @@ final class MatchCollector {
 
     // MARK: - 工具
 
-    /// 关键词搜索的统一排序与截断（v28 分桶版）：
-    /// 每源取 top-N（全被硬过滤时用保底 1 条）→ 桶间 tier↑/组最高分↓/标签↑ →
+    /// 关键词搜索的统一排序与截断（v50 分桶版）：
+    /// 每源取 top-N（极端空桶时用保底 1 条）→ 桶间 tier↑/组最高分↓/标签↑ →
     /// 桶内 score↓/片名↑ → 全局 prefix(limit)。progress 快照与最终返回共用。
     private static func rankedKeywordEntries(_ buckets: [String: [MatchEntry]],
                                              fallback: [String: MatchEntry],

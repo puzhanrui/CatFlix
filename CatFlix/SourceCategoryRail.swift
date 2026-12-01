@@ -13,6 +13,9 @@ import SwiftUI
 struct SourceCategoryRail: View {
     let categories: [(key: String?, title: String, count: Int)]
     @Binding var selectedKey: String?
+    /// v50：「全部」行括号内的自定义文本（如 "93/95"）；nil 时回退到 count。
+    /// 只作用于 key == nil 的「全部」行，各源分组的标签与角标完全保持原样。
+    var allBracketText: String? = nil
 
     // MARK: - 竞品图取色与尺寸
     /// 左栏近黑底（覆盖宿主视图的 chipFill 底，保持一整块深色）。
@@ -46,6 +49,8 @@ struct SourceCategoryRail: View {
     @ViewBuilder
     private func row(_ category: (key: String?, title: String, count: Int)) -> some View {
         let selected = selectedKey == category.key
+        // v50：「全部」未完成时用 X/Y 覆盖括号内容；其余行仍显示该源条数，角标语义不变。
+        let bracket = (category.key == nil ? allBracketText : nil) ?? "\(category.count)"
         Button {
             selectedKey = category.key
         } label: {
@@ -60,14 +65,14 @@ struct SourceCategoryRail: View {
 
                 if selected {
                     // 蓝底上的括号数字：纯白小字，与标题同排紧跟。
-                    Text("(\(category.count))")
+                    Text("(\(bracket))")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                 } else {
                     // 未选中：橙色实心胶囊数字徽标，白字，紧贴文字右侧。
-                    Text("\(category.count)")
+                    Text(bracket)
                         .font(.system(size: 13, weight: .bold))
                         .foregroundColor(.white)
                         .lineLimit(1)

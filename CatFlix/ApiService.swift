@@ -64,11 +64,14 @@ final class ApiService {
         return response.list.first
     }
 
+    /// v50：搜索链路（node 源 + 网络源）统一走短超时的 Net.searchSession，
+    /// 与 fetchList / fetchDetail / 播放的 Net.session 长超时隔离；其余方法不动。
     static func search(source: MaoSource, keyword: String, page: Int = 1) async throws -> [VideoItem] {
         if source.isNodeSource, let ns = source.nodeSite {
             let site = NodeCatClient.Site(key: ns.key, name: source.name, type: 3,
                                           api: ns.apiPath, searchable: 1, filterable: 1)
-            return try await NodeCatClient.shared.search(site: site, keyword: keyword)
+            return try await NodeCatClient.shared.search(site: site, keyword: keyword,
+                                                          session: Net.searchSession)
         }
         if source.isJSSource {
             Self.logDeprecatedJS("search")
@@ -83,7 +86,8 @@ final class ApiService {
             URLQueryItem(name: "pg", value: "\(page)")
         ]
         guard let url = components.url else { throw URLError(.badURL) }
-        let (data, _) = try await Net.session.data(from: url)
+        // v50：仅搜索改走 10s 短超时会话，避免慢源拖慢整批；详情 / 播放仍用 Net.session。
+        let (data, _) = try await Net.searchSession.data(from: url)
         let response = try JSONDecoder().decode(VodListResponse.self, from: data)
         return response.list
     }

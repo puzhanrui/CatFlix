@@ -367,6 +367,11 @@ struct MatchCollection {
     var truncated: Bool = false
     var duration: TimeInterval = 0
     var sourceCount: Int = 0
+    /// v50 搜索进度：已响应源数 / 实际入池源数 / 是否已搜完。
+    /// 均带默认值，collect(media:) 等旧调用点无需改动即可编译。
+    var searchedSiteCount: Int = 0
+    var totalSiteCount: Int = 0
+    var finished: Bool = false
 
     init() {}
 
@@ -407,12 +412,18 @@ extension MatchCollection {
     init(entries: [MatchEntry],
          hint: String = "",
          truncated: Bool = false,
-         duration: TimeInterval = 0) {
+         duration: TimeInterval = 0,
+         searchedSiteCount: Int = 0,
+         totalSiteCount: Int = 0,
+         finished: Bool = false) {
         self.entries = entries
         self.hint = hint
         self.truncated = truncated
         self.duration = duration
         self.sourceCount = Set(entries.map { $0.groupKey }).count
+        self.searchedSiteCount = searchedSiteCount
+        self.totalSiteCount = totalSiteCount
+        self.finished = finished
     }
 
     /// 按 groupKey 归组为可 Identifiable 的 MatchGroup 数组，

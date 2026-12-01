@@ -26,7 +26,9 @@ struct MaoSearchBoardView: View {
         VStack(spacing: 0) {
             progressHeader
             HStack(spacing: 0) {
-                SourceCategoryRail(categories: categories, selectedKey: $selectedGroupKey)
+                SourceCategoryRail(categories: categories,
+                                   selectedKey: $selectedGroupKey,
+                                   allBracketText: allBracketText)
                     .frame(width: railWidth)
                     .frame(maxHeight: .infinity)
                     .background(AppTheme.chipFill.opacity(0.45))
@@ -71,6 +73,36 @@ struct MaoSearchBoardView: View {
         searchingSiteCount > 0 ? searchingSiteCount : collection.sourceCount
     }
 
+    /// v50：实际入池源数；旧调用方未传新字段时回退到 searchingSiteCount / sourceCount。
+    private var totalSites: Int {
+        collection.totalSiteCount > 0 ? collection.totalSiteCount : siteCount
+    }
+
+    /// v50：是否携带搜索进度数据。匹配资源页等旧调用方用 MatchCollection(entries:) 构造，
+    /// 三个新字段全为默认值 0，此时回退旧文案，避免该页错误显示「已匹配 0 / X」。
+    private var hasSearchProgress: Bool {
+        collection.searchedSiteCount > 0 || collection.totalSiteCount > 0 || collection.finished
+    }
+
+    /// v50：「全部」行括号内容。未完成时显示 X/Y；完成后传 nil，
+    /// 由 rail 用 count（结果条数）渲染成「全部 (N)」。
+    private var allBracketText: String? {
+        guard hasSearchProgress else { return nil }
+        return collection.finished ? nil : "\(collection.searchedSiteCount)/\(totalSites)"
+    }
+
+    /// v50：搜索进行中显示「已匹配 X / Y 个源 · 已找到 N 条」，
+    /// 搜完后显示「已搜完 Y 个源 · 共 N 条结果」；无进度数据时保留旧文案。
+    private var progressText: String {
+        guard hasSearchProgress else {
+            return "正在搜索 \(siteCount) 个站点… 已找到 \(collection.entries.count) 条"
+        }
+        if collection.finished {
+            return "已搜完 \(totalSites) 个源 · 共 \(collection.entries.count) 条结果"
+        }
+        return "已匹配 \(collection.searchedSiteCount) / \(totalSites) 个源 · 已找到 \(collection.entries.count) 条"
+    }
+
     // MARK: - 子视图
 
     private var progressHeader: some View {
@@ -78,7 +110,7 @@ struct MaoSearchBoardView: View {
             Image(systemName: "dot.radiowaves.left.and.right")
                 .font(.caption)
                 .foregroundColor(AppTheme.accent)
-            Text("正在搜索 \(siteCount) 个站点… 已找到 \(collection.entries.count) 条")
+            Text(progressText)
                 .font(.caption)
                 .foregroundColor(AppTheme.secondary)
                 .lineLimit(1)

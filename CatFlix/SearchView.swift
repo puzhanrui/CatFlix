@@ -17,6 +17,15 @@ struct SearchView: View {
     @State private var isLoading = false
     @State private var didSearch = false
     @State private var errorMessage: String?
+    /// v50 搜索进度：已匹配源数 / 实际入池源数 / 是否已搜完，传给结果页与 loading 文案。
+    @State private var searchedSiteCount: Int = 0
+    @State private var totalSiteCount: Int = 0
+    @State private var isSearchFinished = false
+
+    /// loading 文案的总源数：优先实际入池数，尚未拿到时回退订阅源列表数。
+    private var loadingSiteTotal: Int {
+        totalSiteCount > 0 ? totalSiteCount : sourceManager.sources.count
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -79,7 +88,8 @@ struct SearchView: View {
     @ViewBuilder
     private var content: some View {
         if isLoading {
-            ProgressView("正在搜索 \(sourceManager.sources.count) 个站点…")
+            // v50：X 用实际入池源数，并尽量显示「已匹配 X/Y」。
+            ProgressView("正在搜索 \(loadingSiteTotal) 个站点… 已匹配 \(searchedSiteCount)/\(loadingSiteTotal)")
                 .foregroundColor(AppTheme.secondary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 120)
@@ -108,7 +118,10 @@ struct SearchView: View {
             // v34：猫源结果改为「左侧分类栏 + 双列海报网格」（图3排版）；
             // 点条目仍走 openMaoDetail：切命中源 → 同步提交真实猫源详情。
             MaoSearchBoardView(
-                collection: MatchCollection(entries: maoResults),
+                collection: MatchCollection(entries: maoResults,
+                                            searchedSiteCount: searchedSiteCount,
+                                            totalSiteCount: totalSiteCount,
+                                            finished: isSearchFinished),
                 onPick: { entry in openMaoDetail(entry) },
                 searchingSiteCount: sourceManager.sources.count
             )
@@ -127,6 +140,9 @@ struct SearchView: View {
         errorMessage = nil
         isLoading = false
         maoResults = []
+        searchedSiteCount = 0
+        totalSiteCount = 0
+        isSearchFinished = false
     }
 
     private func runSearch() {
@@ -141,6 +157,9 @@ struct SearchView: View {
         didSearch = true
         errorMessage = nil
         maoResults = []
+        searchedSiteCount = 0
+        totalSiteCount = 0
+        isSearchFinished = false
 
         // 只捕获引用快照，不把 View / @State 大对象带进异步闭包。
         let sourceManagerRef = sourceManager
@@ -160,8 +179,12 @@ struct SearchView: View {
                     // 只把值快照送回主线程；代次不符说明用户已换词 / 切页，丢弃迟到回调。
                     Task { @MainActor in
                         guard serial == searchSerial else { return }
-                        maoResults = snapshot
-                        if !snapshot.isEmpty { isLoading = false }
+                        maoResults = snapshot.entries
+                        searchedSiteCount = snapshot.searchedSiteCount
+                        totalSiteCount = snapshot.totalSiteCount
+                        // 只置 true 不置回 false：防止迟到 Task 把已完成状态改回未完成。
+                        if snapshot.finished { isSearchFinished = true }
+                        if !snapshot.entries.isEmpty { isLoading = false }
                     }
                 }
             )
@@ -169,6 +192,7 @@ struct SearchView: View {
             await MainActor.run {
                 guard serial == searchSerial else { return }
                 maoResults = hits
+                isSearchFinished = true
                 isLoading = false
                 if hits.isEmpty {
                     errorMessage = "该片名在可用猫源里没有匹配。试试用原名或别名搜索；若怀疑订阅已过期，可到「设置 → 猫源」刷新订阅后重试。"
