@@ -72,6 +72,14 @@ final class NodeCatClient {
         return try Self.decodeSites(data, filterSearchable: true)
     }
 
+    /// 只发一次 GET /config，绝不触发 ensureStarted()。
+    /// 热换源在 reload 之前需要读旧站点集合；此时 engineState 可能仍是 .failed，
+    /// 若走 ensureStarted 会命中 performStart → reload(主 index.js)，把待换的源交叉覆盖。
+    func fetchAllSitesIfReady() async throws -> [Site] {
+        let data = try await post("/config", body: [:], method: "GET")
+        return try Self.decodeSites(data, filterSearchable: false)
+    }
+
     /// /config 全量站点（菜单 / 源列表专用），含 searchable=0 的「配置|中心」。
     /// 调用方必须自行保证不把配置站点当视频源（激活源选择、搜索池均已硬化）。
     func fetchAllSites() async throws -> [Site] {

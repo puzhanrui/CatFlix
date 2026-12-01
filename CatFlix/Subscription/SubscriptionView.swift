@@ -19,6 +19,8 @@ struct SubscriptionView: View {
     @State private var isBusy = false
     /// 正在部署的历史条目（nil 表示正在提交新地址），用于区分行内与按钮的 loading。
     @State private var selectingID: UUID?
+    /// 删源二次确认：失败路径绝不删源，只有这次显式确认才调用 restoreBuiltin()。
+    @State private var showClearConfirm = false
 
     private struct AlertMessage: Identifiable {
         let id = UUID()
@@ -54,6 +56,19 @@ struct SubscriptionView: View {
             )) { message in
                 Alert(title: Text("提示"), message: Text(message.text),
                       dismissButton: .default(Text("好的")))
+            }
+            .alert(isPresented: $showClearConfirm) {
+                Alert(
+                    title: Text("清除订阅"),
+                    message: Text("将删除已订阅脚本，App 将暂无视频源，确定清除？"),
+                    primaryButton: .destructive(Text("确定清除")) {
+                        // 护栏：仅用户显式二次确认才允许删源；失败分支永不走到这里。
+                        guard SourceSwapGuard.mayClearSubscription(userConfirmed: true) else { return }
+                        manager.restoreBuiltin()
+                        alertMessage = "已清除订阅源与站点列表。"
+                    },
+                    secondaryButton: .cancel(Text("取消"))
+                )
             }
         }
     }
@@ -296,10 +311,10 @@ struct SubscriptionView: View {
 
     private var restoreButton: some View {
         Button {
-            manager.restoreBuiltin()
-            alertMessage = "已清除订阅源与站点列表。"
+            // 不再直接删源：文案改为「清除订阅」，点击必须二次确认（见 body 的 alert）。
+            showClearConfirm = true
         } label: {
-            Text("恢复内置")
+            Text("清除订阅")
                 .font(.subheadline.weight(.medium))
                 .foregroundColor(AppTheme.accent)
                 .frame(maxWidth: .infinity)

@@ -98,4 +98,82 @@ final class SourceSwapTests: XCTestCase {
         XCTAssertEqual(result.generation, 0)
         XCTAssertEqual(result.instanceTag, "")
     }
+
+    // MARK: - 就绪探针三态（架构 §1.3：200+tag / 404 / 无 tag）
+
+    func testProbeReadyOn200WithMatchingTag() {
+        let verdict = SourceProbe.evaluate(statusCode: 200, actualTag: "tag-abc12345",
+                                           expectedTag: "tag-abc12345", isValidJSON: true)
+        XCTAssertTrue(verdict.ready)
+        XCTAssertEqual(verdict.reason, "tag_match")
+    }
+
+    func testProbeRejects404EvenWithMatchingTag() {
+        // 豆儿源 /health 与 / 均 404 —— 真机"did not listen"误判的同源根因。
+        let verdict = SourceProbe.evaluate(statusCode: 404, actualTag: "tag-abc12345",
+                                           expectedTag: "tag-abc12345", isValidJSON: true)
+        XCTAssertFalse(verdict.ready)
+        XCTAssertEqual(verdict.reason, "status=404")
+    }
+
+    func testProbeFailOpenOnlyWhenExpectedTagAbsent() {
+        // 仅期望 tag 为空（旧版引擎）才放行。
+        let absent = SourceProbe.evaluate(statusCode: 200, actualTag: "",
+                                          expectedTag: "", isValidJSON: true)
+        XCTAssertTrue(absent.ready)
+        XCTAssertEqual(absent.reason, "tag_absent")
+        // Bug1 回归：响应无 tag 但期望非空 → 必须拒绝，防止旧进程被当成新源。
+        let mismatch = SourceProbe.evaluate(statusCode: 200, actualTag: "",
+                                            expectedTag: "tag-abc12345", isValidJSON: true)
+        XCTAssertFalse(mismatch.ready)
+        XCTAssertEqual(mismatch.reason, "tag_mismatch")
+    }
+
+    func testProbeRejectsTagMismatch() {
+        let verdict = SourceProbe.evaluate(statusCode: 200, actualTag: "old-process",
+                                           expectedTag: "new-process", isValidJSON: true)
+        XCTAssertFalse(verdict.ready, "旧进程占端口时 tag 不匹配必须继续等待")
+        XCTAssertEqual(verdict.reason, "tag_mismatch")
+    }
+
+    func testProbeJSONValidationAndEmptySites() {
+        XCTAssertFalse(SourceProbe.evaluate(statusCode: 200, actualTag: "t", expectedTag: "t",
+                                            isValidJSON: false).ready)
+        XCTAssertFalse(SourceProbe.isValidJSON(Data("<html>not json</html>".utf8)))
+        XCTAssertTrue(SourceProbe.isValidJSON(Data(#"{"video":{"sites":[]}}"#.utf8)),
+                      "Safe Mode 空站点是合法 JSON，另由站点数量护栏拦截")
+    }
+
+    // MARK: - 回滚失败 Safe Mode
+
+    func testReloadResultDecodesSafeModeState() throws {
+        let text = #"{"ok":false,"generation":4,"tag":"t","state":"safe_mode","error":"probe timeout"}"#
+        let result = try JSONDecoder().decode(ReloadResult.self, from: Data(text.utf8))
+        XCTAssertFalse(result.ok)
+        XCTAssertEqual(result.state, "safe_mode")
+        XCTAssertEqual(result.error, "probe timeout")
+    }
+
+    func testSafeModeNeverClearsSourceList() {
+        // 回滚失败 → 引擎回 ok:false + safe_mode；Swift 不拉 /config、不换列表。
+        XCTAssertFalse(SourceSwapGuard.mayReplaceSources(reloadOK: false, siteCount: 0))
+        XCTAssertFalse(SourceSwapGuard.mayReplaceSources(reloadOK: true, siteCount: 0),
+                       "Safe Mode 空站点不得清空用户源列表")
+        XCTAssertTrue(SourceSwapGuard.mayReplaceSources(reloadOK: true, siteCount: 2))
+    }
+
+    // MARK: - 状态机错乱回归（engineState=.failed 但进程仍活着）
+
+    func testFailedStateWithLiveControlStillChoosesHotReload() {
+        // engineState 刻意不参与：即使 UI 显示 failed，心跳存活也只能热重载。
+        XCTAssertEqual(SourceSwapGuard.chooseReloadPath(controlAlive: true), .hotReload)
+        XCTAssertEqual(SourceSwapGuard.chooseReloadPath(controlAlive: false), .coldStart)
+    }
+
+    // MARK: - 删源护栏
+
+    func testClearSubscriptionRequiresExplicitConfirmation() {
+        XCTAssertFalse(SourceSwapGuard.mayClearSubscription(userConfirmed: false))
+        XCTAssertTrue(SourceSwapGuard.mayClearSubscription(userConfirmed: true))
+    }
 }

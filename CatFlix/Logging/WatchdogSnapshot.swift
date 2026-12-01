@@ -23,6 +23,31 @@ struct WatchdogState: Codable {
     var lastOperation: String = ""
     var engineState: String = "idle"
     var updatedAt: Date = Date()
+    /// 就绪探针最近一次命中的路由（/health 或 /config），便于真机复盘误判。
+    var probeRoute: String = ""
+    /// 就绪探针最近一次状态码（豆儿源 /health、/ 均 404，是关键证据）。
+    var probeStatus: Int = 0
+    /// 探针命中的实例代号前 8 位，绝不记录完整凭证 / Cookie。
+    var probeTag: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case phase, lastOperation, engineState, updatedAt
+        case probeRoute, probeStatus, probeTag
+    }
+
+    init() {}
+
+    /// 兼容旧版本落盘文件：新增探针字段用 decodeIfPresent + 默认值。
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        phase = (try? c.decode(AppPhase.self, forKey: .phase)) ?? .launch
+        lastOperation = (try? c.decode(String.self, forKey: .lastOperation)) ?? ""
+        engineState = (try? c.decode(String.self, forKey: .engineState)) ?? "idle"
+        updatedAt = (try? c.decode(Date.self, forKey: .updatedAt)) ?? Date()
+        probeRoute = (try? c.decode(String.self, forKey: .probeRoute)) ?? ""
+        probeStatus = (try? c.decode(Int.self, forKey: .probeStatus)) ?? 0
+        probeTag = (try? c.decode(String.self, forKey: .probeTag)) ?? ""
+    }
 }
 
 /// 生命周期标记：每次进入前台写 `active`，正常退出写 `cleanExit`。
@@ -74,6 +99,17 @@ final class WatchdogSnapshot {
             self.state.lastOperation = text
             self.state.updatedAt = Date()
             persist()
+        }
+    }
+
+    /// 就绪阶段探针快照：只记命中路由 / 状态码 / tag 前 8 位，不记响应体或 Cookie。
+    func markProbe(route: String, statusCode: Int, tag: String) {
+        queue.sync {
+            self.state.probeRoute = route
+            self.state.probeStatus = statusCode
+            self.state.probeTag = String(tag.prefix(8))
+            self.state.updatedAt = Date()
+            self.persist()
         }
     }
 

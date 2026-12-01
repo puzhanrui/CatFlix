@@ -33,4 +33,17 @@ enum Net {
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: cfg, delegate: TrustAllDelegate.shared, delegateQueue: nil)
     }()
+
+    /// 本地回环探针专用会话：isControlAlive(1s) / isConfigReady(3s) 通过
+    /// URLRequest.timeoutInterval 单独收窄；这里只把整体资源超时压到 5s，
+    /// 保证控制端点心跳永不因大文件会话的 300s 资源超时而挂死。
+    /// 探针只走 127.0.0.1 明文 HTTP，无需 TLS 信任放行。
+    static let probeSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 3
+        cfg.timeoutIntervalForResource = 5
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
 }

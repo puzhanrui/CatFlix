@@ -715,7 +715,18 @@ const CATFLIX_HOT_RELOAD_GUARD = Symbol.for('catflix.hot.reload.guard');
 const CATFLIX_SERVER_GUARD = Symbol.for('catflix.hot.reload.server.guard');
 const HOT_RELOAD_PING_PATH = '/__catflix_ping';
 const HOT_RELOAD_RELOAD_PATH = '/__catflix_reload';
+// v49：旧被动 listening 事件 waiter 保留但只作辅助日志，绝不作为就绪判据。
 const SOURCE_LISTEN_TIMEOUT_MS = 5000;
+// 唯一就绪判据：主动探针 GET /config，200ms 轮询、总超时 12s。
+const SOURCE_PROBE_PATH = '/config';
+// QA Bug4：初始探针 12s→10s，与 Swift SourceProbe.timeoutMs 保持一致。
+const SOURCE_PROBE_TIMEOUT_MS = 10000;
+const SOURCE_PROBE_INTERVAL_MS = 200;
+// 回滚探针 2000→1000ms、重试 2→1（最多 2 次）：
+// 最坏 10s + close 2s + 2×(1s+2s) + 500ms ≈ 18.5s，落在 Swift reload() 20s 内。
+const ROLLBACK_PROBE_TIMEOUT_MS = 1000;
+const ROLLBACK_RETRY_COUNT = 1;
+const SAFE_MODE_CONFIG_BODY = JSON.stringify({ video: { sites: [] } });
 const SERVER_CLOSE_TIMEOUT_MS = 2000;
 
 // 启动时快照：engine-boot 自身 + Node 核心模块。reload 只清 nodeHome 下
@@ -728,6 +739,10 @@ let sourcePort = 19788;
 let reloadGeneration = 0;
 let reloadInProgress = false;
 let listenWaiter = null;
+/// 控制端点上报的进程级运行状态：ready / reloading / rolled_back / safe_mode。
+let controlState = 'ready';
+/// 回滚失败兜底 server；登记进 sourceServers 以便下次 reload 先关闭它。
+let safeServer = null;
 const sourceServers = new Set();
 const liveSockets = new Set();
 
@@ -742,6 +757,16 @@ function describeHotError(err) {
   } catch (e) {
     return 'unknown';
   }
+}
+
+function delay(ms) {
+  return new Promise(function (resolve) { setTimeout(resolve, ms); });
+}
+
+function shortTag(tag) {
+  const value = String(tag || '');
+  // 日志只保留 tag 前 8 位，杜绝记录完整凭证 / Cookie。
+  return value.length > 8 ? value.slice(0, 8) : value;
 }
 
 function extractListenPort(args) {
@@ -888,15 +913,112 @@ function clearScriptRequireCache() {
   return removed;
 }
 
-/// 统一启动入口：清 cache → 解冻 __CATFLIX_STARTED__ → 重新 require 脚本。
+/// 单次主动探针：GET 127.0.0.1:19788/config。
+/// 借鉴架构 §1.3：/config 是所有订阅源必有的路由，/health 与 / 对订阅源均 404。
+/// 永不 reject：网络错误 / 超时 / 非 JSON 都归一成一条可诊断的采样。
+function probeConfigOnce(perRequestTimeoutMs) {
+  return new Promise(function (resolve) {
+    let settled = false;
+    const sample = { route: SOURCE_PROBE_PATH, status: 0, tag: '', validJSON: false };
+    function finish() {
+      if (settled) { return; }
+      settled = true;
+      resolve(sample);
+    }
+    try {
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port: sourcePort,
+        path: sample.route,
+        method: 'GET',
+        agent: false,
+        headers: { Accept: 'application/json' },
+        timeout: Math.max(200, perRequestTimeoutMs || 1500)
+      }, function (res) {
+        sample.status = res.statusCode || 0;
+        sample.tag = String((res.headers && res.headers['x-catflix-instance-tag']) || '');
+        const chunks = [];
+        let total = 0;
+        res.on('data', function (chunk) {
+          total += chunk.length;
+          if (total <= 2 * 1024 * 1024) { chunks.push(chunk); }
+        });
+        res.on('end', function () {
+          try {
+            JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            sample.validJSON = true;
+          } catch (e) {
+            sample.validJSON = false;
+          }
+          finish();
+        });
+        res.on('error', finish);
+        res.on('aborted', finish);
+        res.on('close', finish);
+      });
+      // 单次请求超时：销毁 socket 后由 req/res 的 error/close 归一收口。
+      req.on('timeout', function () { try { req.destroy(); } catch (e) {} });
+      req.on('error', finish);
+      req.end();
+    } catch (e) {
+      finish();
+    }
+  });
+}
+
+/// 唯一就绪判据：statusCode==200 + tag 匹配 + body 合法 JSON（不强制非空）。
+/// 总超时返回 false，永不 reject；诊断日志只含路由/状态码/tag 前8位/generation。
+async function probeSourceReady(timeoutMs) {
+  const total = (typeof timeoutMs === 'number' && timeoutMs > 0) ? timeoutMs : SOURCE_PROBE_TIMEOUT_MS;
+  const deadline = Date.now() + total;
+  const expectedTag = currentHotTag();
+  let attempt = 0;
+  let lastStatus = -1;
+  while (true) {
+    attempt += 1;
+    const remaining = Math.max(1, deadline - Date.now());
+    const sample = await probeConfigOnce(Math.min(1500, remaining));
+    if (sample.status !== lastStatus || attempt === 1 || attempt % 20 === 0) {
+      lastStatus = sample.status;
+      hotLog('probe GET ' + sample.route + ' status=' + sample.status
+        + ' tag=' + shortTag(sample.tag) + ' generation=' + reloadGeneration
+        + ' json=' + (sample.validJSON ? 'ok' : 'bad') + ' attempt=' + attempt);
+    }
+    // expectedTag 为空（旧版未注入）时 fail-open，与 Swift isControlAlive 一致。
+    const tagOK = !expectedTag || sample.tag === expectedTag;
+    if (sample.status === 200 && tagOK && sample.validJSON) {
+      hotLog('probeSourceReady=true（status=200 tag=' + shortTag(sample.tag)
+        + ' generation=' + reloadGeneration + ' attempts=' + attempt + '）');
+      return true;
+    }
+    if (Date.now() >= deadline) {
+      hotLog('probeSourceReady=false（超时 ' + total + 'ms，命中 ' + sample.route
+        + ' status=' + sample.status + ' tag=' + shortTag(sample.tag) + '）');
+      return false;
+    }
+    await delay(SOURCE_PROBE_INTERVAL_MS);
+  }
+}
+
+/// 统一启动入口：清 cache → 解冻 __CATFLIX_STARTED__ → 重新 require 脚本
+/// → await probeSourceReady（唯一判据）。返回 Promise<boolean>。
 /// 老源（无 exports.start）require 即自启动；豆儿源由 hostBridge 的
 /// bridgedLoad hook 自动 start()——不改猫源脚本一个字节。
-/// 返回的 promise 在新 server 监听业务端口时 resolve，5s 未监听则 reject。
-function bootstrapScript(scriptPath) {
+/// 原 listening 事件 waiter 保留，但只用于辅助日志对比，绝不决定成败。
+function bootstrapScript(scriptPath, probeTimeoutMs) {
   const removed = clearScriptRequireCache();
   hotLog('bootstrap 清 cache ' + removed + ' 项，script=' + String(scriptPath));
   globalThis.__CATFLIX_STARTED__ = false;
-  const ready = createListenWaiter(SOURCE_LISTEN_TIMEOUT_MS);
+
+  let listeningResolved = false;
+  try {
+    const auxiliary = createListenWaiter(SOURCE_LISTEN_TIMEOUT_MS);
+    // 同时挂 fulfilled/rejected：辅助 waiter 超时也不得产生 unhandledRejection。
+    auxiliary.then(function () { listeningResolved = true; }, function () {});
+  } catch (e) {
+    hotLog('辅助 listenWaiter 安装失败（忽略）: ' + describeHotError(e));
+  }
+
   let loadError = null;
   try {
     const Module = require('module');
@@ -905,10 +1027,24 @@ function bootstrapScript(scriptPath) {
     loadError = e;
   }
   if (loadError) {
-    // ready 与抛出的错误是同一个 promise，交给调用方统一 catch，避免 unhandledRejection。
+    hotLog('bootstrap Module._load 抛错: ' + describeHotError(loadError));
     rejectListenWaiter(loadError);
+    clearListenWaiter();
+    return Promise.resolve(false);
   }
-  return ready;
+
+  const timeout = (typeof probeTimeoutMs === 'number' && probeTimeoutMs > 0)
+    ? probeTimeoutMs : SOURCE_PROBE_TIMEOUT_MS;
+  return probeSourceReady(timeout).then(function (ready) {
+    clearListenWaiter();
+    hotLog('bootstrap 结果 probe=' + ready + ' listeningEvent=' + listeningResolved
+      + ' generation=' + reloadGeneration);
+    return ready === true;
+  }).catch(function (e) {
+    clearListenWaiter();
+    hotLog('bootstrap 探针异常（按未就绪处理）: ' + describeHotError(e));
+    return false;
+  });
 }
 
 function currentHotTag() {
@@ -917,17 +1053,85 @@ function currentHotTag() {
 
 function sendControlJSON(res, status, payload) {
   try {
+    // 所有控制响应统一携带 state，Swift 可将 safe_mode 如实呈现/记日志。
+    const body = Object.assign({ state: controlState }, payload || {});
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('X-CatFlix-Reload-Generation', String(reloadGeneration));
     res.writeHead(status);
-    res.end(JSON.stringify(payload));
+    res.end(JSON.stringify(body));
   } catch (e) {
     try { res.end(); } catch (e2) {}
   }
 }
 
-/// reload 主流程：关旧 server → bootstrap 新脚本 → 等 listen → 回 generation。
-/// 任何失败都回滚到 pkg/index.js（唯一回滚基准）并诚实返回 ok:false。
+function bindSafeServer(server) {
+  return new Promise(function (resolve) {
+    let done = false;
+    function finish(ok) {
+      if (done) { return; }
+      done = true;
+      resolve(ok);
+    }
+    server.once('error', function (e) {
+      hotLog('Safe Mode 绑定失败: ' + describeHotError(e));
+      finish(false);
+    });
+    try {
+      server.listen(sourcePort, '127.0.0.1', function () { finish(true); });
+    } catch (e) {
+      hotLog('Safe Mode listen 抛错: ' + describeHotError(e));
+      finish(false);
+    }
+  });
+}
+
+/// 回滚失败兜底：最小 server 常驻 19788，仅 /config 与 /health 可用，其余 404。
+/// 绑定前先 closeSourceServers()（2s 强推）避免 EADDRINUSE；若仍占用则 300ms 后重试一次。
+/// writeHead 包裹会自动注入 X-CatFlix-Instance-Tag，Swift 探针仍可校验进程同一性。
+/// /config 返回空站点；Swift 在 ok:false 分支不拉它、不 replaceAllSources。
+async function startSafeServer() {
+  try { await closeSourceServers(); } catch (e) {}
+  if (safeServer && safeServer.listening) {
+    hotLog('Safe Mode 已在监听，复用现有 server');
+    return safeServer;
+  }
+  const server = http.createServer(function (req, res) {
+    let pathname = '';
+    try { pathname = new URL(req.url, 'http://127.0.0.1').pathname; }
+    catch (e) { pathname = String(req.url || '').split('?')[0]; }
+    try { res.setHeader('Content-Type', 'application/json; charset=utf-8'); } catch (e) {}
+    if (pathname === SOURCE_PROBE_PATH && req.method === 'GET') {
+      res.writeHead(200);
+      res.end(SAFE_MODE_CONFIG_BODY);
+      return;
+    }
+    if (pathname === '/health' && req.method === 'GET') {
+      res.writeHead(200);
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end(JSON.stringify({ ok: false, error: 'not found' }));
+  });
+  let bound = await bindSafeServer(server);
+  if (!bound) {
+    await delay(300);
+    bound = await bindSafeServer(server);
+  }
+  if (!bound) {
+    hotLog('Safe Mode 无法绑定 19788（磁盘 confirmed-good 脚本仍可供冷启动恢复）');
+    return null;
+  }
+  safeServer = server;
+  // 登记进 sourceServers：下次 reload 会先关闭 Safe Mode server，杜绝假就绪/端口残留。
+  registerSourceServer(server);
+  hotLog('Safe Mode 已监听 127.0.0.1:' + sourcePort + '（/config 空站点 + /health）');
+  return server;
+}
+
+/// reload 主流程：关旧 server → bootstrap 新脚本 → 主动探针判就绪 → 回 generation。
+/// 任何失败都回滚到 pkg/index.js（唯一回滚基准）：重试 2 次仍失败则 Safe Mode，
+/// 并诚实返回 ok:false + state。generation 只在探针命中后 +1。
 async function processReloadRequest(res, raw) {
   let params = {};
   try { params = JSON.parse(raw || '{}'); } catch (e) {}
@@ -953,26 +1157,48 @@ async function processReloadRequest(res, raw) {
     return;
   }
   reloadInProgress = true;
+  controlState = 'reloading';
   try {
     await closeSourceServers();
-    await bootstrapScript(scriptPath);
+    const ready = await bootstrapScript(scriptPath, SOURCE_PROBE_TIMEOUT_MS);
+    if (!ready) {
+      throw new Error('新源就绪探针超时：GET ' + SOURCE_PROBE_PATH
+        + ' 在 ' + SOURCE_PROBE_TIMEOUT_MS + 'ms 内未命中');
+    }
     reloadGeneration += 1;
-    hotLog('热重载成功 generation=' + reloadGeneration);
+    controlState = 'ready';
+    hotLog('热重载成功 generation=' + reloadGeneration + '（probeSourceReady=true）');
     sendControlJSON(res, 200, {
-      ok: true, generation: reloadGeneration, tag: currentHotTag()
+      ok: true, generation: reloadGeneration, tag: currentHotTag(), state: 'ready'
     });
   } catch (e) {
     hotLog('热重载失败，回滚旧源: ' + describeHotError(e));
-    try {
-      await closeSourceServers();
-      const fallback = nodePath.join(process.env.HOME || '', 'pkg', 'index.js');
-      await bootstrapScript(fallback);
-      hotLog('回滚旧源完成 generation=' + reloadGeneration);
-    } catch (e2) {
-      hotLog('回滚失败: ' + describeHotError(e2));
+    const fallback = nodePath.join(process.env.HOME || '', 'pkg', 'index.js');
+    let rollbackReady = false;
+    for (let attempt = 1; attempt <= ROLLBACK_RETRY_COUNT + 1; attempt += 1) {
+      try {
+        await closeSourceServers();
+        rollbackReady = await bootstrapScript(fallback, ROLLBACK_PROBE_TIMEOUT_MS);
+      } catch (e2) {
+        hotLog('回滚第 ' + attempt + ' 次异常: ' + describeHotError(e2));
+      }
+      if (rollbackReady) {
+        hotLog('回滚旧源完成（第 ' + attempt + ' 次）generation=' + reloadGeneration);
+        break;
+      }
+      hotLog('回滚第 ' + attempt + ' 次未就绪');
+      if (attempt <= ROLLBACK_RETRY_COUNT) { await delay(500); }
+    }
+    if (rollbackReady) {
+      controlState = 'rolled_back';
+    } else {
+      hotLog('回滚重试均失败，进入 Safe Mode');
+      await startSafeServer();
+      controlState = 'safe_mode';
     }
     sendControlJSON(res, 500, {
-      ok: false, generation: reloadGeneration, tag: currentHotTag(), error: describeHotError(e)
+      ok: false, generation: reloadGeneration, tag: currentHotTag(),
+      state: controlState, error: describeHotError(e)
     });
   } finally {
     reloadInProgress = false;
@@ -987,8 +1213,10 @@ function handleControlRequest(req, res) {
     pathname = String(req.url || '').split('?')[0];
   }
   if (pathname === HOT_RELOAD_PING_PATH && req.method === 'GET') {
+    // 进程心跳：reload / 回滚 / Safe Mode 期间控制端点永不关闭，
+    // Swift 的 isControlAlive() 据此判断"Node 进程是否活着"（唯一事实源）。
     sendControlJSON(res, 200, {
-      ok: true, generation: reloadGeneration, tag: currentHotTag()
+      ok: true, generation: reloadGeneration, tag: currentHotTag(), state: controlState
     });
     return;
   }

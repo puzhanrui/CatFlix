@@ -1,0 +1,54 @@
+sequenceDiagram
+    autonumber
+    participant U as 用户
+    participant SM as SubscriptionManager
+    participant NR as NodeRunner
+    participant EB as engine-boot(控制端点19789)
+    participant OLD as 旧猫源 server(19788)
+    participant NEW as 新猫源 server(19788)
+
+    U->>SM: 提交新 .js.md5 地址
+    SM->>SM: 下载+MD5校验 → stageScript(index.next.js)
+    SM->>NR: isControlAlive() GET /__catflix_ping
+    alt 控制端点可达（进程活着）
+        NR-->>SM: true
+        Note over SM: 唯一路径：无论 engineState 是 failed/starting/ready
+        SM->>NR: reload(index.next.js, generation)
+        NR->>EB: POST /__catflix_reload
+        EB->>OLD: closeSourceServers() + destroy sockets
+        EB->>EB: bootstrapScript(next)：清cache→解冻→Module._load
+        NEW->>EB: Fastify listen(19788)（三地址）
+        loop 主动探针 200ms 直到 12s
+            EB->>NEW: GET /config
+            NEW-->>EB: 200 + X-CatFlix-Instance-Tag + JSON
+        end
+        EB->>EB: probeSourceReady=true → generation+1
+        EB-->>NR: 200 {ok:true, generation, tag}
+        NR->>NEW: waitReady() GET /config + tag 校验（二次确认）
+        SM->>NR: commitScript()（next 原子覆盖 index.js）
+        SM->>SM: fetchAllSites + replaceAllSources + setActive
+        SM-->>U: 已切换到新源（无需重启）
+    else 控制端点不可达（进程真死）
+        NR-->>SM: false
+        SM->>NR: commitScript() → ensureStarted() 冷启动 node_start
+        NR->>NEW: waitReady() GET /config + tag（不再打 /health、/）
+        SM-->>U: 冷启动换源完成
+    end
+
+    Note over EB,SM: —— 失败与回滚 ——
+    alt probe 12s 未命中 / bootstrap 抛错
+        EB->>EB: 回滚 bootstrap(index.js) 重试2次
+        alt 回滚成功
+            EB-->>NR: 500 {ok:false, state:"rolled_back", error}
+        else 回滚也失败
+            EB->>EB: startSafeServer() 监听19788(仅/config,/health)+tag
+            EB-->>NR: 500 {ok:false, state:"safe_mode", error}
+        end
+        NR-->>SM: ok:false
+        SM->>SM: discardStagedScript()（绝不删主index.js/源列表）
+        SM-->>U: 新源加载失败，已保持当前源不变
+    end
+
+    Note over U,SM: —— 删源仅显式确认 ——
+    U->>SM: 点击「清除订阅」→ 二次确认「确定」
+    SM->>NR: restoreBuiltinSource() 删 index.js + 停引擎

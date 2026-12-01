@@ -374,8 +374,16 @@ final class SubscriptionManager: ObservableObject {
         log("JSON 订阅导入成功，共 \(sources.count) 个源", level: .info)
     }
 
-    /// 脚本订阅（.md5 / index.js）：下载 → 校验 → 暂存 → 热重载/冷启动 → 提交或回滚。
-    /// 主 index.js 在 reload 成功确认前绝不覆盖，永远是唯一回滚基准。
+    /// 失败统一话术：绝不暗示"已修好"，也不诱导用户点「清除订阅」。
+    private static let loadFailedMessage = "新源加载失败，已保持当前源不变；可重新提交或稍后再试"
+
+    /// 脚本订阅（.md5 / index.js）：下载 → 校验 → 暂存 → 心跳分叉 → 成功确认后才提交。
+    ///
+    /// 【锁定不变量 · 所有失败分支禁止破坏】
+    /// ① 主 index.js 永远是上一版 confirmed-good；失败只允许 discardStagedScript()。
+    /// ② commitScript() 全工程仅两处成功路径：热重载 ok:true 之后、进程真死的冷启动。
+    /// ③ 失败绝不触碰 SourceManager 源列表 / mode / engineState。
+    /// ④ isControlAlive() 是选分支唯一事实源，engineState（failed/starting/ready）不参与。
     private func refreshScript(md5URL: URL?, jsURL: URL?, requireMD5: Bool) async throws {
         guard let jsURL = jsURL else { throw SubscriptionError.invalidAddress }
         guard enterReload() else { throw SubscriptionError.reloadBusy }
@@ -426,122 +434,131 @@ final class SubscriptionManager: ObservableObject {
         } catch {
             throw SubscriptionError.downloadFailed("写入本地脚本失败：\(error.localizedDescription)")
         }
-        UserDefaults.standard.set(SourceMode.subscription.rawValue, forKey: modeKey)
         let staged = NodeRunner.shared.stagedScriptPath()
-        let engineState = NodeRunner.shared.engineState
 
-        // 5) 引擎在跑：进程内热重载（不杀进程、不重启 App、不二次 node_start）。
-        if engineState == .ready || engineState == .starting {
-            // 先记下旧 /config 的 key 集合，用于识别"引擎报成功但脚本未生效"。
-            let oldKeys: Set<String>
-            if let oldSites = try? await NodeCatClient.shared.fetchAllSites() {
-                oldKeys = Set(oldSites.map { $0.key })
+        // 5) 唯一分叉：控制端点心跳 = 进程级真相。engineState 哪怕 failed/starting 也一律热重载。
+        let controlAlive = await NodeRunner.shared.isControlAlive()
+        let path = SourceSwapGuard.chooseReloadPath(controlAlive: controlAlive)
+        log("[订阅提交] 分叉依据 isControlAlive=\(controlAlive) → \(path.rawValue)（engineState 不参与）", level: .info)
+        if path == .hotReload {
+            try await hotSwap(staged: staged, expected: expected, actual: actual, previousMD5: previousMD5)
+        } else {
+            try await coldSwap(staged: staged, expected: expected, actual: actual)
+        }
+    }
+
+    /// 失败分支唯一收口：只改状态文案，绝不删主脚本 / 清源列表 / 改 mode / 碰引擎状态。
+    private func markLoadFailed(expected: String?, deployedMD5: String,
+                                detail: String?, message: String) {
+        updateState { s in
+            s.status = .failed
+            s.expectedMD5 = expected ?? ""
+            s.actualMD5 = deployedMD5
+            s.needsRestart = false
+            s.userMessage = message
+            if let detail = detail, !detail.isEmpty {
+                s.errorMessage = detail
             } else {
-                oldKeys = Set()
+                s.errorMessage = message
             }
+        }
+        log("[订阅提交] \(message)；详情=\(detail ?? "无")", level: .error)
+    }
 
-            let result = await NodeRunner.shared.reload(
-                scriptPath: staged,
-                generation: NodeRunner.shared.reloadGeneration
-            )
-            guard result.ok else {
-                NodeRunner.shared.discardStagedScript()
-                let message = "新源加载失败，已保持当前源不变"
-                updateState { s in
-                    s.status = .failed
-                    s.mode = .subscription
-                    s.expectedMD5 = expected ?? ""
-                    s.actualMD5 = previousMD5
-                    s.needsRestart = false
-                    s.userMessage = message
-                    s.errorMessage = result.error ?? message
-                }
-                log("[订阅提交] 热重载失败，丢弃暂存脚本：\(result.error ?? "未知错误")", level: .error)
-                return
-            }
+    /// 进程活着：唯一路径 = 热重载。无论 engineState 是 failed / starting / ready。
+    private func hotSwap(staged: String, expected: String?, actual: String,
+                         previousMD5: String) async throws {
+        // 记录旧 /config key 集合，识别"引擎报成功但脚本未生效"。
+        // 关键：走 fetchAllSitesIfReady（不调 ensureStarted）——此刻 engineState 可能仍是
+        // .failed，ensureStarted 会误入 performStart → reload(主 index.js) 交叉覆盖待换源。
+        let oldKeys: Set<String>
+        if let oldSites = try? await NodeCatClient.shared.fetchAllSitesIfReady() {
+            oldKeys = Set(oldSites.map { $0.key })
+        } else {
+            oldKeys = Set()
+        }
 
-            let newSites: [NodeCatClient.Site]
-            do {
-                newSites = try await NodeCatClient.shared.fetchAllSites()
-            } catch {
-                try? NodeRunner.shared.commitScript()
-                let message = "新源已加载但未返回站点，请检查订阅"
-                updateState { s in
-                    s.status = .success
-                    s.mode = .subscription
-                    s.expectedMD5 = expected ?? ""
-                    s.actualMD5 = actual
-                    s.needsRestart = false
-                    s.userMessage = message
-                    s.errorMessage = ""
-                }
-                log("[订阅提交] 热重载成功但 /config 拉取失败：\(error.localizedDescription)", level: .warn)
-                return
-            }
-
-            // reload 前后站点 key 完全相同且脚本 MD5 也没变 → 判定未生效，回滚。
-            let suspiciousUnchanged = !oldKeys.isEmpty
-                && oldKeys == Set(newSites.map { $0.key })
-                && !previousMD5.isEmpty
-                && actual.lowercased() == previousMD5.lowercased()
-            if suspiciousUnchanged {
-                NodeRunner.shared.discardStagedScript()
-                let message = "该源未能热切换，已保持当前源不变"
-                updateState { s in
-                    s.status = .failed
-                    s.mode = .subscription
-                    s.expectedMD5 = expected ?? ""
-                    s.actualMD5 = previousMD5
-                    s.needsRestart = false
-                    s.userMessage = message
-                    s.errorMessage = message
-                }
-                log("[订阅提交] reload 前后站点集合与脚本 MD5 均未变，判定未生效并回滚", level: .warn)
-                return
-            }
-
-            guard !newSites.isEmpty else {
-                try? NodeRunner.shared.commitScript()
-                let message = "新源已加载但未返回站点，请检查订阅"
-                updateState { s in
-                    s.status = .success
-                    s.mode = .subscription
-                    s.expectedMD5 = expected ?? ""
-                    s.actualMD5 = actual
-                    s.needsRestart = false
-                    s.userMessage = message
-                    s.errorMessage = ""
-                }
-                log("[订阅提交] 热重载成功但 /config 返回 0 个站点", level: .warn)
-                return
-            }
-
-            let nodeSources = Self.nodeSources(from: newSites)
-            do {
-                try NodeRunner.shared.commitScript()
-            } catch {
-                NodeRunner.shared.discardStagedScript()
-                throw SubscriptionError.downloadFailed("提交新脚本失败：\(error.localizedDescription)")
-            }
-            await MainActor.run {
-                SourceManager.shared.replaceAllSources(nodeSources)
-                SourceManager.shared.setActive(Self.firstActivatableKey(nodeSources))
-            }
-            updateState { s in
-                s.status = .success
-                s.mode = .subscription
-                s.lastUpdate = Date()
-                s.expectedMD5 = expected ?? ""
-                s.actualMD5 = actual
-                s.errorMessage = ""
-                s.needsRestart = false
-                s.userMessage = "已切换到新源；\(nodeSources.count) 个站点"
-            }
-            log("[订阅提交] 热重载成功：generation=\(result.generation)，站点 \(nodeSources.count) 个", level: .info)
+        let result = await NodeRunner.shared.reload(
+            scriptPath: staged,
+            generation: NodeRunner.shared.reloadGeneration
+        )
+        guard result.ok else {
+            NodeRunner.shared.discardStagedScript()
+            let detail = result.state == "safe_mode"
+                ? "\(result.error ?? Self.loadFailedMessage)（引擎进入安全模式：主脚本与源列表均未变）"
+                : result.error
+            markLoadFailed(expected: expected, deployedMD5: previousMD5,
+                           detail: detail, message: Self.loadFailedMessage)
             return
         }
 
-        // 6) 引擎未运行（idle/failed）：先提交脚本，再走原冷启动流水线。
+        // 二次确认：reload 报 ok 后仍要求 /config 返回站点；Safe Mode 空站点不得清空列表。
+        let newSites: [NodeCatClient.Site]
+        do {
+            newSites = try await NodeCatClient.shared.fetchAllSites()
+        } catch {
+            NodeRunner.shared.discardStagedScript()
+            markLoadFailed(expected: expected, deployedMD5: previousMD5,
+                           detail: "/config 拉取失败：\(error.localizedDescription)",
+                           message: Self.loadFailedMessage)
+            return
+        }
+        guard SourceSwapGuard.mayReplaceSources(reloadOK: result.ok,
+                                                siteCount: newSites.count) else {
+            NodeRunner.shared.discardStagedScript()
+            markLoadFailed(expected: expected, deployedMD5: previousMD5,
+                           detail: "/config 返回 0 个站点（疑似 Safe Mode）",
+                           message: Self.loadFailedMessage)
+            return
+        }
+
+        // reload 前后站点 key 完全相同且脚本 MD5 没变 → 判定未生效，回滚。
+        let suspiciousUnchanged = !oldKeys.isEmpty
+            && oldKeys == Set(newSites.map { $0.key })
+            && !previousMD5.isEmpty
+            && actual.lowercased() == previousMD5.lowercased()
+        if suspiciousUnchanged {
+            NodeRunner.shared.discardStagedScript()
+            markLoadFailed(expected: expected, deployedMD5: previousMD5,
+                           detail: "reload 前后站点集合与脚本 MD5 均未变",
+                           message: "该源未能热切换，已保持当前源不变；可重新提交或稍后再试")
+            return
+        }
+
+        // ✅ 成功路径 #1（全工程仅两处之一）：确认后才覆盖主 index.js。
+        do {
+            try NodeRunner.shared.commitScript()
+        } catch {
+            NodeRunner.shared.discardStagedScript()
+            markLoadFailed(expected: expected, deployedMD5: previousMD5,
+                           detail: "提交新脚本失败：\(error.localizedDescription)",
+                           message: Self.loadFailedMessage)
+            return
+        }
+
+        let nodeSources = Self.nodeSources(from: newSites)
+        await MainActor.run {
+            SourceManager.shared.replaceAllSources(nodeSources)
+            SourceManager.shared.setActive(Self.firstActivatableKey(nodeSources))
+        }
+        UserDefaults.standard.set(SourceMode.subscription.rawValue, forKey: modeKey)
+        updateState { s in
+            s.status = .success
+            s.mode = .subscription
+            s.lastUpdate = Date()
+            s.expectedMD5 = expected ?? ""
+            s.actualMD5 = actual
+            s.errorMessage = ""
+            s.needsRestart = false
+            s.userMessage = "已切换到新源；\(nodeSources.count) 个站点"
+        }
+        log("[订阅提交] 热重载成功：generation=\(result.generation)，站点 \(nodeSources.count) 个", level: .info)
+    }
+
+    /// 进程真死：冷启动路径。commit 只在确认心跳不可达之后发生（成功路径 #2）。
+    private func coldSwap(staged: String, expected: String?, actual: String) async throws {
+        // 先置 mode，确保 deployRuntime() 不会用 bundle 覆盖刚提交的订阅脚本。
+        UserDefaults.standard.set(SourceMode.subscription.rawValue, forKey: modeKey)
         do {
             try NodeRunner.shared.commitScript()
         } catch {
@@ -559,24 +576,27 @@ final class SubscriptionManager: ObservableObject {
 
         do {
             SourceManager.shared.purgeLegacyJSSources()
+            // resetForSourceSwap 仅在已确认控制端点不可达的冷启动路径调用。
             await NodeRunner.shared.resetForSourceSwap()
             let started = await NodeRunner.shared.ensureStarted()
             guard started else {
                 updateState { s in
+                    s.status = .failed
                     s.needsRestart = false
-                    s.userMessage = "新源加载失败，已保持当前源不变（引擎启动失败）"
+                    s.userMessage = Self.loadFailedMessage
+                    s.errorMessage = Self.loadFailedMessage
                 }
-                log("订阅引擎启动失败，站点清单暂未加载（已提交脚本保留）", level: .warn)
+                log("冷启动引擎未就绪，已保留当前源列表", level: .error)
                 return
             }
 
             let sites = try await NodeCatClient.shared.fetchAllSites()
-            guard !sites.isEmpty else {
+            guard SourceSwapGuard.mayReplaceSources(reloadOK: true, siteCount: sites.count) else {
                 updateState { s in
                     s.needsRestart = false
-                    s.userMessage = "新源已加载但未返回站点，请检查订阅"
+                    s.userMessage = "新源已加载但未返回站点，已保留现有站点；可稍后再试"
                 }
-                log("订阅 /config 未返回可用站点（已提交脚本保留）", level: .warn)
+                log("冷启动 /config 返回 0 个站点，保留现有源列表", level: .warn)
                 return
             }
             let nodeSources = Self.nodeSources(from: sites)
@@ -592,9 +612,10 @@ final class SubscriptionManager: ObservableObject {
         } catch {
             updateState { s in
                 s.needsRestart = false
-                s.userMessage = "新源加载失败，已保持当前源不变"
+                s.userMessage = Self.loadFailedMessage
+                s.errorMessage = error.localizedDescription
             }
-            log("订阅站点加载失败（已提交脚本保留）：\(error.localizedDescription)", level: .warn)
+            log("订阅站点加载失败（主脚本保留）：\(error.localizedDescription)", level: .warn)
         }
     }
 
@@ -614,7 +635,9 @@ final class SubscriptionManager: ObservableObject {
         sources.first(where: { !$0.isConfigSite })?.key ?? sources.first?.key ?? ""
     }
 
-    /// 恢复内置：无内置源可回退——清订阅标记、停引擎、清空源列表。
+    /// 【删源唯一入口】清除订阅：无内置源可回退——清订阅标记、停引擎、清空源列表。
+    /// 只由 SubscriptionView「清除订阅」按钮经二次确认后调用；
+    /// 所有失败分支（reload 失败 / Safe Mode / MD5 不匹配）严禁调用本方法。
     func restoreBuiltin() {
         NodeRunner.shared.restoreBuiltinSource()
         UserDefaults.standard.set(SourceMode.builtin.rawValue, forKey: modeKey)
@@ -671,9 +694,11 @@ final class SubscriptionManager: ObservableObject {
                 return
             }
             let sites = try await NodeCatClient.shared.fetchAllSites()
-            guard !sites.isEmpty else {
+            // Safe Mode 下 /config 返回 {"video":{"sites":[]}}：0 站点时绝不 replaceAllSources，
+            // 否则会把用户旧源列表清空（架构 §1.5 Swift 配合项）。
+            guard SourceSwapGuard.mayReplaceSources(reloadOK: true, siteCount: sites.count) else {
                 // 区分"脚本没跑"（上面 started=false）与"脚本跑了但 /config 无站点"。
-                log("启动补偿：脚本已运行但 /config 返回 0 个站点", level: .warn)
+                log("启动补偿：脚本已运行但 /config 返回 0 个站点（保留现有源）", level: .warn)
                 return
             }
             let nodeSources = Self.nodeSources(from: sites)

@@ -1,0 +1,88 @@
+classDiagram
+    class NodeRunner {
+        +static port: Int = 19788
+        +static controlPort: Int = 19789
+        +baseURL: String
+        +controlBaseURL: String
+        +state: NodeRunnerState
+        -nodeLaunchGuard: Bool
+        -currentInstanceTag: String
+        -_reloadGeneration: UInt64
+        +isControlAlive() async Bool
+        +waitReady() async Bool
+        -isConfigReady(expectedTag: String) async Bool
+        +reload(scriptPath: String, generation: UInt64) async ReloadResult
+        +performStart() async Bool
+        +resetForSourceSwap() async
+        +stageScript(Data) throws
+        +commitScript() throws
+        +discardStagedScript()
+        +restoreBuiltinSource()
+    }
+    class NodeRunnerState {
+        <<enumeration>>
+        idle
+        starting
+        ready
+        failed
+    }
+    class ReloadResult {
+        +ok: Bool
+        +generation: UInt64
+        +instanceTag: String
+        +state: String
+        +error: String?
+    }
+    class SubscriptionManager {
+        -reloadInFlight: Bool
+        +refresh(address: String) async
+        -refreshScript(md5URL, jsURL, requireMD5) async throws
+        +restoreBuiltin()
+    }
+    class SubscriptionView {
+        -restoreButton: some View
+        -confirmClear: Bool
+    }
+    class engineBoot {
+        <<JavaScript --require>>
+        +installAll()
+        +installInstanceTagHeader()
+        +installHostBridge()
+        +installHotReload()
+        +probeSourceReady(timeoutMs) Promise~bool~
+        +bootstrapScript(scriptPath) Promise
+        +processReloadRequest(res, raw) Promise
+        +startSafeServer() http.Server
+        -closeSourceServers() Promise
+        -clearScriptRequireCache() int
+        -currentHotTag() String
+        +generation: Int
+    }
+    class SourceProbe {
+        <<new: JS+Swift 同判据>>
+        +path: String = "/config"
+        +requireStatus200: Bool
+        +requireTagMatch: Bool
+        +requireValidJSON: Bool
+        +intervalMs: Int = 200
+        +timeoutMs: Int = 12000
+    }
+    class NodeCatClient {
+        +fetchAllSites() async throws [Site]
+    }
+    class SourceManager {
+        +sources: [MaoSource]
+        +replaceAllSources([MaoSource])
+        +setActive(String)
+    }
+
+    NodeRunner "1" --> "1" engineBoot : 控制端点19789 + --require
+    NodeRunner ..> ReloadResult : returns
+    NodeRunner --> SourceProbe : isConfigReady 判据
+    engineBoot --> SourceProbe : probeSourceReady 判据
+    SubscriptionManager --> NodeRunner : isControlAlive / reload / commit
+    SubscriptionManager --> NodeCatClient : fetchAllSites
+    SubscriptionManager --> SourceManager : replaceAllSources
+    SubscriptionManager --> NodeRunnerState : engineState(不再用于分叉)
+    SubscriptionManager ..> SubscriptionView : restoreBuiltin(仅显式确认)
+    engineBoot ..> SourceManager : /config 提供站点

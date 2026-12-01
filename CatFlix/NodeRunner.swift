@@ -29,17 +29,24 @@ struct ReloadResult: Decodable {
     var ok: Bool = false
     var generation: UInt64 = 0
     var instanceTag: String = ""
+    /// 引擎上报的运行状态：ready / reloading / rolled_back / safe_mode。
+    var state: String = ""
     var error: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case ok, generation, error
+        case ok, generation, state, error
         case instanceTag = "tag"
     }
 
     init(ok: Bool, generation: UInt64, instanceTag: String, error: String?) {
+        self.init(ok: ok, generation: generation, instanceTag: instanceTag, state: "", error: error)
+    }
+
+    init(ok: Bool, generation: UInt64, instanceTag: String, state: String, error: String?) {
         self.ok = ok
         self.generation = generation
         self.instanceTag = instanceTag
+        self.state = state
         self.error = error
     }
 
@@ -49,6 +56,7 @@ struct ReloadResult: Decodable {
         ok = (try? container.decode(Bool.self, forKey: .ok)) ?? false
         generation = (try? container.decode(UInt64.self, forKey: .generation)) ?? 0
         instanceTag = (try? container.decode(String.self, forKey: .instanceTag)) ?? ""
+        state = (try? container.decode(String.self, forKey: .state)) ?? ""
         error = try? container.decode(String.self, forKey: .error)
     }
 }
@@ -222,13 +230,16 @@ final class NodeRunner {
     private func performStart() async -> Bool {
         diag("ensureStarted 开始，进入 Node 启动流程（state=starting）")
 
-        // 记录本次启动代号；换源 reset 会自增，旧流程结果随即作废。
-        // nodeLaunchGuard 只由真正调用 node_start 的后台线程置位（见 startEngineThread），
-        // dlopen/dlsym 失败时保持 false，下次可重新冷启动而非误入控制端点 reload。
+        // 唯一事实源：控制端点心跳（进程级真相）。engineState 与 nodeLaunchGuard 不再用于选分支。
+        // nodeLaunchGuard 仅降级为兜底：ping 偶发失败但本进程确实调过 node_start 时，
+        // 仍不二次 dlopen（双份 V8 比一次失败的 reload 危险得多）。
+        let controlAlive = await isControlAlive()
         lock.lock()
         let generation = startGeneration
-        let alreadyLaunched = nodeLaunchGuard
+        let guardLaunched = nodeLaunchGuard
         lock.unlock()
+        let alreadyLaunched = controlAlive || guardLaunched
+        diag("启动分叉依据：isControlAlive=\(controlAlive) nodeLaunchGuard=\(guardLaunched) → \(alreadyLaunched ? "热重载" : "冷启动")")
 
         // 阶段 1：部署运行时（尊重订阅源）。
         WatchdogSnapshot.shared.mark(.engineDeploy, operation: "部署 Node 运行时", engineState: "starting")
@@ -244,16 +255,22 @@ final class NodeRunner {
         // 会产生双份 V8 堆并争抢全局状态。改为让同一进程 reload 主脚本复用。
         var instanceTag: String = ""
         if alreadyLaunched {
-            diag("node_start 已调用过（进程常驻）：跳过二次 node_start，改用控制端点重载主脚本")
+            diag("控制端点可达（进程常驻，controlAlive=\(controlAlive)）：跳过二次 node_start，改用控制端点重载主脚本")
             let result = await reload(scriptPath: entryPath, generation: 0)
             if !result.ok {
                 fail("控制端点重载主脚本失败：\(result.error ?? "未知错误")")
                 return false
             }
-            // 进程未变：currentInstanceTag 保持原值，waitReady 仍校验同一代号。
+            // 进程未变：currentInstanceTag 保持原值。
             lock.lock()
             instanceTag = currentInstanceTag
             lock.unlock()
+            // reload 内部探针已确认就绪、已同步 _state=.ready 并作废在途 startTask；
+            // 且它自增了 startGeneration，继续走 waitReady+guard 必然返回 false。
+            // 直接成功返回，避免上层把已 ready 的引擎误判为启动失败。
+            WatchdogSnapshot.shared.mark(.engineReady, operation: "控制端点 reload 后引擎就绪", engineState: "ready")
+            diag("✅ Node 引擎就绪（reload 路径，instanceTag=\(instanceTag)）")
+            return true
         } else {
             // 在后台线程 dlopen framework 并启动 node_start。生成实例代号：
             // engine-boot.js 注入所有 HTTP 响应头，waitReady 据此区分本次进程与占端口的旧进程。
@@ -268,7 +285,7 @@ final class NodeRunner {
 
         // 阶段 3：等待 /health 就绪。
         WatchdogSnapshot.shared.mark(.engineNodeStart, operation: "node_start 解析猫源", engineState: "starting")
-        WatchdogSnapshot.shared.mark(.engineHealthWait, operation: "等待 /health 200", engineState: "starting")
+        WatchdogSnapshot.shared.mark(.engineHealthWait, operation: "等待就绪探针 /health → /config", engineState: "starting")
         let ok = await waitReady()
 
         lock.lock()
@@ -286,16 +303,17 @@ final class NodeRunner {
         } else {
             _state = .failed
             startTask = nil
-            WatchdogSnapshot.shared.mark(.engineHealthWait, operation: "/health 超时或代号不匹配", engineState: "failed")
-            diag("❌ /health 超时/代号不匹配，引擎启动失败（已复位为 failed）")
+            WatchdogSnapshot.shared.mark(.engineHealthWait, operation: "/health 与 /config 均未就绪或代号不匹配", engineState: "failed")
+            diag("❌ 就绪探针（/health → /config）超时或代号不匹配，引擎启动失败（已复位为 failed）")
         }
         lock.unlock()
         return ok
     }
 
-    /// 订阅换源前置复位：仅用于引擎 idle/failed（无存活进程）的冷换源路径。
-    /// state 回 idle、清在途 startTask、自增代号断开旧 /health 轮询心跳。
-    /// ready/starting 走 NodeRunner.reload() 进程内热重载，不调用本方法。
+    /// 订阅换源前置复位【仅限冷启动路径】：调用前必须已由 isControlAlive() 确认进程真死。
+    /// state 回 idle、清在途 startTask、自增代号断开旧就绪轮询心跳。
+    /// 进程活着时严禁调用——否则 state 被写下 idle 会诱导 ensureStarted 误入 reload 交叉路径。
+    /// ready/starting/failed 但心跳存活，一律只走 NodeRunner.reload() 热重载。
     func resetForSourceSwap() async {
         diag("订阅换源：复位引擎状态（清 startTask / 断开 health 心跳）")
         lock.lock()
@@ -442,18 +460,25 @@ final class NodeRunner {
         return "\(millis)-\(String(UUID().uuidString.prefix(8)))"
     }
 
-    /// 等待猫源 /health 就绪，最多 ~30 秒。
-    /// 取消感知 + 实例代号校验：只认本次 node_start 进程返回的 /health；
-    /// 旧进程仍占 19788 且响应 200 时，代号不匹配 → 继续等（最终按失败处理）。
+    /// 等待猫源就绪，总 deadline 60s（含每次 HTTP 往返），120 次轮询仅作双重保险。
+    /// 首选 /health（兼容有该路由的源），兜底 /config（200 + tag 匹配 + JSON 合法）。
+    /// 订阅源对 /health 与 / 均 404，改用 /config 后不再空等 60s。
+    /// 取消感知 + 实例代号校验：旧进程占 19788 时 tag 不匹配 → 继续等。
     private func waitReady() async -> Bool {
         guard let healthURL = URL(string: baseURL + "/health") else { return false }
         lock.lock()
         let expectedTag = currentInstanceTag
         lock.unlock()
         var loggedMismatch = false
+        // 总 deadline：原 for 次数只约束 sleep，不含 HTTP 往返，最坏会超过 60s。
+        let deadline = Date().addingTimeInterval(60)
 
         for _ in 0..<120 {
             if Task.isCancelled { return false }
+            if Date() > deadline {
+                diag("❌ 就绪探针总 deadline 60s 到，停止等待")
+                return false
+            }
 
             // 首选 /health：内置源返回 {"ok":true}，成功路径与行为完全不变。
             do {
@@ -476,11 +501,11 @@ final class NodeRunner {
                 }
             } catch { /* 还没起来，继续等 */ }
 
-            // 兜底：新源没有 /health 服务端路由，改认根路径 200 + 实例代号匹配。
-            // 代号由 engine-boot 注入所有响应头，能匹配即说明是本次启动的进程在服务，
-            // 旧进程占端口时代号不匹配，不会被误判为就绪。
-            if await isRootReady(expectedTag: expectedTag) {
-                diag("✅ /health 不可用，根路径兜底就绪（instanceTag=\(expectedTag)）")
+            // 兜底：订阅源通常没有 /health 路由，改认 /config（200 + tag 匹配 + JSON 合法）。
+            // /config 是所有订阅源必有路由；tag 由 engine-boot 注入所有响应头，
+            // 旧进程占端口时代号不匹配，不会被误判为就绪。空站点 body 也接受（不强制非空）。
+            if await isConfigReady(expectedTag: expectedTag) {
+                diag("✅ /health 不可用，/config 兜底就绪（instanceTag=\(expectedTag)）")
                 return true
             }
 
@@ -493,15 +518,32 @@ final class NodeRunner {
         return false
     }
 
-    /// 就绪兜底探测：根路径返回 200 且实例代号与本次启动一致才视为就绪。
-    /// 代号为空（旧版 engine-boot 未注入）时不接受，避免把占端口的旧进程当成新引擎。
-    private func isRootReady(expectedTag: String) async -> Bool {
-        guard !expectedTag.isEmpty, let url = URL(string: baseURL + "/") else { return false }
+    /// 就绪兜底探测：GET /config，判据与 JS probeSourceReady 完全一致
+    /// （200 + tag 匹配 + JSON 合法，不强制非空）。
+    /// 诊断快照记录实际命中路由与状态码，豆儿源 /health、/ 双 404 可在看门狗里直接看到。
+    private func isConfigReady(expectedTag: String) async -> Bool {
+        guard let url = URL(string: baseURL + SourceProbe.path) else { return false }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 3
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         do {
-            let (_, resp) = try await Net.session.data(from: url)
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return false }
+            let (data, resp) = try await Net.probeSession.data(for: request)
+            guard let http = resp as? HTTPURLResponse else { return false }
             let actualTag = http.value(forHTTPHeaderField: "X-CatFlix-Instance-Tag") ?? ""
-            return actualTag == expectedTag
+            if http.statusCode != 200 {
+                WatchdogSnapshot.shared.markProbe(route: SourceProbe.path,
+                                                  statusCode: http.statusCode, tag: "")
+            }
+            let verdict = SourceProbe.evaluate(statusCode: http.statusCode,
+                                               actualTag: actualTag,
+                                               expectedTag: expectedTag,
+                                               isValidJSON: SourceProbe.isValidJSON(data))
+            if verdict.ready {
+                WatchdogSnapshot.shared.markProbe(route: SourceProbe.path,
+                                                  statusCode: http.statusCode, tag: actualTag)
+            }
+            return verdict.ready
         } catch {
             return false
         }
@@ -589,8 +631,41 @@ final class NodeRunner {
 
     // MARK: - 热重载控制通道（19789）
 
+    /// 进程级真相：GET /__catflix_ping 心跳。控制端点在 reload / 回滚 / Safe Mode
+    /// 期间永不关闭，是判断"Node 进程是否活着"的唯一事实源。
+    /// 判据：ok==true && tag==currentInstanceTag（期望 tag 或响应 tag 为空时只判 ok，兼容旧引擎）。
+    /// 1s 短超时；任何异常都返回 false，绝不抛给调用方。
+    func isControlAlive() async -> Bool {
+        guard let url = URL(string: controlBaseURL + "/__catflix_ping") else { return false }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 1
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        do {
+            let (data, response) = try await Net.probeSession.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else { return false }
+            var ok = false
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                ok = obj["ok"] as? Bool == true
+            }
+            guard ok else { return false }
+            let actualTag = http.value(forHTTPHeaderField: "X-CatFlix-Instance-Tag") ?? ""
+            lock.lock()
+            let expectedTag = currentInstanceTag
+            lock.unlock()
+            // 与 JS probeSourceReady 对称：仅期望 tag 为空时放行；
+            // 响应无 tag 但期望非空一律视为旧进程，绝不误判就绪。
+            if expectedTag.isEmpty { return true }
+            return actualTag == expectedTag
+        } catch {
+            return false
+        }
+    }
+
     /// 请求 engine-boot.js 进程内换源：POST /__catflix_reload。
-    /// 15s 超时；generation 以响应头 X-CatFlix-Reload-Generation 为准（响应体兜底）。
+    /// 20s 超时（包住 10s 主动探针 + 回滚兜底 + closeSourceServers + 序列化开销）；
+    /// generation 以响应头 X-CatFlix-Reload-Generation 为准（响应体兜底）。
     /// 本方法不改变引擎状态、不覆盖主脚本——成功确认由 SubscriptionManager 负责。
     func reload(scriptPath: String, generation: UInt64) async -> ReloadResult {
         guard let url = URL(string: controlBaseURL + "/__catflix_reload") else {
@@ -600,7 +675,7 @@ final class NodeRunner {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 15
+        request.timeoutInterval = 20
         let body: [String: Any] = [
             "scriptPath": scriptPath,
             "expectedGeneration": generation
@@ -627,10 +702,21 @@ final class NodeRunner {
             if result.ok {
                 lock.lock()
                 _reloadGeneration = result.generation
+                // 探针已确认新源在 19788 提供服务：同步状态机为 ready，作废在途旧启动。
+                // 否则 engineState 停在 .failed 时，后续 fetchAllSites→ensureStarted
+                // 会再次进入 performStart→reload(主 index.js)，把刚换的新源交叉覆盖。
+                let pendingStart = startTask
+                startTask = nil
+                startGeneration &+= 1
+                _state = .ready
                 lock.unlock()
-                diag("热重载成功：generation=\(result.generation) tag=\(result.instanceTag)")
+                pendingStart?.cancel()
+                diag("热重载成功：generation=\(result.generation) tag=\(result.instanceTag)（状态机已同步 ready）")
             } else {
-                diag("热重载失败：generation=\(result.generation) error=\(result.error ?? "未知")")
+                diag("热重载失败：generation=\(result.generation) state=\(result.state) error=\(result.error ?? "未知")")
+                if result.state == "safe_mode" {
+                    diag("⚠️ 引擎进入 Safe Mode：19788 仅提供空 /config；磁盘主脚本与源列表均未变")
+                }
             }
             return result
         } catch {
@@ -654,6 +740,8 @@ final class NodeRunner {
     func stagedScriptPath() -> String { stagedPath }
 
     /// 确认新源生效后，用暂存脚本原子覆盖主 index.js（唯一回滚基准前移）。
+    /// 调用方约束（架构 §1.4 不变量）：全工程仅两处调用——热重载返回 ok:true 之后，
+    /// 或 isControlAlive()==false 的冷启动路径。失败分支只允许 discardStagedScript()。
     func commitScript() throws {
         let fm = FileManager.default
         guard fm.fileExists(atPath: stagedPath) else { throw NodeRunnerError.stagingMissing }
