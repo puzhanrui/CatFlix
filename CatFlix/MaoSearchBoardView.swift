@@ -17,8 +17,8 @@ struct MaoSearchBoardView: View {
     @State private var selectedGroupKey: String?
 
     /// 88pt 时 5 字符源名（如「热播|秒播」）+ 橙色数字徽标同排会截断；
-    /// 加宽到 104pt 后文字与徽标可完整同排显示（v40 竞品图对齐，唯一其余改动）。
-    private let railWidth: CGFloat = 104
+    /// 加宽到 114pt 后文字与徽标可完整同排显示（v40 竞品图对齐，唯一其余改动）。
+    private let railWidth: CGFloat = 114
     private let gridSpacing: CGFloat = 16
     private let gridInset: CGFloat = 12
 

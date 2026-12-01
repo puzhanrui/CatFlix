@@ -3,7 +3,7 @@ import SwiftUI
 /// v40 搜索页左侧分类栏（竞品图 1:1 重做）。
 ///
 /// 视觉规格（只改视觉，不改数据 / 不改点击筛选行为）：
-/// - 近黑底色 + 纵向紧凑列表，行高 32pt、行间距 1pt，无横向分隔线。
+/// - 近黑底色 + 纵向紧凑列表，行高 36pt、行间距 1pt，无横向分隔线。
 /// - 选中项（默认「全部」）：品牌蓝实心圆角胶囊，白字 + 紧跟白色小字括号数字「(count)」。
 /// - 未选中项：完全透明背景、无边框、无描边；浅色文字 + 紧跟橙色实心胶囊数字徽标（白字）。
 /// - 文字与徽标同处一行，源名最多 5 字符完整显示，空间不足时 minimumScaleFactor 兜底。
@@ -21,8 +21,8 @@ struct SourceCategoryRail: View {
     private let selectedBlue = Color(hex: "2F6BF5")
     /// 未选中数字徽标固定橙。
     private let badgeOrange = Color(hex: "F5A524")
-    /// 单行高度：32pt 对应一屏约 20 项。
-    private let rowHeight: CGFloat = 32
+    /// 单行高度：36pt 对齐竞品约 36pt 行距。
+    private let rowHeight: CGFloat = 36
     /// 紧凑行间距（无分隔线，靠间距切分行）。
     private let rowSpacing: CGFloat = 1
     /// 选中胶囊圆角。
@@ -51,7 +51,7 @@ struct SourceCategoryRail: View {
         } label: {
             HStack(spacing: 4) {
                 Text(category.title)
-                    .font(.caption.weight(selected ? .semibold : .medium))
+                    .font(.system(size: 14, weight: selected ? .semibold : .medium))
                     // 左栏底色固定近黑，文字也固定白色系，避免浅色主题下黑字黑底不可见。
                     .foregroundColor(Color.white.opacity(0.92))
                     .lineLimit(1)
@@ -61,14 +61,14 @@ struct SourceCategoryRail: View {
                 if selected {
                     // 蓝底上的括号数字：纯白小字，与标题同排紧跟。
                     Text("(\(category.count))")
-                        .font(.caption2.weight(.medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundColor(.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                 } else {
                     // 未选中：橙色实心胶囊数字徽标，白字，紧贴文字右侧。
                     Text("\(category.count)")
-                        .font(.caption2.weight(.bold))
+                        .font(.system(size: 13, weight: .bold))
                         .foregroundColor(.white)
                         .lineLimit(1)
                         .padding(.horizontal, 5)
