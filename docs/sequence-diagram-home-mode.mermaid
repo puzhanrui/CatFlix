@@ -1,0 +1,64 @@
+sequenceDiagram
+    autonumber
+    actor U as 用户
+    participant SV as DiscoverView (HomeView.swift 红线)
+    participant UD as UserDefaults @AppStorage
+    participant TMDB as TmdbService
+    participant DV as DoubanHomeView (新文件)
+    participant VM as DoubanHomeViewModel (新文件)
+    participant SR as DoubanSiteResolver (新文件)
+    participant SM as SourceManager
+    participant NR as NodeRunner
+    participant NC as NodeCatClient
+    participant SEL as SelectionManager
+    participant DT as DetailView
+
+    Note over SV,TMDB: 冷启动：effectiveMode 恒 .tmdb，启动期唯一数据源 TmdbService
+    U->>SV: 打开 App / tab0
+    SV->>TMDB: load() fetchNowPlaying 等四路并发
+    TMDB-->>SV: feeds / heroItems
+    SV-->>U: 渲染 TMDB 骨架与海报墙
+    SV->>UD: .task 延迟 0.4s 读取 catflix_home_mode_v1
+    UD-->>SV: 上次目标态 (默认 tmdb)
+    alt 上次为 douban
+        SV->>SV: effectiveMode = .douban (首屏可交互后)
+        Note over SV,NR: 此刻才实例化豆瓣视图，Node 仍未被本功能启动
+    end
+
+    U->>SV: 点右上角胶囊 → 选「豆瓣首页」
+    SV->>UD: storedMode = .douban
+    SV->>SV: effectiveMode = .douban (即时切换)
+    SV->>DV: 条件渲染 DoubanHomeView()
+
+    Note over DV,NC: 懒加载起点：仅在豆瓣视图出现后触发
+    DV->>VM: .task { loadIfNeeded() }
+    VM->>SM: 读 sources
+    VM->>SR: matchDoubanSource(in: sources)
+    alt sources 命中「豆瓣|首页」
+        SR-->>VM: MaoSource
+        VM->>SM: setActive(source.key) (详情同源)
+    else 未命中
+        VM->>NR: await ensureStarted()
+        NR-->>VM: ready
+        VM->>NC: fetchSites()
+        NC-->>VM: [Site]
+        VM->>SR: matchDoubanSite(in: sites)
+        SR-->>VM: Site (或 nil → 空态)
+    end
+
+    VM->>NC: home(site:) 取 classes + 默认 items
+    NC-->>VM: (items, [VodClass])
+    VM->>SR: resolveCateID(classes, for: currentTab)
+    SR-->>VM: cateID (或 nil → 降级 home 列表)
+    opt cateID 命中
+        VM->>NC: category(site, cateId, page:1)
+        NC-->>VM: items
+    end
+    VM-->>DV: @Published items / classes
+    DV-->>U: 渲染三 tab + 豆瓣海报流
+
+    U->>DV: 点某张海报
+    DV->>SEL: let serial = nextNavigationSerial(); commit(.detail(item), for: serial)
+    SEL-->>DT: ContentView.routeView(.detail(item))
+    Note over DT: 沿用既有详情 → token → /play → m3u8 链路，零新增播放逻辑
+    DT-->>U: 详情页 / 播放器

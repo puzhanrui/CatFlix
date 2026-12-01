@@ -2,13 +2,17 @@ import SwiftUI
 
 /// 首页（DiscoverView）—— TMDB 内容发现（P-01 / K8）。
 /// 启动期唯一数据源是 TmdbService（Net.session HTTP）；
-/// 全文件不得出现 ApiService.fetchList / NodeCatClient / NodeRunner.ensureStarted。
+/// 本文件不直接触达任何猫源网络层或引擎启动调用（相关逻辑全部隔离在 Douban*.swift）。
 /// v38：按竞品图2改造——顶部悬浮「源 / 分类」胶囊下拉、大幅轮播海报、
 /// 「TMDB 每周趋势」/「今日趋势」横滑栏目与安全的页内「查看更多」展开。
 struct DiscoverView: View {
     @EnvironmentObject var selection: SelectionManager
     /// 顶部源胶囊：切换 active key 只改 SourceManager.activeKey，不触发任何 Node 启动。
     @EnvironmentObject var sourceManager: SourceManager
+
+    /// 首页模式：@AppStorage 存目标态，effectiveMode 恒从 tmdb 起，首屏可交互后再同步。
+    @AppStorage(DoubanHomeModeKeys.homeMode) private var storedMode: HomeMode = .tmdb
+    @State private var effectiveMode: HomeMode = .tmdb
 
     @State private var feeds: [Feed] = Feed.blankFeeds
     @State private var heroItems: [TmdbMedia] = []
@@ -41,19 +45,31 @@ struct DiscoverView: View {
     }
 
     var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: 22) {
-                content
+        Group {
+            if effectiveMode == .douban {
+                // 顶部胶囊由本文件提供，两态共用同一套菜单；Node 调用全在 Douban*.swift 内。
+                DoubanHomeView(header: topControls)
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 22) {
+                        content
+                    }
+                    .padding(.bottom, 36)
+                }
+                .refreshable { await load(force: true) }
+                .onAppear {
+                    // 缓存优先：有快照时秒显并静默后台刷新；无快照时才走全屏 loading。
+                    Task { await load(force: false) }
+                }
+                // iOS 15 单参数闭包；切分类后轮播从头开始，避免越界索引。
+                .onChange(of: category) { _ in heroIndex = 0 }
             }
-            .padding(.bottom, 36)
         }
-        .refreshable { await load(force: true) }
-        .onAppear {
-            // 缓存优先：有快照时秒显并静默后台刷新；无快照时才走全屏 loading。
-            Task { await load(force: false) }
+        // 冷启动先渲染 TMDB 骨架，首屏可交互后再同步上次选择，启动期不触碰 Node。
+        .task {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            if storedMode != effectiveMode { effectiveMode = storedMode }
         }
-        // iOS 15 单参数闭包；切分类后轮播从头开始，避免越界索引。
-        .onChange(of: category) { _ in heroIndex = 0 }
     }
 
     // MARK: - 顶部悬浮胶囊（图2）
@@ -123,14 +139,37 @@ struct DiscoverView: View {
 
     private var categoryMenu: some View {
         Menu {
-            ForEach(categories, id: \.self) { item in
+            Section("首页模式") {
                 Button {
-                    category = item
+                    storedMode = .douban
+                    effectiveMode = .douban
                 } label: {
                     HStack(spacing: 8) {
-                        Text(item)
-                        if item == category {
-                            Image(systemName: "checkmark")
+                        Text("豆瓣首页")
+                        if effectiveMode == .douban { Image(systemName: "checkmark") }
+                    }
+                }
+                Button {
+                    storedMode = .tmdb
+                    effectiveMode = .tmdb
+                } label: {
+                    HStack(spacing: 8) {
+                        Text("TMDB 首页")
+                        if effectiveMode == .tmdb { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+            // Q4：豆瓣态隐藏 TMDB 语义的「全部 / 电影 / 剧集」分类分组。
+            if effectiveMode == .tmdb {
+                ForEach(categories, id: \.self) { item in
+                    Button {
+                        category = item
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(item)
+                            if item == category {
+                                Image(systemName: "checkmark")
+                            }
                         }
                     }
                 }
@@ -139,7 +178,9 @@ struct DiscoverView: View {
             capsuleLabel {
                 HStack(spacing: 6) {
                     Image(systemName: "square.stack.3d.up")
-                    Text(category == "全部" ? "TMDB" : "TMDB · \(category)")
+                    Text(effectiveMode == .douban
+                         ? "豆瓣"
+                         : (category == "全部" ? "TMDB" : "TMDB · \(category)"))
                         .lineLimit(1)
                     Image(systemName: "chevron.down")
                         .font(.caption2)

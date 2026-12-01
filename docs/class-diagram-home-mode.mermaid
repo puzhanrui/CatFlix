@@ -1,0 +1,121 @@
+classDiagram
+    class HomeMode {
+        <<enumeration>>
+        tmdb
+        douban
+    }
+
+    class DoubanTab {
+        <<enumeration>>
+        hot
+        latest
+        top250
+        +String displayName
+        +[String] keywords
+    }
+
+    class DoubanSiteResolver {
+        <<struct>>
+        +matchDoubanSource(in sources: [MaoSource]) MaoSource?
+        +matchDoubanSite(in sites: [NodeCatClient.Site]) NodeCatClient.Site?
+        +resolveCateID(in classes: [VodClass]?, for tab: DoubanTab) String?
+        +normalizedName(_ raw: String) String
+    }
+
+    class DoubanHomeViewModel {
+        <<class, ObservableObject>>
+        +[VideoItem] items
+        +[VodClass] classes
+        +DoubanTab currentTab
+        +Bool isLoading
+        +String? errorMessage
+        +Int page
+        +loadIfNeeded() async
+        +selectTab(_ tab: DoubanTab) async
+        +loadMore() async
+        +retry() async
+        -ensureSite() async
+        -fetchList(cateID: String?, page: Int) async
+    }
+
+    class DiscoverView {
+        <<struct, View>>
+        +HomeMode storedMode
+        +HomeMode effectiveMode
+        +categoryMenu View
+        +content View
+        +syncModeAfterFirstFrame() async
+    }
+
+    class DoubanHomeView {
+        <<struct, View>>
+        +DoubanHomeViewModel viewModel
+        +SelectionManager selection
+        +tabBar View
+        +posterGrid View
+        +openDetail(_ item: VideoItem)
+    }
+
+    class DoubanPosterCard {
+        <<struct, View>>
+        +VideoItem item
+    }
+
+    class MaoSource {
+        <<struct, 既有>>
+        +String key
+        +String name
+        +Bool isNodeSource
+        +(key, apiPath)? nodeSite
+    }
+    class VodClass {
+        <<struct, 既有>>
+        +String type_id
+        +String type_name
+    }
+    class VideoItem {
+        <<struct, 既有>>
+        +String vod_id
+        +String vod_name
+        +String vod_pic
+    }
+    class NodeCatClient {
+        <<class, 既有, 单例>>
+        +fetchSites() async throws [Site]
+        +home(site:) async throws (items, classes)
+        +category(site:cateId:page:) async throws (items, classes)
+    }
+    class NodeRunner {
+        <<class, 既有, 单例>>
+        +ensureStarted() async Bool
+    }
+    class SourceManager {
+        <<class, 既有, 单例>>
+        +[MaoSource] sources
+        +MaoSource? active
+        +setActive(_ key: String)
+    }
+    class SelectionManager {
+        <<class, 既有, ObservableObject>>
+        +commit(_ route: AppRoute?, for serial: UInt64)
+    }
+    class DetailView {
+        <<struct, 既有, View>>
+        +VideoItem item
+    }
+
+    DiscoverView --> DoubanHomeView : effectiveMode == .douban 条件渲染
+    DiscoverView ..> HomeMode : @AppStorage + @State
+    DoubanHomeView --> DoubanHomeViewModel : @StateObject
+    DoubanHomeView --> DoubanPosterCard : ForEach
+    DoubanHomeView --> SelectionManager : commit(.detail(item))
+    SelectionManager --> DetailView : AppRoute.detail
+    DoubanHomeViewModel --> DoubanSiteResolver : 站点匹配 / 分类映射
+    DoubanHomeViewModel --> NodeRunner : ensureStarted (懒加载)
+    DoubanHomeViewModel --> NodeCatClient : fetchSites / home / category
+    DoubanHomeViewModel --> SourceManager : setActive (详情同源)
+    DoubanSiteResolver ..> MaoSource
+    DoubanSiteResolver ..> VodClass
+    DoubanSiteResolver ..> DoubanTab
+    NodeCatClient ..> VideoItem
+    DoubanPosterCard ..> VideoItem
