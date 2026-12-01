@@ -88,7 +88,7 @@ struct DiscoverView: View {
                     sourceRow(source)
                 }
             }
-        } label {
+        } label: {
             capsuleLabel {
                 HStack(spacing: 6) {
                     Image(systemName: "rectangle.stack")
@@ -111,7 +111,7 @@ struct DiscoverView: View {
             } else {
                 sourceManager.setActive(source.key)
             }
-        } label {
+        } label: {
             HStack(spacing: 8) {
                 Text(source.name)
                 if source.key == sourceManager.activeKey {
