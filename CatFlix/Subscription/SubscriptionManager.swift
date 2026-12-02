@@ -803,11 +803,18 @@ final class SubscriptionManager: ObservableObject {
         return currentSourceMode == .builtin
     }
 
-    /// 启动补偿入口（首屏预热后 / 猫源搜索前调用）：订阅模式下确保 /config 站点已注入。
-    /// 幂等：已有 node:// 源直接返回；并发调用复用同一 Task；失败不清源、不崩溃。
+    /// 启动补偿入口（首屏预热后 / 猫源搜索前调用）：订阅模式下确保 /config 站点与引擎同源。
+    /// v63 根因修复：旧实现「已有 node:// 源直接 return」会漏掉冷启动场景——磁盘主脚本
+    /// 已被订阅源（如 douer）覆盖，但持久化清单仍是上一个源（kstore），引擎与清单不同源 →
+    /// 搜索用旧源 siteKey 打新源 19788 全部 404。改为：只要有订阅地址就强制用引擎 /config
+    /// 重建清单；无订阅地址时沿用「仅无 node 源才补」的旧语义。0 站点（Safe Mode）仍保留旧源。
+    /// 并发调用复用同一 Task；失败不清源、不崩溃。
     @MainActor
     func ensureSubscriptionSourcesReady() async {
-        if SourceManager.shared.sources.contains(where: { $0.isNodeSource }) { return }
+        // v63：有订阅地址 ≠ 清单已同源，必须继续对齐；仅无地址的纯内置模式才用旧早退。
+        if state.address.isEmpty {
+            if SourceManager.shared.sources.contains(where: { $0.isNodeSource }) { return }
+        }
         if let task = sourcesReadyTask {
             await task.value
             return
@@ -822,8 +829,8 @@ final class SubscriptionManager: ObservableObject {
 
     @MainActor
     private func performSourcesCompensation() async {
-        // 不再因 sourceMode/地址为空跳过：脚本已在引擎里跑（bundle 与订阅为同一 kstore 程序），
-        // 只要引擎 ready 且无 node 源就无条件拉 /config，保证搜索不会零结果（双保险）。
+        // v63：只要引擎 ready 就无条件拉 /config 并对齐清单（单一真相源 = 引擎实际站点）。
+        // 0 站点（Safe Mode）在下方守卫拦截，绝不清空用户现有源列表。
         do {
             // 引擎已 ready 时 ensureStarted 走 waitReady + instanceTag 校验，安全复用；
             // 引擎未起时会按需拉起，覆盖"预热失败、搜索时才启动"的场景。
@@ -841,9 +848,13 @@ final class SubscriptionManager: ObservableObject {
                 return
             }
             let nodeSources = Self.nodeSources(from: sites)
+            let changed = nodeSources.map(\.key) != SourceManager.shared.sources.map(\.key)
             SourceManager.shared.replaceAllSources(nodeSources)
             SourceManager.shared.setActive(Self.firstActivatableKey(nodeSources))
-            log("启动补偿：从 /config 加载 \(nodeSources.count) 个订阅站点", level: .info)
+            // v63：日志区分「同源幂等」与「冷启动纠偏」，便于 QA 取证不同源清单已重建。
+            log(changed
+                ? "启动补偿：冷启动纠偏，按引擎 /config 重建 \(nodeSources.count) 个订阅站点"
+                : "启动补偿：清单已同源（\(nodeSources.count) 个站点），无需重建", level: .info)
         } catch {
             log("启动补偿：/config 拉取失败（保留现有源）：\(error.localizedDescription)", level: .warn)
         }

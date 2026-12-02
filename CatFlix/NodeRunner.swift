@@ -700,7 +700,9 @@ final class NodeRunner {
     /// sourceCompatibilityPath/nativeServerPort/fallbackScriptPath。宿主把 run 转成
     /// SourceWorkerHost.runSource：terminate 旧 Worker → 新起一个 Worker 加载新脚本。
     /// generation 严格单调递增；runID 每次不同，响应 tag=worker runID（换源必变）。
-    /// 32s 超时覆盖宿主 30s 启动上界 + 2s 序列化余量，保证 Swift 返回值与宿主真实状态一致；本方法不改状态、不覆盖主脚本。
+    /// v63：超时覆盖宿主最坏串行路径 = 停旧源(≤5s) + 19788 端口释放门闩(≤8s) +
+    /// 新源启动(≤30s) ≈ 43s + 2s 序列化余量。正常源 1-5s 就绪，用户无感；仅失败路径才逼近上限。
+    /// 保证 Swift 返回值与宿主真实状态一致；本方法不改状态、不覆盖主脚本。
     func reload(scriptPath: String, generation: UInt64) async -> ReloadResult {
         guard let url = URL(string: controlBaseURL + "/__catflix_reload") else {
             return ReloadResult(ok: false, generation: generation,
@@ -709,7 +711,7 @@ final class NodeRunner {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 32
+        request.timeoutInterval = 46
 
         let runID = Self.makeInstanceTag()
         let sourceID = "catflix"   // 逻辑源 ID；三元组由 (sourceID, runID, generation) 组成

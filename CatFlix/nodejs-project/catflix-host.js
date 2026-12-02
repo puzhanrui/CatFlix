@@ -1,5 +1,10 @@
 /*
- * catflix-host.js — CatFlix v62 常驻宿主入口（node_start 的 argv[1]）
+ * catflix-host.js — CatFlix v63 常驻宿主入口（node_start 的 argv[1]）
+ *
+ * v63 修复：切源 startup/stop timed out → 旧 Worker terminate 不等待 exit，fastify.close()
+ * 又被源后台长连接拖住，导致 19788 释放滞后，新源 listen 撞端口后反复换端口而永不 ready。
+ * 本文件新增「端口释放门闩」（waitForBusinessPortFree）：停旧源后、起新源前均以真实
+ * bind 探测确认 19788 空闲，首发与回滚两条路径共同经过，杜绝端口撞车。
  *
  * 主线程在这里只做三件事：
  *   1) 持有 SourceWorkerHost（真正的猫源只在 Worker 里加载，切源 = terminate 旧 Worker +
@@ -23,6 +28,7 @@ if (!isMainThread) {
 }
 
 const http = require('http');
+const net = require('net');
 const path = require('path');
 const fs = require('fs');
 const { SourceWorkerHost } = require('./source-worker-host');
@@ -31,6 +37,11 @@ const { validateRunIdentity } = require('./source-runtime-protocol');
 const CONTROL_PORT = 19789;
 const BUSINESS_PORT = 19788;
 const STARTUP_TIMEOUT_MS = 30_000;
+// v63：终止后端口释放的等待预算。nodejs-mobile 的 worker.terminate() 可能延迟触发 exit，
+// 旧 Worker 的 fastify.close() 还会被 QuarkPlay 等长连接拖住；必须确认 19788 真正空闲再
+// 起新 Worker，否则新源 listen(19788) 撞 EADDRINUSE → 反复换端口 → 30s startup 超时 → SafeMode。
+const PORT_RELEASE_TIMEOUT_MS = 8_000;
+const PORT_POLL_INTERVAL_MS = 150;
 const EVENT_QUEUE_MAX = 200;
 const SAFE_MODE_CONFIG_BODY = JSON.stringify({ video: { sites: [] } });
 
@@ -150,7 +161,14 @@ function nextGeneration(requested) {
 }
 
 /// 真正启动一个 Worker 并等它就绪。成功返回 {ok:true, port}，失败返回 {ok:false,error}。
+/// v63：起 Worker 前先确认业务端口空闲——这是「terminate 不等待 exit」缺陷的最后一道门闩，
+/// 首发与回滚两条路径都经过这里，避免新源 listen 撞旧源的残留端口。
 async function startAndWait(command) {
+  const port = command.nativeServerPort || BUSINESS_PORT;
+  const released = await waitForBusinessPortFree(port, PORT_RELEASE_TIMEOUT_MS);
+  if (!released) {
+    return { ok: false, error: 'business port ' + port + ' still in use before start' };
+  }
   const view = preparePackageView(command);
   const finalCommand = Object.assign({}, command, view);
   const waited = waitForRun(command.runID, false, STARTUP_TIMEOUT_MS);
@@ -166,10 +184,44 @@ async function startAndWait(command) {
   return waited;
 }
 
+/// v63：探测业务端口是否空闲。用一次真实 bind 判定，而不是假设 terminate 后端口立即可用。
+/// 返回 true=空闲；false=仍被占用（超时）。
+function isBusinessPortFree(port) {
+  return new Promise(resolve => {
+    const probe = net.createServer();
+    probe.unref();
+    probe.once('error', () => { try { probe.close(); } catch (e) {} resolve(false); });
+    try {
+      probe.listen(port, '127.0.0.1', () => {
+        probe.close(() => resolve(true));
+      });
+    } catch (e) {
+      resolve(false);
+    }
+  });
+}
+
+/// v63：等待业务端口释放到可绑定状态。nodejs-mobile 上 terminate/exit 与 fastify.close
+/// 存在延迟；切源必须等 19788 真正空出来，否则新 Worker 的源脚本 listen 撞端口并换端口，
+/// 导致 sourceReady 永远不来（表现为 source startup/stop timed out → SafeMode）。
+async function waitForBusinessPortFree(port, timeoutMs) {
+  const deadline = Date.now() + Math.max(1, timeoutMs);
+  for (;;) {
+    if (await isBusinessPortFree(port)) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise(resolve => setTimeout(resolve, PORT_POLL_INTERVAL_MS));
+  }
+}
+
 /// 停掉当前活动 Worker（幂等：没有活动实例直接返回 ok）。
+/// v63：stop 完成事件之后，追加「端口释放门闩」，确保返回时 19788 已空闲。
 async function stopActiveIfAny() {
   const active = sourceHost.active;
-  if (!active) return { ok: true, stopped: false };
+  if (!active) {
+    // 无活动 Worker 也可能残留占用（如上一轮换端口后的孤儿）：仍等端口空闲。
+    const released = await waitForBusinessPortFree(BUSINESS_PORT, PORT_RELEASE_TIMEOUT_MS);
+    return { ok: released, stopped: false, portReleased: released };
+  }
   const id = {
     sourceID: active.sourceID,
     runID: active.runID,
@@ -183,7 +235,18 @@ async function stopActiveIfAny() {
     if (w) { clearTimeout(w.timer); runWaiters.delete(active.runID); }
     return { ok: false, error: (e && e.message || String(e)).toString().slice(0, 500) };
   }
-  return waited;
+  const stopResult = await waited;
+  // 即便 stopComplete 已到，也必须以端口可绑定为准（terminate/exit 可能尚未完成）。
+  const released = await waitForBusinessPortFree(BUSINESS_PORT, PORT_RELEASE_TIMEOUT_MS);
+  if (!released) {
+    hostLog('警告：停止旧源后 19788 在 ' + PORT_RELEASE_TIMEOUT_MS + 'ms 内仍被占用');
+  }
+  return {
+    ok: Boolean(stopResult && stopResult.ok) && released,
+    stopped: true,
+    portReleased: released,
+    error: released ? (stopResult && stopResult.error) : 'business port 19788 not released after stop',
+  };
 }
 
 /// Safe Mode：主线程起一个最小 server 占 19788，只提供空 /config + /health。
