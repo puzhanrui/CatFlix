@@ -72,29 +72,45 @@ jobs:
           cd ios
           pod install --repo-update
 
-      - name: Build unsigned IPA
+      # flutter build ipa 即使 --no-codesign 也会因无 Development Team 失败，
+      # 但其 xcodebuild archive 阶段已成功（Flutter 引擎由 xcode_backend.sh 编入）。
+      # 改为直接 xcodebuild archive + 手动打包，沿用 v63 SwiftUI CI 的成熟流程。
+      - name: Build unsigned archive
         run: |
-          flutter build ipa --no-codesign --release
+          set -e
+          # 强制 Flutter 生成完整的 Generated.xcconfig（含 FLUTTER_ROOT 等），
+          # 覆盖仓库里的占位文件，确保 xcodebuild 能注入 Flutter 构建变量。
+          flutter build ios --config-only --no-codesign
+          xcodebuild \
+            -workspace ios/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/build/Runner.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            ENTITLEMENTS_REQUIRED=NO \
+            clean archive
 
-      # ad-hoc 重签 embedded frameworks（沿用 v63 build-ipa.yml 的成熟流程）。
-      - name: Ad-hoc sign embedded frameworks
+      - name: Package + ad-hoc sign IPA
         run: |
-          # productName=Runner → 产出 Runner.ipa；动态取实际 ipa 再统一命名。
-          IPA=$(ls build/ios/ipa/*.ipa | head -1)
-          test -n "$IPA" || { echo "ERROR: no ipa found in build/ios/ipa"; exit 1; }
-          echo "built ipa: $IPA"
-          APP="$IPA"
-          WORK=$(mktemp -d)
-          cd "$WORK"
-          unzip -q "$OLDPWD/$APP"
-          find Payload -name "*.framework" -maxdepth 4 -print0 | while IFS= read -r -d '' fw; do
+          set -e
+          APP="build/Runner.xcarchive/Products/Applications/Runner.app"
+          test -d "$APP" || { echo "ERROR: app bundle not found at $APP"; exit 1; }
+          echo "=== embedded frameworks ==="
+          ls -lh "$APP/Frameworks/" 2>/dev/null || true
+          # ad-hoc 重签所有 embedded framework（TrollStore 无需有效签名）
+          find "$APP/Frameworks" -maxdepth 1 -name "*.framework" -print0 | while IFS= read -r -d '' fw; do
             echo "Signing $fw"
             codesign --force --sign - --timestamp=none "$fw" 2>/dev/null || true
           done
-          zip -qry "$OLDPWD/build/ios/ipa/CatFlix-signed.ipa" Payload
-          cd "$OLDPWD"
-          cp build/ios/ipa/CatFlix-signed.ipa build/CatFlix.ipa
-          shasum -a 256 build/CatFlix.ipa
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build
+          zip -qry CatFlix.ipa Payload
+          shasum -a 256 CatFlix.ipa
+          cd ..
+          echo "IPA ready: build/CatFlix.ipa"
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
