@@ -12,24 +12,28 @@ dependencies:
   flutter:
     sdk: flutter
 
-  # MPV 0.36 播放器（Q2）：Media.httpHeaders 传 header，Swift 安全链前置/回退。
-  media_kit: ^1.2.6
-  media_kit_video: ^2.0.1
-  media_kit_libs_ios_video: ^1.0.4 # IPA 实证版本，MinimumOSVersion 15.0
+  # MPV 播放器（Q2）：版本【精确锁定】Flutter 3.16.9 / Dart 3.2 兼容。
+  # 关键：不能用 ^ —— ^1.1.11 会升到 1.2.x（1.2.0 "bump web to 1.1.0"），
+  # ^1.2.5 会升到 1.3.x（依赖 web ^1.1.0），二者都会与 flutter_test(web 0.3.0) 冲突（CI 实证报错）。
+  # media_kit_video 1.2.5 依赖 media_kit ^1.1.11；精确锁 1.1.11/1.2.5 可避开整条冲突链。
+  media_kit: 1.1.11
+  media_kit_video: 1.2.5
+  media_kit_libs_ios_video: ^1.0.4 # IPA 实证版本，MinimumOSVersion 15.0（其余保持不动）
 
   # C01 配置页 WebView 透传（trust-all 由原生插件承担）。
-  webview_flutter: ^4.8.0
+  # 4.8/4.7/4.6 要 Dart ^3.2.3，4.4.0 兼容 Dart 3.2。
+  webview_flutter: ^4.4.0
 
   # 订阅 / 设置 / 缓存索引持久化。
   shared_preferences: ^2.2.3
-  sqflite: ^2.3.3
+  sqflite: ^2.3.2      # 2.3.3 要 Dart >=3.3
   path_provider: ^2.1.4
 
-  http: ^1.2.2
+  http: ^1.2.0         # 1.2.2 要 Dart ^3.3
   intl: ^0.19.0
   uuid: ^4.4.2
   crypto: ^3.0.3
-  wakelock_plus: ^1.2.2
+  wakelock_plus: ^1.1.4 # 1.2.x 要 Dart >=3.3
   cupertino_icons: ^1.0.8
 
 dev_dependencies:
