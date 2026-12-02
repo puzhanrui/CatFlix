@@ -88,7 +88,14 @@ final class CatHLSProxyServer {
 
     private func handle(_ connection: NWConnection) {
         connection.stateUpdateHandler = { state in
-            if state == .cancelled || state == .failed { connection.cancel() }
+            // Xcode 16+/Swift 6：failed 是带 NWError 关联值的 case，
+            // 用 switch 模式匹配（可省略关联值），跨 SDK 兼容。
+            switch state {
+            case .cancelled, .failed:
+                connection.cancel()
+            default:
+                break
+            }
         }
         connection.start(queue: queue)
         receive(connection, buffer: Data())
