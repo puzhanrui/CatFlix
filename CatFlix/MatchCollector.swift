@@ -90,20 +90,34 @@ final class MatchCollector {
 
     // MARK: - 集中常量（真机可按体感调，不散落硬编码）
 
-    /// v50：收集上限 240→1200，覆盖约 95 源 × 每源多条（对齐竞品「全部 835」量级）。
-    /// 旧 240 在 perSourceLimit 放大后会被全局截断，故同步上调。
+    /// media / 匹配资源页路径的收集上限（v50：240→1200）。
+    /// v60：保持 1200 不动——collect(media:) 与 PlayBridgeService.collectMatches 共用它；
+    /// 关键词搜索改用独立 keywordDefaultLimit，确保 media 路径零改动。
     static let defaultLimit = 1200
+    /// v60：关键词搜索专用全局上限 1200→2000。
+    /// 依据：v60 准入从硬过滤改为软降权后「全展示」，kstore 93 站中 45 站非空，
+    /// 每源上限提到 60 后理论 45×60=2700 条；即便按 MiraPlay 真机实测 1031 条，
+    /// 旧 1200 也仅余 17% 余量，源稍多即触发全局截断，与「结果数量大幅上去」目标冲突。
+    /// 上调到 2000 给足余量（2000 > 1031，且 perSourceLimit×入池源数常态 <2000），
+    /// 仅作用于 keyword 路径，media 路径的 defaultLimit 不受影响。
+    static let keywordDefaultLimit = 2000
     /// 单个源最多贡献的条目数（按分数取 top-N，非先到先得）。
-    /// v50：3→20，竞品单源角标可达 13/50/63，旧上限 3 是「结果少」主因。
-    static let perSourceLimit = 20
+    /// v50：3→20；v60：20→60，对齐 MiraPlay 单源角标实测可达 63。
+    static let perSourceLimit = 60
     /// 单源临时候选池上限，控内存；排序阶段再截到 perSourceLimit。
-    /// v50：8→24，需 ≥ perSourceLimit 才能取满 top-20。
-    static let perSourceBucketCap = 24
+    /// v50：8→24；v60：24→72，必须 ≥ perSourceLimit 才能取满 top-60。
+    static let perSourceBucketCap = 72
     /// 全局预算（秒）：仅作诊断语义，不再触发任何 deadline 取消。
     /// 单源生命周期由搜索专用会话 Net.searchSession 的 20s 请求超时独立掌控
     /// （v51：10s→20s，正片源 / 网盘 / 直链类慢源 10s 内常来不及返回就被冷却，
     ///  只剩秒回无关内容的直播源灌满结果；详情 / 播放仍走 Net.session 的长超时）。
     static let defaultTimeout: TimeInterval = 30
+
+    /// v60：不通过关键词准入条目的排序惩罚分。
+    /// 必须远大于单条满分上限（matchScore 100 + preferred 10 + node 3 = 113），
+    /// 确保不相关条目即使 matchScore 很高（公共前缀弱匹配）也稳定排在通过准入的正片之后。
+    /// 只作用于 collect(keyword:) 的 score，media 路径完全不引用。
+    static let inadmissiblePenalty = 200
 
     /// v33 新增：透传搜索的逐源累加器。子任务只回传纯值 `SearchOutcome?`，
     /// 由 group body（非 @Sendable）串行写入本引用容器；用 `@unchecked Sendable`
@@ -340,16 +354,16 @@ final class MatchCollector {
     /// - Parameters:
     ///   - keyword: 用户输入的搜索词。
     ///   - sources: 全量猫源（内部只取订阅 node 站点）。
-    ///   - limit: 结果上限，默认 1200（v50，覆盖约 95 源 × 每源多条）。
+    ///   - limit: 结果上限，默认 2000（v60 keywordDefaultLimit；软降权全展示后给足余量）。
     ///   - timeout: 全局预算秒数，默认 30（仅诊断用，不再触发取消）。
-    ///   - perSourceLimit: 单个源最多贡献几条，默认 20。
+    ///   - perSourceLimit: 单个源最多贡献几条，默认 60（v60，对齐 MiraPlay 单源角标）。
     ///   - progress: 每源完成后回调一次 SearchProgress（结果快照 + 已响应源数 /
     ///     总源数 / 是否结束）；函数返回前再回调一次 finished=true。
     ///     只传值类型，线程切换由调用方负责。
-    /// - Returns: 透传入桶、资讯降权、按源限额排序并截断的 MatchEntry 列表（携带命中源）。
+    /// - Returns: 透传入桶、资讯降权、准入软降权、按源限额排序并截断的 MatchEntry 列表（携带命中源）。
     static func collect(keyword: String,
                         sources: [MaoSource],
-                        limit: Int = defaultLimit,
+                        limit: Int = keywordDefaultLimit,
                         timeout: TimeInterval = defaultTimeout,
                         perSourceLimit: Int = MatchCollector.perSourceLimit,
                         progress: ((SearchProgress) -> Void)? = nil,
@@ -479,11 +493,11 @@ final class MatchCollector {
         return final
     }
 
-    /// v51：把单个源的结果透传入桶（先准入、再降权、再分桶）。
-    /// P0 回归修复：v33 起删除的片名准入在此恢复——虎牙这类源不按 kw 过滤，
-    /// 秒回热门直播列表，历史版本把无关条目当相关结果入桶，正片被淹没。
-    /// 准入用 MatchCollector 私有判定（不改 PlayBridgeService.matchScore），
-    /// matchScore 仍只作组内排序信号；资讯治理保持「只降权不硬删」，按源分桶 top-N 不变。
+    /// v51→v60：把单个源的结果透传入桶（先判准入、再软降权、再分桶）。
+    /// v51 曾用 isKeywordAdmissible 做硬门槛（防虎牙直播垃圾灌首屏）；v60 按用户
+    /// 「尽量全展示，对齐 MiraPlay」决策改为软降权：不通过的条目也入桶，只在 score 上
+    /// 施加 inadmissiblePenalty 排在正片之后，从源头避免重蹈 v50「垃圾灌满首屏」覆辙。
+    /// 判定函数本体与 PlayBridgeService.matchScore 均一字未改；按源分桶 top-N 不变。
     private static func ingest(outcome: PlayBridgeService.SearchOutcome,
                                into acc: KeywordAccumulator,
                                keyword: String,
@@ -497,21 +511,23 @@ final class MatchCollector {
             let nameKey = item.vod_name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !nameKey.isEmpty else { continue }
 
-            // v51 P0 核心修复：不相关条目既入不了 buckets 也入不了 fallbackByKey，
-            // 从源头杜绝无关直播源占满结果（纯公共前缀不算命中，见 isKeywordAdmissible）。
-            guard Self.isKeywordAdmissible(keyword: keyword, candidate: item.vod_name) else {
-                continue
-            }
+            // v60：准入从「硬过滤」改为「软降权」——对齐 MiraPlay「有啥展示啥」。
+            // v51 的 isKeywordAdmissible 判定本体保留，但结果不再用于 continue：
+            // 不通过的条目仍入桶（结果总数不再因准入减少），只施加 inadmissiblePenalty
+            // 稳定排在通过准入的正片之后，避免重蹈 v50「直播垃圾灌满首屏」覆辙。
+            // 纯公共前缀不算命中（见 isKeywordAdmissible），判定逻辑一字未改。
+            let admissible = Self.isKeywordAdmissible(keyword: keyword, candidate: item.vod_name)
+            let admissionPenalty = admissible ? 0 : Self.inadmissiblePenalty
 
-            // matchScore 只用于同组内排序，绝不作为准入（准入已由上面的独立判定完成）。
+            // matchScore 只用于同组内排序，绝不作为准入（红线，本体不动）。
             let rankingHint = bridge.matchScore(keyword, item.vod_name)  // 0...100，仅排序用
             let rawScore = rankingHint + bonus + nodeBonus
             let fallback = MatchEntry(source: outcome.source,
                                       item: item,
-                                      score: max(1, rawScore),
+                                      score: max(1, rawScore - admissionPenalty),
                                       sourceLabel: label,
                                       groupKey: outcome.source.key)
-            // 保底取该源未罚分的最高分候选，防止整源被硬过滤后消失。
+            // 保底取该源最高分候选（v60：含准入惩罚），防止整源被排序挤出后消失。
             if let current = acc.fallbackByKey[fallback.groupKey] {
                 if fallback.score > current.score { acc.fallbackByKey[fallback.groupKey] = fallback }
             } else {
@@ -519,12 +535,13 @@ final class MatchCollector {
             }
 
             // v50：资讯类不再硬删（旧 continue 是「结果少」的次因），改为额外降权 30 分。
-            // 双信号资讯仍排在同组正片之后，但不会再整条消失；SearchRanking 工具本身不动。
+            // v60：叠加 admissionPenalty——不通过准入 +200，稳定排在通过准入的正片之后；
+            // 条目本身保留（全展示），惩罚只进排序键。SearchRanking 工具本身不动。
             let penalty = SearchRanking.penalty(title: item.vod_name,
                                                 remarks: item.vod_remarks)
             let infoPenalty = SearchRanking.isHardFiltered(title: item.vod_name,
                                                            remarks: item.vod_remarks) ? 30 : 0
-            let score = max(1, rawScore - penalty - infoPenalty)
+            let score = max(1, rawScore - penalty - infoPenalty - admissionPenalty)
             let entry = MatchEntry(source: outcome.source,
                                    item: item,
                                    score: score,
@@ -647,7 +664,9 @@ final class MatchCollector {
     /// - Parameters:
     ///   - keyword: 用户搜索词。
     ///   - candidate: 条目片名（vod_name）。
-    /// - Returns: true 表示该条目与关键词相关，可入桶；false 直接丢弃。
+    /// - Returns: true 表示条目与关键词相关；false 表示不相关。
+    ///   v60 起 false 不再丢弃条目——判定结果改作排序信号，不相关条目照常入桶、
+    ///   仅施加 inadmissiblePenalty 排在正片之后（全展示，且正片仍优先）。
     private static func isKeywordAdmissible(keyword: String, candidate: String) -> Bool {
         let a = normalizedForAdmission(keyword)
         let b = normalizedForAdmission(candidate)
