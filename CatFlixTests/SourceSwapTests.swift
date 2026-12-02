@@ -176,4 +176,51 @@ final class SourceSwapTests: XCTestCase {
         XCTAssertFalse(SourceSwapGuard.mayClearSubscription(userConfirmed: false))
         XCTAssertTrue(SourceSwapGuard.mayClearSubscription(userConfirmed: true))
     }
+
+    // MARK: - v61 BugFix：幂等 / 并发合并 / 清单对齐（供 QA 直接复用）
+
+    func testNoopSwitchRequiresBothMD5s() {
+        XCTAssertTrue(SourceSwapGuard.isNoopSwitch(targetMD5: "ABC123", deployedMD5: "abc123"),
+                      "同一脚本大小写不同也应识别为已是当前源")
+        XCTAssertFalse(SourceSwapGuard.isNoopSwitch(targetMD5: "", deployedMD5: "abc123"),
+                       "目标 MD5 为空不得吞真切换")
+        XCTAssertFalse(SourceSwapGuard.isNoopSwitch(targetMD5: "abc123", deployedMD5: ""),
+                       "部署 MD5 为空不得吞真切换")
+        XCTAssertFalse(SourceSwapGuard.isNoopSwitch(
+            targetMD5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            deployedMD5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+        XCTAssertFalse(SourceSwapGuard.isNoopSwitch(targetMD5: "", deployedMD5: ""),
+                       "两侧都为空也不得判为幂等（首次部署不得被吞）")
+    }
+
+    func testReloadAdmissionCoalescesWhenInFlight() {
+        XCTAssertEqual(SourceSwapGuard.admitReload(inFlight: false), .execute)
+        XCTAssertEqual(SourceSwapGuard.admitReload(inFlight: true), .coalesce)
+    }
+
+    func testQueuedAddressDedupAndLatestWins() {
+        XCTAssertNil(SourceSwapGuard.nextQueuedAddress(pending: nil, completed: "a.js"))
+        XCTAssertNil(SourceSwapGuard.nextQueuedAddress(pending: "a.js", completed: "a.js"),
+                     "相同地址重复提交必须去重，不再刷 reloadBusy 失败")
+        XCTAssertEqual(SourceSwapGuard.nextQueuedAddress(pending: "b.js", completed: "a.js"), "b.js",
+                       "不同地址后来者覆盖（latest-wins）")
+    }
+
+    func testMayAlignSourcesFromEngineRejectsEmptySites() {
+        XCTAssertFalse(SourceSwapGuard.mayAlignSourcesFromEngine(siteCount: 0),
+                       "Safe Mode 空站点不得清空清单")
+        XCTAssertFalse(SourceSwapGuard.mayAlignSourcesFromEngine(siteCount: -1),
+                       "负数站点数（异常响应）同样不得重建清单")
+        XCTAssertTrue(SourceSwapGuard.mayAlignSourcesFromEngine(siteCount: 3))
+    }
+
+    func testSwapSuccessMessageDistinguishesNoop() {
+        let noop = SourceSwapGuard.swapSuccessMessage(isNoop: true, siteCount: 5)
+        let switched = SourceSwapGuard.swapSuccessMessage(isNoop: false, siteCount: 5)
+        XCTAssertTrue(noop.contains("已是当前源"))
+        XCTAssertTrue(switched.contains("已切换到新源"))
+        XCTAssertTrue(switched.contains("5"), "文案应带站点数")
+        XCTAssertFalse(noop.contains("已切换到新源"), "幂等文案不得误报已切换")
+        XCTAssertFalse(switched.contains("已是当前源"), "真切换文案不得误报幂等")
+    }
 }

@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 // NodeMobile 采用 dlopen 运行时加载，而非静态链接：
 // 静态 LC_LOAD_DYLIB 会在 App 启动的 dyld 阶段强制加载 framework，
@@ -744,6 +745,16 @@ final class NodeRunner {
 
     /// 暂存脚本路径（供 reload 请求体使用）。
     func stagedScriptPath() -> String { stagedPath }
+
+    /// v61-①②「当前部署脚本 MD5」真相源：直接读磁盘主 index.js 内容计算。
+    /// 绝不用内存记录值（state.actualMD5）冒充真相——记录值可能与磁盘主脚本分叉。
+    /// 读失败返回 nil，调用方据此退化为「只按 /config 站点对齐」，不误判幂等。
+    func deployedScriptMD5() -> String? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: entryPath)),
+              !data.isEmpty else { return nil }
+        let digest = Insecure.MD5.hash(data: data)
+        return digest.map { String(format: "%02hhx", $0) }.joined()
+    }
 
     /// 确认新源生效后，用暂存脚本原子覆盖主 index.js（唯一回滚基准前移）。
     /// 调用方约束（架构 §1.4 不变量）：全工程仅两处调用——热重载返回 ok:true 之后，
