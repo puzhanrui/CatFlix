@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/channels/cat_bridge.dart';
 import '../../core/logging/app_logger.dart';
+import '../../core/logging/log_reporter.dart';
 
 /// 日志中心（L01/L02）：运行日志 + 引擎 stdout 诊断 + 崩溃快照，
 /// 一键复制 / 系统分享导出；敏感值 Dart 侧已脱敏（AppLogger.redact）。
@@ -33,6 +36,17 @@ class LogCenterPage extends StatelessWidget {
       appBar: AppBar(
         title: const Text('日志'),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.cloud_upload_outlined),
+            tooltip: '立即上报',
+            onPressed: () {
+              // flush 为 fire-and-forget；静默失败，仅给即时反馈。
+              unawaited(LogReporter.instance.flush());
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('已尝试上报')),
+              );
+            },
+          ),
           FutureBuilder<String>(
             future: _collect(),
             builder: (context, snap) {

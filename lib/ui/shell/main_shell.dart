@@ -79,6 +79,13 @@ class _MainShellState extends State<MainShell> {
   /// 首页影片点击：与 SearchPage 的 onTapItem 保持一致，跳转到资源匹配页。
   void _openHomeItem(VideoItem item) {
     if (!mounted) return;
+    // 诊断自证：只要回调被触发就必有提示；有提示=链路正常，无提示=点击未命中。
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('点击已触发：${item.title}'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
     Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) => MatchResourcesPage(store: widget.store, target: item),
     ));
@@ -90,15 +97,18 @@ class _MainShellState extends State<MainShell> {
       case 0:
         return HomePage(store: widget.store, onTapItem: _openHomeItem);
       case 1:
-        return _PlaceholderPage(title: '收藏', icon: Icons.favorite_rounded, store: widget.store);
+        return _PlaceholderPage(
+            title: '收藏', icon: Icons.favorite_rounded, store: widget.store);
       case 2:
-        return _PlaceholderPage(title: '历史', icon: Icons.history_rounded, store: widget.store);
+        return _PlaceholderPage(
+            title: '历史', icon: Icons.history_rounded, store: widget.store);
       case 3:
         return SearchPage(
           store: widget.store,
           onTapItem: (VideoItem item) {
             Navigator.of(context).push(MaterialPageRoute<void>(
-              builder: (_) => MatchResourcesPage(store: widget.store, target: item),
+              builder: (_) =>
+                  MatchResourcesPage(store: widget.store, target: item),
             ));
           },
         );
@@ -120,7 +130,10 @@ class _MainShellState extends State<MainShell> {
         borderRadius: BorderRadius.circular(26),
         border: Border.all(color: Colors.white.withOpacity(0.16), width: 0.8),
         boxShadow: [
-          BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 18, offset: const Offset(0, 6)),
+          BoxShadow(
+              color: Colors.black.withOpacity(0.3),
+              blurRadius: 18,
+              offset: const Offset(0, 6)),
         ],
       ),
       child: Row(
@@ -137,7 +150,17 @@ class _MainShellState extends State<MainShell> {
     return Expanded(
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () => widget.store.setSelectedTab(tab.key),
+        onTap: () {
+          if (!mounted) return;
+          // 诊断自证：验证底部导航点击链路是否正常。
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('切换：${tab.label}'),
+              duration: const Duration(seconds: 2),
+            ),
+          );
+          widget.store.setSelectedTab(tab.key);
+        },
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -176,7 +199,8 @@ class _MainShellState extends State<MainShell> {
 
 /// 收藏/历史占位页：保留行为入口（Library 逻辑阶段 C 精修，首版不丢 Tab）。
 class _PlaceholderPage extends StatelessWidget {
-  const _PlaceholderPage({required this.title, required this.icon, required this.store});
+  const _PlaceholderPage(
+      {required this.title, required this.icon, required this.store});
 
   final String title;
   final IconData icon;
@@ -192,7 +216,8 @@ class _PlaceholderPage extends StatelessWidget {
           children: [
             Icon(icon, size: 48, color: Theme.of(context).colorScheme.primary),
             const SizedBox(height: 12),
-            Text('$title功能（本地记录）', style: Theme.of(context).textTheme.bodyMedium),
+            Text('$title功能（本地记录）',
+                style: Theme.of(context).textTheme.bodyMedium),
           ],
         ),
       ),

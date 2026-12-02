@@ -8,6 +8,9 @@ import '../../core/models/video_item.dart';
 import 'carousel.dart';
 import 'home_model.dart';
 
+/// 诊断版标识：让真机用户从首页标题一眼读出所装包名（v64-D1 = 点击自证版）。
+const String kDiagVersion = 'v64-D1';
+
 /// 首页（视频 Tab，H01-H06）。首屏只走 TMDB/豆瓣，零 Node（H05）。
 class HomePage extends StatefulWidget {
   const HomePage({super.key, required this.store, this.onTapItem});
@@ -97,7 +100,10 @@ class _HomePageState extends State<HomePage> {
       builder: (context, _) {
         return Scaffold(
           appBar: AppBar(
-            title: const Text('CatFlix'),
+            title: const Text(
+              'CatFlix $kDiagVersion',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+            ),
             actions: [
               _dropdown(
                 value: _model.source,
@@ -136,10 +142,12 @@ class _HomePageState extends State<HomePage> {
     return DropdownButton<String>(
       value: items.containsKey(value) ? value : items.keys.first,
       dropdownColor: Theme.of(context).cardColor,
-      style: TextStyle(color: Theme.of(context).colorScheme.onSurface, fontSize: 13),
+      style: TextStyle(
+          color: Theme.of(context).colorScheme.onSurface, fontSize: 13),
       underline: const SizedBox(),
       items: items.entries
-          .map((e) => DropdownMenuItem<String>(value: e.key, child: Text(e.value)))
+          .map((e) =>
+              DropdownMenuItem<String>(value: e.key, child: Text(e.value)))
           .toList(),
       onChanged: onChanged,
     );
@@ -171,10 +179,17 @@ class _HomePageState extends State<HomePage> {
           padding: const EdgeInsets.fromLTRB(14, 16, 14, 8),
           child: Row(
             children: [
-              Text(name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+              Text(name,
+                  style: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.bold)),
               const SizedBox(width: 8),
               Text('${items.length} 部作品',
-                  style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.onSurface.withOpacity(0.5))),
+                  style: TextStyle(
+                      fontSize: 11,
+                      color: Theme.of(context)
+                          .colorScheme
+                          .onSurface
+                          .withOpacity(0.5))),
             ],
           ),
         ),
@@ -205,13 +220,17 @@ class _HomePageState extends State<HomePage> {
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(8),
                   child: item.pic.isNotEmpty
-                      ? Image.network(item.pic, fit: BoxFit.cover,
-                          errorBuilder: (_, __, ___) => const ColoredBox(color: Colors.grey))
+                      ? Image.network(item.pic,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) =>
+                              const ColoredBox(color: Colors.grey))
                       : const ColoredBox(color: Colors.grey),
                 ),
               ),
               const SizedBox(height: 4),
-              Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis,
+              Text(item.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: const TextStyle(fontSize: 11)),
             ],
           ),

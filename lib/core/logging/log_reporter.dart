@@ -10,9 +10,15 @@ import 'package:uuid/uuid.dart';
 import '../channels/cat_bridge.dart';
 import 'log_redactor.dart';
 
-/// 日志上报端点。使用该账号自有域名（大陆可达性优于 workers.dev）。
-/// workers.dev 备选：https://catflix-logs.puzhanrui.workers.dev/ingest
+/// 日志上报主端点（自有域名，大陆可达性通常优于 workers.dev）。
 const String kLogIngestEndpoint = 'https://logs.susuya.eu.org/ingest';
+
+/// 日志上报备端点：主端点连续失败 [_kFailoverThreshold] 次后自动切换。
+const String kLogIngestEndpointBackup =
+    'https://catflix-logs.puzhanrui.workers.dev/ingest';
+
+/// 主端点连续失败达到该次数即切换备端点；任一成功清零。
+const int _kFailoverThreshold = 2;
 
 /// 上报鉴权 header `X-Ingest-Token` 的值。
 const String kLogIngestToken =
@@ -85,6 +91,14 @@ class LogReporter {
   bool _flushing = false;
   Timer? _timer;
   Completer<void>? _readyCompleter;
+
+  /// 主端点连续失败计数；达到阈值后 [_activeEndpoint] 切到备端点，成功即清零。
+  int _failCount = 0;
+
+  /// 当前使用的上报端点：主端点连败达阈值时切备端点。
+  String get _activeEndpoint => _failCount >= _kFailoverThreshold
+      ? kLogIngestEndpointBackup
+      : kLogIngestEndpoint;
 
   /// 初始化完成闸门：启动前的 boot 日志入队后触发的 flush 会等在这里，
   /// 直到 [start] 拿到 deviceId / 开关状态后再真正发包。
@@ -254,9 +268,9 @@ class LogReporter {
           'logs': batch.map((e) => e.toJson()).toList(growable: false),
         };
         try {
-          await http
+          final response = await http
               .post(
-                Uri.parse(kLogIngestEndpoint),
+                Uri.parse(_activeEndpoint),
                 headers: <String, String>{
                   'Content-Type': 'application/json; charset=utf-8',
                   'X-Ingest-Token': kLogIngestToken,
@@ -264,8 +278,16 @@ class LogReporter {
                 body: jsonEncode(body),
               )
               .timeout(_kRequestTimeout);
+          if (response.statusCode >= 200 && response.statusCode < 300) {
+            // 任一成功：清零，回到主端点。
+            _failCount = 0;
+          } else {
+            _failCount++;
+          }
         } catch (_) {
-          // 网络失败静默：该批次已出队，直接丢弃（简单优先，不做重试）。
+          // 网络失败静默：该批次已出队直接丢弃（不做重试）；
+          // 仅累计连续失败次数，达到阈值后后续批次改走备端点。
+          _failCount++;
         }
       }
     } catch (_) {
