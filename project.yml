@@ -37,6 +37,15 @@ targets:
       # 文件平铺/漏打包。这些文件会被放到 bundle 根目录，NodeRunner 按此查找。
       - path: CatFlix/nodejs-project/source/index.js
       - path: CatFlix/nodejs-project/engine-boot.js
+      # v62 Worker 运行时：宿主 + 6 个照抄自 MiraPlay 的 Worker JS + 兼容垫片。
+      - path: CatFlix/nodejs-project/catflix-host.js
+      - path: CatFlix/nodejs-project/catflix-compat-shims.js
+      - path: CatFlix/nodejs-project/source-runtime-protocol.js
+      - path: CatFlix/nodejs-project/source-worker-host.js
+      - path: CatFlix/nodejs-project/source-worker-child-guard.js
+      - path: CatFlix/nodejs-project/source-worker-runtime.js
+      - path: CatFlix/nodejs-project/node-output-guard.js
+      - path: CatFlix/nodejs-project/node-network-serialization-guard.js
       - path: CatFlix/nodejs-project/sites.json
     dependencies:
       # 关键：link: false —— 不做静态 LC_LOAD_DYLIB 链接，避免 App 启动的 dyld 阶段

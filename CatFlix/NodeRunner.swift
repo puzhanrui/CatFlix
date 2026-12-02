@@ -24,8 +24,9 @@ enum NodeRunnerState: String {
     case failed
 }
 
-/// 一次热重载的结果（engine-boot.js `POST /__catflix_reload` 的响应）。
-/// `instanceTag` 映射引擎返回的 `tag` 字段；同一 Node 进程内它恒定不变。
+/// 一次换源的结果（catflix-host.js `POST /__catflix_reload` 的响应）。
+/// v62：`tag` 映射 worker 的 runID——每次换源必变，可用于确认「确实新起了一个 Worker」。
+/// 进程级 instanceTag 仅用于 19789 心跳（isControlAlive），与本字段正交。
 struct ReloadResult: Decodable {
     var ok: Bool = false
     var generation: UInt64 = 0
@@ -187,10 +188,17 @@ final class NodeRunner {
         return (base as NSString).appendingPathComponent("nodejs")
     }
 
-    /// 引擎入口：直接把猫源 index.js 交给 node_start。
-    /// 不塞 worker_threads 宿主（nodejs-mobile 上 new Worker() 会打崩进程）。
+    /// 磁盘脚本路径（供 commit/回滚与 staging 使用）。v62 起不再作为 node_start 的 argv[1]：
+    /// 猫源改由 catflix-host.js 在 Worker 内加载，主线程绝不 require 猫源。
     private var entryPath: String {
         (nodeHome as NSString).appendingPathComponent("pkg/index.js")
+    }
+
+    /// v62 node_start 入口：常驻宿主（只持有 Worker + 19789 控制端点，不含任何源路径）。
+    /// worker_threads 已由 framework 的 AddLinkedBinding/worker_threads 符号验证可行
+    /// （与 MiraPlay 使用同一份字节级相同的 NodeMobile.framework）。
+    private var hostEntryPath: String {
+        (nodeHome as NSString).appendingPathComponent("catflix-host.js")
     }
 
     /// 热重载暂存脚本：与主 index.js 同目录（相对依赖一致），确认成功前绝不覆盖主脚本。
@@ -405,6 +413,9 @@ final class NodeRunner {
             // 启动代号交给 engine-boot.js：其注入 X-CatFlix-Instance-Tag 响应头，
             // waitReady 据此区分"本次启动的进程"与"仍占端口的旧进程"。
             setenv("CATFLIX_INSTANCE_TAG", instanceTag, 1)
+            // v62：把磁盘主脚本作为冷启动提示交给宿主；宿主在 Worker 内加载它，
+            // 主线程自己绝不 require/compile 猫源。换源仍由 /__catflix_reload 驱动。
+            setenv("CATFLIX_INITIAL_SCRIPT", self.entryPath, 1)
             // 不设 --max-old-space-size（128MB 曾致 OOM）；用 engine-boot.js 双层保护。
             // 关键修复：绝不用 NODE_OPTIONS 注入 --require —— bootPath 含空格
             // ("Application Support")，NODE_OPTIONS 按空格分词会把路径截断成
@@ -431,7 +442,8 @@ final class NodeRunner {
             var arg0 = strdup("node")
             var argBoot: UnsafeMutablePointer<CChar>? = FileManager.default.fileExists(atPath: bootPath)
                 ? strdup("--require=\(bootPath)") : nil
-            var arg1 = strdup(self.entryPath)
+            // v62: argv[1] = 常驻宿主 catflix-host.js（不再是 pkg/index.js）。
+            var arg1 = strdup(self.hostEntryPath)
             var args: [UnsafeMutablePointer<CChar>?] = [arg0]
             if let b = argBoot { args.append(b) }
             args.append(arg1)
@@ -601,8 +613,20 @@ final class NodeRunner {
                 }
             }
 
-            // 部署输出/网络保护脚本 engine-boot.js（含顶层探针 + 分层兜底垫片）。
-            let engineFiles = ["engine-boot.js"]
+            // v62 部署宿主 + Worker 运行时：engine-boot.js（--require 垫片）、
+            // catflix-host.js（常驻宿主 + 19789）、6 个 MiraPlay Worker JS、兼容垫片。
+            // 猫源只在 source-worker-runtime.js 的 Worker 内加载，主线程绝不加载源。
+            let engineFiles = [
+                "engine-boot.js",
+                "catflix-host.js",
+                "catflix-compat-shims.js",
+                "source-runtime-protocol.js",
+                "source-worker-host.js",
+                "source-worker-child-guard.js",
+                "source-worker-runtime.js",
+                "node-output-guard.js",
+                "node-network-serialization-guard.js",
+            ]
             for name in engineFiles {
                 guard let src = bundled(name) else {
                     diag("⚠️ bundle 内找不到 \(name)")
@@ -629,7 +653,8 @@ final class NodeRunner {
             try fm.createDirectory(atPath: (homeDir as NSString).appendingPathComponent(".cache"),
                                    withIntermediateDirectories: true)
 
-            return fm.fileExists(atPath: entryPath)
+            // v62: 同时确认磁盘脚本与常驻宿主都已部署，否则 node_start 入口缺失。
+            return fm.fileExists(atPath: entryPath) && fm.fileExists(atPath: hostEntryPath)
         } catch {
             diag("❌ 部署失败: \(error)")
             return false
@@ -670,10 +695,12 @@ final class NodeRunner {
         }
     }
 
-    /// 请求 engine-boot.js 进程内换源：POST /__catflix_reload。
-    /// 20s 超时（包住 10s 主动探针 + 回滚兜底 + closeSourceServers + 序列化开销）；
-    /// generation 以响应头 X-CatFlix-Reload-Generation 为准（响应体兜底）。
-    /// 本方法不改变引擎状态、不覆盖主脚本——成功确认由 SubscriptionManager 负责。
+    /// 请求常驻宿主换源：POST /__catflix_reload（catflix-host.js 的 19789 控制端点）。
+    /// v62：载荷带 action/sourceID/runID/generation/scriptPath/sourceHome/
+    /// sourceCompatibilityPath/nativeServerPort/fallbackScriptPath。宿主把 run 转成
+    /// SourceWorkerHost.runSource：terminate 旧 Worker → 新起一个 Worker 加载新脚本。
+    /// generation 严格单调递增；runID 每次不同，响应 tag=worker runID（换源必变）。
+    /// 32s 超时覆盖宿主 30s 启动上界 + 2s 序列化余量，保证 Swift 返回值与宿主真实状态一致；本方法不改状态、不覆盖主脚本。
     func reload(scriptPath: String, generation: UInt64) async -> ReloadResult {
         guard let url = URL(string: controlBaseURL + "/__catflix_reload") else {
             return ReloadResult(ok: false, generation: generation,
@@ -682,10 +709,22 @@ final class NodeRunner {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 20
+        request.timeoutInterval = 32
+
+        let runID = Self.makeInstanceTag()
+        let sourceID = "catflix"   // 逻辑源 ID；三元组由 (sourceID, runID, generation) 组成
+        let nextGen = generation &+ 1  // 严格单调递增；宿主还会再 clamp 到内部最大值 +1
         let body: [String: Any] = [
+            "action": "run",
             "scriptPath": scriptPath,
-            "expectedGeneration": generation
+            "fallbackScriptPath": entryPath,   // 新源失败 → 宿主用旧脚本新起 Worker 回滚
+            "sourceID": sourceID,
+            "runID": runID,
+            "generation": nextGen,
+            "expectedGeneration": generation,
+            "sourceHome": nodeHome,
+            "sourceCompatibilityPath": (nodeHome as NSString).appendingPathComponent("pkg"),
+            "nativeServerPort": NodeRunner.port,
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
@@ -702,8 +741,10 @@ final class NodeRunner {
                let parsed = UInt64(header) {
                 result.generation = parsed
             }
-            if let tag = http.value(forHTTPHeaderField: "X-CatFlix-Instance-Tag"), !tag.isEmpty {
-                result.instanceTag = tag
+            // v62：换源代号以 worker runID 为准（换源必变），不被进程的 instanceTag 覆盖。
+            // X-CatFlix-Instance-Tag 是进程级心跳代号，仅 isControlAlive 使用。
+            if let runTag = http.value(forHTTPHeaderField: "X-CatFlix-Run-Id"), !runTag.isEmpty {
+                result.instanceTag = runTag
             }
             result.ok = result.ok && (200..<300).contains(http.statusCode)
             if result.ok {

@@ -592,11 +592,15 @@ final class SubscriptionManager: ObservableObject {
         )
         guard result.ok else {
             NodeRunner.shared.discardStagedScript()
-            // v61-①：失败分支也对齐到引擎当前 /config（引擎已回退到磁盘主脚本）。
+            // v62：换源失败时回滚由宿主完成——用旧脚本「新起一个 Worker」（不是进程内
+            // require 假重载），新 Worker 天然加载的是旧源。alignSourcesWithEngine 再拉
+            // 一次 /config，天然对齐到回滚后 Worker 的站点；0 站点（Safe Mode）则保留旧清单。
             await alignSourcesWithEngine()
             let detail = result.state == "safe_mode"
                 ? "\(result.error ?? Self.loadFailedMessage)（引擎进入安全模式：主脚本与源列表均未变）"
-                : result.error
+                : (result.state == "rolled_back"
+                    ? "\(result.error ?? Self.loadFailedMessage)（已用旧脚本新起 Worker 回滚）"
+                    : result.error)
             markLoadFailed(expected: expected, deployedMD5: deployedMD5,
                            detail: detail, message: Self.loadFailedMessage)
             return
@@ -653,7 +657,8 @@ final class SubscriptionManager: ObservableObject {
             s.userMessage = SourceSwapGuard.swapSuccessMessage(isNoop: isNoop,
                                                               siteCount: nodeSources.count)
         }
-        log("[订阅提交] 热重载成功：generation=\(result.generation)，站点 \(nodeSources.count) 个，幂等=\(isNoop)", level: .info)
+        // v62：runID 每次换源必变，是「确实新起了一个 Worker」的取证凭据。
+        log("[订阅提交] 换源成功：generation=\(result.generation)，workerTag=\(result.instanceTag)，站点 \(nodeSources.count) 个，幂等=\(isNoop)", level: .info)
     }
 
     /// v61-① 单一真相源收口：用引擎实际 /config 站点重建 SourceManager 清单。
