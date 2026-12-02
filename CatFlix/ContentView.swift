@@ -4,11 +4,12 @@ import UIKit
 struct ContentView: View {
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var selection: SelectionManager
-    // v55：6 格平铺自定义底栏，替换原生 TabView（iOS UITabBar 硬上限 5 项，
-    // 第 5/6 项会被系统折叠进“更多”导航）。key 保持不变，升级用户保留选中位置。
+    // v56：底栏照抄别催了——悬浮深色毛玻璃胶囊 + 实心图标 + 选中粉橙渐变方块。
+    // v55 起用自定义 6 格平铺底栏替换原生 TabView（规避 iOS UITabBar 5 项上限折叠出“更多”）。
+    // key 保持不变，升级用户保留选中位置。
     @AppStorage("selectedTabV3") private var tab = 0
 
-    // MARK: - Tab 定义（顺序与旧 TabView 完全一致）
+    // MARK: - Tab 定义（顺序与旧 TabView 完全一致，图标全部 iOS 15.0+ 可用）
 
     private struct TabItem: Identifiable {
         let id: Int
@@ -17,12 +18,12 @@ struct ContentView: View {
     }
 
     private static let tabs: [TabItem] = [
-        TabItem(id: 0, title: "视频", icon: "play.rectangle"),
-        TabItem(id: 1, title: "收藏", icon: "star"),
-        TabItem(id: 2, title: "历史", icon: "clock"),
+        TabItem(id: 0, title: "视频", icon: "play.fill"),
+        TabItem(id: 1, title: "收藏", icon: "heart.fill"),
+        TabItem(id: 2, title: "历史", icon: "clock.fill"),
         TabItem(id: 3, title: "搜索", icon: "magnifyingglass"),
-        TabItem(id: 4, title: "资源", icon: "folder.grid"),
-        TabItem(id: 5, title: "设置", icon: "gearshape"),
+        TabItem(id: 4, title: "资源", icon: "archivebox.fill"),
+        TabItem(id: 5, title: "设置", icon: "gearshape.fill"),
     ]
 
     var body: some View {
@@ -57,21 +58,50 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 自定义 6 格平铺底栏
+    // MARK: - 悬浮胶囊底栏（照抄别催了）
+
+    /// 胶囊圆角半径，背景与描边共用，保证形态一致。
+    private var capsuleCorner: CGFloat { 26 }
+
+    private var capsuleShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: capsuleCorner, style: .continuous)
+    }
+
+    /// 深色毛玻璃胶囊：Material 为 iOS 15.0+，叠加半透明黑确保深浅外观下都是深色。
+    private var capsuleBackground: some View {
+        ZStack {
+            capsuleShape.fill(Material.ultraThin)
+            capsuleShape.fill(Color.black.opacity(0.32))
+        }
+    }
+
+    private var capsuleBorder: some View {
+        capsuleShape
+            .stroke(Color.white.opacity(0.16), lineWidth: 0.8)
+    }
+
+    /// 选中项粉→橙渐变方块。
+    private var selectionGradient: LinearGradient {
+        LinearGradient(
+            colors: [AppTheme.pink, AppTheme.orange],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
 
     private var bottomBar: some View {
-        VStack(spacing: 0) {
-            separator
-            HStack(spacing: 0) {
-                ForEach(Self.tabs) { item in
-                    tabButton(item)
-                }
+        HStack(spacing: 0) {
+            ForEach(Self.tabs) { item in
+                tabButton(item)
             }
-            .padding(.top, 8)
-            .padding(.bottom, 8)
         }
-        // 背景延伸到 home indicator 区域，内容仍受安全区约束。
-        .background(barBackground.ignoresSafeArea(edges: .bottom))
+        .padding(.horizontal, 6)
+        .padding(.vertical, 9)
+        .background(capsuleBackground)
+        .overlay(capsuleBorder)
+        // 外边距让胶囊悬浮；底部位于 home indicator 上方的安全区内。
+        .padding(.horizontal, 14)
+        .padding(.bottom, 8)
     }
 
     private func tabButton(_ item: TabItem) -> some View {
@@ -80,44 +110,35 @@ struct ContentView: View {
             tab = item.id
         } label: {
             VStack(spacing: 4) {
-                Image(systemName: item.icon)
-                    .font(.system(
-                        size: 21,
-                        weight: selected ? Font.Weight.semibold : Font.Weight.regular
-                    ))
+                iconView(item.icon, selected: selected)
                 Text(item.title)
                     .font(.system(
                         size: 10,
-                        weight: selected ? Font.Weight.semibold : Font.Weight.regular
+                        weight: selected ? Font.Weight.semibold : Font.Weight.medium
                     ))
+                    .foregroundColor(selected ? AppTheme.pink : Color.white.opacity(0.9))
             }
-            .foregroundColor(selected ? AppTheme.accent : AppTheme.secondary)
             .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
         }
         .buttonStyle(PlainButtonStyle())
     }
 
-    private var separator: some View {
-        Rectangle()
-            .fill(separatorColor)
-            .frame(height: 0.5)
-    }
-
-    private var barBackground: Color {
-        Color(uiColor: UIColor { trait in
-            trait.userInterfaceStyle == .dark
-                ? UIColor(hex: "1F1D24")
-                : UIColor(hex: "F5F3F7")
-        })
-    }
-
-    private var separatorColor: Color {
-        Color(uiColor: UIColor { trait in
-            trait.userInterfaceStyle == .dark
-                ? UIColor(hex: "2E2B36")
-                : UIColor(hex: "E2DEE8")
-        })
+    private func iconView(_ name: String, selected: Bool) -> some View {
+        let image = Image(systemName: name)
+            .font(.system(size: 22, weight: Font.Weight.semibold))
+            .foregroundColor(.white)
+            .frame(width: 38, height: 38)
+        return Group {
+            if selected {
+                image.background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(selectionGradient)
+                )
+            } else {
+                image
+            }
+        }
     }
 
     // MARK: - 模态路由（单一 present 权威）
