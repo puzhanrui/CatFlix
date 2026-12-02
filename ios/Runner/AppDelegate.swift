@@ -10,11 +10,11 @@ import Flutter
         // Flutter 插件通过 GeneratedPluginRegistrant 自动注册（media_kit/webview 等）。
         GeneratedPluginRegistrant.register(with: self)
 
-        // 显式注册自定义插件（若未走 CocoaPods 自动注册）。
-        CatNodeRuntimePlugin.register(with: self.registrar(forPlugin: "CatNodeRuntimePlugin"))
-        CatHLSProxyPlugin.register(with: self.registrar(forPlugin: "CatHLSProxyPlugin"))
-        CatLogPlugin.register(with: self.registrar(forPlugin: "CatLogPlugin"))
-        CatConfigWebViewPlugin.register(with: self.registrar(forPlugin: "CatConfigWebViewPlugin"))
+        // 显式注册自定义插件（Flutter 3.16 的 registrar(forPlugin:) 返回 optional，需解包）。
+        if let r = self.registrar(forPlugin: "CatNodeRuntimePlugin") { CatNodeRuntimePlugin.register(with: r) }
+        if let r = self.registrar(forPlugin: "CatHLSProxyPlugin") { CatHLSProxyPlugin.register(with: r) }
+        if let r = self.registrar(forPlugin: "CatLogPlugin") { CatLogPlugin.register(with: r) }
+        if let r = self.registrar(forPlugin: "CatConfigWebViewPlugin") { CatConfigWebViewPlugin.register(with: r) }
 
         return super.application(application, didFinishLaunchingWithOptions: launchOptions)
     }

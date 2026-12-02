@@ -1,6 +1,26 @@
 import Foundation
 import Flutter
 
+/// 敏感值脱敏（文件级函数：C 函数指针闭包不能捕获动态 Self 类型）。
+private func catLogRedact(_ input: String) -> String {
+    var out = input
+    let keys = ["token", "apikey", "api_key", "authorization", "cookie", "x-token"]
+    for key in keys {
+        let pattern = "(?i)(" + key + ")([\\s\"']*[:=][\\s\"']*)([^,;&\\s\"'}]+)"
+        if let regex = try? NSRegularExpression(pattern: pattern) {
+            let range = NSRange(out.startIndex..., in: out)
+            out = regex.stringByReplacingMatches(in: out, options: [], range: range,
+                                                 withTemplate: "$1$2***")
+        }
+    }
+    if let bearer = try? NSRegularExpression(pattern: "(?i)Bearer\\s+[A-Za-z0-9._-]+") {
+        let range = NSRange(out.startIndex..., in: out)
+        out = bearer.stringByReplacingMatches(in: out, options: [], range: range,
+                                              withTemplate: "Bearer ***")
+    }
+    return out
+}
+
 /// 崩溃/日志共享存储（崩溃处理器无 registrar，故用静态单例）。
 private final class CatLogStore {
     static let shared = CatLogStore()
@@ -62,29 +82,13 @@ final class CatLogPlugin: NSObject, FlutterPlugin {
             let reason = exception.reason ?? ""
             let stack = exception.callStackSymbols.joined(separator: "\n")
             let text = "NSException: \(exception.name.rawValue) \(reason)\n\(stack)"
-            CatLogStore.shared.setCrash(Self.redact(text))
+            CatLogStore.shared.setCrash(catLogRedact(text))
         }
     }
 
     /// 敏感值脱敏：token/apikey/cookie/Bearer（与 Dart 侧 AppLogger.redact 双保险）。
     static func redact(_ input: String) -> String {
-        var out = input
-        // 用 NSRegularExpression 逐 key 脱敏，避免正则字面量转义歧义。
-        let keys = ["token", "apikey", "api_key", "authorization", "cookie", "x-token"]
-        for key in keys {
-            let pattern = "(?i)(" + key + ")([\\s\"']*[:=][\\s\"']*)([^,;&\\s\"'}]+)"
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(out.startIndex..., in: out)
-                out = regex.stringByReplacingMatches(in: out, options: [], range: range,
-                                                     withTemplate: "$1$2***")
-            }
-        }
-        if let bearer = try? NSRegularExpression(pattern: "(?i)Bearer\\s+[A-Za-z0-9._-]+") {
-            let range = NSRange(out.startIndex..., in: out)
-            out = bearer.stringByReplacingMatches(in: out, options: [], range: range,
-                                                  withTemplate: "Bearer ***")
-        }
-        return out
+        return catLogRedact(input)
     }
 
     private static func isoNow() -> String {
