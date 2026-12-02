@@ -1,8 +1,8 @@
-name: Build TrollStore IPA
+name: Build TrollStore IPA (legacy SwiftUI - disabled on push, Flutter v64 is active)
 
+# v64 起工程改为 Flutter，自动构建走 build-ipa-flutter.yml。
+# 本 workflow 仅保留作历史回退，改为手动触发，避免 push 时编出旧 v63 IPA 造成混淆。
 on:
-  push:
-    branches: [main, master]
   workflow_dispatch:
     inputs:
       release_tag:

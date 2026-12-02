@@ -1,0 +1,122 @@
+classDiagram
+    class NodeHostClient {
+        -String controlBaseURL
+        -String token
+        -Map~String,WorkerHandle~ workers
+        -int timeoutSec
+        +start(controlPort, token, tmpDir) Future~bool~
+        +ping() Future~bool~
+        +load(id, dir) Future~int~
+        +unload(id) Future~bool~
+        +discoverPort(id) Future~int~
+    }
+    class WorkerHandle {
+        +String id
+        +int port
+        +String dir
+        +DateTime startedAt
+        +bool alive
+    }
+    class SourceManager {
+        -NodeHostClient host
+        -WorkerHandle active
+        -String activeId
+        -int activePort
+        -int generation
+        +swap(id, dir) Future~SwapResult~
+        +rollback() Future~bool~
+        +sites() Future~List~Site~~
+        +onSourceChanged() Stream~SourceSnapshot~
+    }
+    class SwapResult {
+        +bool ok
+        +String oldId
+        +String newId
+        +int newPort
+        +String error
+    }
+    class SourceProbe {
+        +String configPath
+        +configReady(port) Future~bool~
+        +detectConfigPath(port) Future~String~
+        +isValidJSON(data) bool
+    }
+    class PythonBridge {
+        -int bridgePort
+        +call(op, payload) Future~dynamic~
+        +proxy(params) Future~ProxyResult~
+        +release(key) Future~void~
+    }
+    class NodeCatClient {
+        -SourceManager manager
+        +fetchAllSites() Future~List~Site~~
+        +search(site, kw) Future~List~VideoItem~~
+        +detail(site, id) Future~VodDetail~
+        +play(site, flag, id) Future~PlayResult~
+        +post(api, method, body, timeout) Future~dynamic~
+    }
+    class MatchCollector {
+        -int serial
+        -Map~String,List~VideoItem~~ buckets
+        +fanOut(List~Site~ sites, String kw) Stream~SearchProgress~
+        +apply(siteKey, items, error) void
+        +softRank() List~SearchEntry~
+        +fallbackByKey() void
+    }
+    class Store {
+        -List~Site~ sites
+        -Map~String,Double~ progress
+        -String selectedTab
+        +updateProgress(key, value) void
+        +setSites(List~Site~) void
+    }
+    class CatBridge {
+        -MethodChannel engineChannel
+        -MethodChannel playChannel
+        -EventChannel engineEvents
+        +engineStart(port, token, tmpDir) Future~bool~
+        +deploySource(id, bytes, configBytes) Future~String~
+        +prepare(url, headers) Future~PreparedPlay~
+        +openNativeFallback(url, headers, pos) Future~bool~
+        +log(level, msg) Future~void~
+    }
+    class CatNodeRuntimePlugin {
+        +dlopen() Bool
+        +nodeStart(argv) Int32
+        +deploySource(id, bytes) String
+        +diagnosticLog() String
+    }
+    class CatHLSProxyPlugin {
+        +prepare(url, headers) PreparedPlay
+        +proxyURL(real) URL
+        +rewritePlaylist(data, base) Data
+        +setHeaders(headers) void
+    }
+    class CatLogPlugin {
+        +log(level, msg, screen, op) void
+        +crashSnapshot() String
+        +export() String
+    }
+    class MediaKitController {
+        -Player player
+        -VideoController controller
+        +open(PreparedPlay) Future~void~
+        +position() Stream~Duration~
+        +onError() Stream~String~
+        +seek(Duration) Future~void~
+    }
+
+    SourceManager --> NodeHostClient : /load /unload /ping
+    SourceManager --> SourceProbe : 验活 + 路径探测
+    NodeHostClient "1" o-- "*" WorkerHandle : 持有
+    SourceManager ..> SwapResult : 产出
+    NodeCatClient --> SourceManager : 动态端口
+    NodeCatClient --> CatBridge : Dart→原生
+    MatchCollector --> NodeCatClient : fan-out
+    MatchCollector --> Store : 进度回写
+    PythonBridge ..> NodeCatClient : 契约预留
+    CatBridge --> CatNodeRuntimePlugin : MethodChannel
+    CatBridge --> CatHLSProxyPlugin : MethodChannel
+    CatBridge --> CatLogPlugin : MethodChannel
+    MediaKitController --> CatHLSProxyPlugin : prepare() 本地 http
+    MediaKitController --> CatBridge : fallback

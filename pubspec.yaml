@@ -1,0 +1,53 @@
+name: catflix
+description: CatFlix v64 —— Flutter 完全重写 + 别催了引擎架构移植（阶段 A 首版）
+publish_to: "none"
+# version 语义：2.0.0 为对外版本，+64 为 build number，与 iOS CFBundleVersion=64 同步。
+version: 2.0.0+64
+
+environment:
+  # CI 使用 Flutter 3.16.9 / Dart 3.2；本地 Flutter 3.0/Dart 2.17 仅做静态检查。
+  sdk: ">=3.2.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # MPV 0.36 播放器（Q2）：Media.httpHeaders 传 header，Swift 安全链前置/回退。
+  media_kit: ^1.2.6
+  media_kit_video: ^2.0.1
+  media_kit_libs_ios_video: ^1.0.4 # IPA 实证版本，MinimumOSVersion 15.0
+
+  # C01 配置页 WebView 透传（trust-all 由原生插件承担）。
+  webview_flutter: ^4.8.0
+
+  # 订阅 / 设置 / 缓存索引持久化。
+  shared_preferences: ^2.2.3
+  sqflite: ^2.3.3
+  path_provider: ^2.1.4
+
+  http: ^1.2.2
+  intl: ^0.19.0
+  uuid: ^4.4.2
+  crypto: ^3.0.3
+  wakelock_plus: ^1.2.2
+  cupertino_icons: ^1.0.8
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    # 引擎层（真抄）：cat_host.js 逐字节一致，CI 加 shasum -a 256 断言。
+    - assets/engine/cat_host.js
+    - assets/engine/engine-boot.js
+    # Python 引擎（真抄，首版随包预留、阶段 C 启用）。
+    - assets/engine/python/main.py
+    - assets/engine/python/runner.py
+    - assets/engine/python/base/spider.py
+    - assets/engine/python/base/localProxy.py
+    # 文案（照 P0 中文组织）。
+    - assets/i18n/zh.json
+    - assets/i18n/en.json

@@ -1,0 +1,5 @@
+// 占位文件：iOS/Flutter/Generated.xcconfig 由 `flutter pub get` / `flutter build` 自动生成并覆盖。
+// 本文件仅为保证 pbxproj 的 Debug.xcconfig/Release.xcconfig 的 #include 在本地不悬空。
+// CI 流程中 flutter pub get 会写入完整内容（FLUTTER_ROOT、FLUTTER_BUILD_NAME/NUMBER 等）。
+FLUTTER_BUILD_NAME=2.0.0
+FLUTTER_BUILD_NUMBER=64

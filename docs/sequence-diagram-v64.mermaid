@@ -1,0 +1,124 @@
+%% (a) 冷启动：加载源 + 动态端口上报
+sequenceDiagram
+    participant U as 用户/App
+    participant D as Dart SourceManager
+    participant B as CatBridge(MethodChannel)
+    participant P as Swift CatNodeRuntimePlugin
+    participant H as cat_host.js(控制端点)
+    participant W as 源 Worker
+    participant UI as Flutter UI
+
+    U->>D: 冷启动（首屏零 Node, H05）
+    D->>B: engineStart(controlPort, token, tmpDir)
+    B->>P: start()
+    P->>P: dlopen NodeMobile + node_start(argv)
+    P-->>B: true
+    loop 每 1s，总 10s
+        D->>H: GET /ping (x-token)
+        H-->>D: 200 {"ok":true}
+    end
+    D->>B: deploySource(md5, bytes, configBytes)
+    B->>P: 写 sources/<md5>/index.js（原样）
+    P-->>B: dirPath
+    D->>H: POST /load {"id":md5,"dir":dirPath}
+    H->>W: new Worker({workerData:{dir}, env:{NODE_PATH:dir/data}})
+    W->>W: require(index.config.js) + require(index.js).start(config)
+    W->>W: globalThis.catServerFactory(handle) → server.listen(0)
+    W-->>H: postMessage({port: 动态端口})
+    H-->>D: 200 {"port": 动态端口}
+    D->>W: GET http://127.0.0.1:<port>/config
+    W-->>D: 200 JSON {sites:[...]}
+    D->>D: activeId=md5, activePort=port, generation++
+    D-->>UI: sourceChanged(sites, port)
+    UI->>UI: 渲染首页/分类/搜索池（G2 菜单跟随）
+
+%% (b) 换源：worker terminate → 新 worker → 动态端口 → 菜单刷新（含最小回滚）
+sequenceDiagram
+    participant U as 用户
+    participant D as SourceManager
+    participant B as CatBridge
+    participant H as cat_host.js
+    participant OLD as 旧 Worker
+    participant NEW as 新 Worker
+    participant UI as Flutter UI
+
+    U->>D: 选择新 md5 源
+    D->>B: deploySource(newMd5, bytes)
+    B-->>D: newDir
+    D->>H: POST /load {"id":newMd5,"dir":newDir}
+    H->>NEW: new Worker（旧 Worker 仍在服务）
+    NEW-->>H: postMessage({port: newPort})
+    H-->>D: 200 {"port": newPort}
+    D->>NEW: GET /config @ newPort（验活：200+JSON+站点非空）
+    alt 验活成功
+        D->>D: 原子切换 activeId=newMd5, activePort=newPort
+        D->>H: POST /unload {"id":oldMd5}
+        H->>OLD: worker.terminate()
+        H-->>D: 200 {"ok":true}
+        D-->>UI: sourceChanged(新站点 key 集合)
+        UI->>UI: 源下拉/分类栏/配置入口当场刷新（G1/G2）
+    else 验活失败 / 超时(60s)
+        D->>H: POST /unload {"id":newMd5}
+        H->>NEW: worker.terminate()
+        D->>D: activeId/activePort 保持不变（旧源可用）
+        D-->>UI: toast「换源失败，已保持当前源」
+        Note over D: 无 SafeMode、无清单对齐；仅 App 侧顺序回滚
+    end
+
+%% (c) 搜索 fan-out + 逐源进度回传
+sequenceDiagram
+    participant U as 用户
+    participant S as SearchPage
+    participant M as MatchCollector
+    participant C as NodeCatClient
+    participant G as 源 Worker(多源)
+    participant UI as SearchBoard
+
+    U->>S: 输入关键词 kw
+    S->>S: searchSerial++（代次保护 S08）
+    S->>M: fanOut(sites, kw, serial)
+    M->>C: fetchAllSites() → 过滤 searchable=0 / 配置站 / 冷却源（S06）
+    C-->>M: List~Site~（全量 node 源兜底）
+    loop 每个 site 独立 Task，单源 12s（S07）
+        M->>C: search(site, kw)
+        C->>G: POST /spider/{key}/{type}/search @ activePort
+        G-->>C: {list:[...]} 或 404/超时
+        C-->>M: SearchEntry(siteKey, items, error)
+        M->>M: searchedSiteCount++；软降权全展示；fallbackByKey 保底 1 条（S03）
+        M-->>UI: SearchProgress(searched=X, total=Y, found=N)
+        UI->>UI: 「已匹配 X / Y 个源 · 已找到 N 条」（S02 实时刷新）
+    end
+    M-->>UI: 完成「已搜完 Y 个源 · 共 N 条结果」
+    Note over M: 404/失效源只弃该源、不刷满屏错误（G3）
+    Note over S: 迟到回调 serial != searchSerial → 丢弃（S08）
+
+%% (d) 播放：MPV 默认 + Swift 安全链前置/回退（Q2 落地）
+sequenceDiagram
+    participant U as 用户
+    participant PP as PlayerPage(Dart)
+    participant PR as PlayResolver
+    participant C as NodeCatClient
+    participant B as CatBridge
+    participant HP as CatHLSProxyPlugin(Swift)
+    participant MK as media_kit/MPV
+    participant FB as AVPlayer 回退
+
+    U->>PP: 点击匹配资源
+    PP->>PR: resolvePlayGroups(site, id)
+    PR->>C: POST /spider/{key}/{type}/play
+    C-->>PR: PlayResult(url, headers: Referer/Cookie/UA)
+    PP->>B: prepare(url, headers)
+    B->>HP: setHeaders(headers) + 改写 m3u8/分片/KEY 为 127.0.0.1 本地 http
+    HP-->>B: {url:本地http, proxied:true}
+    B-->>PP: PreparedPlay
+    PP->>MK: open(Media(url, httpHeaders: headers))
+    alt MPV 正常出帧
+        MK-->>PP: position / playing 流
+        PP->>B: log("mpv ok")
+    else MPV error / 5s 无首帧
+        MK-->>PP: stream.error
+        PP->>B: openNativeFallback(url, headers, position)
+        B->>FB: AVPlayer + SecureHLSLoader（trust-all 代理）
+        FB-->>PP: 进度上报
+    end
+    PP->>PP: Store.updateProgress(续播 P02)

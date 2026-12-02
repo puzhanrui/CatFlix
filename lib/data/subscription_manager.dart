@@ -1,0 +1,167 @@
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
+
+/// 订阅条目（Y01：名称 + 地址）。
+class SubscriptionEntry {
+  final String id;
+  String name;
+  String address;
+
+  SubscriptionEntry({String? id, required this.name, required this.address})
+      : id = id ?? const Uuid().v4();
+
+  /// 从地址派生可读名称（照 v63：优先路径末段去 .md5/.js，否则 host）。
+  static String deriveName(String address) {
+    try {
+      final uri = Uri.parse(address);
+      var last = uri.pathSegments.isNotEmpty ? uri.pathSegments.last : uri.host;
+      if (last.endsWith('.md5')) last = last.substring(0, last.length - 4);
+      if (last.endsWith('.js')) last = last.substring(0, last.length - 3);
+      return last.isEmpty ? uri.host : last;
+    } catch (_) {
+      return address;
+    }
+  }
+
+  Map<String, dynamic> toJson() => {'id': id, 'name': name, 'address': address};
+
+  factory SubscriptionEntry.fromJson(Map<String, dynamic> json) => SubscriptionEntry(
+        id: json['id']?.toString(),
+        name: (json['name'] ?? '').toString(),
+        address: (json['address'] ?? '').toString(),
+      );
+}
+
+/// 订阅地址形态（照 v63 SubscriptionDescriptor）。
+enum SubscriptionKind { md5, js, json }
+
+class SubscriptionDescriptor {
+  final SubscriptionKind kind;
+  final String? md5Url;
+  final String? jsUrl;
+  final String? jsonUrl;
+
+  const SubscriptionDescriptor({
+    required this.kind,
+    this.md5Url,
+    this.jsUrl,
+    this.jsonUrl,
+  });
+
+  /// 根据地址形态分类：.md5 直链 / index.js 直链 / JSON 订阅。
+  static SubscriptionDescriptor classify(String raw) {
+    final trimmed = raw.trim();
+    final lowered = trimmed.toLowerCase();
+    if (lowered.endsWith('.md5')) {
+      final jsUrl = trimmed.substring(0, trimmed.length - 4);
+      return SubscriptionDescriptor(kind: SubscriptionKind.md5, md5Url: trimmed, jsUrl: jsUrl);
+    }
+    if (lowered.endsWith('.js')) {
+      return SubscriptionDescriptor(kind: SubscriptionKind.js, jsUrl: trimmed, md5Url: '$trimmed.md5');
+    }
+    return SubscriptionDescriptor(kind: SubscriptionKind.json, jsonUrl: trimmed);
+  }
+}
+
+/// 多订阅管理（Y01/Y04）：增删/切换/重命名，持久化到 SharedPreferences。
+class SubscriptionManager extends ChangeNotifier {
+  SubscriptionManager(this._prefs) {
+    _load();
+  }
+
+  final SharedPreferences _prefs;
+  static const String _entriesKey = 'subscriptions.entries';
+  static const String _activeKey = 'subscriptions.activeId';
+
+  List<SubscriptionEntry> _entries = <SubscriptionEntry>[];
+  List<SubscriptionEntry> get entries => List.unmodifiable(_entries);
+
+  String _activeId = '';
+  String get activeId => _activeId;
+
+  SubscriptionEntry? get active {
+    for (final e in _entries) {
+      if (e.id == _activeId) return e;
+    }
+    return null;
+  }
+
+  void _load() {
+    final raw = _prefs.getString(_entriesKey);
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          _entries = decoded
+              .whereType<Map<String, dynamic>>()
+              .map(SubscriptionEntry.fromJson)
+              .toList();
+        }
+      } catch (_) {
+        _entries = <SubscriptionEntry>[];
+      }
+    }
+    _activeId = _prefs.getString(_activeKey) ?? '';
+    if (_activeId.isEmpty && _entries.isNotEmpty) _activeId = _entries.first.id;
+  }
+
+  Future<void> _persist() async {
+    await _prefs.setString(
+      _entriesKey,
+      jsonEncode(_entries.map((e) => e.toJson()).toList()),
+    );
+    await _prefs.setString(_activeKey, _activeId);
+  }
+
+  /// 添加订阅；名称空时从地址派生。返回是否成功（重复地址拒绝）。
+  bool addEntry({String? name, required String address}) {
+    final addr = address.trim();
+    if (addr.isEmpty) return false;
+    if (_entries.any((e) => e.address == addr)) return false;
+    final entry = SubscriptionEntry(
+      name: (name == null || name.trim().isEmpty) ? SubscriptionEntry.deriveName(addr) : name.trim(),
+      address: addr,
+    );
+    _entries.add(entry);
+    _persist();
+    notifyListeners();
+    return true;
+  }
+
+  /// 重命名（Y04）。
+  void renameEntry(String id, String name) {
+    final idx = _entries.indexWhere((e) => e.id == id);
+    if (idx < 0 || name.trim().isEmpty) return;
+    _entries[idx].name = name.trim();
+    _persist();
+    notifyListeners();
+  }
+
+  /// 更新地址。
+  void updateAddress(String id, String address) {
+    final idx = _entries.indexWhere((e) => e.id == id);
+    if (idx < 0 || address.trim().isEmpty) return;
+    _entries[idx].address = address.trim();
+    _persist();
+    notifyListeners();
+  }
+
+  /// 删除（Y04）：配置站/内置源不在此列表，天然不可误删。
+  void deleteEntry(String id) {
+    _entries.removeWhere((e) => e.id == id);
+    if (_activeId == id) _activeId = _entries.isNotEmpty ? _entries.first.id : '';
+    _persist();
+    notifyListeners();
+  }
+
+  /// 切换当前订阅（触发换源由上层 SourceManager 完成）。
+  void setActive(String id) {
+    if (!_entries.any((e) => e.id == id)) return;
+    _activeId = id;
+    _persist();
+    notifyListeners();
+  }
+}

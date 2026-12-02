@@ -1,0 +1,134 @@
+name: Build TrollStore IPA (Flutter v64)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to upload IPA to (leave empty to skip)'
+        required: false
+        type: string
+      asset_name:
+        description: 'IPA asset filename in the release'
+        required: false
+        default: 'CatFlix-v64.ipa'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      # 架构 §8.2 step2：与本地老版本解耦，固定 Flutter 3.16.9。
+      - name: Setup Flutter 3.16.9
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.16.9'
+          channel: stable
+          cache: true
+
+      # 真抄校验：cat_host.js 必须与 biecui_re/cat_host.js 逐字节一致。
+      - name: Verify cat_host.js byte-identical (真抄校验)
+        run: |
+          set -e
+          shasum -a 256 assets/engine/cat_host.js
+          EXPECTED=$(shasum -a 256 tools/baseline/cat_host.js | awk '{print $1}')
+          ACTUAL=$(shasum -a 256 assets/engine/cat_host.js | awk '{print $1}')
+          echo "expected=$EXPECTED actual=$ACTUAL"
+          test "$EXPECTED" = "$ACTUAL" || { echo "ERROR: cat_host.js 被修改，违反真抄红线"; exit 1; }
+          node --check assets/engine/cat_host.js
+
+      # 沿用已验证 md5 97696392 的 NodeMobile（阶段 B 验证 5dc72bda 后替换此断言）。
+      - name: Verify bundled NodeMobile.xcframework
+        run: |
+          set -e
+          test -f Vendor/NodeMobile.xcframework/ios-arm64/NodeMobile.framework/NodeMobile
+          ls -lh Vendor/NodeMobile.xcframework/ios-arm64/NodeMobile.framework/
+
+      # 版本号 v64 全同步断言（v55 漏改教训）。
+      - name: Verify version v64 consistency
+        run: |
+          set -e
+          grep -q 'CFBundleVersion' ios/Runner/Info.plist
+          B=$(grep -A1 'CFBundleVersion' ios/Runner/Info.plist | grep string | sed 's/[^0-9]//g')
+          echo "Info.plist CFBundleVersion=$B"
+          test "$B" = "64" || { echo "ERROR: Info.plist 版本不是 64"; exit 1; }
+          grep -q 'version: 2.0.0+64' pubspec.yaml || { echo "ERROR: pubspec version 不同步"; exit 1; }
+          grep -q 'PRODUCT_BUNDLE_IDENTIFIER = com.catflix.catflix;' ios/Runner.xcodeproj/project.pbxproj || { echo "ERROR: Bundle ID 被改"; exit 1; }
+
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Pod install
+        run: |
+          cd ios
+          pod install --repo-update
+
+      - name: Build unsigned IPA
+        run: |
+          flutter build ipa --no-codesign --release
+
+      # ad-hoc 重签 embedded frameworks（沿用 v63 build-ipa.yml 的成熟流程）。
+      - name: Ad-hoc sign embedded frameworks
+        run: |
+          # productName=Runner → 产出 Runner.ipa；动态取实际 ipa 再统一命名。
+          IPA=$(ls build/ios/ipa/*.ipa | head -1)
+          test -n "$IPA" || { echo "ERROR: no ipa found in build/ios/ipa"; exit 1; }
+          echo "built ipa: $IPA"
+          APP="$IPA"
+          WORK=$(mktemp -d)
+          cd "$WORK"
+          unzip -q "$OLDPWD/$APP"
+          find Payload -name "*.framework" -maxdepth 4 -print0 | while IFS= read -r -d '' fw; do
+            echo "Signing $fw"
+            codesign --force --sign - --timestamp=none "$fw" 2>/dev/null || true
+          done
+          zip -qry "$OLDPWD/build/ios/ipa/CatFlix-signed.ipa" Payload
+          cd "$OLDPWD"
+          cp build/ios/ipa/CatFlix-signed.ipa build/CatFlix.ipa
+          shasum -a 256 build/CatFlix.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CatFlix-v64-TrollStore-IPA
+          path: build/CatFlix.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload IPA to Release (best effort)
+        if: ${{ github.event_name == 'workflow_dispatch' || vars.CATFLIX_RELEASE_TAG != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || vars.CATFLIX_RELEASE_TAG }}
+          IPA_NAME: ${{ inputs.asset_name || 'CatFlix-v64.ipa' }}
+        run: |
+          set -e
+          if [ -z "$RELEASE_TAG" ]; then echo "No release tag, skip."; exit 0; fi
+          cp build/CatFlix.ipa "build/$IPA_NAME"
+          RELEASE_ID=""
+          for i in 1 2 3 4 5 6 7 8; do
+            REL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/releases/tags/$RELEASE_TAG")
+            RELEASE_ID=$(echo "$REL" | python3 -c "import json,sys; d=json.loads(sys.stdin.read(),strict=False); print(d.get('id',''))" 2>/dev/null || true)
+            if [ -n "$RELEASE_ID" ]; then echo "release_id=$RELEASE_ID"; break; fi
+            sleep 8
+          done
+          if [ -z "$RELEASE_ID" ]; then echo "ERROR: cannot resolve release id"; exit 1; fi
+          UPLOAD_URL="https://uploads.github.com/repos/${{ github.repository }}/releases/$RELEASE_ID/assets?name=$IPA_NAME"
+          for i in 1 2 3 4 5 6; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: application/octet-stream" --data-binary @"build/$IPA_NAME" "$UPLOAD_URL")
+            echo "upload attempt $i: http=$code"
+            if [ "$code" = "201" ]; then echo "Release upload done."; exit 0; fi
+            sleep 10
+          done
+          echo "ERROR: release upload failed after retries"; exit 1

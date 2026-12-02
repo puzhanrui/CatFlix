@@ -1,0 +1,24 @@
+include: package:flutter_lints/flutter.yaml
+
+analyzer:
+  exclude:
+    - "**/*.g.dart"
+    - "**/*.freezed.dart"
+    - "build/**"
+  errors:
+    # 引擎桥接层存在动态 Map 解码，放松部分严格度但保留 error 级。
+    invalid_annotation_target: ignore
+
+linter:
+  rules:
+    always_declare_return_types: true
+    avoid_empty_else: true
+    avoid_print: true
+    close_sinks: true
+    hash_and_equals: true
+    prefer_const_constructors: true
+    prefer_final_fields: true
+    sort_child_properties_last: true
+    unawaited_futures: true
+    unnecessary_overrides: true
+    use_key_in_widget_constructors: true

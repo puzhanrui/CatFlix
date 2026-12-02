@@ -1,0 +1,146 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
+import 'package:path_provider/path_provider.dart';
+
+/// md5 命名脚本缓存（Y02/Y03）：按脚本实际 md5 命名 {md5}.js，同一脚本只存一份，
+/// 仅校验通过才写，120MB 上限按时间淘汰。
+///
+/// 注意：本缓存只存「用户订阅下发的源字节」，绝不内置猫源（红线 R1）；
+/// 也不修改源 index.js 内容（红线 R2），只做字节级落盘/读取。
+class SubscriptionScriptCache {
+  SubscriptionScriptCache({this.maxBytes = 120 * 1024 * 1024});
+
+  final int maxBytes;
+  static const String _dirName = 'scriptcache';
+  static const String _indexName = 'index.json';
+
+  String? _cacheDir;
+  Map<String, dynamic> _index = <String, dynamic>{};
+
+  /// 索引：{md5: {"address":..., "ts": iso8601, "size": int}}
+  Future<String> _ensureDir() async {
+    if (_cacheDir != null) return _cacheDir!;
+    final support = await getApplicationSupportDirectory();
+    final dir = Directory('${support.path}/$_dirName');
+    if (!await dir.exists()) await dir.create(recursive: true);
+    _cacheDir = dir.path;
+    await _loadIndex();
+    return _cacheDir!;
+  }
+
+  Future<void> _loadIndex() async {
+    final file = File('$_cacheDir/$_indexName');
+    if (await file.exists()) {
+      try {
+        final decoded = jsonDecode(await file.readAsString());
+        if (decoded is Map<String, dynamic>) _index = decoded;
+      } catch (_) {
+        _index = <String, dynamic>{};
+      }
+    }
+  }
+
+  Future<void> _saveIndex() async {
+    final file = File('$_cacheDir/$_indexName');
+    await file.writeAsString(jsonEncode(_index));
+  }
+
+  /// 计算字节 md5（hex）。
+  static String md5Hex(Uint8List bytes) => md5.convert(bytes).toString();
+
+  /// 校验通过后落盘：写入 {md5}.js；同一 md5 只存一份。
+  Future<String> store({
+    required Uint8List data,
+    required String address,
+    String? expectedMd5,
+  }) async {
+    final dir = await _ensureDir();
+    final actual = md5Hex(data);
+    if (expectedMd5 != null && expectedMd5.isNotEmpty && expectedMd5 != actual) {
+      throw ArgumentError('md5 mismatch: expected $expectedMd5, actual $actual');
+    }
+    final file = File('$dir/$actual.js');
+    if (!await file.exists()) await file.writeAsBytes(data, flush: true);
+    _index[actual] = <String, dynamic>{
+      'address': address,
+      'ts': DateTime.now().toUtc().toIso8601String(),
+      'size': data.length,
+    };
+    await _saveIndex();
+    await _evictIfNeeded();
+    return file.path;
+  }
+
+  /// 按地址查已知 md5（.md5 下载失败时兜底，见 v63 SubscriptionManager）。
+  String? knownMd5ForAddress(String address) {
+    for (final entry in _index.entries) {
+      final v = entry.value;
+      if (v is Map && v['address'] == address) return entry.key;
+    }
+    return null;
+  }
+
+  /// 读取并自证：文件实际 md5 必须等于 key，否则视为坏数据返回 null（不破坏当前源）。
+  Future<Uint8List?> readVerified(String md5) async {
+    final dir = await _ensureDir();
+    final file = File('$dir/$md5.js');
+    if (!await file.exists()) return null;
+    final data = await file.readAsBytes();
+    if (md5Hex(data) != md5) return null;
+    return data;
+  }
+
+  /// 总字节数（Y03 显示）。
+  Future<int> totalSizeBytes() async {
+    final dir = await _ensureDir();
+    var total = 0;
+    for (final entry in _index.entries) {
+      final file = File('$dir/${entry.key}.js');
+      if (await file.exists()) total += await file.length();
+    }
+    return total;
+  }
+
+  String formattedSize(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  /// 120MB 上限按时间淘汰最旧的 {md5}.js 与索引项；不碰主 index.js/当前源/订阅列表。
+  Future<void> _evictIfNeeded() async {
+    final dir = await _ensureDir();
+    var total = await totalSizeBytes();
+    if (total <= maxBytes) return;
+    final sorted = _index.entries.toList()
+      ..sort((a, b) {
+        final ta = DateTime.tryParse((a.value as Map)['ts'] ?? '') ?? DateTime.fromMillisecondsSinceEpoch(0);
+        final tb = DateTime.tryParse((b.value as Map)['ts'] ?? '') ?? DateTime.fromMillisecondsSinceEpoch(0);
+        return ta.compareTo(tb);
+      });
+    for (final entry in sorted) {
+      if (total <= maxBytes) break;
+      final file = File('$dir/${entry.key}.js');
+      if (await file.exists()) {
+        total -= await file.length();
+        await file.delete();
+      }
+      _index.remove(entry.key);
+    }
+    await _saveIndex();
+  }
+
+  /// 一键清除：只删缓存 .js 与索引（Y03）。
+  Future<void> clearCache() async {
+    final dir = await _ensureDir();
+    for (final key in _index.keys.toList()) {
+      final file = File('$dir/$key.js');
+      if (await file.exists()) await file.delete();
+    }
+    _index = <String, dynamic>{};
+    await _saveIndex();
+  }
+}
