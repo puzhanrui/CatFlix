@@ -4,7 +4,7 @@ import UIKit
 struct ContentView: View {
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var selection: SelectionManager
-    // v25：5 tab 导航（0视频/1收藏/2历史/3搜索/4设置），新 key 避免老索引语义错位。
+    // v54：6 tab 导航（0视频/1收藏/2历史/3搜索/4资源/5设置）；key 不变，仅设置 tag 由 4 顺延到 5。
     @AppStorage("selectedTabV3") private var tab = 0
 
     init() {
@@ -49,9 +49,13 @@ struct ContentView: View {
                 .tabItem { Label("搜索", systemImage: "magnifyingglass") }
                 .tag(3)
 
+            ResourcesView()
+                .tabItem { Label("资源", systemImage: "folder.grid") }
+                .tag(4)
+
             SettingsView()
                 .tabItem { Label("设置", systemImage: "gearshape") }
-                .tag(4)
+                .tag(5)
         }
         .tint(AppTheme.accent)
         .fullScreenCover(item: Binding(
