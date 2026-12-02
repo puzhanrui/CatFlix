@@ -13,15 +13,19 @@ project 'Runner', {
 # CI 实证修复（v64）：podhelper 提供 flutter_install_all_ios_pods /
 # flutter_additional_ios_build_settings 等方法，必须先 require 才能调用。
 def flutter_root
+  # CI 中 flutter-action 已注入 FLUTTER_ROOT 环境变量（日志可见），优先用它，
+  # 避免依赖可能被占位内容覆盖的 Generated.xcconfig。
+  env_root = ENV['FLUTTER_ROOT']
+  return env_root if env_root && File.directory?(env_root)
+
   generated_xcode_build_settings_path = File.expand_path(File.join('..', 'Flutter', 'Generated.xcconfig'), __FILE__)
-  unless File.exist?(generated_xcode_build_settings_path)
-    raise "#{generated_xcode_build_settings_path} must exist. Run flutter pub get before pod install."
+  if File.exist?(generated_xcode_build_settings_path)
+    File.foreach(generated_xcode_build_settings_path) do |line|
+      matches = line.match(/FLUTTER_ROOT\=(.*)/)
+      return matches[1].strip if matches
+    end
   end
-  File.foreach(generated_xcode_build_settings_path) do |line|
-    matches = line.match(/FLUTTER_ROOT\=(.*)/)
-    return matches[1].strip if matches
-  end
-  raise "FLUTTER_ROOT not found in #{generated_xcode_build_settings_path}."
+  raise "FLUTTER_ROOT not found (env and Generated.xcconfig). Run flutter pub get before pod install."
 end
 
 require File.expand_path(File.join('packages', 'flutter_tools', 'bin', 'podhelper'), flutter_root)
