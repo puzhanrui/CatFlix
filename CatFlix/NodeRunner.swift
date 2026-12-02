@@ -790,4 +790,14 @@ final class NodeRunner {
         try? FileManager.default.removeItem(atPath: pkgEntry)
         diag("已删除订阅脚本（无内置源可回退，请重新配置订阅）")
     }
+
+    // MARK: - 搜索路由自愈
+
+    /// 进程内重新 bootstrap 主脚本以重建 /spider 路由（不改脚本内容、不改订阅状态）。
+    /// 与订阅换源的区别：只复用已确认的脚本，成功不写 generation 语义；
+    /// reload() 内部已做 /config 主动探针并同步状态机 ready。
+    func reloadCurrentScript() async -> ReloadResult {
+        diag("搜索自愈：重新 bootstrap 主脚本以重建 /spider 路由")
+        return await reload(scriptPath: entryPath, generation: reloadGeneration)
+    }
 }

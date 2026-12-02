@@ -320,8 +320,17 @@ final class NodeCatClient {
             return try await post(path, body: body, method: "POST", timeout: timeout,
                                   session: session)
         } catch {
-            AppLogger.shared.log(.error, "猫源 \(endpoint) 请求失败：\(error.localizedDescription)",
-                                 screen: "猫源", operation: endpoint)
+            // v57：本地引擎路由层未注册时整批源会同时 404 Route not found
+            // （Safe Mode 仅保留 /config、冷启动脚本未建全 /spider 路由）。
+            // 降级 debug 防止几十条 error 刷屏；由 MatchCollector 统计后触发一次自愈重载。
+            if NodeError.isRouteNotFound(error) {
+                AppLogger.shared.log(.debug, "猫源 \(endpoint) 路由未注册（待引擎自愈）：\(Self.briefError(error))",
+                                     screen: "猫源", operation: "routeMissing")
+            } else if !Task.isCancelled {
+                // 取消（换词 / 切页）属正常流程，不再以 error 刷屏。
+                AppLogger.shared.log(.error, "猫源 \(endpoint) 请求失败：\(error.localizedDescription)",
+                                     screen: "猫源", operation: endpoint)
+            }
             throw error
         }
     }
@@ -403,5 +412,16 @@ enum NodeError: LocalizedError {
         case .badURL: return "猫源接口地址无效"
         case .http(let code, let path, let msg): return "猫源接口 \(path) 返回 \(code)：\(msg)"
         }
+    }
+}
+
+extension NodeError {
+    /// v57：识别本地 Fastify 引擎「路由层未注册」的 404。
+    /// 响应体形如 {"message":"Route POST:/spider/xxx/3/search not found",...}，
+    /// 由 engine-boot.js 的 Safe Server 对未注册路由统一返回；
+    /// 与源站业务 404（"站源不存在"）严格区分，避免误触发引擎自愈。
+    static func isRouteNotFound(_ error: Error) -> Bool {
+        guard case NodeError.http(let code, _, let message) = error, code == 404 else { return false }
+        return message.contains("Route") && message.localizedCaseInsensitiveContains("not found")
     }
 }

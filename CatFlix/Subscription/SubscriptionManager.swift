@@ -753,6 +753,28 @@ final class SubscriptionManager: ObservableObject {
         }
     }
 
+    /// v57 搜索自愈专用：从当前引擎重新拉 /config 并重建站点清单。
+    /// 仅当 sites 非空才替换，Safe Mode 空站点绝不覆盖用户现有源。
+    /// - Returns: 实际注入的站点数；0 表示引擎仍无可用站点（路由未就绪 / Safe Mode）。
+    @MainActor
+    func refreshSitesFromEngine() async -> Int {
+        do {
+            let sites = try await NodeCatClient.shared.fetchAllSites()
+            guard SourceSwapGuard.mayReplaceSources(reloadOK: true, siteCount: sites.count) else {
+                log("搜索自愈：/config 仍返回 0 个站点（Safe Mode），保留现有源", level: .warn)
+                return 0
+            }
+            let nodeSources = Self.nodeSources(from: sites)
+            SourceManager.shared.replaceAllSources(nodeSources)
+            SourceManager.shared.setActive(Self.firstActivatableKey(nodeSources))
+            log("搜索自愈：从 /config 重建 \(nodeSources.count) 个站点", level: .info)
+            return nodeSources.count
+        } catch {
+            log("搜索自愈：/config 拉取失败（保留现有源）：\(error.localizedDescription)", level: .warn)
+            return 0
+        }
+    }
+
     // MARK: - 内部
 
     private func updateState(_ block: (inout SubscriptionState) -> Void) {

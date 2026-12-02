@@ -51,6 +51,33 @@ private final class SearchCooldown: @unchecked Sendable {
         defer { lock.unlock() }
         failedAt[key] = nil
     }
+
+    /// 引擎路由自愈成功后清空冷却，让重建路由的源立即恢复参与搜索。
+    func clearAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        failedAt.removeAll()
+    }
+}
+
+/// v57：单批搜索内「引擎路由未注册」404 的并发安全计数器。
+/// 多源 fan-out 同时命中 Route not found 说明是引擎路由层整体失效（非单源故障），
+/// 达到阈值后触发一次主脚本自愈重载，避免整批 404 被误判为「每个源都没结果」。
+private final class RouteMissCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func bump() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
 }
 
 /// 匹配资源收集器（v16 / T01）。
@@ -318,7 +345,8 @@ final class MatchCollector {
                         limit: Int = defaultLimit,
                         timeout: TimeInterval = defaultTimeout,
                         perSourceLimit: Int = MatchCollector.perSourceLimit,
-                        progress: ((SearchProgress) -> Void)? = nil) async -> [MatchEntry] {
+                        progress: ((SearchProgress) -> Void)? = nil,
+                        allowSelfHeal: Bool = true) async -> [MatchEntry] {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             progress?(SearchProgress(entries: [], searchedSiteCount: 0,
@@ -355,6 +383,8 @@ final class MatchCollector {
 
         // v33：逐源累加器（引用类型），group body 内串行写入，规避并发捕获 var 编译风险。
         let acc = KeywordAccumulator(batchID: UInt64(Date().timeIntervalSince1970 * 1000))
+        // v57：路由层失效计数（并发安全），用于区分「整批引擎路由缺失」与「个别源失败」。
+        let routeMisses = RouteMissCounter()
 
         // v50 透传式搜索：一次性 fan-out 全部源，无分批 / 无哨兵 / 无 cancelAll。
         // 每源按搜索会话 Net.searchSession 的 20s 请求超时独立生死（v51：10s→20s）；
@@ -371,8 +401,10 @@ final class MatchCollector {
                             title: trimmed, source: source, items: items
                         )
                     } catch {
-                        // 只有该源真实失败（403/超时）才冷却；绝无批级取消误伤。
+                        // 只有该源真实失败（403/超时/路由缺失）才冷却；绝无批级取消误伤。
                         if !Task.isCancelled { SearchCooldown.shared.markFailure(source.key) }
+                        // v57：路由层未注册的 404 单独计数，达到阈值触发引擎自愈。
+                        if NodeError.isRouteNotFound(error) { routeMisses.bump() }
                         return nil
                     }
                 }
@@ -397,6 +429,33 @@ final class MatchCollector {
                     finished: false
                 ))
             }
+        }
+
+        // v57：引擎路由层整体失效自愈。
+        // 冷启动后脚本可能只注册 /config 而未建全 /spider 路由（Safe Mode 同理），
+        // 整批源同时 404 Route not found；此时 reload 重新 bootstrap 主脚本重建路由，
+        // 再用新 /config 清单重试一次。allowSelfHeal=false 阻断递归循环。
+        if allowSelfHeal, !Task.isCancelled, routeMisses.value >= max(5, pool.count / 2) {
+            let recovered = await NodeRunner.shared.reloadCurrentScript()
+            if recovered.ok {
+                let freshCount = await SubscriptionManager.shared.refreshSitesFromEngine()
+                if freshCount > 0 {
+                    SearchCooldown.shared.clearAll()
+                    let freshSources = await MainActor.run { SourceManager.shared.sources }
+                    AppLogger.shared.log(.info,
+                                         "搜索自愈：路由重建成功，用 \(freshCount) 个站点重试",
+                                         screen: "搜索", operation: "searchSelfHeal")
+                    return await Self.collect(keyword: keyword,
+                                              sources: freshSources,
+                                              limit: limit,
+                                              timeout: timeout,
+                                              perSourceLimit: perSourceLimit,
+                                              progress: progress,
+                                              allowSelfHeal: false)
+                }
+            }
+            AppLogger.shared.log(.warn, "搜索自愈失败：引擎路由未恢复，返回本轮已收集结果",
+                                 screen: "搜索", operation: "searchSelfHeal")
         }
 
         let final = Self.rankedKeywordEntries(acc.buckets,
