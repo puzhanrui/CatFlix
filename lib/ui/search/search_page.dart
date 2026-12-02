@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../api/node_cat_client.dart';
@@ -8,6 +10,8 @@ import '../../data/match_collector.dart';
 import '../../data/store.dart';
 import '../../engine/runtime.dart';
 import '../../engine/source_manager.dart';
+import '../../engine/source_restore.dart';
+import '../../widgets/empty_state.dart';
 import 'search_board.dart';
 import 'source_category_rail.dart';
 
@@ -28,9 +32,13 @@ class _SearchPageState extends State<SearchPage> {
   late final NodeCatClient _client;
 
   int _searchSerial = 0;
-  SearchProgress _progress = const SearchProgress(searched: 0, total: 0, found: 0, finished: true);
+  SearchProgress _progress =
+      const SearchProgress(searched: 0, total: 0, found: 0, finished: true);
   String _selectedKey = 'all';
   bool _searched = false;
+
+  /// 冷启动恢复完成后只自动重搜一次，避免 setSites/setActiveSource 两次通知导致重复搜索。
+  bool _autoResearchedAfterRestore = false;
 
   /// 站点清单直接读全局 Store（换源后 sourceChanged → Store.setSites 自动刷新）。
   List<Site> get _sites => widget.store.sites;
@@ -45,6 +53,16 @@ class _SearchPageState extends State<SearchPage> {
   void _onStoreChanged() {
     if (!mounted) return;
     setState(() {}); // 换源导致站点变化时重建分类栏。
+    // 冷启动恢复让源就绪后，若用户此前已搜过词，自动重搜一次；
+    // serial 代次保护会作废恢复前那轮"0 源"搜索的结果。
+    final keyword = _controller.text.trim();
+    if (_sites.isNotEmpty &&
+        _searched &&
+        !_autoResearchedAfterRestore &&
+        keyword.isNotEmpty) {
+      _autoResearchedAfterRestore = true;
+      _submit(keyword);
+    }
   }
 
   /// 共享 App 注入的同一 SourceManager（动态端口单一真相源）。
@@ -104,7 +122,8 @@ class _SearchPageState extends State<SearchPage> {
               decoration: InputDecoration(
                 hintText: '输入片名搜索猫源…',
                 prefixIcon: const Icon(Icons.search),
-                border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                border:
+                    OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
                 contentPadding: const EdgeInsets.symmetric(vertical: 10),
               ),
               textInputAction: TextInputAction.search,
@@ -113,36 +132,60 @@ class _SearchPageState extends State<SearchPage> {
           ),
           if (_searched)
             Expanded(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  SourceCategoryRail(
-                    sites: _sites,
-                    countsByKey: _countsBySite(),
-                    selectedKey: _selectedKey,
-                    onSelect: (key) => setState(() => _selectedKey = key),
-                  ),
-                  Expanded(
-                    child: SearchBoard(
-                      progress: _progress,
-                      selectedKey: _selectedKey,
-                      siteNames: _siteNames,
-                      onTapItem: widget.onTapItem,
-                      onRetry: () => _submit(_controller.text),
+              // 冷启动尚未恢复出源时，不再显示误导性的"已搜完 0 个源 · 共 0 条结果"。
+              child: _sites.isEmpty
+                  ? _buildNoSourceState()
+                  : Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        SourceCategoryRail(
+                          sites: _sites,
+                          countsByKey: _countsBySite(),
+                          selectedKey: _selectedKey,
+                          onSelect: (key) => setState(() => _selectedKey = key),
+                        ),
+                        Expanded(
+                          child: SearchBoard(
+                            progress: _progress,
+                            selectedKey: _selectedKey,
+                            siteNames: _siteNames,
+                            onTapItem: widget.onTapItem,
+                            onRetry: () => _submit(_controller.text),
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                ],
-              ),
             )
           else
             Expanded(
               child: Center(
-                child: Text('输入片名，全源并发搜索', style: Theme.of(context).textTheme.bodyMedium),
+                child: Text('输入片名，全源并发搜索',
+                    style: Theme.of(context).textTheme.bodyMedium),
               ),
             ),
         ],
       ),
     );
+  }
+
+  /// 空源态：明确告诉用户当前没有源以及该做什么，而不是"搜完 0 个源"。
+  Widget _buildNoSourceState() {
+    final restoring = SourceRestore.instance.isRestoring;
+    return EmptyState(
+      icon: Icons.cloud_off_outlined,
+      title: restoring ? '源加载中…' : '尚未加载源',
+      message: restoring ? '正在自动恢复上次使用的源，请稍候…' : '请到 设置→订阅与源 点「换源」，或点下方按钮重新加载',
+      actionLabel: restoring ? null : '重新加载源',
+      onAction: restoring ? null : () => unawaited(_retryRestore()),
+    );
+  }
+
+  /// 手动重试恢复；成功后用当前关键词重搜。
+  Future<void> _retryRestore() async {
+    final ok = await SourceRestore.instance.restore();
+    if (!mounted || !ok) return;
+    final keyword = _controller.text.trim();
+    if (keyword.isNotEmpty) _submit(keyword);
   }
 
   Map<String, int> _countsBySite() {

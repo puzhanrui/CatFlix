@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
@@ -9,6 +11,7 @@ import 'core/logging/app_logger.dart';
 import 'data/store.dart';
 import 'engine/runtime.dart';
 import 'engine/source_manager.dart';
+import 'engine/source_restore.dart';
 
 /// 单个启动阶段允许的最长等待时间。
 ///
@@ -130,4 +133,27 @@ Future<void> main() async {
     controlPort: AppConfig.controlPort,
     bootReport: guard.report,
   ));
+
+  // 冷启动自动恢复上次激活源：必须放在 runApp 之后 fire-and-forget，
+  // 绝不阻塞首帧。swap 成功发出 sourceChanged → 上面的监听写入 Store，
+  // 搜索页 / 首页下拉菜单 / 资源页会自动刷新（G2）。
+  unawaited(_restoreSourcesAfterFirstFrame());
+}
+
+/// 首帧之后异步恢复源；任何异常都吞掉只记日志，绝不影响已渲染的 UI。
+Future<void> _restoreSourcesAfterFirstFrame() async {
+  try {
+    await SourceRestore.instance.restore();
+  } catch (error, stack) {
+    // 最后一道防线：restore 内部已全程兜底，这里只防漏网异常进入 Zone。
+    try {
+      AppLogger.instance.error(
+        '冷启动恢复源未捕获异常: $error\n$stack',
+        screen: '源管理',
+        operation: 'restore',
+      );
+    } catch (_) {
+      // 日志系统自身不可用时静默。
+    }
+  }
 }

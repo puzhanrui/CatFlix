@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../api/node_cat_client.dart';
@@ -5,6 +7,7 @@ import '../../core/models/play_result.dart';
 import '../../core/models/video_item.dart';
 import '../../data/store.dart';
 import '../../engine/runtime.dart';
+import '../../engine/source_restore.dart';
 import '../../widgets/empty_state.dart';
 import '../player/player_page.dart';
 import 'match_group.dart';
@@ -15,6 +18,7 @@ class MatchResourcesPage extends StatefulWidget {
   const MatchResourcesPage({super.key, required this.store, this.target});
 
   final Store store;
+
   /// 从搜索/详情点进来的目标条目；为空时展示最近匹配的占位说明。
   final VideoItem? target;
 
@@ -35,21 +39,24 @@ class _MatchResourcesPageState extends State<MatchResourcesPage> {
   }
 
   Future<void> _load() async {
+    final target = widget.target!;
+    final sites = widget.store.sites;
+    // 冷启动尚未恢复出源：不进入转圈，交给 build 的空源态提示用户。
+    if (sites.isEmpty) return;
     setState(() {
       _loading = true;
       _cancelled = false;
     });
-    final target = widget.target!;
     final manager = AppRuntime.instance.manager;
     final client = NodeCatClient(manager: manager);
-    final sites = widget.store.sites;
     final groups = <MatchGroup>[];
     for (final site in sites) {
       if (_cancelled) break;
       try {
         final results = await client.play(site, '', target.id);
         if (results.isNotEmpty) {
-          groups.add(MatchGroup(siteKey: site.key, siteName: site.displayName, results: results));
+          groups.add(MatchGroup(
+              siteKey: site.key, siteName: site.displayName, results: results));
         }
       } catch (_) {
         // 单源失败只弃该源（P05 不刷屏）。
@@ -80,25 +87,47 @@ class _MatchResourcesPageState extends State<MatchResourcesPage> {
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : _groups.isEmpty
-              ? EmptyState(
-                  icon: Icons.play_arrow,
-                  title: '没有匹配资源',
-                  message: '该片名在所有源中均无播放线路',
-                  actionLabel: '用原名重试',
-                  onAction: widget.target != null ? _load : null,
-                )
-              : Column(
-                  children: [
-                    MatchFilterChips(
-                      groups: _groups,
-                      activeKey: _activeFilter,
-                      onSelect: (key) => setState(() => _activeFilter = key),
+          : widget.store.sites.isEmpty
+              ? _buildNoSourceState()
+              : _groups.isEmpty
+                  ? EmptyState(
+                      icon: Icons.play_arrow,
+                      title: '没有匹配资源',
+                      message: '该片名在所有源中均无播放线路',
+                      actionLabel: '用原名重试',
+                      onAction: widget.target != null ? _load : null,
+                    )
+                  : Column(
+                      children: [
+                        MatchFilterChips(
+                          groups: _groups,
+                          activeKey: _activeFilter,
+                          onSelect: (key) =>
+                              setState(() => _activeFilter = key),
+                        ),
+                        Expanded(child: _list()),
+                      ],
                     ),
-                    Expanded(child: _list()),
-                  ],
-                ),
     );
+  }
+
+  /// 空源态：明确提示未加载源及处理方式，而不是"没有匹配资源"。
+  Widget _buildNoSourceState() {
+    final restoring = SourceRestore.instance.isRestoring;
+    return EmptyState(
+      icon: Icons.cloud_off_outlined,
+      title: restoring ? '源加载中…' : '尚未加载源',
+      message: restoring ? '正在自动恢复上次使用的源，请稍候…' : '请到 设置→订阅与源 点「换源」，或点下方按钮重新加载',
+      actionLabel: restoring ? null : '重新加载源',
+      onAction: restoring ? null : () => unawaited(_retryRestore()),
+    );
+  }
+
+  /// 手动重试恢复，成功后立即重新匹配。
+  Future<void> _retryRestore() async {
+    final ok = await SourceRestore.instance.restore();
+    if (!mounted || !ok) return;
+    _load();
   }
 
   Widget _list() {
@@ -116,13 +145,16 @@ class _MatchResourcesPageState extends State<MatchResourcesPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(g.siteName, style: const TextStyle(fontWeight: FontWeight.bold)),
+                Text(g.siteName,
+                    style: const TextStyle(fontWeight: FontWeight.bold)),
                 const SizedBox(height: 6),
                 for (final r in g.results)
                   ListTile(
                     dense: true,
                     leading: const Icon(Icons.play_circle_outline),
-                    title: Text(r.flag.isEmpty ? '线路 ${r.line + 1}' : '线路 ${r.line + 1} · ${r.flag}'),
+                    title: Text(r.flag.isEmpty
+                        ? '线路 ${r.line + 1}'
+                        : '线路 ${r.line + 1} · ${r.flag}'),
                     onTap: () => _openPlayer(r, g.siteKey),
                   ),
               ],

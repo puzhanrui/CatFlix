@@ -59,8 +59,11 @@ class SubscriptionScriptCache {
   }) async {
     final dir = await _ensureDir();
     final actual = md5Hex(data);
-    if (expectedMd5 != null && expectedMd5.isNotEmpty && expectedMd5 != actual) {
-      throw ArgumentError('md5 mismatch: expected $expectedMd5, actual $actual');
+    if (expectedMd5 != null &&
+        expectedMd5.isNotEmpty &&
+        expectedMd5 != actual) {
+      throw ArgumentError(
+          'md5 mismatch: expected $expectedMd5, actual $actual');
     }
     final file = File('$dir/$actual.js');
     if (!await file.exists()) await file.writeAsBytes(data, flush: true);
@@ -72,6 +75,14 @@ class SubscriptionScriptCache {
     await _saveIndex();
     await _evictIfNeeded();
     return file.path;
+  }
+
+  /// 确保缓存索引已从磁盘加载。
+  ///
+  /// [knownMd5ForAddress] 是同步查询，依赖惰性加载的 [_index]；
+  /// 调用它之前必须先 await 本方法，否则冷启动时会因索引为空而误判为"缓存未命中"。
+  Future<void> ensureLoaded() async {
+    await _ensureDir();
   }
 
   /// 按地址查已知 md5（.md5 下载失败时兜底，见 v63 SubscriptionManager）。
@@ -117,8 +128,10 @@ class SubscriptionScriptCache {
     if (total <= maxBytes) return;
     final sorted = _index.entries.toList()
       ..sort((a, b) {
-        final ta = DateTime.tryParse((a.value as Map)['ts'] ?? '') ?? DateTime.fromMillisecondsSinceEpoch(0);
-        final tb = DateTime.tryParse((b.value as Map)['ts'] ?? '') ?? DateTime.fromMillisecondsSinceEpoch(0);
+        final ta = DateTime.tryParse((a.value as Map)['ts'] ?? '') ??
+            DateTime.fromMillisecondsSinceEpoch(0);
+        final tb = DateTime.tryParse((b.value as Map)['ts'] ?? '') ??
+            DateTime.fromMillisecondsSinceEpoch(0);
         return ta.compareTo(tb);
       });
     for (final entry in sorted) {

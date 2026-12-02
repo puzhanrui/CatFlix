@@ -1,15 +1,12 @@
-import 'dart:typed_data';
-
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../../core/config/app_config.dart';
 import '../../core/logging/app_logger.dart';
 import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
 import '../../data/subscription_script_cache.dart';
 import '../../engine/runtime.dart';
+import '../../engine/source_restore.dart';
 import '../config/config_page.dart';
 import 'subscription_page.dart';
 
@@ -64,21 +61,9 @@ class _SourcesPageState extends State<SourcesPage> {
     if (_swapping || AppRuntime.instance.manager.isSwapping) return;
     setState(() => _swapping = true);
     try {
-      final descriptor = SubscriptionDescriptor.classify(entry.address);
-      final jsUrl = descriptor.jsUrl ?? descriptor.md5Url ?? entry.address;
-      final resp = await http.get(Uri.parse(jsUrl)).timeout(AppConfig.detailTimeout);
-      if (resp.statusCode != 200) throw '下载失败 HTTP ${resp.statusCode}';
-      final bytes = Uint8List.fromList(resp.bodyBytes);
-
-      String? expectedMd5;
-      if (descriptor.md5Url != null) {
-        final md5Resp = await http.get(Uri.parse(descriptor.md5Url!)).timeout(AppConfig.detailTimeout);
-        if (md5Resp.statusCode == 200) {
-          expectedMd5 = RegExp(r'[0-9a-fA-F]{32}').firstMatch(md5Resp.body)?.group(0);
-        }
-      }
-      // 校验后落盘（Y02：坏数据不落盘）。
-      await _cache.store(data: bytes, address: entry.address, expectedMd5: expectedMd5);
+      // 手动换源总是回源拉最新字节；下载/md5 校验/落盘与冷启动恢复共用同一套逻辑。
+      final bytes =
+          await SourceRestore.instance.downloadAndCache(entry, _cache);
 
       // 首次换源前启动引擎（H05：仅此刻触碰 Node，非启动期）。
       final ready = await AppRuntime.instance.bootstrap.ensureReady();
@@ -117,7 +102,8 @@ class _SourcesPageState extends State<SourcesPage> {
         title: const Text('重命名'),
         content: TextField(controller: controller),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
           TextButton(
             onPressed: () {
               _subscriptions?.renameEntry(entry.id, controller.text);
@@ -138,7 +124,10 @@ class _SourcesPageState extends State<SourcesPage> {
       appBar: AppBar(
         title: const Text('订阅与源'),
         actions: [
-          IconButton(icon: const Icon(Icons.refresh), onPressed: _refreshCacheSize, tooltip: '刷新缓存'),
+          IconButton(
+              icon: const Icon(Icons.refresh),
+              onPressed: _refreshCacheSize,
+              tooltip: '刷新缓存'),
         ],
       ),
       floatingActionButton: FloatingActionButton(
@@ -148,25 +137,24 @@ class _SourcesPageState extends State<SourcesPage> {
       body: subs == null
           ? const Center(child: CircularProgressIndicator())
           : Stack(
-        children: [
-          ListView(
-            padding: const EdgeInsets.only(bottom: 80),
-            children: [
-              _buildCacheTile(),
-              _buildConfigTile(),
-              const Divider(),
-              for (final entry in subs.entries) _buildEntry(entry),
-              if (subs.entries.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.all(32),
-                  child: Center(child: Text('还没有订阅，点右下角添加')),
+              children: [
+                ListView(
+                  padding: const EdgeInsets.only(bottom: 80),
+                  children: [
+                    _buildCacheTile(),
+                    _buildConfigTile(),
+                    const Divider(),
+                    for (final entry in subs.entries) _buildEntry(entry),
+                    if (subs.entries.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.all(32),
+                        child: Center(child: Text('还没有订阅，点右下角添加')),
+                      ),
+                  ],
                 ),
-            ],
-          ),
-          if (_swapping)
-            const Center(child: CircularProgressIndicator()),
-        ],
-      ),
+                if (_swapping) const Center(child: CircularProgressIndicator()),
+              ],
+            ),
     );
   }
 
@@ -209,18 +197,24 @@ class _SourcesPageState extends State<SourcesPage> {
       ),
       onDismissed: (_) {
         _subscriptions?.deleteEntry(entry.id);
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已删除')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('已删除')));
       },
       child: ListTile(
-        leading: Icon(active ? Icons.check_circle : Icons.radio_button_unchecked,
+        leading: Icon(
+            active ? Icons.check_circle : Icons.radio_button_unchecked,
             color: active ? Colors.pink : null),
         title: Text(entry.name),
-        subtitle: Text(entry.address, maxLines: 1, overflow: TextOverflow.ellipsis),
+        subtitle:
+            Text(entry.address, maxLines: 1, overflow: TextOverflow.ellipsis),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            IconButton(icon: const Icon(Icons.edit), onPressed: () => _rename(entry)),
-            TextButton(onPressed: _swapping ? null : () => _swapTo(entry), child: const Text('换源')),
+            IconButton(
+                icon: const Icon(Icons.edit), onPressed: () => _rename(entry)),
+            TextButton(
+                onPressed: _swapping ? null : () => _swapTo(entry),
+                child: const Text('换源')),
           ],
         ),
         onTap: _swapping ? null : () => _swapTo(entry),
