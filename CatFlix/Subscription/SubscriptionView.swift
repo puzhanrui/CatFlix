@@ -24,6 +24,10 @@ struct SubscriptionView: View {
     /// 左滑重命名：当前正在改名的记录 + 输入框文本（iOS 15 用自定义 sheet 承载输入框）。
     @State private var renamingEntry: SubscriptionEntry?
     @State private var renameText: String = ""
+    /// 脚本缓存大小展示（进页面 / 清除后刷新）。
+    @State private var cacheSizeText: String = "计算中…"
+    /// 清除脚本缓存二次确认。
+    @State private var showClearCacheConfirm = false
 
     private struct AlertMessage: Identifiable {
         let id = UUID()
@@ -95,6 +99,19 @@ struct SubscriptionView: View {
         )
     }
 
+    private func clearCacheConfirmAlert() -> Alert {
+        Alert(
+            title: Text("清除脚本缓存"),
+            message: Text("清除后，下次切换已缓存的源需重新下载约 6~11MB 配置。当前正在使用的源不受影响。确定清除？"),
+            primaryButton: .destructive(Text("确定清除")) {
+                SubscriptionScriptCache.shared.clearCache()
+                refreshCacheSize()
+                alertMessage = "已清除脚本缓存。"
+            },
+            secondaryButton: .cancel(Text("取消"))
+        )
+    }
+
     var body: some View {
         NavigationView {
             ZStack {
@@ -110,6 +127,7 @@ struct SubscriptionView: View {
                     .padding(.bottom, 36)
                 }
             }
+            .onAppear { refreshCacheSize() }
             .navigationTitle("设置视频源")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
@@ -120,6 +138,7 @@ struct SubscriptionView: View {
             }
             .alert(item: alertMessageBinding) { message in hintAlert(message) }
             .alert(isPresented: $showClearConfirm) { clearConfirmAlert() }
+            .alert(isPresented: $showClearCacheConfirm) { clearCacheConfirmAlert() }
             .sheet(item: $renamingEntry) { entry in
                 RenameSheet(entry: entry, text: $renameText) {
                     manager.renameEntry(id: entry.id, to: renameText)
@@ -313,6 +332,7 @@ struct SubscriptionView: View {
                 statusNotes
 
                 Divider()
+                clearCacheButton
                 restoreButton
 
                 Text("提交新地址后会立刻切换到新源；订阅脚本为唯一猫源。")
@@ -337,6 +357,7 @@ struct SubscriptionView: View {
             if !manager.state.actualMD5.isEmpty {
                 statusRow(title: "实际 MD5", value: manager.state.actualMD5)
             }
+            statusRow(title: "脚本缓存", value: cacheSizeText)
         }
     }
 
@@ -378,6 +399,22 @@ struct SubscriptionView: View {
             showClearConfirm = true
         } label: {
             Text("清除订阅")
+                .font(.subheadline.weight(.medium))
+                .foregroundColor(AppTheme.accent)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(AppTheme.chipFill)
+                .cornerRadius(12)
+        }
+        .buttonStyle(PlainButtonStyle())
+        .disabled(isBusy)
+    }
+
+    private var clearCacheButton: some View {
+        Button {
+            showClearCacheConfirm = true
+        } label: {
+            Text("清除脚本缓存")
                 .font(.subheadline.weight(.medium))
                 .foregroundColor(AppTheme.accent)
                 .frame(maxWidth: .infinity)
@@ -449,6 +486,12 @@ struct SubscriptionView: View {
         } else if !manager.state.errorMessage.isEmpty {
             alertMessage = manager.state.errorMessage
         }
+    }
+
+    private func refreshCacheSize() {
+        cacheSizeText = SubscriptionScriptCache.formattedSize(
+            SubscriptionScriptCache.shared.totalSizeBytes
+        )
     }
 
     private static func displayTime(_ date: Date) -> String {

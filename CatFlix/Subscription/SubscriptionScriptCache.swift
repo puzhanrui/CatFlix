@@ -150,6 +150,57 @@ final class SubscriptionScriptCache {
         }
     }
 
+    // MARK: - 展示与手动清理
+
+    /// 缓存目录内脚本文件总字节数（供 UI 展示）。目录不存在或读取失败返回 0。
+    var totalSizeBytes: Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        guard fileManager.fileExists(atPath: directory.path),
+              let files = try? fileManager.contentsOfDirectory(
+                  at: directory,
+                  includingPropertiesForKeys: [.fileSizeKey],
+                  options: [.skipsHiddenFiles]
+              ) else { return 0 }
+        var total: Int64 = 0
+        for url in files where url.pathExtension.lowercased() == "js" {
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+            total += Int64(max(0, values?.fileSize ?? 0))
+        }
+        return total
+    }
+
+    /// 清空脚本缓存：只删缓存目录内的 .js 文件与索引，绝不碰主 index.js / 当前源 / 订阅列表。
+    /// 清完后当前正在跑的源照常工作，只是下次切换同一源要重新下载一次。
+    func clearCache() {
+        lock.lock()
+        defer { lock.unlock() }
+        if let files = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            for url in files where url.pathExtension.lowercased() == "js" {
+                try? fileManager.removeItem(at: url)
+            }
+        }
+        // 目录不存在时也清索引，避免残留脏索引影响命中判定。
+        defaults.removeObject(forKey: Self.indexKey)
+    }
+
+    /// 人类可读的缓存大小：0 B / 12.3 KB / 11.4 MB。
+    static func formattedSize(_ bytes: Int64) -> String {
+        guard bytes > 0 else { return "0 B" }
+        let value = Double(bytes)
+        if value < 1024 {
+            return "\(bytes) B"
+        } else if value < 1024 * 1024 {
+            return String(format: "%.1f KB", value / 1024)
+        } else {
+            return String(format: "%.1f MB", value / (1024 * 1024))
+        }
+    }
+
     // MARK: - 工具
 
     private func ensureDirectory() throws {
