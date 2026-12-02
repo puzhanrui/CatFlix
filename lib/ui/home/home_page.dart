@@ -10,9 +10,12 @@ import 'home_model.dart';
 
 /// 首页（视频 Tab，H01-H06）。首屏只走 TMDB/豆瓣，零 Node（H05）。
 class HomePage extends StatefulWidget {
-  const HomePage({super.key, required this.store});
+  const HomePage({super.key, required this.store, this.onTapItem});
 
   final Store store;
+
+  /// 点击轮播大图 / 海报缩略图后的回调，由 MainShell 统一跳转到资源匹配页。
+  final void Function(VideoItem item)? onTapItem;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -151,6 +154,7 @@ class _HomePageState extends State<HomePage> {
           HeroCarousel(
             items: hero.take(6).toList(),
             resetKey: '${_model.source}.${_model.category}',
+            onTap: widget.onTapItem,
           ),
         for (final section in _sections) _section(section),
       ],
@@ -188,25 +192,29 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _poster(VideoItem item) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4),
-      child: SizedBox(
-        width: 96,
-        child: Column(
-          children: [
-            Expanded(
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: item.pic.isNotEmpty
-                    ? Image.network(item.pic, fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => const ColoredBox(color: Colors.grey))
-                    : const ColoredBox(color: Colors.grey),
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => widget.onTapItem?.call(item),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: SizedBox(
+          width: 96,
+          child: Column(
+            children: [
+              Expanded(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: item.pic.isNotEmpty
+                      ? Image.network(item.pic, fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) => const ColoredBox(color: Colors.grey))
+                      : const ColoredBox(color: Colors.grey),
+                ),
               ),
-            ),
-            const SizedBox(height: 4),
-            Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 11)),
-          ],
+              const SizedBox(height: 4),
+              Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11)),
+            ],
+          ),
         ),
       ),
     );

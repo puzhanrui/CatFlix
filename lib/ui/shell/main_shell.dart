@@ -76,11 +76,19 @@ class _MainShellState extends State<MainShell> {
     );
   }
 
+  /// 首页影片点击：与 SearchPage 的 onTapItem 保持一致，跳转到资源匹配页。
+  void _openHomeItem(VideoItem item) {
+    if (!mounted) return;
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => MatchResourcesPage(store: widget.store, target: item),
+    ));
+  }
+
   /// N04：switch 只构建当前页，切 tab 重建，避免 6 页同时触发副作用。
   Widget _pageFor(int index) {
     switch (index) {
       case 0:
-        return HomePage(store: widget.store);
+        return HomePage(store: widget.store, onTapItem: _openHomeItem);
       case 1:
         return _PlaceholderPage(title: '收藏', icon: Icons.favorite_rounded, store: widget.store);
       case 2:
@@ -99,7 +107,7 @@ class _MainShellState extends State<MainShell> {
       case 5:
         return const SourcesPage();
       default:
-        return HomePage(store: widget.store);
+        return HomePage(store: widget.store, onTapItem: _openHomeItem);
     }
   }
 

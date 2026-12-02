@@ -8,6 +8,7 @@ import '../../data/subscription_script_cache.dart';
 import '../../engine/runtime.dart';
 import '../../engine/source_restore.dart';
 import '../config/config_page.dart';
+import '../log/log_center_page.dart';
 import 'subscription_page.dart';
 
 /// 源管理页（Y01-Y05）：列表 / 添加 / 重命名 / 删除 / 切换（换源）/ 缓存清除 / 配置入口。
@@ -143,6 +144,7 @@ class _SourcesPageState extends State<SourcesPage> {
                   children: [
                     _buildCacheTile(),
                     _buildConfigTile(),
+                    _buildLogTile(),
                     const Divider(),
                     for (final entry in subs.entries) _buildEntry(entry),
                     if (subs.entries.isEmpty)
@@ -181,6 +183,21 @@ class _SourcesPageState extends State<SourcesPage> {
       onTap: () => Navigator.of(context).push(
         MaterialPageRoute<void>(builder: (_) => const ConfigPage()),
       ),
+    );
+  }
+
+  /// 日志中心入口：直接 push LogCenterPage，避免依赖命名路由注册时机。
+  Widget _buildLogTile() {
+    return ListTile(
+      leading: const Icon(Icons.article_outlined),
+      title: const Text('日志'),
+      subtitle: const Text('查看运行日志并复制 / 分享导出'),
+      onTap: () {
+        if (!mounted) return;
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(builder: (_) => const LogCenterPage()),
+        );
+      },
     );
   }
 
