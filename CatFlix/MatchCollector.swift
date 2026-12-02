@@ -553,6 +553,23 @@ final class MatchCollector {
 
     // MARK: - 工具
 
+    /// v59：关键词搜索专用站点分层（仅排序，media 路径 bridge() 不调用，零跨页面影响）。
+    ///
+    /// 实测依据（2026-12-02 harness 全站搜索，两关键词交叉验证）：
+    /// - kstore 93 站搜「斗破苍穹」45 站非空，其中 19 个影视正片源（4K/秒播/动漫/采集），
+    ///   26 个非影视噪音源（音乐 30 条 / 听书 20 条 / 教育课堂 42 条 / B站合集 42 条 /
+    ///   短剧漫剧 / 直播 / 电台）返回条数更多、片名又高度含关键词，排序时挤占正片源首屏；
+    ///   「庆余年」同样模式（B站解说 42 条 + 音乐 30 条）。
+    /// - douer 60 站仅 4 站非空，其中 3 站返回站点默认首页（与关键词无关，准入已挡）。
+    ///
+    /// 这里只给噪音源加 2 档排序惩罚使正片源排前；不剔除任何结果、不改 v51 准入、
+    /// 不改 matchScore、不改 fan-out。虎牙直播等条目本来就被准入挡掉，不会回流。
+    private static func keywordSiteRank(_ name: String) -> Int {
+        let nonVideoTokens = ["音乐", "听书", "电台", "戏曲", "课堂", "教育",
+                              "合集", "歌曲", "短剧", "漫剧", "短漫", "直播", "新闻"]
+        return nonVideoTokens.contains { name.contains($0) } ? 2 : 0
+    }
+
     /// 关键词搜索的统一排序与截断（v50 分桶版）：
     /// 每源取 top-N（极端空桶时用保底 1 条）→ 桶间 tier↑/组最高分↓/标签↑ →
     /// 桶内 score↓/片名↑ → 全局 prefix(limit)。progress 快照与最终返回共用。
@@ -583,7 +600,11 @@ final class MatchCollector {
 
         func meta(_ key: String) -> (tier: Int, score: Int, label: String) {
             guard let first = effective[key]?.first else { return (Int.max, 0, key) }
-            return (PlayBridgeService.tier(first.source), first.score, first.sourceLabel)
+            // v59：影视正片源优先，非影视噪音源（音乐/听书/教育/B站合集/短剧/直播）排后。
+            // 惩罚只进排序键，不改条目、不剔除，故准入 / matchScore / fan-out 全部原样。
+            let rankedTier = PlayBridgeService.tier(first.source)
+                + Self.keywordSiteRank(first.source.name)
+            return (rankedTier, first.score, first.sourceLabel)
         }
         let orderedKeys = effective.keys.sorted { lhs, rhs in
             let a = meta(lhs)
