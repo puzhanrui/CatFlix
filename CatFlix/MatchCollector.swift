@@ -13,50 +13,67 @@ struct SearchProgress: @unchecked Sendable {
     let finished: Bool
 }
 
-/// 进程内搜索失败冷却表：search 抛错（403 / 超时）的源，60 秒内不再进入搜索池。
+/// 进程内搜索失败冷却表：search 抛错（403 / 超时）的源 60 秒、v58 起
+/// 200 空结果的源 30 秒内不再进入搜索池。
 /// - 只被 MatchCollector 的搜索遍历使用，与详情 / 播放链路完全隔离；
 ///   用户点某源播放时仍走该源 /detail /play，不受冷却影响。
-/// - 成功（含空结果）会清除失败记录；60 秒到点自动恢复，绝不永久拉黑。
+/// - 非空成功清除两类记录；到点自动恢复，绝不永久拉黑。
 /// - NSLock 保护字典，保证 withTaskGroup 并发读写的线程安全。
 private final class SearchCooldown: @unchecked Sendable {
     static let shared = SearchCooldown()
 
-    /// 冷却窗口（秒）：短时跳过，到点自动重试。
+    /// 错误冷却窗口（秒）：403 / 超时 / 路由缺失。
     private let window: TimeInterval = 60
+    /// v58 空结果冷却窗口（秒）：脚本本地短路返回的 200 空 list。
+    /// 比错误窗口短，避免误伤「这次没收录、下次收录」的源。
+    private let emptyWindow: TimeInterval = 30
     private let lock = NSLock()
     private var failedAt: [String: Date] = [:]
+    private var emptyAt: [String: Date] = [:]
 
     /// 该源是否处于冷却期；已过期记录顺手清理，实现自动恢复。
     func isCooling(_ key: String, now: Date = Date()) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let date = failedAt[key] else { return false }
-        if now.timeIntervalSince(date) >= window {
+        if let date = failedAt[key] {
+            if now.timeIntervalSince(date) < window { return true }
             failedAt[key] = nil
-            return false
         }
-        return true
+        if let date = emptyAt[key] {
+            if now.timeIntervalSince(date) < emptyWindow { return true }
+            emptyAt[key] = nil
+        }
+        return false
     }
 
-    /// search 抛错即视为失败（403 / 超时），记录失败时刻。
+    /// search 抛错即视为失败（403 / 超时 / 路由缺失），记录失败时刻。
     func markFailure(_ key: String, now: Date = Date()) {
         lock.lock()
         defer { lock.unlock() }
         failedAt[key] = now
     }
 
-    /// search 成功（含空结果）清除失败记录，与失败标记共同形成「连续失败」判定。
+    /// v58：200 但 list 为空（脚本本地短路，未真正访问源站）的短时冷却。
+    func markEmpty(_ key: String, now: Date = Date()) {
+        lock.lock()
+        defer { lock.unlock() }
+        emptyAt[key] = now
+    }
+
+    /// search 返回非空结果清除两类记录。
     func clear(_ key: String) {
         lock.lock()
         defer { lock.unlock() }
         failedAt[key] = nil
+        emptyAt[key] = nil
     }
 
-    /// 引擎路由自愈成功后清空冷却，让重建路由的源立即恢复参与搜索。
+    /// 引擎路由自愈 / 换源成功后清空冷却，让源立即恢复参与搜索。
     func clearAll() {
         lock.lock()
         defer { lock.unlock() }
         failedAt.removeAll()
+        emptyAt.removeAll()
     }
 }
 
@@ -123,6 +140,11 @@ final class MatchCollector {
     }
 
     private init() {}
+
+    /// v58：换源成功后清空搜索冷却，避免旧源的失败 / 空结果状态影响新源搜索。
+    static func resetSearchCooldown() {
+        SearchCooldown.shared.clearAll()
+    }
 
     /// 收集全部匹配项。无副作用；每次调用独立 deadline。
     /// 检查 Task.isCancelled 后返回已收集部分（不抛错）；打分在 group 外串行，无共享可变状态。
@@ -396,7 +418,13 @@ final class MatchCollector {
                 group.addTask {
                     do {
                         let items = try await ApiService.search(source: source, keyword: trimmed)
-                        SearchCooldown.shared.clear(source.key)
+                        if items.isEmpty && source.isNodeSource {
+                            // v58：部分订阅脚本对未实现搜索的站点本地短路返回 200 空 list
+                            // （真机日志 responseTime 0.2~4ms），短时冷却避免每轮都无效 fan-out。
+                            SearchCooldown.shared.markEmpty(source.key)
+                        } else {
+                            SearchCooldown.shared.clear(source.key)
+                        }
                         return PlayBridgeService.SearchOutcome(
                             title: trimmed, source: source, items: items
                         )

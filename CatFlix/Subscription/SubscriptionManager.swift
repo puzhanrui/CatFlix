@@ -583,6 +583,8 @@ final class SubscriptionManager: ObservableObject {
         await MainActor.run {
             SourceManager.shared.replaceAllSources(nodeSources)
             SourceManager.shared.setActive(Self.firstActivatableKey(nodeSources))
+            // v58：换源成功后旧源的失败 / 空结果冷却立即失效，新源首轮搜索全量参与。
+            MatchCollector.resetSearchCooldown()
         }
         UserDefaults.standard.set(SourceMode.subscription.rawValue, forKey: modeKey)
         updateState { s in
@@ -646,6 +648,8 @@ final class SubscriptionManager: ObservableObject {
             await MainActor.run {
                 SourceManager.shared.replaceAllSources(nodeSources)
                 SourceManager.shared.setActive(Self.firstActivatableKey(nodeSources))
+                // v58：冷启动换源成功后清空旧源冷却。
+                MatchCollector.resetSearchCooldown()
             }
             updateState { s in
                 s.needsRestart = false

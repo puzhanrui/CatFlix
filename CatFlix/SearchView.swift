@@ -117,19 +117,36 @@ struct SearchView: View {
         } else {
             // v34：猫源结果改为「左侧分类栏 + 双列海报网格」（图3排版）；
             // 点条目仍走 openMaoDetail：切命中源 → 同步提交真实猫源详情。
-            MaoSearchBoardView(
-                collection: MatchCollection(entries: maoResults,
-                                            searchedSiteCount: searchedSiteCount,
-                                            totalSiteCount: totalSiteCount,
-                                            finished: isSearchFinished),
-                onPick: { entry in openMaoDetail(entry) },
-                searchingSiteCount: sourceManager.sources.count
-            )
+            VStack(spacing: 0) {
+                // v58：命中源极少时说明原因——订阅脚本对部分站点返回空结果属源侧限制，
+                // App 不伪造结果；提示用户换订阅源而不是误以为 App 搜不到。
+                if isSearchFinished, hitSourceCount <= 2 {
+                    Text("当前订阅源多数站点无结果，可到「设置 → 猫源」更换订阅源后重试")
+                        .font(.caption)
+                        .foregroundColor(AppTheme.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                }
+                MaoSearchBoardView(
+                    collection: MatchCollection(entries: maoResults,
+                                                searchedSiteCount: searchedSiteCount,
+                                                totalSiteCount: totalSiteCount,
+                                                finished: isSearchFinished),
+                    onPick: { entry in openMaoDetail(entry) },
+                    searchingSiteCount: sourceManager.sources.count
+                )
+            }
         }
     }
 
     private var hasResults: Bool {
         !maoResults.isEmpty
+    }
+
+    /// v58：本轮真正命中结果的源数（按 groupKey 去重），用于无结果源过多时给出说明。
+    private var hitSourceCount: Int {
+        Set(maoResults.map { $0.groupKey }).count
     }
 
     private func clearResults() {
