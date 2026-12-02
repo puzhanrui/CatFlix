@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'core/logging/app_logger.dart';
 import 'data/store.dart';
@@ -7,21 +8,86 @@ import 'ui/log/log_center_page.dart';
 import 'ui/shell/main_shell.dart';
 import 'widgets/theme.dart';
 
-/// MaterialApp 根（T01/T04）。主题、路由、SelectionManager 注入。
-class CatFlixApp extends StatelessWidget {
-  const CatFlixApp({
-    super.key,
-    required this.store,
-    required this.manager,
-    required this.controlPort,
+/// 单个启动阶段的失败详情（由 main() 收集）。
+class BootFailure {
+  const BootFailure({
+    required this.phase,
+    required this.error,
+    required this.stack,
   });
 
-  final Store store;
-  final SourceManager manager;
+  /// 失败的初始化阶段名。
+  final String phase;
+
+  /// 捕获到的异常对象。
+  final Object error;
+
+  /// 异常堆栈。
+  final StackTrace stack;
+
+  /// 供截图 / 复制使用的完整文本。
+  String get fullText {
+    final buffer = StringBuffer()
+      ..writeln('阶段: $phase')
+      ..writeln('异常: $error')
+      ..writeln('类型: ${error.runtimeType}')
+      ..writeln('堆栈:')
+      ..writeln(stack);
+    return buffer.toString();
+  }
+}
+
+/// 启动诊断报告：由 main() 构造并传给 CatFlixApp。
+class BootReport {
+  const BootReport({
+    this.failure,
+    this.steps = const <String>[],
+  });
+
+  /// 第一个启动失败（null 表示全部初始化成功）。
+  final BootFailure? failure;
+
+  /// 各启动阶段的时间线记录。
+  final List<String> steps;
+
+  bool get hasError => failure != null;
+}
+
+/// MaterialApp 根（T01/T04）。主题、路由、SelectionManager 注入。
+class CatFlixApp extends StatefulWidget {
+  const CatFlixApp({
+    super.key,
+    this.store,
+    this.manager,
+    required this.controlPort,
+    this.bootReport = const BootReport(),
+  });
+
+  final Store? store;
+  final SourceManager? manager;
   final int controlPort;
+  final BootReport bootReport;
+
+  @override
+  State<CatFlixApp> createState() => _CatFlixAppState();
+}
+
+class _CatFlixAppState extends State<CatFlixApp> {
+  /// 用户点击"仍要继续"后置 false，跳过错误页进入正常页面。
+  bool _showBootError = true;
 
   @override
   Widget build(BuildContext context) {
+    if (_showBootError && widget.bootReport.hasError) {
+      return _buildBootErrorApp();
+    }
+    return _buildNormalApp();
+  }
+
+  MaterialApp _buildNormalApp() {
+    // store 在正常路径下必定非空（main 已注入）；?? 兜底保证即使构造失败
+    // 也能给出可用页面，绝不因空实例让首帧崩溃。
+    final store = widget.store ?? Store();
     return MaterialApp(
       title: 'CatFlix',
       debugShowCheckedModeBanner: false,
@@ -47,6 +113,134 @@ class CatFlixApp extends StatelessWidget {
         };
         return child ?? const SizedBox();
       },
+    );
+  }
+
+  MaterialApp _buildBootErrorApp() {
+    final canContinue = widget.store != null && widget.manager != null;
+    return MaterialApp(
+      title: 'CatFlix 启动诊断',
+      debugShowCheckedModeBanner: false,
+      theme: AppTheme.dark(),
+      home: BootErrorPage(
+        report: widget.bootReport,
+        canContinue: canContinue,
+        onContinue: canContinue
+            ? () => setState(() => _showBootError = false)
+            : null,
+      ),
+    );
+  }
+}
+
+/// 启动失败诊断页：红底 + 完整错误文本与堆栈 + 一键复制 + 可选"仍要继续"。
+class BootErrorPage extends StatelessWidget {
+  const BootErrorPage({
+    super.key,
+    required this.report,
+    required this.canContinue,
+    this.onContinue,
+  });
+
+  final BootReport report;
+  final bool canContinue;
+  final VoidCallback? onContinue;
+
+  @override
+  Widget build(BuildContext context) {
+    final failure = report.failure;
+    final buffer = StringBuffer()
+      ..writeln('CatFlix v64 启动诊断')
+      ..writeln('（首帧渲染前发生异常，请截图本页或复制全文反馈）')
+      ..writeln()
+      ..writeln('【失败阶段】${failure?.phase ?? '未知'}')
+      ..writeln('【异常】${failure?.error ?? '未知'}')
+      ..writeln('【类型】${failure?.error.runtimeType ?? '未知'}')
+      ..writeln('【堆栈】')
+      ..writeln(failure?.stack ?? '无')
+      ..writeln()
+      ..writeln('【启动时间线】')
+      ..writeln(report.steps.join('\n'));
+    final text = buffer.toString();
+
+    return Scaffold(
+      backgroundColor: const Color(0xFFB71C1C),
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF8E0000),
+        foregroundColor: Colors.white,
+        automaticallyImplyLeading: false,
+        title: const Text('启动失败 · 请截图反馈'),
+      ),
+      body: SafeArea(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 16, 16, 8),
+              child: Text(
+                'App 在首帧渲染前发生异常，下面是完整诊断信息。',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 14,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+            Expanded(
+              child: Container(
+                margin: const EdgeInsets.symmetric(horizontal: 12),
+                padding: const EdgeInsets.all(12),
+                color: const Color(0x33000000),
+                child: SingleChildScrollView(
+                  child: SelectableText(
+                    text,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontFamily: 'monospace',
+                      fontSize: 11,
+                      height: 1.35,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: Colors.white,
+                      foregroundColor: const Color(0xFF8E0000),
+                    ),
+                    onPressed: () {
+                      Clipboard.setData(ClipboardData(text: text));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('已复制启动错误全文')),
+                      );
+                    },
+                    icon: const Icon(Icons.copy),
+                    label: const Text('复制错误全文'),
+                  ),
+                  if (canContinue && onContinue != null) ...<Widget>[
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        side: const BorderSide(color: Colors.white70),
+                      ),
+                      onPressed: onContinue,
+                      icon: const Icon(Icons.arrow_forward),
+                      label: const Text('仍要继续（部分功能可能不可用）'),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

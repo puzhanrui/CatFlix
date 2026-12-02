@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
 import '../../core/channels/cat_bridge.dart';
 import '../../core/channels/native_play_channel.dart';
+import '../../core/logging/app_logger.dart';
 import '../../core/models/play_result.dart';
 import '../../data/store.dart';
 import '../../player/media_kit_controller.dart';
@@ -49,6 +51,18 @@ class _PlayerPageState extends State<PlayerPage> {
   dynamic _controllerPlayerForVideo() => _controller.player;
 
   Future<void> _open() async {
+    // MPV 初始化兜底（Q2/P01）：若启动期 MediaKit.ensureInitialized() 失败，
+    // 这里在真正播放前再尝试一次。media_kit 内部幂等，重复调用安全。
+    try {
+      MediaKit.ensureInitialized();
+    } catch (error) {
+      AppLogger.instance.warn(
+        'MediaKit 播放前初始化失败: $error',
+        screen: '播放',
+        operation: 'mpv',
+      );
+    }
+
     // P03：Swift 安全链前置，把 m3u8/分片/KEY 改写为本地 http（trust-all）。
     final prepared = await _native.prepare(widget.line.url, widget.line.headers);
     final resume = widget.store.resumePosition(widget.sessionKey);
