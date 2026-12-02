@@ -1,7 +1,8 @@
 import UIKit
 import Flutter
 
-@objc class AppDelegate: FlutterAppDelegate {
+// 显式指定 ObjC 类名，保证 main.m 引用的 _OBJC_CLASS_$_AppDelegate 符号可解析。
+@objc(AppDelegate) class AppDelegate: FlutterAppDelegate {
     override func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
