@@ -20,10 +20,6 @@
 		1B000000000000000000000C /* CatConfigWebViewPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A000000000000000000000C /* CatConfigWebViewPlugin.swift */; };
 		1B000000000000000000000D /* NodeMobile.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1A000000000000000000000D /* NodeMobile.framework */; };
 		1B000000000000000000000E /* NodeMobile.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 1A000000000000000000000D /* NodeMobile.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
-		1B0000000000000000000010 /* App.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000010 /* App.framework */; };
-		1B0000000000000000000011 /* App.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000010 /* App.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
-		1B0000000000000000000012 /* Flutter.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000011 /* Flutter.framework */; };
-		1B0000000000000000000013 /* Flutter.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000011 /* Flutter.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -34,8 +30,6 @@
 			dstSubfolderSpec = 10;
 			files = (
 				1B000000000000000000000E /* NodeMobile.framework in Embed Frameworks */,
-				1B0000000000000000000013 /* Flutter.framework in Embed Frameworks */,
-				1B0000000000000000000011 /* App.framework in Embed Frameworks */,
 			);
 			name = "Embed Frameworks";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -57,8 +51,6 @@
 		1A000000000000000000000C /* CatConfigWebViewPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatConfigWebViewPlugin.swift; sourceTree = "<group>"; };
 		1A000000000000000000000D /* NodeMobile.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = NodeMobile.framework; path = "../Vendor/NodeMobile.xcframework/ios-arm64/NodeMobile.framework"; sourceTree = "<group>"; };
 		1A000000000000000000000F /* Runner.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Runner.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		1A0000000000000000000010 /* App.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = App.framework; path = Flutter/App.framework; sourceTree = "<group>"; };
-		1A0000000000000000000011 /* Flutter.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Flutter.framework; path = Flutter/Flutter.framework; sourceTree = "<group>"; };
 		1A0000000000000000000012 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
 		1A0000000000000000000013 /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
 		1A0000000000000000000014 /* Generated.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Generated.xcconfig; path = Flutter/Generated.xcconfig; sourceTree = "<group>"; };
@@ -70,8 +62,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				1B000000000000000000000D /* NodeMobile.framework in Frameworks */,
-				1B0000000000000000000012 /* Flutter.framework in Frameworks */,
-				1B0000000000000000000010 /* App.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -96,8 +86,6 @@
 				1A0000000000000000000012 /* Debug.xcconfig */,
 				1A0000000000000000000013 /* Release.xcconfig */,
 				1A0000000000000000000014 /* Generated.xcconfig */,
-				1A0000000000000000000010 /* App.framework */,
-				1A0000000000000000000011 /* Flutter.framework */,
 			);
 			name = Flutter;
 			sourceTree = "<group>";
@@ -240,7 +228,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "/bin/sh \"$FLUTTER_ROOT/packages/flutter_tools/bin/xcode_backend.sh\" embed";
+			shellScript = "/bin/sh \"$FLUTTER_ROOT/packages/flutter_tools/bin/xcode_backend.sh\" embed_and_thin";
 		};
 /* End PBXShellScriptBuildPhase section */
 
