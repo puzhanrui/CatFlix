@@ -9,3 +9,6 @@ CatFlix.xcodeproj/
 
 # NodeMobile.framework 使用 MiraPlay 已验证版本，内置在 Vendor/ 随仓库分发，
 # 不再由 CI 下载官方旧版。因此这里不再忽略 Vendor/。
+
+# Cloudflare 部署凭据（含令牌，禁止提交）
+cloudflare-logs/DEPLOYED.md

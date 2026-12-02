@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/logging/app_logger.dart';
+import '../../core/logging/log_reporter.dart';
 import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
 import '../../data/subscription_script_cache.dart';
@@ -26,6 +27,7 @@ class _SourcesPageState extends State<SourcesPage> {
   late final SubscriptionScriptCache _cache;
   bool _swapping = false;
   String _cacheSize = '—';
+  bool _logUploadEnabled = true;
 
   @override
   void initState() {
@@ -33,7 +35,12 @@ class _SourcesPageState extends State<SourcesPage> {
     _cache = SubscriptionScriptCache();
     SharedPreferences.getInstance().then((prefs) {
       if (!mounted) return;
-      setState(() => _subscriptions = SubscriptionManager(prefs));
+      final uploadEnabled = prefs.getBool(kLogUploadEnabledPrefKey) ?? true;
+      LogReporter.instance.setEnabled(uploadEnabled, persist: false);
+      setState(() {
+        _subscriptions = SubscriptionManager(prefs);
+        _logUploadEnabled = uploadEnabled;
+      });
     });
     _refreshCacheSize();
   }
@@ -145,6 +152,7 @@ class _SourcesPageState extends State<SourcesPage> {
                     _buildCacheTile(),
                     _buildConfigTile(),
                     _buildLogTile(),
+                    _buildLogUploadTile(),
                     const Divider(),
                     for (final entry in subs.entries) _buildEntry(entry),
                     if (subs.entries.isEmpty)
@@ -197,6 +205,22 @@ class _SourcesPageState extends State<SourcesPage> {
         Navigator.of(context).push(
           MaterialPageRoute<void>(builder: (_) => const LogCenterPage()),
         );
+      },
+    );
+  }
+
+  /// 日志自动上报开关：默认开，只上报脱敏后的 error / warn。
+  /// 持久化 key 与 LogReporter 内部一致（`log.upload.enabled`）。
+  Widget _buildLogUploadTile() {
+    return SwitchListTile(
+      secondary: const Icon(Icons.cloud_upload_outlined),
+      title: const Text('日志自动上报'),
+      subtitle: const Text('仅上传脱敏后的错误与警告，关闭后不再收集'),
+      value: _logUploadEnabled,
+      onChanged: (value) {
+        if (!mounted) return;
+        setState(() => _logUploadEnabled = value);
+        LogReporter.instance.setEnabled(value);
       },
     );
   }

@@ -8,6 +8,7 @@ import 'app.dart';
 import 'core/channels/cat_bridge.dart';
 import 'core/config/app_config.dart';
 import 'core/logging/app_logger.dart';
+import 'core/logging/log_reporter.dart';
 import 'data/store.dart';
 import 'engine/runtime.dart';
 import 'engine/source_manager.dart';
@@ -133,6 +134,17 @@ Future<void> main() async {
     controlPort: AppConfig.controlPort,
     bootReport: guard.report,
   ));
+
+  // 日志自动上报：首帧之后 fire-and-forget，绝不阻塞 runApp。
+  unawaited(LogReporter.instance.start());
+  final bootFailure = guard.report.failure;
+  if (bootFailure != null) {
+    LogReporter.instance.reportBootFailure(
+      phase: bootFailure.phase,
+      error: bootFailure.error,
+      stack: bootFailure.stack,
+    );
+  }
 
   // 冷启动自动恢复上次激活源：必须放在 runApp 之后 fire-and-forget，
   // 绝不阻塞首帧。swap 成功发出 sourceChanged → 上面的监听写入 Store，

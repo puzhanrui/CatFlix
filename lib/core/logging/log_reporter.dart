@@ -1,0 +1,296 @@
+import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
+
+import '../channels/cat_bridge.dart';
+import 'log_redactor.dart';
+
+/// 日志上报端点。使用该账号自有域名（大陆可达性优于 workers.dev）。
+/// workers.dev 备选：https://catflix-logs.puzhanrui.workers.dev/ingest
+const String kLogIngestEndpoint = 'https://logs.susuya.eu.org/ingest';
+
+/// 上报鉴权 header `X-Ingest-Token` 的值。
+const String kLogIngestToken =
+    '48a2b061e2639ea9bee325cbea1f7daf9250c6fc5333f3ac';
+
+/// 上报携带的 App 版本，与 pubspec / iOS CFBundleVersion 对齐。
+const String kLogAppVersion = '2.0.0+64';
+
+const String kLogUploadEnabledPrefKey = 'log.upload.enabled';
+const String _kPrefDeviceId = 'log.device.id';
+const String _kPrefCrashMarker = 'log.crash.reported';
+
+/// 内存队列上限，防止长时间离线导致 OOM。
+const int _kQueueLimit = 500;
+
+/// 单批上报条数（Workers 端限制单批 ≤200）。
+const int _kBatchSize = 20;
+
+/// 单次 flush 最多发几批，避免后台任务无限循环。
+const int _kMaxBatchesPerFlush = 10;
+
+/// 单字段最大字符数（Workers 端对 message 截断到 4000）。
+const int _kMaxFieldChars = 4000;
+const Duration _kFlushInterval = Duration(seconds: 30);
+const Duration _kRequestTimeout = Duration(seconds: 10);
+
+/// 单条上报日志，字段与 Workers `/ingest` 约定一致。
+class LogEntry {
+  const LogEntry({
+    required this.ts,
+    required this.level,
+    required this.screen,
+    required this.operation,
+    required this.message,
+    required this.stack,
+  });
+
+  final String ts;
+  final String level;
+  final String screen;
+  final String operation;
+  final String message;
+  final String stack;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'ts': ts,
+        'level': level,
+        'screen': screen,
+        'operation': operation,
+        'message': message,
+        'stack': stack,
+      };
+}
+
+/// 日志自动上报器（单例）。
+///
+/// * 只收 error / warn，不收 info / debug；
+/// * 攒够 [_kBatchSize] 条或每 30 秒批量 flush，error 立即 flush；
+/// * 失败静默：网络失败即丢弃该批次，绝不弹窗、绝不影响 App 功能；
+/// * 所有重活走后台 Future，热路径只做内存入队。
+class LogReporter {
+  LogReporter._();
+  static final LogReporter instance = LogReporter._();
+
+  final Queue<LogEntry> _queue = Queue<LogEntry>();
+  SharedPreferences? _prefs;
+  String _deviceId = '';
+  bool _uploadEnabled = true;
+  bool _started = false;
+  bool _flushing = false;
+  Timer? _timer;
+  Completer<void>? _readyCompleter;
+
+  /// 初始化完成闸门：启动前的 boot 日志入队后触发的 flush 会等在这里，
+  /// 直到 [start] 拿到 deviceId / 开关状态后再真正发包。
+  Future<void> get _ready {
+    final completer = _readyCompleter ??= Completer<void>();
+    return completer.future;
+  }
+
+  /// 当前开关的内存镜像（设置页 Switch 用）。
+  bool get isEnabled => _uploadEnabled;
+
+  /// 更新上报开关。
+  ///
+  /// [persist] 为 false 时只同步内存镜像（设置页从 SharedPreferences
+  /// 读到初值后调用，避免重复写盘）。
+  void setEnabled(bool enabled, {bool persist = true}) {
+    _uploadEnabled = enabled;
+    if (!enabled) _queue.clear();
+    if (!persist) return;
+    final prefs = _prefs;
+    if (prefs != null) {
+      unawaited(prefs.setBool(kLogUploadEnabledPrefKey, enabled));
+    } else {
+      unawaited(_writeEnabledWhenReady(enabled));
+    }
+  }
+
+  Future<void> _writeEnabledWhenReady(bool enabled) async {
+    await _ready;
+    try {
+      await _prefs?.setBool(kLogUploadEnabledPrefKey, enabled);
+    } catch (_) {
+      // 静默。
+    }
+  }
+
+  /// 启动定时 flush、读取开关与 deviceId、补报上次崩溃快照。
+  /// 由 main() 在 runApp 之后 fire-and-forget 调用。
+  Future<void> start() async {
+    if (_started) return;
+    _started = true;
+    try {
+      _prefs = await SharedPreferences.getInstance();
+    } catch (_) {
+      _prefs = null;
+    }
+    _uploadEnabled = _prefs?.getBool(kLogUploadEnabledPrefKey) ?? true;
+    _deviceId = _prefs?.getString(_kPrefDeviceId) ?? '';
+    if (_deviceId.isEmpty) {
+      _deviceId = _newDeviceId();
+      try {
+        await _prefs?.setString(_kPrefDeviceId, _deviceId);
+      } catch (_) {
+        // 持久化失败也要用内存 deviceId 继续上报。
+      }
+    }
+    final ready = _readyCompleter;
+    if (ready != null && !ready.isCompleted) ready.complete();
+
+    _timer?.cancel();
+    _timer = Timer.periodic(_kFlushInterval, (_) => unawaited(flush()));
+    unawaited(_reportCrashSnapshot());
+    unawaited(flush());
+  }
+
+  /// 入队一条 error / warn。同步、O(1) 均摊，可在任意热路径调用。
+  void enqueue(
+    String level, {
+    required String ts,
+    String screen = '',
+    String operation = '',
+    String message = '',
+    String stack = '',
+  }) {
+    if (!_uploadEnabled) return;
+    if (level != 'error' && level != 'warn') return;
+    final entry = LogEntry(
+      ts: ts,
+      level: level,
+      screen: screen,
+      operation: operation,
+      message: _clip(redactLog(message)),
+      stack: _clip(redactLog(stack)),
+    );
+    _queue.addLast(entry);
+    if (_queue.length > _kQueueLimit) {
+      final drop = _queue.length - _kQueueLimit;
+      for (var i = 0; i < drop; i++) {
+        _queue.removeFirst();
+      }
+    }
+    if (level == 'error' || _queue.length >= _kBatchSize) {
+      unawaited(flush());
+    }
+  }
+
+  /// 上报启动失败项（BootReport.failure）。
+  ///
+  /// `_BootGuard._record` 已经通过 AppLogger.error 入队过同一条，
+  /// 这里按 `operation=boot` + 阶段名去重，保证只发一条。
+  void reportBootFailure({
+    required String phase,
+    required Object error,
+    required StackTrace stack,
+  }) {
+    if (!_uploadEnabled) return;
+    final marker = '启动阶段[$phase]失败';
+    if (_queue
+        .any((e) => e.operation == 'boot' && e.message.contains(marker))) {
+      unawaited(flush());
+      return;
+    }
+    enqueue(
+      'error',
+      ts: DateTime.now().toUtc().toIso8601String(),
+      screen: '启动',
+      operation: 'boot',
+      message: '$marker: $error',
+      stack: stack.toString(),
+    );
+  }
+
+  /// 上次运行的原生崩溃快照：启动后读一次，去重后作为 error 立即上报。
+  Future<void> _reportCrashSnapshot() async {
+    try {
+      if (!_uploadEnabled) return;
+      final snapshot = await CatBridge.instance.crashSnapshot();
+      if (snapshot.trim().isEmpty) return;
+      if (_prefs?.getString(_kPrefCrashMarker) == snapshot) return;
+      enqueue(
+        'error',
+        ts: DateTime.now().toUtc().toIso8601String(),
+        screen: '崩溃',
+        operation: 'crash',
+        message: '上次运行崩溃快照',
+        stack: snapshot,
+      );
+      try {
+        await _prefs?.setString(_kPrefCrashMarker, snapshot);
+      } catch (_) {
+        // 静默。
+      }
+      unawaited(flush());
+    } catch (_) {
+      // 原生插件未注册等异常静默降级。
+    }
+  }
+
+  /// 把队列里的日志分批 POST 到 /ingest；任何异常都吞掉。
+  Future<void> flush() async {
+    if (_flushing) return;
+    _flushing = true;
+    try {
+      await _ready;
+      if (!_uploadEnabled) return;
+      for (var batchNo = 0;
+          batchNo < _kMaxBatchesPerFlush && _queue.isNotEmpty;
+          batchNo++) {
+        final batch = <LogEntry>[];
+        for (var i = 0; i < _kBatchSize && _queue.isNotEmpty; i++) {
+          batch.add(_queue.removeFirst());
+        }
+        if (batch.isEmpty) break;
+        final body = <String, dynamic>{
+          'deviceId': _deviceId.isEmpty ? 'unknown' : _deviceId,
+          'appVersion': kLogAppVersion,
+          'logs': batch.map((e) => e.toJson()).toList(growable: false),
+        };
+        try {
+          await http
+              .post(
+                Uri.parse(kLogIngestEndpoint),
+                headers: <String, String>{
+                  'Content-Type': 'application/json; charset=utf-8',
+                  'X-Ingest-Token': kLogIngestToken,
+                },
+                body: jsonEncode(body),
+              )
+              .timeout(_kRequestTimeout);
+        } catch (_) {
+          // 网络失败静默：该批次已出队，直接丢弃（简单优先，不做重试）。
+        }
+      }
+    } catch (_) {
+      // 兜底：任何异常都不得影响 App。
+    } finally {
+      _flushing = false;
+    }
+    // 本轮 flush 期间新入队的 error/crash 再补一轮，保证即时上报。
+    if (_uploadEnabled && _queue.isNotEmpty) {
+      unawaited(flush());
+    }
+  }
+
+  /// 生成稳定 deviceId：优先 uuid v4，异常时退化为时间戳 + 随机数。
+  String _newDeviceId() {
+    try {
+      return const Uuid().v4();
+    } catch (_) {
+      return '${DateTime.now().microsecondsSinceEpoch}-'
+          '${Random().nextInt(1 << 30)}';
+    }
+  }
+
+  String _clip(String text) {
+    if (text.length <= _kMaxFieldChars) return text;
+    return text.substring(0, _kMaxFieldChars);
+  }
+}

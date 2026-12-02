@@ -1,0 +1,26 @@
+# CatFlix 日志接收端 —— Wrangler 配置模板
+# 部署由主理人执行；本文件只包含配置，不含任何账号/域名硬编码。
+
+name = "catflix-logs"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+# ---------------------------------------------------------------------------
+# Workers KV 绑定
+# binding 名固定为 LOG_KV，worker.js 中通过 env.LOG_KV 访问，不要改名。
+# ---------------------------------------------------------------------------
+[[kv_namespaces]]
+binding = "LOG_KV"
+# 实际部署的 KV namespace（catflix-logs-kv）
+id = "e6d7baded8194823ae1f82d09b997d1b"
+
+# ---------------------------------------------------------------------------
+# Secrets（务必用命令设置，不要写进本文件，也不要提交到仓库）
+#   npx wrangler secret put INGEST_TOKEN   # 上报鉴权，App 端需同步该值
+#   npx wrangler secret put QUERY_TOKEN    # 查询鉴权，排查人员使用
+# 未配置时 Worker 会放行并在响应头 X-CatFlix-Warning 中提示，仅限调试。
+# 生产环境必须同时配置这两个 secret。
+# ---------------------------------------------------------------------------
+
+# 备注：workers.dev 子域 / 完整部署域名由主理人在部署时确定，
+# 代码中不硬编码任何完整域名。
