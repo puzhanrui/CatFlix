@@ -82,7 +82,7 @@ class _MatchResourcesPageState extends State<MatchResourcesPage> {
           ? const Center(child: CircularProgressIndicator())
           : _groups.isEmpty
               ? EmptyState(
-                  icon: Icons.source_off_rounded,
+                  icon: Icons.playlist_off_rounded,
                   title: '没有匹配资源',
                   message: '该片名在所有源中均无播放线路',
                   actionLabel: '用原名重试',

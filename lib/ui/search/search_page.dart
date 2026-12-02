@@ -7,6 +7,7 @@ import '../../core/models/video_item.dart';
 import '../../data/match_collector.dart';
 import '../../data/store.dart';
 import '../../engine/runtime.dart';
+import '../../engine/source_manager.dart';
 import 'search_board.dart';
 import 'source_category_rail.dart';
 

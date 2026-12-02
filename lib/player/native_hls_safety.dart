@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show VoidCallback;
+
 import '../core/channels/native_play_channel.dart';
 import '../core/logging/app_logger.dart';
 import 'media_kit_controller.dart';
