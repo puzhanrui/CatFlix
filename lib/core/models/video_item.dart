@@ -23,12 +23,12 @@ class VideoItem {
   }) : groupKey = groupKey ?? title;
 
   factory VideoItem.fromJson(Map<String, dynamic> json, {String siteKey = '', String categoryPrefix = ''}) {
-    final title = (json['title'] ?? json['name'] ?? '').toString();
+    final title = (json['title'] ?? json['name'] ?? json['vod_name'] ?? '').toString();
     return VideoItem(
-      id: (json['id'] ?? '').toString(),
+      id: (json['id'] ?? json['vod_id'] ?? '').toString(),
       title: title,
-      pic: (json['pic'] ?? json['cover'] ?? '').toString(),
-      remarks: (json['remarks'] ?? json['note'] ?? json['year'] ?? '').toString(),
+      pic: (json['pic'] ?? json['cover'] ?? json['vod_pic'] ?? '').toString(),
+      remarks: (json['remarks'] ?? json['note'] ?? json['year'] ?? json['vod_remarks'] ?? '').toString(),
       siteKey: siteKey,
       categoryPrefix: categoryPrefix,
     );

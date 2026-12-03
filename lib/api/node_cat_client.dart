@@ -80,9 +80,14 @@ class NodeCatClient {
     return decoded;
   }
 
-  /// 搜索：POST /spider/{key}/{type}/search {kw}。
+  /// 搜索：POST /spider/{key}/{type}/search {kw,wd,key}。
+  /// 猫源生态不同版本分别读取 body.wd / body.key / body.kw，三者同时携带以兼容。
   Future<List<VideoItem>> search(Site site, String keyword) async {
-    final data = await post(site, 'search', {'kw': keyword}, timeout: AppConfig.searchTimeout);
+    final data = await post(site, 'search', {
+      'kw': keyword,
+      'wd': keyword,
+      'key': keyword,
+    }, timeout: AppConfig.searchTimeout);
     if (data is! Map) return const [];
     final list = data['list'];
     if (list is! List) return const [];
