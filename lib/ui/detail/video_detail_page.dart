@@ -350,7 +350,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       body: CustomScrollView(
         slivers: [
           SliverAppBar(
-            expandedHeight: 240,
+            // MiraPlay 帧40：半屏通栏封面（约屏高 55%，clamp 到合理区间）。
+            expandedHeight: (MediaQuery.of(context).size.height * 0.55)
+                .clamp(360.0, 440.0)
+                .toDouble(),
             pinned: true,
             actions: [
               if (_loading)
@@ -361,7 +364,40 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                 ),
             ],
             flexibleSpace: FlexibleSpaceBar(
-              title: Text(displayTitle, maxLines: 1, overflow: TextOverflow.ellipsis),
+              // MiraPlay 帧40：标题 + 元信息叠加在封面底部（非封面下方单独一行）。
+              titlePadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+              title: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    displayTitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.white,
+                      shadows: <Shadow>[
+                        Shadow(offset: Offset(0, 1), blurRadius: 4, color: Colors.black54),
+                      ],
+                    ),
+                  ),
+                  if (meta.isNotEmpty)
+                    Text(
+                      meta.join(' · '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Colors.white70,
+                        shadows: <Shadow>[
+                          Shadow(offset: Offset(0, 1), blurRadius: 3, color: Colors.black54),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
               background: displayPic.isNotEmpty
                   ? Image.network(displayPic, fit: BoxFit.cover,
                       errorBuilder: (_, __, ___) => _coverPlaceholder())
@@ -374,19 +410,15 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(displayTitle, style: Theme.of(context).textTheme.headlineSmall),
-                  const SizedBox(height: 6),
+                  // MiraPlay 帧40：标题与元信息已叠加在封面上，正文不再重复标题行。
+                  // 正文仅保留演职人员（骨架期占位），随后是简介与播放入口。
                   if (infoPending) ...[
                     const _SkeletonBar(width: 180),
                     const SizedBox(height: 4),
                     const _SkeletonBar(width: 120, height: 10),
                   ] else ...[
-                    if (meta.isNotEmpty)
-                      Text(meta.join(' · '), style: Theme.of(context).textTheme.bodyMedium),
-                    if (info != null && info.actor.isNotEmpty) ...[
-                      const SizedBox(height: 4),
+                    if (info != null && info.actor.isNotEmpty)
                       Text('主演：${info.actor}', style: Theme.of(context).textTheme.bodySmall),
-                    ],
                     if (info != null && info.director.isNotEmpty) ...[
                       const SizedBox(height: 2),
                       Text('导演：${info.director}', style: Theme.of(context).textTheme.bodySmall),

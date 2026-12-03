@@ -2,8 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../../core/models/site.dart';
 
-/// 左侧站点分类栏（S04/S05）：「全部」置顶 + 按源分组带命中数字徽标；
-/// 站点名带「「直」「盘」「采」「荐」」分类前缀，132pt 宽 + 不截断。
+/// 左侧站点分类栏（对齐 MiraPlay 帧30/37）：「全部（N/M）」置顶蓝色高亮横条 +
+/// 每个源名带橙色数字角标；132pt 宽 + 不截断。
 class SourceCategoryRail extends StatelessWidget {
   const SourceCategoryRail({
     super.key,
@@ -20,13 +20,16 @@ class SourceCategoryRail extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // MiraPlay 帧30：N 为「有结果的源个数」（命中源数），非结果条数，保证 N<=M。
+    final found = countsByKey.values.where((c) => c > 0).length;
     return SizedBox(
       width: 132,
       child: ListView.builder(
         itemCount: sites.length + 1,
         itemBuilder: (context, index) {
           if (index == 0) {
-            return _tile('全部', '', countsByKey.values.fold(0, (a, b) => a + b),
+            // MiraPlay：全部项文字内嵌「已命中/总源数」，不另加角标。
+            return _tile('全部（$found/${sites.length}）', '', 0,
                 selectedKey == 'all', () => onSelect('all'));
           }
           final site = sites[index - 1];
@@ -48,10 +51,11 @@ class SourceCategoryRail extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
         decoration: BoxDecoration(
-          color: selected ? Colors.pink.withOpacity(0.14) : Colors.transparent,
+          // MiraPlay：选中项整条蓝色高亮 + 左侧蓝色色条。
+          color: selected ? Colors.blue.withOpacity(0.16) : Colors.transparent,
           border: Border(
             left: BorderSide(
-              color: selected ? Colors.pink : Colors.transparent,
+              color: selected ? Colors.blue : Colors.transparent,
               width: 3,
             ),
           ),
@@ -76,18 +80,20 @@ class SourceCategoryRail extends StatelessWidget {
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: selected ? FontWeight.bold : FontWeight.normal,
-                  color: selected ? Colors.pink : null,
+                  color: selected ? Colors.blue : null,
                 ),
               ),
             ),
+            // MiraPlay：命中数字角标橙色。
             if (count > 0)
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
                 decoration: BoxDecoration(
-                  color: Colors.grey.withOpacity(0.25),
+                  color: Colors.orange.withOpacity(0.18),
                   borderRadius: BorderRadius.circular(8),
                 ),
-                child: Text('$count', style: const TextStyle(fontSize: 10)),
+                child: Text('$count',
+                    style: const TextStyle(fontSize: 10, color: Colors.orange)),
               ),
           ],
         ),
