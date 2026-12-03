@@ -14,6 +14,13 @@ import '../../widgets/empty_state.dart';
 import '../player/player_page.dart';
 import '../match/match_group.dart';
 
+/// 一键播放首线路载体（普通类，兼容 Dart 2.17 分析环境与 Dart 3 真机）。
+class _FirstLine {
+  const _FirstLine(this.siteKey, this.line);
+  final String siteKey;
+  final PlayResult line;
+}
+
 /// 单次详情探测状态袋（generation + 独立 session 隔离，沿用 R13-QA-01 机制）。
 class _DetailSession {
   _DetailSession({required this.generation, required this.client});
@@ -24,6 +31,47 @@ class _DetailSession {
   bool stop = false;
   int collectedLines = 0;
   Timer? timer;
+}
+
+/// 渐进骨架条：MiraPlay 式「封面/标题秒显 + 信息渐进填充」，带轻微呼吸动画。
+class _SkeletonBar extends StatefulWidget {
+  const _SkeletonBar({this.width, this.height = 12, this.radius = 6});
+
+  final double? width;
+  final double height;
+  final double radius;
+
+  @override
+  State<_SkeletonBar> createState() => _SkeletonBarState();
+}
+
+class _SkeletonBarState extends State<_SkeletonBar>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 900),
+  )..repeat(reverse: true);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _controller,
+      builder: (_, __) => Container(
+        width: widget.width,
+        height: widget.height,
+        decoration: BoxDecoration(
+          color: Color.lerp(Colors.grey.shade800, Colors.grey.shade600, _controller.value),
+          borderRadius: BorderRadius.circular(widget.radius),
+        ),
+      ),
+    );
+  }
 }
 
 /// 影片详情页（R14）：一步进入，封面 + 元信息 + 简介 + 线路/剧集选择。
@@ -283,9 +331,15 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
 
   @override
   Widget build(BuildContext context) {
+    // 封面/标题：优先用 target（秒显），detail 回来后仅在更优时替换。
     final info = _info;
-    final displayPic = (info != null && info.pic.isNotEmpty) ? info.pic : widget.target.pic;
-    final displayTitle = (info != null && info.title.isNotEmpty) ? info.title : widget.target.title;
+    final displayPic = widget.target.pic.isNotEmpty
+        ? widget.target.pic
+        : (info != null ? info.pic : '');
+    final displayTitle = widget.target.title.isNotEmpty
+        ? widget.target.title
+        : (info != null ? info.title : '影片');
+    final infoPending = _loading && info == null; // 详情骨架期
     final meta = <String>[
       if (info != null && info.year.isNotEmpty) info.year,
       if (info != null && info.area.isNotEmpty) info.area,
@@ -310,8 +364,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
               title: Text(displayTitle, maxLines: 1, overflow: TextOverflow.ellipsis),
               background: displayPic.isNotEmpty
                   ? Image.network(displayPic, fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => const ColoredBox(color: Colors.grey))
-                  : const ColoredBox(color: Colors.grey),
+                      errorBuilder: (_, __, ___) => _coverPlaceholder())
+                  : _coverPlaceholder(),
             ),
           ),
           SliverToBoxAdapter(
@@ -320,41 +374,55 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(displayTitle,
-                      style: Theme.of(context).textTheme.headlineSmall),
-                  if (meta.isNotEmpty) ...[
-                    const SizedBox(height: 6),
-                    Text(meta.join(' · '),
-                        style: Theme.of(context).textTheme.bodyMedium),
-                  ],
-                  if (info != null && info.actor.isNotEmpty) ...[
+                  Text(displayTitle, style: Theme.of(context).textTheme.headlineSmall),
+                  const SizedBox(height: 6),
+                  if (infoPending) ...[
+                    const _SkeletonBar(width: 180),
                     const SizedBox(height: 4),
-                    Text('主演：${info.actor}',
-                        style: Theme.of(context).textTheme.bodySmall),
+                    const _SkeletonBar(width: 120, height: 10),
+                  ] else ...[
+                    if (meta.isNotEmpty)
+                      Text(meta.join(' · '), style: Theme.of(context).textTheme.bodyMedium),
+                    if (info != null && info.actor.isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      Text('主演：${info.actor}', style: Theme.of(context).textTheme.bodySmall),
+                    ],
+                    if (info != null && info.director.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text('导演：${info.director}', style: Theme.of(context).textTheme.bodySmall),
+                    ],
                   ],
-                  if (info != null && info.director.isNotEmpty) ...[
-                    const SizedBox(height: 2),
-                    Text('导演：${info.director}',
-                        style: Theme.of(context).textTheme.bodySmall),
-                  ],
-                  if (info != null && info.content.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    Text(info.content,
-                        style: Theme.of(context).textTheme.bodyMedium),
-                  ],
+                  const SizedBox(height: 10),
+                  if (infoPending)
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: const [
+                        _SkeletonBar(height: 11),
+                        SizedBox(height: 6),
+                        _SkeletonBar(height: 11),
+                        SizedBox(height: 6),
+                        _SkeletonBar(width: 160, height: 11),
+                      ],
+                    )
+                  else if (info != null && info.content.isNotEmpty)
+                    Text(info.content, style: Theme.of(context).textTheme.bodyMedium)
+                  else if (widget.target.remarks.isNotEmpty)
+                    Text(widget.target.remarks, style: Theme.of(context).textTheme.bodyMedium),
                   const SizedBox(height: 14),
-                  Text('播放线路', style: Theme.of(context).textTheme.titleMedium),
+                  // C. 一键播放：第一条线路就绪即可播，否则禁用显示「线路加载中…」。
+                  _buildInstantPlayButton(),
+                  const SizedBox(height: 16),
+                  Text('更多线路 / 选集', style: Theme.of(context).textTheme.titleMedium),
                   const SizedBox(height: 6),
                 ],
               ),
             ),
           ),
-          if (_loading)
-            const SliverFillRemaining(
-              hasScrollBody: false,
-              child: Center(child: CircularProgressIndicator()),
-            )
-          else if (_groups.isEmpty)
+          // B. 线路区渐进：有线路即显示（不等全部完成），无线路且加载中显示骨架，
+          // 只有加载完成且无线路才显示空态。删除了原纯 CircularProgressIndicator。
+          if (_groups.isNotEmpty) ..._lineSlivers() else if (_loading)
+            SliverToBoxAdapter(child: _lineSkeleton())
+          else
             SliverToBoxAdapter(
               child: EmptyState(
                 icon: Icons.play_arrow,
@@ -365,72 +433,136 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                 actionLabel: '重试',
                 onAction: _load,
               ),
-            )
-          else ...[
-            SliverToBoxAdapter(
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                child: Row(
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// 封面失败兜底（真机 CERTIFICATE_VERIFY_FAILED 时不破图）。
+  Widget _coverPlaceholder() => Container(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            colors: [Colors.grey.shade700, Colors.grey.shade900],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ),
+        ),
+        child: const Center(
+          child: Icon(Icons.movie_rounded, color: Colors.white54, size: 56),
+        ),
+      );
+
+  /// 线路区骨架（加载中但尚无线路）。
+  Widget _lineSkeleton() => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: const [
+            _SkeletonBar(width: double.infinity, height: 52, radius: 10),
+            SizedBox(height: 8),
+            _SkeletonBar(width: double.infinity, height: 52, radius: 10),
+            SizedBox(height: 8),
+            _SkeletonBar(width: 200, height: 52, radius: 10),
+          ],
+        ),
+      );
+
+  /// 第一条可用线路（含其站点），供一键播放/按钮态判断。
+  _FirstLine? get _firstPlayable {
+    for (final g in _groups) {
+      if (g.results.isNotEmpty) return _FirstLine(g.siteKey, g.results.first);
+    }
+    return null;
+  }
+
+  Widget _buildInstantPlayButton() {
+    final first = _firstPlayable;
+    return SizedBox(
+      width: double.infinity,
+      height: 48,
+      child: ElevatedButton.icon(
+        onPressed: first == null
+            ? null
+            : () => _playFirst(first.siteKey, first.line),
+        icon: const Icon(Icons.play_arrow_rounded),
+        label: Text(first == null ? '线路加载中…' : '立即播放'),
+      ),
+    );
+  }
+
+  /// 一键播放：直接播第一条线路第一集；多集走选集首集（复用 flag 原始值隔离）。
+  void _playFirst(String siteKey, PlayResult line) {
+    final episodes = _lineEpisodes[_episodeKey(siteKey, line.line)] ?? const <DetailEpisode>[];
+    if (episodes.length > 1) {
+      _playEpisode(line, siteKey, episodes.first);
+    } else {
+      _openPlayer(line, siteKey, episodeIndex: 0);
+    }
+    AppLogger.instance.info('一键播放 site=$siteKey flag=${line.flag}',
+        screen: '详情', operation: 'instant-play');
+  }
+
+  /// 线路区 slivers（来源 chip + 线路列表），从原 build 抽出。
+  List<Widget> _lineSlivers() {
+    final groups = _activeFilter == 'all'
+        ? _groups
+        : _groups.where((g) => g.siteKey == _activeFilter).toList();
+    return [
+      SliverToBoxAdapter(
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          child: Row(
+            children: [
+              ChoiceChip(
+                label: const Text('全部'),
+                selected: _activeFilter == 'all',
+                onSelected: (_) => setState(() => _activeFilter = 'all'),
+              ),
+              const SizedBox(width: 8),
+              for (final g in _groups)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ChoiceChip(
+                    label: Text('${g.siteName} (${g.results.length})'),
+                    selected: _activeFilter == g.siteKey,
+                    onSelected: (_) => setState(() => _activeFilter = g.siteKey),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+      SliverList(
+        delegate: SliverChildBuilderDelegate(
+          (context, i) {
+            final g = groups[i];
+            return Card(
+              margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              child: Padding(
+                padding: const EdgeInsets.all(10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    ChoiceChip(
-                      label: const Text('全部'),
-                      selected: _activeFilter == 'all',
-                      onSelected: (_) => setState(() => _activeFilter = 'all'),
-                    ),
-                    const SizedBox(width: 8),
-                    for (final g in _groups)
-                      Padding(
-                        padding: const EdgeInsets.only(right: 8),
-                        child: ChoiceChip(
-                          label: Text('${g.siteName} (${g.results.length})'),
-                          selected: _activeFilter == g.siteKey,
-                          onSelected: (_) =>
-                              setState(() => _activeFilter = g.siteKey),
-                        ),
+                    Text(g.siteName, style: const TextStyle(fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 6),
+                    for (final r in g.results)
+                      ListTile(
+                        dense: true,
+                        leading: const Icon(Icons.play_circle_outline),
+                        title: Text(_displayFlag(g.siteKey, r)),
+                        onTap: () => _onLineTap(r, g.siteKey),
                       ),
                   ],
                 ),
               ),
-            ),
-            SliverList(
-              delegate: SliverChildBuilderDelegate(
-                (context, i) {
-                  final groups = _activeFilter == 'all'
-                      ? _groups
-                      : _groups.where((g) => g.siteKey == _activeFilter).toList();
-                  final g = groups[i];
-                  return Card(
-                    margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                    child: Padding(
-                      padding: const EdgeInsets.all(10),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(g.siteName,
-                              style: const TextStyle(fontWeight: FontWeight.bold)),
-                          const SizedBox(height: 6),
-                          for (final r in g.results)
-                            ListTile(
-                              dense: true,
-                              leading: const Icon(Icons.play_circle_outline),
-                              title: Text(_displayFlag(g.siteKey, r)),
-                              onTap: () => _onLineTap(r, g.siteKey),
-                            ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
-                childCount: (_activeFilter == 'all'
-                        ? _groups.length
-                        : _groups.where((g) => g.siteKey == _activeFilter).length),
-              ),
-            ),
-          ],
-        ],
+            );
+          },
+          childCount: groups.length,
+        ),
       ),
-    );
+    ];
   }
 
   String _episodeKey(String siteKey, int line) => '$siteKey#$line';
@@ -519,6 +651,12 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       );
     } catch (e) {
       if (!mounted) return;
+      if (line.url.isNotEmpty) {
+        AppLogger.instance.warn('选集 play 异常，回退已就绪首集 URL: $e',
+            screen: '详情', operation: 'episode');
+        _openPlayer(line, siteKey);
+        return;
+      }
       AppLogger.instance.warn('选集解析失败 ${ep.name}: $e',
           screen: '详情', operation: 'episode');
       ScaffoldMessenger.of(context).showSnackBar(

@@ -10,7 +10,6 @@ import '../../data/store.dart';
 import '../../engine/runtime.dart';
 import '../../engine/source_manager.dart';
 import 'search_board.dart';
-import 'source_category_rail.dart';
 
 /// 搜索页（猫源 fan-out，S01-S08）。代次保护 searchSerial 挡旧词迟到回调（S08）。
 class SearchPage extends StatefulWidget {
@@ -30,7 +29,6 @@ class _SearchPageState extends State<SearchPage> {
 
   int _searchSerial = 0;
   SearchProgress _progress = const SearchProgress(searched: 0, total: 0, found: 0, finished: true);
-  String _selectedKey = 'all';
   bool _searched = false;
 
   /// 站点清单直接读全局 Store（换源后 sourceChanged → Store.setSites 自动刷新）。
@@ -65,7 +63,6 @@ class _SearchPageState extends State<SearchPage> {
     final serial = ++_searchSerial; // 代次 +1，迟到回调作废。
     setState(() {
       _searched = true;
-      _selectedKey = 'all';
       _progress = const SearchProgress(searched: 0, total: 0, found: 0);
     });
     _consume(kw, serial);
@@ -103,14 +100,6 @@ class _SearchPageState extends State<SearchPage> {
     }
   }
 
-  Map<String, String> get _siteNames {
-    final map = <String, String>{};
-    for (final s in _sites) {
-      map[s.key] = s.displayName.isEmpty ? s.name : s.displayName;
-    }
-    return map;
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -132,26 +121,12 @@ class _SearchPageState extends State<SearchPage> {
             ),
           ),
           if (_searched)
+            // MiraPlay：一部剧一张聚合卡，无左侧源分栏。
             Expanded(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  SourceCategoryRail(
-                    sites: _sites,
-                    countsByKey: _countsBySite(),
-                    selectedKey: _selectedKey,
-                    onSelect: (key) => setState(() => _selectedKey = key),
-                  ),
-                  Expanded(
-                    child: SearchBoard(
-                      progress: _progress,
-                      selectedKey: _selectedKey,
-                      siteNames: _siteNames,
-                      onTapItem: widget.onTapItem,
-                      onRetry: () => _submit(_controller.text),
-                    ),
-                  ),
-                ],
+              child: SearchBoard(
+                progress: _progress,
+                onTapItem: widget.onTapItem,
+                onRetry: () => _submit(_controller.text),
               ),
             )
           else
@@ -163,13 +138,5 @@ class _SearchPageState extends State<SearchPage> {
         ],
       ),
     );
-  }
-
-  Map<String, int> _countsBySite() {
-    final counts = <String, int>{};
-    for (final item in _progress.entries) {
-      counts[item.siteKey] = (counts[item.siteKey] ?? 0) + 1;
-    }
-    return counts;
   }
 }
