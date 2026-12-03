@@ -47,6 +47,16 @@ class AppConfig {
   static const Duration matchSiteTimeout = Duration(seconds: 12);
   static const Duration matchTotalTimeout = Duration(seconds: 10);
 
+  /// R14 详情页探测策略：
+  /// 真机并发风暴实测（24 并发 × 93 源）触发上游反爬（request was banned /
+  /// socket hang up / TLS 断开），单请求 detail 却 100% 200 且 27 源有线路。
+  /// 故详情页只对「搜索已命中的同源条目」逐个 detail→play，不再全源重复 search；
+  /// 并发降到 4、单源 9s、整页 8s 软截止，命中源优先，凑够 6 条线路即收工。
+  static const int detailConcurrency = 4;
+  static const int detailTargetLines = 6;
+  static const Duration detailSiteTimeout = Duration(seconds: 9);
+  static const Duration detailTotalTimeout = Duration(seconds: 8);
+
   /// 搜索结果上限（软降权全展示，PRD S03/v60 keywordDefaultLimit=2000）。
   static const int searchDefaultLimit = 2000;
   static const int searchPerSourceLimit = 60;

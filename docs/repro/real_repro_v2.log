@@ -1,0 +1,51 @@
+真机源 config sites=96
+
+==========================================================================
+### nodejs_duoduo api=/spider/duoduo/3
+==========================================================================
+search: status=200 count=10 ms=2818
+  sample vod_id="/index.php/vod/detail/id/10043.html" name="斗破苍穹剧场版 双帝之战​‎"
+detail: status=200 ms=1525 body={"list":[{"vod_id":"/index.php/vod/detail/id/10043.html","vod_name":"斗破苍穹剧场版 双帝之战​‎","vod_pic":"https://i.imgs.ovh/2026/11/22/7dae21b08fe07e5d0ac2c7290dd84846.jpg","vod_year":"2026","vod_area":"国产","vod_actor":"TG@ucquark","vod_director":"TG@ucquark","vod_content":"🍁🍁夸克和谐严重，请优先观看百度(无需会员)，其次UC，四网盘持续同步更新，飞机频道ucquark⛱️⛱️️迦南学院上空，魂族与天府联盟为了传说中的陀舍古帝两军对峙。魂天帝利用古玉开启洞府，成帝机缘的争夺就此开始。魂天帝在虚无吞咽的帮助下成功获得帝品雏丹，而萧炎在争夺中生死不明。魂天帝成功晋升斗帝，带领魂族大军攻打天府联盟。在众人绝望之际，萧族的血脉产生异动。古元意识到萧炎可能正在突破斗帝，这也成为了所有人最后的希望。众人为萧炎争取成帝时间与魂天帝血战到底，萧炎不负众望，天神降临，双帝之战一触即发。"}]}
+detail(id=10043 extracted): status=404 ms=1351 body={"statusCode":404,"code":"ERR_BAD_REQUEST","error":"Not Found","message":"Request failed with status code 404"}
+
+==========================================================================
+### nodejs_labi api=/spider/labi/3
+==========================================================================
+search: status=200 count=9 ms=1608
+  sample vod_id="/index.php/vod/detail/id/10427.html" name="斗破苍穹年番"
+detail: status=200 ms=5001 body={"list":[{"vod_name":"斗破苍穹年番","vod_content":"三年之约后，萧炎终于在迦南学院见到了薰儿，此后他广交挚友并成立磐门；为继续提升实力以三上云岚宗为父复仇，他以身犯险深入天焚炼气塔吞噬陨落心炎……","vod_play_from":"夸克原画$$$夸克极速$$$百度原画$$$百度原画(无限)","vod_play_url":"[743.2MB]180x.mp4【D斗P苍q 2026/ximg】$eyJwcm92aWRlcklkIjoicXVhcmsiLCJzaGFyZUlkIjoiZjhkMmNiMTJkZDk1IiwiZmlsZUlkIjoiMTg0YmUzNTRhZmViNDIwYzhkOWU0NTYyYWIyYmM2ZDQiLCJuYW1lIjoiWzc0My4yTUJdMTgweC5tcDTjgJBE5paXUOiLjXEgMjAyNi94aW1n44CRIiwicGxheVRva2VuIjoie1wiZmlkXCI6XCIxODRiZTM1NGFmZWI0MjBjOGQ5ZTQ1NjJhYjJiYzZkNFwiLFwic2hhcmVGaWRUb2tlblwiOlwiODUzYjY5ZDE3MzIwYzQ5ZTdjNzA3NmJmNDJhNjY3YmRcIixcInNoYXJlSWRcIjpcImY4ZDJjYjEyZGQ5NVwiLFwic3Rva2VuXCI6XCJRSEZMNlhIUGxMa1JOckt6b3ZKWFVVK0FVa0lxcnJwUThRVGVESnJRcTRZPVwiLFwiZmlsZU5hbWVcIjpcIj
+detail(id=10427 extracted): status=404 ms=1273 body={"statusCode":404,"code":"ERR_BAD_REQUEST","error":"Not Found","message":"Request failed with status code 404"}
+
+==========================================================================
+### nodejs_huajuan api=/spider/huajuan/3
+==========================================================================
+search: status=200 count=6 ms=1383
+  sample vod_id="120" name="斗破苍穹年番"
+detail: status=200 ms=4559 body={"list":[{"vod_name":"斗破苍穹年番","vod_content":"三年之约后，萧炎终于在迦南学院见到了薰儿，此后他广交挚友并成立磐门；为继续提升实力以三上云岚宗为父复仇，他以身犯险深入天焚炼气塔吞噬陨落心炎…… 三年之约后，萧炎终于在迦南学院见到了薰儿，此后他广交挚友并成立磐门；为继续提升实力以三上云岚宗为父复仇，他以身犯险深入天焚炼气塔吞噬陨落心炎……","vod_play_from":"夸克原画$$$夸克极速$$$百度原画$$$百度原画(无限)","vod_play_url":"[702.0MB]E180.mp3【D .陡.坡.沧.琼.念.反（2022）】$eyJwcm92aWRlcklkIjoicXVhcmsiLCJzaGFyZUlkIjoiY2I4ODhmNWE4Yzg1IiwiZmlsZUlkIjoiOTcxNDE1MWFkZDhmNDJjOWE2Yzc1MDc0YjM1NjBjZTAiLCJuYW1lIjoiWzcwMi4wTUJdRTE4MC5tcDPjgJBEICAgLumZoS7lnaEu5rKnLueQvC7lv7Uu5Y+N77yIMjAyMu+8ieOAkSIsInBsYXlUb2tlbiI6IntcImZpZFwiOlwiOTcxNDE1MWFkZDhmNDJjOWE2Yzc1MDc0YjM1NjBjZTBcIixcInNoYXJlRmlkVG9rZW5cIjpcIjY1YmQ4ODQ1NzM5MTZlZTAxY2QwODBmYWQwZDBmOWNiXCIsXCJzaGFyZUlkXCI6XCJjYjg4OGY1YThjODVc
+
+==========================================================================
+### nodejs_guazi api=/spider/guazi/3
+==========================================================================
+search: status=500 count=0 ms=9324
+  raw={"statusCode":500,"error":"Internal Server Error","message":"瓜子接口失败 /App/Authentication/Device/signUp: forbidden"}
+
+==========================================================================
+### nodejs_guanying api=/spider/guanying/3
+==========================================================================
+search: status=200 count=20 ms=4785
+  sample vod_id="gy:eyJtb2RlIjoibW92aWUiLCJ2b2RJZCI6IktkWVl8dHYiLCJjYXRlSWQiOiJ0diIsIm5hbWUiOiLmlpfnoLToi43nqbkiLCJwaWMiOiJodHRwczovL2ltZy4xMjM0Y2RuLmNvbS9pbWcvdHYvS2RZWS8yNTYud2VicCJ9" name="斗破苍穹"
+detail: status=200 ms=1396 body={"list":[{"vod_id":"gy:eyJ2b2RJZCI6IktkWVl8dHYiLCJjYXRlSWQiOiJ0diIsIm5hbWUiOiLmlpfnoLToi43nqbkiLCJwaWMiOiJodHRwczovL2ltZy4xMjM0Y2RuLmNvbS9pbWcvdHYvS2RZWS8yNTYud2VicCIsInllYXIiOiIyMDE4IiwiY29udGVudCI6IiIsImFjdG9yIjoi5ZC056OKIOael+WFgSDmnY7msoEg6ZmI5qWa5rKzIOi+m+iKt+iVviDliJjnvo7lvaQg6IKW5oiYIOS8jeWYieaIkCDlva3mpZrnsqQg6LC35ZiJ6K+aIOiLj+mdkiDkuo7ojaPlhYkg5p2O6Iul5b2kIOadjuWtkOWzsCDlh4zmvYfogoMg5pu+5rGfIOmCseW/g+W/lyDlvpDlsJHlvLoiLCJkaXJlY3RvciI6IuS6juiNo+WFiSIsImFyZWEiOiLlpKfpmYYiLCJ0eXBlIjoi5aWH5bm7IOWPpOijhSIsIm1vZGUiOiJncm91cCIsInByb3ZpZGVyIjoicXVhcmsifQ==","vod_name":"夸克网盘","vod_pic":"https://xiuxiu-pro-new.meitudata.com/ai_quality/635815cf4dd3f01e56bcceda1ce95e28.png","vod_remarks":"22","
+
+==========================================================================
+### nodejs_appv7dashixiong api=/spider/appv7dashixiong/3
+==========================================================================
+search: status=200 count=20 ms=762
+  sample vod_id=550253 name="斗破苍穹年番"
+detail: status=200 ms=1021 body={"list":[{"vod_id":550253,"vod_name":"斗破苍穹年番","vod_pic":"https://img.alililibaba.uk/posters/3f/3f55d45dabf583fe5ac1ab7bc7b1df646b0c2897745eed81059cdfc146f3e0b6.jpg","vod_year":"2022","vod_area":"中国大陆","vod_actor":"不一,黑石稔,冯骏骅,陈奕雯,赵洋","vod_director":"","vod_content":"三年之约后，萧炎终于在迦南学院见到了薰儿，此后他广交挚友并成立磐门；为继续提升实力以三上云岚宗为父复仇，他以身犯险深入天焚炼气塔吞噬陨落心炎……","vod_play_from":"独家1$$$大师兄$$$独家2$$$独家3$$$独家4$$$独家5$$$独家6$$$TX$$$独家7$$$独家9$$$澳门人脉-勿信广告","vod_play_url":"第01集$MDLwbU2zr5dl7OgzczEPWlxnnUEgBJJ/q4eM+U60+YIMZRAtlhh417qxYVpPoqhkF2PbWWqAnnSXx3vY5cb64tOfhhDRWYnLUwNNX6Z9oho7hy/zLjikMzELigCtXgmuAQpYWI+9bcoJ9toK1BwwGuBj8oBV84rac5CNoRgo8sXt/K0/pap1Me9GEFOnLxZXLgBqnVtdNBVQ2R5wZi7X2I9GK8oncUaif8OY9eMmj5OWD4oV8WL0qYMC4Nb6
+
+==========================================================================
+### nodejs_wexYueYue api=/spider/wexYueYue/3
+==========================================================================
+search: status=200 count=21 ms=4275
+  sample vod_id=79932 name="斗破苍穹年番"
+detail: status=200 ms=2489 body={"list":[{"vod_id":"79932","vod_name":"斗破苍穹年番","vod_pic":"http://wim.xzjykj.com/upload/vod/20220731-1/00e2f2e6e8712f2592d0dcf4019a82f2.jpg","vod_year":"2022","vod_area":"中国大陆","vod_actor":"不一,陈奕雯,黑石稔,郭鸿博,v17-富贵","vod_director":"顾振华,林一帆,陈百俊","vod_content":"三年之约后,萧炎终于在迦南学院见到了薰儿,此后他广交挚友并成立磐门;为继续提升实力以三上云岚宗为父复仇,他以身犯险深入天焚炼气塔吞噬陨落心炎……","vod_tag":"动画,奇幻,冒险","vod_play_from":"《免费分享》","vod_play_url":"01$764792|||dd73cc382b7b66bf0534eed6934ab86d|||1796302090|||79932#02$764793|||72e0a8fa7ef0acfc7c0df48b1e34daa6|||1796302090|||79932#03$764795|||82696aecc4b26889d426f5a03d235604|||1796302090|||79932#4$767193|||f554d91bcf33f5b3e9e59a33f703deca|||1796302090|||79932#5$770526|||6061109907b82da50e0cba5529063bc5||

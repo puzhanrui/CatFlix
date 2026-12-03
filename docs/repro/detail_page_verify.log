@@ -1,0 +1,11 @@
+搜索已命中同源条目数=7（详情页只探测这些，不再全源扫）
+条目=["nodejs_duoduo:/index.php/vod/detail/id","nodejs_labi:/index.php/vod/detail/id","nodejs_huajuan:120","nodejs_appv7dashixiong:550253","nodejs_wexYueYue:79932","nodejs_pianku:pk:eyJtb2RlIjoibW92aWUiL","nodejs_bilibili:BV1S7C2YFEPq@11332734268"]
+
+=== R14 详情页策略结果 ===
+耗时=7766ms
+STAT={"detail200":6,"detail500":1,"detailTO":0,"play200":2,"play500":2}
+拿到线路的源=12 条线路
+  nodejs_appv7dashixiong | 独家1 | 221集 | https://v16-tiktokcdn-com.akamaized.net/9bcbe6af5fad36c8e15aeb9bce61b9
+  nodejs_wexYueYue | 《免费分享》 | 219集 | http://127.0.0.1:9990/spider/wexYueYue/3/proxy/yueyue/m3u8?domain=aHR0
+
+对比修前 R13 全源风暴: detail500=4, search500=10, detailTO=2, other=38, 无线路展示

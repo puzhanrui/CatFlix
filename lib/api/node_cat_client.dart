@@ -21,6 +21,7 @@ class DetailLine {
     required this.name,
     required this.token,
     required this.line,
+    this.episodes = const <DetailEpisode>[],
   });
 
   /// 线路名（对应 vod_play_from 的一段，play 的 flag）。
@@ -31,6 +32,43 @@ class DetailLine {
   final String token;
   /// 线路序号。
   final int line;
+  /// 该线路全部剧集（R14 详情页选集）；为空表示仅首集。
+  final List<DetailEpisode> episodes;
+}
+
+/// 单集（R14 详情页选集）。
+class DetailEpisode {
+  const DetailEpisode({required this.name, required this.token, required this.index});
+  final String name;
+  final String token;
+  final int index;
+}
+
+/// 影片详情聚合（R14）：一次 detail 同时产出元信息与播放线路。
+class VideoDetailInfo {
+  const VideoDetailInfo({
+    this.title = '',
+    this.pic = '',
+    this.year = '',
+    this.area = '',
+    this.actor = '',
+    this.director = '',
+    this.content = '',
+    this.remarks = '',
+    this.lines = const <DetailLine>[],
+  });
+
+  final String title;
+  final String pic;
+  final String year;
+  final String area;
+  final String actor;
+  final String director;
+  final String content;
+  final String remarks;
+  final List<DetailLine> lines;
+
+  bool get hasLines => lines.isNotEmpty;
 }
 
 /// 猫源业务客户端（N01-S08 数据入口）。
@@ -129,27 +167,32 @@ class NodeCatClient {
     return data is Map<String, dynamic> ? data : null;
   }
 
-  /// 解析 detail 中的播放线路与首集 token（R13 播放链路根因修复）。
-  ///
-  /// 兼容：线路字段在 detail.list[0]（实测主流）或顶层；
-  /// 字段名兼容 vod_play_from/play_from、vod_play_url/play_url。
-  /// UI 目前是线路级选择，故每条线路只取第一集。
-  Future<List<DetailLine>> detailLines(Site site, String id) async {
+  /// 一次 detail 同时产出元信息 + 线路（R14 详情页，避免元信息与线路各请求一次）。
+  Future<VideoDetailInfo?> fetchDetailInfo(Site site, String id) async {
     final data = await detail(site, id);
-    if (data == null) return const <DetailLine>[];
-    Map<String, dynamic> record = data;
+    if (data == null) return null;
+    return parseDetailInfo(data);
+  }
+
+  /// 兼容 detail.list[0]（实测主流）或顶层的字段取出。
+  static Map<String, dynamic> _detailRecord(Map<String, dynamic> data) {
     final list = data['list'];
     if (list is List && list.isNotEmpty) {
       final first = list.first;
-      if (first is Map<String, dynamic>) {
-        record = first;
-      } else if (first is Map) {
-        record = first.cast<String, dynamic>();
-      }
+      if (first is Map<String, dynamic>) return first;
+      if (first is Map) return first.cast<String, dynamic>();
     }
-    final rawFrom = (record['vod_play_from'] ?? record['play_from'] ?? '').toString();
-    final rawUrl = (record['vod_play_url'] ?? record['play_url'] ?? '').toString();
-    if (rawFrom.isEmpty || rawUrl.isEmpty) return const <DetailLine>[];
+    return data;
+  }
+
+  /// 纯解析：detail JSON -> VideoDetailInfo（元信息 + 每条线路的剧集列表）。
+  ///
+  /// 线路字段兼容 vod_play_from/play_from、vod_play_url/play_url；
+  /// 每条线路 `$$$` 分隔，集用 `#`，每集 `集名$token`。
+  static VideoDetailInfo parseDetailInfo(Map<String, dynamic> data) {
+    final rec = _detailRecord(data);
+    final rawFrom = (rec['vod_play_from'] ?? rec['play_from'] ?? '').toString();
+    final rawUrl = (rec['vod_play_url'] ?? rec['play_url'] ?? '').toString();
 
     // raw string 中 $ 无需转义，分隔符为字面 "$$$"。
     final flags = rawFrom
@@ -159,16 +202,43 @@ class NodeCatClient {
     final blocks = rawUrl.split(r'$$$');
     final lines = <DetailLine>[];
     for (var i = 0; i < blocks.length && i < flags.length; i++) {
-      final episodes = blocks[i].split('#').where((s) => s.isNotEmpty).toList(growable: false);
+      final eps = blocks[i].split('#').where((s) => s.isNotEmpty).toList(growable: false);
+      if (eps.isEmpty) continue;
+      final episodes = <DetailEpisode>[];
+      for (var j = 0; j < eps.length; j++) {
+        final sep = eps[j].indexOf('\$');
+        final name = sep >= 0 ? eps[j].substring(0, sep) : eps[j];
+        final token = sep >= 0 ? eps[j].substring(sep + 1) : eps[j];
+        if (token.isEmpty) continue;
+        episodes.add(DetailEpisode(name: name, token: token, index: j));
+      }
       if (episodes.isEmpty) continue;
-      final first = episodes.first;
-      final sep = first.indexOf('\$');
-      final name = sep >= 0 ? first.substring(0, sep) : first;
-      final token = sep >= 0 ? first.substring(sep + 1) : first;
-      if (token.isEmpty) continue;
-      lines.add(DetailLine(flag: flags[i], name: name, token: token, line: i));
+      lines.add(DetailLine(
+        flag: flags[i],
+        name: episodes.first.name,
+        token: episodes.first.token,
+        line: i,
+        episodes: List<DetailEpisode>.unmodifiable(episodes),
+      ));
     }
-    return lines;
+
+    return VideoDetailInfo(
+      title: (rec['vod_name'] ?? rec['name'] ?? '').toString(),
+      pic: (rec['vod_pic'] ?? rec['pic'] ?? '').toString(),
+      year: (rec['vod_year'] ?? rec['year'] ?? '').toString(),
+      area: (rec['vod_area'] ?? rec['area'] ?? '').toString(),
+      actor: (rec['vod_actor'] ?? rec['actor'] ?? '').toString(),
+      director: (rec['vod_director'] ?? rec['director'] ?? '').toString(),
+      content: (rec['vod_content'] ?? rec['content'] ?? '').toString(),
+      remarks: (rec['vod_remarks'] ?? rec['remarks'] ?? '').toString(),
+      lines: List<DetailLine>.unmodifiable(lines),
+    );
+  }
+
+  /// 兼容旧调用：仅取线路（内部走一次 detail）。
+  Future<List<DetailLine>> detailLines(Site site, String id) async {
+    final info = await fetchDetailInfo(site, id);
+    return info?.lines ?? const <DetailLine>[];
   }
 
   /// 播放：POST /spider/{key}/{type}/play {flag,id}（P04 多线路）。

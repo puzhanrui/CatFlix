@@ -25,6 +25,31 @@ class MatchCollector {
     }).toList();
   }
 
+  /// 给每个条目挂上「同片名跨源条目」列表（R14 详情页一次拿全源 id）。
+  ///
+  /// 按 groupKey 归组；仅在条目跨 ≥2 个源命中时填充（单源无需注入）。
+  /// 不修改原 buckets，返回新列表，避免影响软排序与计数。
+  List<VideoItem> _withAllSources(List<VideoItem> flat) {
+    final byGroup = <String, List<VideoItem>>{};
+    for (final it in flat) {
+      byGroup.putIfAbsent(it.groupKey, () => <VideoItem>[]).add(it);
+    }
+    return flat.map((it) {
+      final peers = byGroup[it.groupKey] ?? const <VideoItem>[];
+      // 只保留不同站点的条目（每源一个 id），命中源自身排首位。
+      final seen = <String>{};
+      final unique = <VideoItem>[];
+      if (it.siteKey.isNotEmpty && it.id.isNotEmpty) {
+        seen.add(it.siteKey);
+        unique.add(it);
+      }
+      for (final p in peers) {
+        if (seen.add(p.siteKey) && p.id.isNotEmpty) unique.add(p);
+      }
+      return it.copyWith(allSources: List<VideoItem>.unmodifiable(unique));
+    }).toList(growable: false);
+  }
+
   /// 全并发 fan-out，返回进度流（S01/S02）。单源独立超时（S07）。
   Stream<SearchProgress> fanOut(
     List<Site> sites,
@@ -98,7 +123,9 @@ class MatchCollector {
         total: total,
         found: found,
         entries: List<VideoItem>.unmodifiable(
-          buckets.values.expand((b) => b).take(AppConfig.searchDefaultLimit),
+          _withAllSources(buckets.values.expand((b) => b).toList())
+              .take(AppConfig.searchDefaultLimit)
+              .toList(growable: false),
         ),
         finished: false,
       );
@@ -123,7 +150,9 @@ class MatchCollector {
       total: total,
       found: found,
       entries: List<VideoItem>.unmodifiable(
-        softRank(buckets).take(AppConfig.searchDefaultLimit),
+        _withAllSources(softRank(buckets))
+            .take(AppConfig.searchDefaultLimit)
+            .toList(growable: false),
       ),
       finished: true,
     );

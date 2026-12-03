@@ -11,6 +11,10 @@ class VideoItem {
   final String categoryPrefix;
   /// 防重复用的分组键：同名片归一，v63 fallbackByKey 用。
   final String groupKey;
+  /// 同片名的跨源命中条目（R14 详情页）：每个源都已由搜索阶段拿到自己的
+  /// siteKey + id，详情页据此直接 detail→play，避免对全源重复 search 触发限流。
+  /// 首元素通常是本条目自身；为空时详情页回退为单源探测。
+  final List<VideoItem> allSources;
 
   const VideoItem({
     required this.id,
@@ -20,6 +24,7 @@ class VideoItem {
     this.siteKey = '',
     this.categoryPrefix = '',
     String? groupKey,
+    this.allSources = const <VideoItem>[],
   }) : groupKey = groupKey ?? title;
 
   factory VideoItem.fromJson(Map<String, dynamic> json, {String siteKey = '', String categoryPrefix = ''}) {
@@ -34,7 +39,12 @@ class VideoItem {
     );
   }
 
-  VideoItem copyWith({String? siteKey, String? categoryPrefix, String? groupKey}) => VideoItem(
+  VideoItem copyWith({
+    String? siteKey,
+    String? categoryPrefix,
+    String? groupKey,
+    List<VideoItem>? allSources,
+  }) => VideoItem(
         id: id,
         title: title,
         pic: pic,
@@ -42,6 +52,7 @@ class VideoItem {
         siteKey: siteKey ?? this.siteKey,
         categoryPrefix: categoryPrefix ?? this.categoryPrefix,
         groupKey: groupKey ?? this.groupKey,
+        allSources: allSources ?? this.allSources,
       );
 
   @override

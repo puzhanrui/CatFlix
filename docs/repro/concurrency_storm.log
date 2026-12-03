@@ -1,0 +1,31 @@
+sites=96
+并发=24（模拟真机3页面×8worker）
+耗时=20279ms
+STAT={
+  "detail200": 35,
+  "detail500": 4,
+  "detail404": 0,
+  "detail403": 0,
+  "detailTO": 2,
+  "search200": 69,
+  "search500": 10,
+  "searchTO": 7,
+  "linesFound": 27,
+  "other": 38
+}
+EXAMPLES={
+  "search500_nodejs_wogg": "getaddrinfo ENOTFOUND www.wogg.net",
+  "search500_nodejs_jutou": "socket hang up",
+  "search500_nodejs_zhinan4k": "socket hang up",
+  "search500_nodejs_duanjuweiguan": "Unexpected token < in JSON at position 0",
+  "search500_nodejs_animexifan": "稀饭|动漫地址初始化失败",
+  "detail500_nodejs_manjuhongguo": "红果详情为空",
+  "search500_nodejs_musicaikuwo": "socket hang up",
+  "search500_nodejs_musicailunhui": "getaddrinfo ENOTFOUND www.dj92.cc",
+  "detail500_nodejs_bilixiqu": "request was banned",
+  "detail500_nodejs_bilibili": "request was banned",
+  "detail500_nodejs_biliych": "request was banned",
+  "search500_nodejs_soaiquanpan": "全盘鉴权失败：HTTP 403",
+  "search500_nodejs_libvio": "LIBVIO 请求失败：HTTP 403",
+  "search500_nodejs_soaiqupanshe": "Client network socket disconnected before secure TLS connection was established"
+}

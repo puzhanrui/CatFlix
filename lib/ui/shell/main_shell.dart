@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../data/store.dart';
 import '../../widgets/theme.dart';
+import '../detail/video_detail_page.dart';
 import '../home/home_page.dart';
 import '../match/match_resources_page.dart';
 import '../search/search_page.dart';
@@ -30,7 +31,7 @@ class _TabDef {
 
 class _MainShellState extends State<MainShell> {
   // 顺序与 key 与 v63 selectedTabV3 一致，升级用户保留选中位置。
-  static final List<_TabDef> _tabs = <_TabDef>[
+  static const List<_TabDef> _tabs = <_TabDef>[
     _TabDef(key: 'video', label: '视频', icon: Icons.play_arrow_rounded),
     _TabDef(key: 'favorite', label: '收藏', icon: Icons.favorite_rounded),
     _TabDef(key: 'history', label: '历史', icon: Icons.history_rounded),
@@ -89,8 +90,9 @@ class _MainShellState extends State<MainShell> {
         return SearchPage(
           store: widget.store,
           onTapItem: (VideoItem item) {
+            // R14：搜索结果一步进入影片详情页（封面/简介/线路），不再跳纯线路页。
             Navigator.of(context).push(MaterialPageRoute<void>(
-              builder: (_) => MatchResourcesPage(store: widget.store, target: item),
+              builder: (_) => VideoDetailPage(store: widget.store, target: item),
             ));
           },
         );
