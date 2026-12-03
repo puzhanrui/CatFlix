@@ -1,148 +1,245 @@
-import UIKit
-import Flutter
+import 'package:flutter/material.dart';
 
-/// D3 诊断版触摸探针总开关：默认开启；发版时改为 false 即一键关闭整套原生探针。
-let kTouchProbeEnabled = true
+import '../../api/douban_service.dart';
+import '../../api/tmdb_service.dart';
+import '../../data/cache_store.dart' show CacheStore, MemoryPrefs;
+import '../../data/store.dart';
+import '../../core/models/video_item.dart';
+import 'carousel.dart';
+import 'home_model.dart';
 
-// 显式指定 ObjC 类名，保证 main.m 引用的 _OBJC_CLASS_$_AppDelegate 符号可解析。
-// 注意：Runner-Bridging-Header.h 不再 import AppDelegate.h，避免 Swift/ObjC 同名类冲突。
-// D3：遵循 UIGestureRecognizerDelegate，允许探针与 FlutterView 内部手势共存。
-@objc(AppDelegate) class AppDelegate: FlutterAppDelegate, UIGestureRecognizerDelegate {
-    /// 强持有自建 engine：确保 UI 渲染与插件注册共用同一个 engine 实例。
-    /// storyboard 模式下 FlutterViewController(initWithCoder:) 会私建 engine，
-    /// 与注册到 FlutterAppDelegate 的 engine 不一致，是本次触摸全失效的根因。
-    private var flutterEngine: FlutterEngine?
+/// 诊断版标识：让真机用户从首页标题一眼读出所装包名（v64-D3 = 原生触摸探针版）。
+const String kDiagVersion = 'v64-D3';
 
-    // === D3 原生触摸探针：完全绕过 Flutter，纯 UIKit 判定触摸是否到达原生层 ===
-    /// 强持有探针手势与计数标签，避免释放后无法更新计数。
-    private var touchProbeGesture: UITapGestureRecognizer?
-    private var touchProbeLabel: UILabel?
-    private var touchProbeTapCount: Int = 0
+/// 首页（视频 Tab，H01-H06）。首屏只走 TMDB/豆瓣，零 Node（H05）。
+class HomePage extends StatefulWidget {
+  const HomePage({super.key, required this.store, this.onTapItem});
 
-    override func application(
-        _ application: UIApplication,
-        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
-    ) -> Bool {
-        // 先调用 super，避免 FlutterAppDelegate 自建 window 覆盖 programmatic rootVC。
-        super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  final Store store;
 
-        // === 触摸全失效修复：改为 programmatic 标准启动（Flutter 官方推荐）===
-        // 1) 显式创建 engine 并 run，保证 engine 已 attach、Dart isolate 在运行，
-        //    方法通道/事件通道有活跃 binaryMessenger，触摸事件才能送达 widget 层。
-        let engine = FlutterEngine(name: "catflix")
-        engine.run()
-        flutterEngine = engine
+  /// 点击轮播大图 / 海报缩略图后的回调，由 MainShell 统一跳转到资源匹配页。
+  final void Function(VideoItem item)? onTapItem;
 
-        // 2) GeneratedPluginRegistrant 必须与 FlutterViewController 使用同一 engine。
-        //    旧代码注册到 self(FlutterAppDelegate)，落在另一个 engine 上，插件通道错配。
-        GeneratedPluginRegistrant.register(with: engine)
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
 
-        // 3) 4 个自定义插件同样注册到这个 engine。
-        //    Flutter 3.16 的 registrar(forPlugin:) 返回 optional，保留既有解包修复。
-        if let registrar = engine.registrar(forPlugin: "CatNodeRuntimePlugin") {
-            CatNodeRuntimePlugin.register(with: registrar)
-        }
-        if let registrar = engine.registrar(forPlugin: "CatHLSProxyPlugin") {
-            CatHLSProxyPlugin.register(with: registrar)
-        }
-        if let registrar = engine.registrar(forPlugin: "CatLogPlugin") {
-            CatLogPlugin.register(with: registrar)
-        }
-        if let registrar = engine.registrar(forPlugin: "CatConfigWebViewPlugin") {
-            CatConfigWebViewPlugin.register(with: registrar)
-        }
+class _HomePageState extends State<HomePage> {
+  late final HomeModel _model;
+  late final TmdbService _tmdb;
+  late final DoubanService _douban;
 
-        // 4) 手动创建 window 与 rootViewController，绕开 Main.storyboard。
-        //    工程无 SceneDelegate / UIApplicationSceneManifest，window 生命周期由 AppDelegate 管理。
-        //    使用显式 engine 构造 FlutterViewController，杜绝 initWithCoder 私建 engine。
-        let window = UIWindow(frame: UIScreen.main.bounds)
-        window.rootViewController = FlutterViewController(engine: engine, nibName: nil, bundle: nil)
-        self.window = window
-        window.makeKeyAndVisible()
+  static const List<String> _sections = <String>[
+    TmdbService.sectionWeekly,
+    TmdbService.sectionToday,
+    TmdbService.sectionHotTv,
+    TmdbService.sectionTopMovie,
+  ];
 
-        // 5) D3 诊断：programmatic window 就绪后安装纯原生触摸探针（完全绕过 Flutter）。
-        installTouchProbe(on: window)
+  @override
+  void initState() {
+    super.initState();
+    _tmdb = TmdbService();
+    _douban = DoubanService();
+    _model = HomeModel(_emptyCachePlaceholder());
+    _model.restoreFromCache(_sections);
+    _loadAll();
+  }
 
-        return true
+  /// 首版无 SharedPreferences 实例时用一个空壳 CacheStore 占位；真实实例由 App 注入。
+  CacheStore _emptyCachePlaceholder() => CacheStore(MemoryPrefs());
+
+  Future<void> _loadAll() async {
+    for (final section in _sections) {
+      await _model.refreshSection(section, () => _fetch(section));
     }
+  }
 
-    // MARK: - D3 原生触摸探针
-
-    /// 在 window 上挂载 native tap 手势 + 左上角计数标签。
-    /// 全部走 UIKit 响应链，不经 Flutter / MethodChannel，用于 100% 区分问题层：
-    /// 原生能收到点击 => 故障在 Flutter/engine 层；收不到 => 故障在 UIKit/系统触摸层。
-    private func installTouchProbe(on window: UIWindow) {
-        guard kTouchProbeEnabled else { return }
-
-        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTouchProbe(_:)))
-        tap.cancelsTouchesInView = false      // 绝不吞掉触摸，否则影响 Flutter 自身手势
-        tap.delaysTouchesBegan = false
-        tap.delaysTouchesEnded = false
-        tap.delegate = self                    // 允许与 FlutterView 内部手势同时识别
-        window.addGestureRecognizer(tap)
-        touchProbeGesture = tap
-
-        let label = UILabel()
-        let top = max(window.safeAreaInsets.top, 20) + 4
-        label.frame = CGRect(x: 8, y: top, width: 200, height: 30)
-        label.text = "TOUCH PROBE v64-D3: 0 taps"
-        label.textColor = .white
-        label.font = UIFont.systemFont(ofSize: 11)
-        label.backgroundColor = UIColor.black.withAlphaComponent(0.6)
-        label.textAlignment = .left
-        label.layer.cornerRadius = 4
-        label.clipsToBounds = true
-        label.isUserInteractionEnabled = false // 不干扰触摸命中
-        window.addSubview(label)
-        touchProbeLabel = label
-
-        NSLog("[TouchProbe] D3 原生触摸探针已安装（cancelsTouchesInView=false）")
+  Future<List<VideoItem>> _fetch(String section) {
+    if (_model.source == 'douban') {
+      return _douban.fetch(
+        section == TmdbService.sectionTopMovie
+            ? DoubanService.sectionTop
+            : section == TmdbService.sectionHotTv
+                ? DoubanService.sectionTv
+                : DoubanService.sectionHot,
+      );
     }
+    return _tmdb.fetch(section, category: _model.category);
+  }
 
-    /// 探针命中：计数 +1、更新标签、NSLog，并弹原生 alert。
-    @objc private func handleTouchProbe(_ gesture: UITapGestureRecognizer) {
-        guard kTouchProbeEnabled else { return }
+  void _switchSource(String? value) {
+    if (value == null) return;
+    setState(() {
+      _model.switchContext(newSource: value);
+      _model.restoreFromCache(_sections);
+    });
+    _loadAll();
+  }
 
-        touchProbeTapCount += 1
-        let point = gesture.location(in: window)
-        let tapCount = gesture.tapCount
-        let message = String(
-            format: "原生层收到点击 @ (%.0f,%.0f) tapCount=%ld",
-            Double(point.x), Double(point.y), tapCount
-        )
+  void _switchCategory(String? value) {
+    if (value == null) return;
+    setState(() {
+      _model.switchContext(newCategory: value);
+      _model.restoreFromCache(_sections);
+    });
+    _loadAll();
+  }
 
-        touchProbeLabel?.text = "TOUCH PROBE v64-D3: \(touchProbeTapCount) taps"
-        NSLog("[TouchProbe] #%ld %@", touchProbeTapCount, message)
+  @override
+  void dispose() {
+    _tmdb.dispose();
+    _douban.dispose();
+    super.dispose();
+  }
 
-        presentTouchProbeAlert(message: "\(message) · 累计 \(touchProbeTapCount) 次")
-    }
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _model,
+      builder: (context, _) {
+        return Scaffold(
+          appBar: AppBar(
+            title: const Text(
+              'CatFlix $kDiagVersion',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+            ),
+            actions: [
+              _dropdown(
+                value: _model.source,
+                items: const {
+                  'douban': '豆瓣首页',
+                  'tmdb': 'TMDB 首页',
+                },
+                onChanged: _switchSource,
+              ),
+              const SizedBox(width: 8),
+              _dropdown(
+                value: _model.category,
+                items: const {
+                  'all': '全部',
+                  'movie': '电影',
+                  'tv': '剧集',
+                },
+                onChanged: _switchCategory,
+              ),
+            ],
+          ),
+          body: RefreshIndicator(
+            onRefresh: () async => _loadAll(),
+            child: _model.hasLoaded ? _content() : _skeleton(),
+          ),
+        );
+      },
+    );
+  }
 
-    /// 主线程兜底呈现 alert；沿 presentedViewController 链取最顶层控制器，
-    /// 并校验其 view 在 window 层级中，避免 "view not in hierarchy" 崩溃。
-    private func presentTouchProbeAlert(message: String) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+  Widget _dropdown({
+    required String value,
+    required Map<String, String> items,
+    required void Function(String?) onChanged,
+  }) {
+    return DropdownButton<String>(
+      value: items.containsKey(value) ? value : items.keys.first,
+      dropdownColor: Theme.of(context).cardColor,
+      style: TextStyle(
+          color: Theme.of(context).colorScheme.onSurface, fontSize: 13),
+      underline: const SizedBox(),
+      items: items.entries
+          .map((e) =>
+              DropdownMenuItem<String>(value: e.key, child: Text(e.value)))
+          .toList(),
+      onChanged: onChanged,
+    );
+  }
 
-            let alert = UIAlertController(title: "TOUCH PROBE", message: message, preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "OK", style: .default, handler: nil))
+  Widget _content() {
+    final hero = _model.section(_sections[0]);
+    return ListView(
+      padding: const EdgeInsets.only(bottom: 24),
+      children: [
+        if (hero.isNotEmpty)
+          HeroCarousel(
+            items: hero.take(6).toList(),
+            resetKey: '${_model.source}.${_model.category}',
+            onTap: widget.onTapItem,
+          ),
+        for (final section in _sections) _section(section),
+      ],
+    );
+  }
 
-            var top: UIViewController? = self.window?.rootViewController
-            while let presented = top?.presentedViewController {
-                top = presented
-            }
-            guard let presenter = top, presenter.view.window != nil else {
-                NSLog("[TouchProbe] 无可呈现控制器（view 不在 window 层级），跳过 alert；计数与 NSLog 仍生效")
-                return
-            }
-            presenter.present(alert, animated: false, completion: nil)
-        }
-    }
+  Widget _section(String name) {
+    final items = _model.section(name);
+    if (items.isEmpty) return const SizedBox();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 16, 14, 8),
+          child: Row(
+            children: [
+              Text(name,
+                  style: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.bold)),
+              const SizedBox(width: 8),
+              Text('${items.length} 部作品',
+                  style: TextStyle(
+                      fontSize: 11,
+                      color: Theme.of(context)
+                          .colorScheme
+                          .onSurface
+                          .withOpacity(0.5))),
+            ],
+          ),
+        ),
+        SizedBox(
+          height: 150,
+          child: ListView.builder(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            itemCount: items.length > 12 ? 12 : items.length,
+            itemBuilder: (context, i) => _poster(items[i]),
+          ),
+        ),
+      ],
+    );
+  }
 
-    /// 允许探针手势与 FlutterView 内部手势（及其他原生手势）同时识别，互不吞并。
-    @objc func gestureRecognizer(
-        _ gestureRecognizer: UIGestureRecognizer,
-        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-    ) -> Bool {
-        return true
-    }
+  Widget _poster(VideoItem item) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => widget.onTapItem?.call(item),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: SizedBox(
+          width: 96,
+          child: Column(
+            children: [
+              Expanded(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: item.pic.isNotEmpty
+                      ? Image.network(item.pic,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) =>
+                              const ColoredBox(color: Colors.grey))
+                      : const ColoredBox(color: Colors.grey),
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(item.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _skeleton() {
+    return const Center(child: CircularProgressIndicator());
+  }
 }
