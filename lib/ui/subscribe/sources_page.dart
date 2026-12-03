@@ -139,6 +139,7 @@ class _SourcesPageState extends State<SourcesPage> {
         title: const Text('订阅与源'),
         actions: [
           IconButton(icon: const Icon(Icons.refresh), onPressed: _refreshCacheSize, tooltip: '刷新缓存'),
+          IconButton(icon: const Icon(Icons.article_outlined), tooltip: '日志中心', onPressed: () => Navigator.of(context).pushNamed('/logs')),
         ],
       ),
       floatingActionButton: FloatingActionButton(
