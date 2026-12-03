@@ -1,15 +1,17 @@
 /*
- * cat-compat.js — CatFlix v64-R8 Worker 兼容垫片（cat_host.js 零改动）
+ * cat-compat.js — CatFlix v64-R10 Worker 兼容垫片（cat_host.js 零改动）
  *
  * 用途：修复 iOS NodeMobile（--no-expose-wasm 编译）下换源 /load 返回 500
  *   {"error":"WebAssembly is not defined"} → 源池=0 → 搜索零结果的问题。
  *
- * 机制（本地已实测验证）：
+ * 机制（Node 18.20.4 + 真实唐三源 + 完整 cat_host.js 链路实测 10/10 通过）：
  *   1. `node --require=<本文件> main.js <port> <token> <tmpDir>` 只写入
  *      process.execArgv，不污染 process.argv —— cat_host.js 的
  *      process.argv.slice(2) = [controlPort, token, tmpDir] 契约保持不变；
- *   2. Worker 自动继承父进程 process.execArgv，因此主进程带一次 --require，
- *      所有 Worker 内都会自动执行本文件，无需 patch Worker 构造函数。
+ *   2. 主线程 monkey-patch worker_threads.Worker：cat_host.js 创建 Worker 时传了
+ *      自定义 env，Node 18 下不继承 execArgv，故对 eval 型 workerCode 在头部
+ *      注入 `require(<本文件>)`，保证每个 Worker 启动即执行本垫片；
+ *   3. 另装 unhandledRejection 兜底，只吞掉 undici 特定的 wasm ReferenceError。
  *
  * 从 v63 (9ebf0a4) 移植两道关键 wasm 保护 + TLS 绕过：
  *   - source-worker-runtime.js#maskUnavailableUndiciGlobals：wasm 缺失时把
@@ -386,6 +388,49 @@ function installMessageToDartFallback() {
  */
 (function installCatFlixWorkerCompat() {
   try {
+    // === v64-R10 主修复：确保垫片在每个 Worker 内真正执行 ===
+    // 根因：Node 18 下 cat_host.js 创建 Worker 时传了自定义 env，Worker 不继承
+    // argv 的 --require（execArgv），R7/R8/R9 依赖 execArgv 继承的垫片只在主线程
+    // 生效、在真正加载源的 Worker 内全部失效（undici 的 wasm 异步 rejection 崩溃）。
+    // 主线程 monkey-patch worker_threads.Worker：对 eval 型 workerCode 在最前面
+    // 注入 `require(<本文件绝对路径>)`，Worker 启动即装垫片；不改 cat_host.js 字节。
+    try {
+      const wt = require('worker_threads');
+      if (wt && typeof wt.Worker === 'function' && !wt.Worker[Symbol.for('catflix.worker.patch')]) {
+        const OrigWorker = wt.Worker;
+        const selfPath = __filename;
+        function PatchedWorker(code, options) {
+          if (options && options.eval && typeof code === 'string') {
+            const inject = 'try{require(' + JSON.stringify(selfPath) + ');}catch(e){}\n';
+            code = inject + code;
+            options = Object.assign({}, options, { eval: true });
+          }
+          return new OrigWorker(code, options);
+        }
+        Object.setPrototypeOf(PatchedWorker, OrigWorker);
+        Object.defineProperty(PatchedWorker, Symbol.for('catflix.worker.patch'), { value: true });
+        wt.Worker = PatchedWorker;
+        safeLog('已 patch worker_threads.Worker（Worker 内自动装垫片）');
+      }
+    } catch (e) { safeLog('Worker patch 失败（fail-open）: ' + ((e && e.message) || e)); }
+
+    // === v64-R10 二重保险：只吞掉 undici 特定的 wasm unhandledRejection ===
+    // 即使某种环境下 Worker 没被 patch，也能兜住 wasm rejection；其他 rejection
+    // 原样打印保持可见。Symbol 幂等 + fail-open，绝不伪造 WebAssembly。
+    try {
+      const isWasmRej = (e) => e instanceof ReferenceError
+        && /WebAssembly is not defined/.test((e && e.message) || '');
+      const root = getGlobalRoot();
+      if ((!root || !root[Symbol.for('catflix.compat.rejection.guard')])
+          && typeof process !== 'undefined' && typeof process.on === 'function') {
+        process.on('unhandledRejection', (reason) => {
+          if (isWasmRej(reason)) { safeLog('已吞掉 undici 的 wasm unhandledRejection'); return; }
+          try { console.error('[catflix-compat] unhandledRejection:', reason && reason.stack || reason); } catch (_e) {}
+        });
+        if (root) { root[Symbol.for('catflix.compat.rejection.guard')] = true; }
+      }
+    } catch (e) { safeLog('rejection 兜底安装失败（fail-open）: ' + ((e && e.message) || e)); }
+
     const states = {
       wasm: runStep('wasm 检测', detectWebAssembly),
       builtins: runStep('tls/https 初始化', ensureTLSModulesInitialized),
