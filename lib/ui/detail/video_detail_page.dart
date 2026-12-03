@@ -77,10 +77,10 @@ class _SkeletonBarState extends State<_SkeletonBar>
 /// 影片详情页（R14）：一步进入，封面 + 元信息 + 简介 + 线路/剧集选择。
 ///
 /// 交互对齐 MiraPlay：点搜索结果 → 直接进本页（不再跳纯线路页）。
-/// 探测策略（真机并发风暴实测驱动）：
-///   - 只对 target.allSources（搜索阶段已命中的同源条目）逐个 detail→play，
-///     每条已自带该源正确 id，绝不再对全源重复 search（那是 R13 真机全 500 的根因）。
-///   - 低并发 4 + 8s 软截止 + 命中源优先 + 够 6 条提前收工。
+/// 探测策略（用户确认「只显示点击的源」+ 真机并发风暴实测驱动）：
+///   - 只对被点击的 target 这一个源 detail→play：target 自带该源正确 siteKey + id，
+///     绝不混入其他源、不再对全源重复 search（那是 R13 真机全 500 的根因）。
+///   - 并发/软截止参数保留（单源下自然只有 1 个），无空转。
 ///   - detail 一次同时产出元信息与线路，元信息用首个成功源回填。
 ///   - 明确区分「源不可用（500/403/超时）」与「该片无线路（detail 200 但无线路）」。
 class VideoDetailPage extends StatefulWidget {
@@ -103,7 +103,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   VideoDetailInfo? _info;
   bool _loading = false;
   bool _sourceError = false; // 探测到源不可用（区别于片子本身无线路）
-  String _activeFilter = 'all';
+  bool _linesExpanded = false; // MiraPlay 式折叠区展开态（单源，默认收起）
 
   int _generation = 0;
   _DetailSession? _session;
@@ -177,15 +177,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     final startedAt = DateTime.now();
     final client = session.client;
 
-    // 命中源优先；每条都是搜索阶段拿到的「源+id」，无需再 search。
-    // 兜底：无 allSources（如非搜索入口）时用自身单源探测。
-    final baseSources = target.allSources.isNotEmpty
-        ? target.allSources
-        : <VideoItem>[target];
-    final sources = <VideoItem>[
-      for (final it in baseSources) if (it.siteKey == target.siteKey) it,
-      for (final it in baseSources) if (it.siteKey != target.siteKey) it,
-    ];
+    // 用户确认「只显示点击的源」：只用被点击的那一个源，绝不混入其他源。
+    // target 即搜索结果中该源的条目，自带正确 siteKey + 该源 id，协议原样传。
+    final sources = <VideoItem>[target];
     final allSites = widget.store.sites;
     Site? siteOf(VideoItem item) {
       for (final s in allSites) {
@@ -196,7 +190,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
 
     logger.info(
       '详情探测开始 gen=${session.generation} title=${target.title} '
-      '同源条目=${sources.length}（仅对这些源 detail→play，不重复 search）',
+      '单源探测 site=${target.siteKey}（仅此源 detail→play，不混入其他源）',
       screen: '详情',
       operation: 'detail-load',
     );
@@ -458,10 +452,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             SliverToBoxAdapter(
               child: EmptyState(
                 icon: Icons.play_arrow,
-                title: _sourceError ? '播放源暂时不可用' : '没有匹配到可播放线路',
+                title: _sourceError ? '该源暂时不可用' : '该源暂无可播放线路',
                 message: _sourceError
-                    ? '部分源请求失败或被限流，可稍后重试；已尝试的源见日志。'
-                    : '这些源中该片暂无可用线路。',
+                    ? '仅显示你选择的这个源，本次请求失败或被限流，可稍后重试。'
+                    : '仅显示你选择的这个源，该片在此源暂无可用线路。',
                 actionLabel: '重试',
                 onAction: _load,
               ),
@@ -518,7 +512,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             ? null
             : () => _playFirst(first.siteKey, first.line),
         icon: const Icon(Icons.play_arrow_rounded),
-        label: Text(first == null ? '线路加载中…' : '立即播放'),
+        label: Text(first == null
+            ? (_loading ? '线路加载中…' : '暂无线路')
+            : '立即播放'),
       ),
     );
   }
@@ -535,63 +531,41 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         screen: '详情', operation: 'instant-play');
   }
 
-  /// 线路区 slivers（来源 chip + 线路列表），从原 build 抽出。
+  /// MiraPlay 帧41：播放线路/选集收进默认折叠区（对应《免费分享》▾）。
+  /// 单源化后 _groups 最多 1 个，去掉「全部 + 各源」来源筛选横排。
+  /// 展开态由 _linesExpanded 跟踪，纯 UI 状态，不参与 generation/session 探测逻辑。
   List<Widget> _lineSlivers() {
-    final groups = _activeFilter == 'all'
-        ? _groups
-        : _groups.where((g) => g.siteKey == _activeFilter).toList();
+    final lineCount = _groups.fold<int>(0, (n, g) => n + g.results.length);
     return [
       SliverToBoxAdapter(
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          child: Row(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          child: ExpansionTile(
+            tilePadding: EdgeInsets.zero,
+            initiallyExpanded: _linesExpanded,
+            onExpansionChanged: (expanded) {
+              if (!mounted) return;
+              setState(() => _linesExpanded = expanded);
+            },
+            title: Text('播放线路 / 选集（$lineCount）',
+                style: Theme.of(context).textTheme.titleMedium),
             children: [
-              ChoiceChip(
-                label: const Text('全部'),
-                selected: _activeFilter == 'all',
-                onSelected: (_) => setState(() => _activeFilter = 'all'),
-              ),
-              const SizedBox(width: 8),
-              for (final g in _groups)
+              for (final g in _groups) ...[
                 Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: ChoiceChip(
-                    label: Text('${g.siteName} (${g.results.length})'),
-                    selected: _activeFilter == g.siteKey,
-                    onSelected: (_) => setState(() => _activeFilter = g.siteKey),
-                  ),
+                  padding: const EdgeInsets.only(top: 4, bottom: 2),
+                  child: Text(g.siteName,
+                      style: const TextStyle(fontWeight: FontWeight.bold)),
                 ),
+                for (final r in g.results)
+                  ListTile(
+                    dense: true,
+                    leading: const Icon(Icons.play_circle_outline),
+                    title: Text(_displayFlag(g.siteKey, r)),
+                    onTap: () => _onLineTap(r, g.siteKey),
+                  ),
+              ],
             ],
           ),
-        ),
-      ),
-      SliverList(
-        delegate: SliverChildBuilderDelegate(
-          (context, i) {
-            final g = groups[i];
-            return Card(
-              margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-              child: Padding(
-                padding: const EdgeInsets.all(10),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(g.siteName, style: const TextStyle(fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 6),
-                    for (final r in g.results)
-                      ListTile(
-                        dense: true,
-                        leading: const Icon(Icons.play_circle_outline),
-                        title: Text(_displayFlag(g.siteKey, r)),
-                        onTap: () => _onLineTap(r, g.siteKey),
-                      ),
-                  ],
-                ),
-              ),
-            );
-          },
-          childCount: groups.length,
         ),
       ),
     ];

@@ -9,7 +9,7 @@ import 'carousel.dart';
 import 'home_model.dart';
 
 /// 诊断版标识：让真机用户从首页标题一眼读出所装包名（v64-R2 = 回退到 416378d 可用基线）。
-const String kDiagVersion = 'v64-R16';
+const String kDiagVersion = 'v64-R17';
 
 /// 首页（视频 Tab，H01-H06）。首屏只走 TMDB/豆瓣，零 Node（H05）。
 class HomePage extends StatefulWidget {
