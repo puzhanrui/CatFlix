@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import '../core/config/app_config.dart';
+import '../core/logging/app_logger.dart';
 import '../core/models/search_entry.dart';
 import '../core/models/site.dart';
 import '../core/models/video_item.dart';
@@ -60,9 +61,12 @@ class MatchCollector {
         try {
           final items = await fetcher(site).timeout(AppConfig.searchTimeout);
           controller.add(SearchEntry(siteKey: site.key, items: items));
-        } catch (_) {
+          // 日志位于 add 之后：即便日志链路异常也不影响本源结果入流。
+          AppLogger.instance.info('源[${site.name}] 命中${items.length}条', screen: '搜索', operation: 'site');
+        } catch (e) {
           // 单源失败只弃该源，不刷 15s 错误满屏（G3）。
           controller.add(SearchEntry(siteKey: site.key, error: 'failed'));
+          AppLogger.instance.warn('源[${site.name}] 失败/超时: $e', screen: '搜索', operation: 'site-fail');
         }
       }());
     }

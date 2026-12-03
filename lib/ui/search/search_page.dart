@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../api/node_cat_client.dart';
+import '../../core/logging/app_logger.dart';
 import '../../core/models/search_entry.dart';
 import '../../core/models/site.dart';
 import '../../core/models/video_item.dart';
@@ -60,6 +61,7 @@ class _SearchPageState extends State<SearchPage> {
   void _submit(String keyword) {
     final kw = keyword.trim();
     if (kw.isEmpty) return;
+    AppLogger.instance.info('搜索开始 kw=$kw 源池=${_sites.length}', screen: '搜索', operation: 'submit');
     final serial = ++_searchSerial; // 代次 +1，迟到回调作废。
     setState(() {
       _searched = true;
@@ -70,6 +72,7 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   Future<void> _consume(String kw, int serial) async {
+    var emptyLogged = false; // 零结果告警每轮只记一次，避免重复远程上报。
     await for (final progress in _collector.fanOut(
       _sites,
       kw,
@@ -77,9 +80,26 @@ class _SearchPageState extends State<SearchPage> {
       serial: serial,
       currentSerial: () => _searchSerial,
     )) {
-      if (serial != _searchSerial) continue; // 旧词结果丢弃（S08）。
+      if (serial != _searchSerial) continue; // 旧词结果丢弃（S08），旧词也不记日志。
       if (!mounted) return;
       setState(() => _progress = progress);
+      // finished 快照且源池非空却零命中 → 告警（触发远程上报），每轮只记一次。
+      if (progress.finished && progress.found == 0 && progress.total > 0 && !emptyLogged) {
+        AppLogger.instance.warn(
+          '搜索零结果 kw=$kw 源池=${progress.total}',
+          screen: '搜索',
+          operation: 'empty',
+        );
+        emptyLogged = true;
+      }
+    }
+    // 流关闭即搜索完成：仅当前代次（未被新词取代）才记汇总，避免给旧词记日志。
+    if (serial == _searchSerial) {
+      AppLogger.instance.info(
+        '搜索完成 kw=$kw 已搜${_progress.searched}/${_progress.total} 命中${_progress.found}',
+        screen: '搜索',
+        operation: 'done',
+      );
     }
   }
 
