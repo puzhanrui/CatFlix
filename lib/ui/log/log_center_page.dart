@@ -3,11 +3,20 @@ import 'package:flutter/services.dart';
 
 import '../../core/channels/cat_bridge.dart';
 import '../../core/logging/app_logger.dart';
+import '../../core/logging/log_reporter.dart';
 
 /// 日志中心（L01/L02）：运行日志 + 引擎 stdout 诊断 + 崩溃快照，
 /// 一键复制 / 系统分享导出；敏感值 Dart 侧已脱敏（AppLogger.redact）。
-class LogCenterPage extends StatelessWidget {
+class LogCenterPage extends StatefulWidget {
   const LogCenterPage({super.key});
+
+  @override
+  State<LogCenterPage> createState() => _LogCenterPageState();
+}
+
+class _LogCenterPageState extends State<LogCenterPage> {
+  /// 远程上报开关的内存镜像，初值取 LogReporter 当前状态。
+  bool _uploadEnabled = LogReporter.instance.isEnabled;
 
   Future<String> _collect() async {
     final buffer = StringBuffer()
@@ -25,6 +34,11 @@ class LogCenterPage extends StatelessWidget {
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('已复制（敏感值已脱敏）')),
     );
+  }
+
+  void _onUploadChanged(bool value) {
+    LogReporter.instance.setEnabled(value);
+    setState(() => _uploadEnabled = value);
   }
 
   @override
@@ -55,21 +69,33 @@ class LogCenterPage extends StatelessWidget {
           ),
         ],
       ),
-      body: FutureBuilder<String>(
-        future: _collect(),
-        builder: (context, snap) {
-          if (!snap.hasData) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          final text = snap.data!;
-          if (text.trim().isEmpty) {
-            return const Center(child: Text('暂无日志'));
-          }
-          return SelectableText(
-            text,
-            style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
-          );
-        },
+      body: Column(
+        children: <Widget>[
+          SwitchListTile(
+            title: const Text('远程日志上传'),
+            subtitle: const Text('关闭后仅保留本地日志'),
+            value: _uploadEnabled,
+            onChanged: _onUploadChanged,
+          ),
+          Expanded(
+            child: FutureBuilder<String>(
+              future: _collect(),
+              builder: (context, snap) {
+                if (!snap.hasData) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+                final text = snap.data!;
+                if (text.trim().isEmpty) {
+                  return const Center(child: Text('暂无日志'));
+                }
+                return SelectableText(
+                  text,
+                  style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
+                );
+              },
+            ),
+          ),
+        ],
       ),
     );
   }

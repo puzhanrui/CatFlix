@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import '../channels/cat_bridge.dart';
+import 'log_reporter.dart';
 
 /// 日志级别，与原生 CatLogPlugin 对齐。
 enum LogLevel { debug, info, warn, error }
@@ -76,6 +77,21 @@ class AppLogger {
     }
     if (kDebugMode) debugPrint(line);
     CatBridge.instance.log(level.name, safe, screen: screen, operation: operation);
+    // warn/error 同步入队远程上报（fire-and-forget）；入队恒为 O(1) 且内部自行脱敏。
+    if (level == LogLevel.warn || level == LogLevel.error) {
+      try {
+        LogReporter.instance.enqueue(
+          level.name,
+          ts: ts,
+          screen: screen,
+          operation: operation,
+          message: safe,
+          stack: '',
+        );
+      } catch (_) {
+        // 日志链路自身异常绝不能影响本地日志与 App。
+      }
+    }
   }
 
   void debug(String message, {String screen = '', String operation = ''}) =>

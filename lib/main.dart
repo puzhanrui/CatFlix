@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
@@ -6,6 +8,7 @@ import 'app.dart';
 import 'core/channels/cat_bridge.dart';
 import 'core/config/app_config.dart';
 import 'core/logging/app_logger.dart';
+import 'core/logging/log_reporter.dart';
 import 'data/store.dart';
 import 'engine/runtime.dart';
 import 'engine/source_manager.dart';
@@ -130,4 +133,6 @@ Future<void> main() async {
     controlPort: AppConfig.controlPort,
     bootReport: guard.report,
   ));
+  // 远程日志上报：runApp 之后 fire-and-forget，绝不阻塞首帧与触控。
+  unawaited(LogReporter.instance.start());
 }
