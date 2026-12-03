@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'app.dart';
 import 'core/channels/cat_bridge.dart';
@@ -10,6 +12,8 @@ import 'core/config/app_config.dart';
 import 'core/logging/app_logger.dart';
 import 'core/logging/log_reporter.dart';
 import 'data/store.dart';
+import 'data/subscription_manager.dart';
+import 'data/subscription_script_cache.dart';
 import 'engine/runtime.dart';
 import 'engine/source_manager.dart';
 
@@ -74,6 +78,95 @@ class _BootGuard {
       );
 }
 
+/// 冷启动恢复上次激活的源（v64-R9）。
+///
+/// 全程 fire-and-forget：只读 SharedPreferences + 本地脚本缓存，绝不联网；
+/// 任何失败只记日志，不影响首帧与 UI。sourceChanged 监听已在 main() 中注册，
+/// loadFirst 成功后会自动 Store.setSites / setActiveSource。
+Future<void> _restoreLastActiveSource() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final subscriptions = SubscriptionManager(prefs);
+    final SubscriptionEntry? entry = subscriptions.active;
+    if (entry == null || entry.id.isEmpty) {
+      AppLogger.instance.info(
+        '冷启动恢复跳过：无 active 订阅',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+
+    final Uint8List? bytes = await SubscriptionScriptCache().read(entry.address);
+    if (bytes == null || bytes.isEmpty) {
+      // 缓存缺失就跳过：启动期不联网下载，避免拖慢首屏/耗流量。
+      AppLogger.instance.info(
+        '冷启动恢复跳过：${entry.id} 无本地缓存',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+
+    final manager = AppRuntime.instance.manager;
+    // 用户可能在恢复完成前手动换源；已有 active 时不覆盖用户的选择。
+    if (manager.hasActive || manager.isSwapping) {
+      AppLogger.instance.info(
+        '冷启动恢复跳过：用户已操作源 ${manager.activeId}',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+
+    final String? tmpDir = await AppRuntime.instance.bootstrap.ensureReady();
+    if (tmpDir == null) {
+      AppLogger.instance.error(
+        '冷启动恢复失败：引擎未就绪',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+
+    // ensureStarted 期间用户可能已手动换源，再判一次，避免覆盖用户选择。
+    if (manager.hasActive || manager.isSwapping) {
+      AppLogger.instance.info(
+        '冷启动恢复跳过：引擎就绪后检测到用户操作',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+
+    final SwapResult result = await manager.loadFirst(entry.id, bytes);
+    if (!result.ok) {
+      AppLogger.instance.error(
+        '冷启动恢复失败：${entry.id} ${result.error}',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+    AppLogger.instance.info(
+      '冷启动恢复成功：${entry.id} @ ${result.newPort}',
+      screen: '启动',
+      operation: 'restoreSource',
+    );
+  } catch (error, stack) {
+    // 兜底：恢复链路的任何异常都不能影响启动与 UI。
+    try {
+      AppLogger.instance.error(
+        '冷启动恢复异常: $error\n$stack',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+    } catch (_) {
+      // 日志系统自身不可用时静默。
+    }
+  }
+}
+
 Future<void> main() async {
   final guard = _BootGuard();
 
@@ -135,4 +228,7 @@ Future<void> main() async {
   ));
   // 远程日志上报：runApp 之后 fire-and-forget，绝不阻塞首帧与触控。
   unawaited(LogReporter.instance.start());
+  // 冷启动恢复上次 active 源（v64-R9）：runApp 之后 fire-and-forget，
+  // 不阻塞首帧；sourceChanged 监听已就绪，恢复成功会自动填充 sites。
+  unawaited(_restoreLastActiveSource());
 }

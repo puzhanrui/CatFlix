@@ -93,6 +93,31 @@ class SubscriptionScriptCache {
     return data;
   }
 
+  /// 按订阅地址读取最近一次缓存且自证通过的源字节（冷启动恢复 active 源用）。
+  ///
+  /// key 规则与 store 完全一致：索引以 md5 为 key、value.address 记录订阅地址，
+  /// 字节落在 {md5}.js。同一地址曾缓存多份时按 ts 由新到旧尝试，返回第一份
+  /// md5 自证通过的字节；无缓存或全部坏数据返回 null（调用方不得联网下载）。
+  Future<Uint8List?> read(String address) async {
+    await _ensureDir();
+    final candidates = _index.entries.where((entry) {
+      final value = entry.value;
+      return value is Map && value['address'] == address;
+    }).toList()
+      ..sort((a, b) {
+        final ta = DateTime.tryParse((a.value as Map)['ts']?.toString() ?? '') ??
+            DateTime.fromMillisecondsSinceEpoch(0);
+        final tb = DateTime.tryParse((b.value as Map)['ts']?.toString() ?? '') ??
+            DateTime.fromMillisecondsSinceEpoch(0);
+        return tb.compareTo(ta);
+      });
+    for (final candidate in candidates) {
+      final bytes = await readVerified(candidate.key);
+      if (bytes != null) return bytes;
+    }
+    return null;
+  }
+
   /// 总字节数（Y03 显示）。
   Future<int> totalSizeBytes() async {
     final dir = await _ensureDir();

@@ -102,7 +102,7 @@ class _SourcesPageState extends State<SourcesPage> {
       if (!mounted) return;
       AppLogger.instance.error('换源异常: $e', screen: '订阅', operation: 'swap');
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('换源失败，已保持当前源')),
+        SnackBar(content: Text('换源失败，已保持当前源：$e')),
       );
     } finally {
       if (mounted) setState(() => _swapping = false);
