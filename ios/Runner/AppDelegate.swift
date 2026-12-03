@@ -105,10 +105,9 @@ let kTouchProbeEnabled = true
 
         touchProbeTapCount += 1
         let point = gesture.location(in: window)
-        let tapCount = gesture.tapCount
         let message = String(
-            format: "原生层收到点击 @ (%.0f,%.0f) tapCount=%ld",
-            Double(point.x), Double(point.y), tapCount
+            format: "原生层收到点击 @ (%.0f,%.0f)",
+            Double(point.x), Double(point.y)
         )
 
         touchProbeLabel?.text = "TOUCH PROBE v64-D3: \(touchProbeTapCount) taps"
