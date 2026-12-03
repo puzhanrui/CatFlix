@@ -37,6 +37,16 @@ class AppConfig {
   static const Duration detailTimeout = Duration(seconds: 8);
   static const Duration playTimeout = Duration(seconds: 8);
 
+  /// 匹配页（点影片→选线路）探测策略。
+  /// 修前：93 源 × 8s 串行 = 最坏 744s 干转圈（真机 14s 无线路）。
+  /// 修后：并发 8、每源硬上限 12s、整页 10s 软截止先给已收线路、
+  /// 凑够 8 条线路提前收工、每源最多展示 4 条线路。
+  static const int matchConcurrency = 8;
+  static const int matchTargetLines = 8;
+  static const int matchLinesPerSite = 4;
+  static const Duration matchSiteTimeout = Duration(seconds: 12);
+  static const Duration matchTotalTimeout = Duration(seconds: 10);
+
   /// 搜索结果上限（软降权全展示，PRD S03/v60 keywordDefaultLimit=2000）。
   static const int searchDefaultLimit = 2000;
   static const int searchPerSourceLimit = 60;

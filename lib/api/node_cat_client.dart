@@ -8,6 +8,31 @@ import '../core/models/site.dart';
 import '../core/models/video_item.dart';
 import '../engine/source_manager.dart';
 
+/// 从 detail 解析出的“一条线路 + 首集 token”。
+///
+/// 真实猫源协议（本地 Node18 + 真实源实测）：
+///   detail -> {"list":[{"vod_play_from":"A$$$B",
+///                       "vod_play_url":"第01集$token#第02集$token$$$..."}]}
+///   play   -> {flag: "A", id: "token"} -> {url, header, ...}
+/// 即 play 需要的 id 是 detail 里的集 token，不是搜索结果的 vod_id。
+class DetailLine {
+  const DetailLine({
+    required this.flag,
+    required this.name,
+    required this.token,
+    required this.line,
+  });
+
+  /// 线路名（对应 vod_play_from 的一段，play 的 flag）。
+  final String flag;
+  /// 首集名称（仅用于展示）。
+  final String name;
+  /// 首集 token（play 的 id）。
+  final String token;
+  /// 线路序号。
+  final int line;
+}
+
 /// 猫源业务客户端（N01-S08 数据入口）。
 ///
 /// 所有请求 URL 都基于 SourceManager.activePort（动态端口唯一真相源），
@@ -102,6 +127,48 @@ class NodeCatClient {
   Future<Map<String, dynamic>?> detail(Site site, String id) async {
     final data = await post(site, 'detail', {'id': id}, timeout: AppConfig.detailTimeout);
     return data is Map<String, dynamic> ? data : null;
+  }
+
+  /// 解析 detail 中的播放线路与首集 token（R13 播放链路根因修复）。
+  ///
+  /// 兼容：线路字段在 detail.list[0]（实测主流）或顶层；
+  /// 字段名兼容 vod_play_from/play_from、vod_play_url/play_url。
+  /// UI 目前是线路级选择，故每条线路只取第一集。
+  Future<List<DetailLine>> detailLines(Site site, String id) async {
+    final data = await detail(site, id);
+    if (data == null) return const <DetailLine>[];
+    Map<String, dynamic> record = data;
+    final list = data['list'];
+    if (list is List && list.isNotEmpty) {
+      final first = list.first;
+      if (first is Map<String, dynamic>) {
+        record = first;
+      } else if (first is Map) {
+        record = first.cast<String, dynamic>();
+      }
+    }
+    final rawFrom = (record['vod_play_from'] ?? record['play_from'] ?? '').toString();
+    final rawUrl = (record['vod_play_url'] ?? record['play_url'] ?? '').toString();
+    if (rawFrom.isEmpty || rawUrl.isEmpty) return const <DetailLine>[];
+
+    // raw string 中 $ 无需转义，分隔符为字面 "$$$"。
+    final flags = rawFrom
+        .split(r'$$$')
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    final blocks = rawUrl.split(r'$$$');
+    final lines = <DetailLine>[];
+    for (var i = 0; i < blocks.length && i < flags.length; i++) {
+      final episodes = blocks[i].split('#').where((s) => s.isNotEmpty).toList(growable: false);
+      if (episodes.isEmpty) continue;
+      final first = episodes.first;
+      final sep = first.indexOf('\$');
+      final name = sep >= 0 ? first.substring(0, sep) : first;
+      final token = sep >= 0 ? first.substring(sep + 1) : first;
+      if (token.isEmpty) continue;
+      lines.add(DetailLine(flag: flags[i], name: name, token: token, line: i));
+    }
+    return lines;
   }
 
   /// 播放：POST /spider/{key}/{type}/play {flag,id}（P04 多线路）。
