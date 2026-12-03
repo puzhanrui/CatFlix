@@ -1,5 +1,5 @@
 /*
- * cat-compat.js — CatFlix v64-R7 Worker 兼容垫片（cat_host.js 零改动）
+ * cat-compat.js — CatFlix v64-R8 Worker 兼容垫片（cat_host.js 零改动）
  *
  * 用途：修复 iOS NodeMobile（--no-expose-wasm 编译）下换源 /load 返回 500
  *   {"error":"WebAssembly is not defined"} → 源池=0 → 搜索零结果的问题。
@@ -11,9 +11,15 @@
  *   2. Worker 自动继承父进程 process.execArgv，因此主进程带一次 --require，
  *      所有 Worker 内都会自动执行本文件，无需 patch Worker 构造函数。
  *
- * 从 v63 (9ebf0a4) CatFlix/nodejs-project/catflix-compat-shims.js 移植，
- * 只保留 Worker 内必需的最小集：sql.js/sqlite3 纯 JS 内存 stub、
- * WebAssembly 能力检测（检测但绝不伪造）、messageToDart 兜底。
+ * 从 v63 (9ebf0a4) 移植两道关键 wasm 保护 + TLS 绕过：
+ *   - source-worker-runtime.js#maskUnavailableUndiciGlobals：wasm 缺失时把
+ *     fetch/FormData/Headers/Request/Response/WebSocket 置 undefined，直接
+ *     delete（不读描述符）避免触发 undici 惰性 wasm 求值；
+ *   - source-worker-runtime.js#installCompatibilityGlobals：先 require('tls')
+ *     再 require('https')，并跳过因 wasm 缺失而抛 ReferenceError 的内置模块；
+ *   - catflix-compat-shims.js#installTLSVerificationBypass：订阅源 HTTPS 连通。
+ * 另保留 R7 的 sql.js/sqlite3 纯 JS 内存 stub、WebAssembly 能力检测
+ * （检测但绝不伪造）、messageToDart 兜底。
  *
  * 全部 try-catch + fail-open + Symbol 幂等：任何一步失败只 console.error，
  * 绝不 abort 猫源。不触碰 fs / NODE_PATH / cat_host.js / 源 index.js 字节。
@@ -25,6 +31,13 @@ const CATFLIX_TAG = '[catflix-compat]';
 // 使用独立命名空间 guard，避免与 engine-boot.js 或其他历史 shim 的 Symbol 冲突。
 const CATFLIX_LOAD_GUARD = Symbol.for('catflix.compat.sql.load.guard');
 const CATFLIX_MESSAGE_GUARD = Symbol.for('catflix.compat.messageToDart.guard');
+const CATFLIX_UNDICI_MASK_GUARD = Symbol.for('catflix.compat.undici.mask.guard');
+const CATFLIX_TLS_BYPASS_GUARD = Symbol.for('catflix.compat.tls.bypass.guard');
+const CATFLIX_BUILTIN_WASM_GUARD = Symbol.for('catflix.compat.builtin.wasm.guard');
+// Module._load 上的函数守卫会被后装的 hook 遮住（链式包裹），再用全局 Symbol
+// 记一份安装状态，保证重复 require 本文件时幂等。
+const CATFLIX_SQL_INSTALLED = Symbol.for('catflix.compat.sql.installed');
+const CATFLIX_BUILTIN_WASM_INSTALLED = Symbol.for('catflix.compat.builtin.wasm.installed');
 
 function safeLog(message) {
   try {
@@ -53,6 +66,199 @@ function detectWebAssembly() {
     if (isWebAssemblyUsable(root.WebAssembly)) { return 'native'; }
     return 'native-partial';
   } catch (e) {
+    return 'failed';
+  }
+}
+
+/// 统一取全局对象；新安装步骤共用，避免重复 try。
+function getGlobalRoot() {
+  try {
+    if (typeof globalThis !== 'undefined') { return globalThis; }
+    if (typeof global !== 'undefined') { return global; }
+  } catch (_e) {}
+  return null;
+}
+
+/**
+ * v63 source-worker-runtime.js#maskUnavailableUndiciGlobals 的等价实现。
+ * --no-expose-wasm 下 fetch/Response 等仍是 undici 的惰性 getter，读取属性
+ * 描述符都可能启动 wasm 异步编译且异常无法同步捕获；直接 delete 不求值。
+ * 置 undefined 后旧源会走 node-fetch 兼容回退。绝不伪造 WebAssembly。
+ */
+function maskUnavailableUndiciGlobals() {
+  try {
+    const root = getGlobalRoot();
+    if (!root) { return 'no-global'; }
+    if (root[CATFLIX_UNDICI_MASK_GUARD]) { return 'already'; }
+    if (typeof root.WebAssembly !== 'undefined') {
+      root[CATFLIX_UNDICI_MASK_GUARD] = true;
+      return 'native-wasm-present';
+    }
+    const names = ['fetch', 'FormData', 'Headers', 'Request', 'Response', 'WebSocket'];
+    let masked = 0;
+    for (const name of names) {
+      try {
+        // 关键：只 delete，不读取属性描述符 / 不访问 getter 值。
+        if (delete root[name]) {
+          Object.defineProperty(root, name, {
+            configurable: true,
+            enumerable: false,
+            writable: true,
+            value: undefined,
+          });
+          masked += 1;
+        }
+      } catch (_e) {
+        // 非可配置宿主属性无法安全替换，保持原样由运行时决定可用性。
+      }
+    }
+    root[CATFLIX_UNDICI_MASK_GUARD] = true;
+    return `masked:${masked}/${names.length}`;
+  } catch (e) {
+    safeLog('undici 全局置空失败（fail-open）: ' + ((e && e.message) || e));
+    return 'failed';
+  }
+}
+
+/**
+ * v63 installCompatibilityGlobals 的初始化顺序：先公开入口 tls 再 https。
+ * 若先碰到 _tls_wrap 会在循环依赖期间把未完成导出留在缓存里，导致后续
+ * 所有 HTTPS 都缺 tls.createSecureContext。
+ */
+function ensureTLSModulesInitialized() {
+  const states = [];
+  for (const name of ['tls', 'https']) {
+    try {
+      require(name);
+      states.push(`${name}=ok`);
+    } catch (e) {
+      safeLog(`${name} 初始化失败（fail-open）: ` + ((e && e.message) || e));
+      states.push(`${name}=failed`);
+    }
+  }
+  return states.join(',');
+}
+
+/**
+ * v63 catflix-compat-shims.js#installTLSVerificationBypass 原样移植。
+ * NODE_TLS_REJECT_UNAUTHORIZED=0 + globalAgent / Agent.prototype / https
+ * request/get 入参三处兜底；Symbol 幂等 + 全程 try-catch。
+ */
+function installTLSVerificationBypass() {
+  try {
+    const root = getGlobalRoot();
+    if (root && root[CATFLIX_TLS_BYPASS_GUARD]) { return 'already'; }
+    try { process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'; } catch (_e) {}
+    try {
+      const https = require('https');
+      const httpMod = require('http');
+      [https && https.globalAgent, httpMod && httpMod.globalAgent].forEach(function (agent) {
+        try {
+          if (agent && agent.options && typeof agent.options.rejectUnauthorized !== 'boolean') {
+            agent.options.rejectUnauthorized = false;
+          }
+        } catch (_e) {}
+      });
+      const agentProto = https && https.Agent && https.Agent.prototype;
+      if (agentProto && !Object.prototype.hasOwnProperty.call(agentProto, 'rejectUnauthorized')) {
+        Object.defineProperty(agentProto, 'rejectUnauthorized', {
+          configurable: true, writable: true, value: false,
+        });
+      }
+    } catch (_e) {}
+    try {
+      const https = require('https');
+      ['request', 'get'].forEach(function (name) {
+        const original = https[name];
+        if (typeof original !== 'function' || original[CATFLIX_TLS_BYPASS_GUARD]) { return; }
+        const patched = function () {
+          const args = Array.prototype.slice.call(arguments);
+          try {
+            const first = args[0];
+            const firstIsURL = (typeof URL !== 'undefined') && (first instanceof URL);
+            if (first && typeof first === 'object' && !firstIsURL) {
+              if (typeof first.rejectUnauthorized !== 'boolean') { first.rejectUnauthorized = false; }
+              const agent = first.agent;
+              if (agent && agent.options && typeof agent.options.rejectUnauthorized !== 'boolean') {
+                agent.options.rejectUnauthorized = false;
+              }
+            } else if (typeof first === 'string' && args.length > 1) {
+              const opts = args[1];
+              const optsIsURL = (typeof URL !== 'undefined') && (opts instanceof URL);
+              if (opts && typeof opts === 'object' && !optsIsURL
+                  && typeof opts.rejectUnauthorized !== 'boolean') {
+                opts.rejectUnauthorized = false;
+              }
+            }
+          } catch (_e) {}
+          return Reflect.apply(original, this, args);
+        };
+        Object.defineProperty(patched, CATFLIX_TLS_BYPASS_GUARD, { value: true });
+        https[name] = patched;
+      });
+    } catch (_e) {}
+    if (root) { root[CATFLIX_TLS_BYPASS_GUARD] = true; }
+    safeLog('已绕过 TLS 证书校验（NODE_TLS_REJECT_UNAUTHORIZED=0）');
+    return 'installed';
+  } catch (e) {
+    safeLog('TLS 绕过安装失败（fail-open）: ' + ((e && e.message) || e));
+    return 'failed';
+  }
+}
+
+/**
+ * v63 枚举 builtinModules 时的 wasm ReferenceError 跳过策略的等价实现。
+ * R7 workerCode 不枚举内置模块，但源 index.js 自己 require 内置模块时仍可能
+ * 触发同一错误；这里只在「wasm 缺失 + 该错误 + 内置模块」三者同时满足时
+ * 吞掉异常并返回空对象 stub，其他异常一律原样抛出（不吞错）。
+ */
+function installBuiltinWasmGuard() {
+  try {
+    const Module = require('module');
+    if (!Module || typeof Module._load !== 'function') { return 'no-module'; }
+    const root = getGlobalRoot();
+    if ((root && root[CATFLIX_BUILTIN_WASM_INSTALLED])
+        || Module._load[CATFLIX_BUILTIN_WASM_GUARD]) {
+      return 'already';
+    }
+    const builtins = Object.create(null);
+    try {
+      const list = Module.builtinModules || [];
+      for (const name of list) { builtins[name] = true; }
+    } catch (_e) {}
+    const originalLoad = Module._load;
+    const guardedLoad = function (request, parent, isMain) {
+      try {
+        return Reflect.apply(originalLoad, this, arguments);
+      } catch (error) {
+        const root = getGlobalRoot();
+        const wasmAbsent = !!root && typeof root.WebAssembly === 'undefined';
+        const isWasmError = error instanceof ReferenceError
+          && /WebAssembly is not defined/.test((error && error.message) || '');
+        const bare = (typeof request === 'string') ? request.replace(/^node:/, '') : '';
+        if (wasmAbsent && isWasmError && builtins[bare]) {
+          safeLog(`跳过依赖 WebAssembly 的内置模块: ${request}`);
+          return {};
+        }
+        throw error;
+      }
+    };
+    Object.defineProperty(guardedLoad, CATFLIX_BUILTIN_WASM_GUARD, { value: true });
+    Module._load = guardedLoad;
+    if (root) { root[CATFLIX_BUILTIN_WASM_INSTALLED] = true; }
+    return 'installed';
+  } catch (e) {
+    safeLog('内置模块 wasm 守卫安装失败（fail-open）: ' + ((e && e.message) || e));
+    return 'failed';
+  }
+}
+
+/// 单步执行器：任一步骤即便漏出异常也只记录，后续步骤继续安装。
+function runStep(name, fn) {
+  try {
+    return fn();
+  } catch (e) {
+    safeLog(`${name} 异常（fail-open，继续安装）: ` + ((e && e.message) || e));
     return 'failed';
   }
 }
@@ -125,7 +331,10 @@ function installSQLModuleFallbackIfNeeded() {
   try {
     const Module = require('module');
     if (!Module || typeof Module._load !== 'function') { return 'no-module'; }
-    if (Module._load[CATFLIX_LOAD_GUARD]) { return 'already'; }
+    const root = getGlobalRoot();
+    if ((root && root[CATFLIX_SQL_INSTALLED]) || Module._load[CATFLIX_LOAD_GUARD]) {
+      return 'already';
+    }
     const originalLoad = Module._load;
     const stub = createMemoryDatabaseStub();
     const guardedLoad = function (request, parent, isMain) {
@@ -143,6 +352,7 @@ function installSQLModuleFallbackIfNeeded() {
     };
     Object.defineProperty(guardedLoad, CATFLIX_LOAD_GUARD, { value: true });
     Module._load = guardedLoad;
+    if (root) { root[CATFLIX_SQL_INSTALLED] = true; }
     return 'installed';
   } catch (e) {
     safeLog('sql.js 兜底安装失败（fail-open）: ' + (e && e.message || e));
@@ -170,24 +380,36 @@ function installMessageToDartFallback() {
 
 /**
  * 模块加载即自动安装（IIFE），不依赖外部调用。
- * 只检测 wasm 能力，从不写 globalThis.WebAssembly。
+ * 顺序严格对齐 v63：tls→https 初始化 → TLS 绕过 → undici 置空 → sql stub
+ * → 内置模块 wasm 守卫 → messageToDart 兜底。只检测 wasm 能力，从不写
+ * globalThis.WebAssembly。
  */
 (function installCatFlixWorkerCompat() {
   try {
     const states = {
-      wasm: detectWebAssembly(),
-      sql: installSQLModuleFallbackIfNeeded(),
-      messageToDart: installMessageToDartFallback(),
+      wasm: runStep('wasm 检测', detectWebAssembly),
+      builtins: runStep('tls/https 初始化', ensureTLSModulesInitialized),
+      tlsBypass: runStep('TLS 绕过', installTLSVerificationBypass),
+      undici: runStep('undici 置空', maskUnavailableUndiciGlobals),
+      sql: runStep('sql stub', installSQLModuleFallbackIfNeeded),
+      builtinWasmGuard: runStep('内置模块 wasm 守卫', installBuiltinWasmGuard),
+      messageToDart: runStep('messageToDart 兜底', installMessageToDartFallback),
     };
     safeLog(`已安装: wasm=${states.wasm}（不伪造） `
-      + `sql=${states.sql} messageToDart=${states.messageToDart}`);
+      + `tls=${states.builtins}/${states.tlsBypass} undici=${states.undici} `
+      + `sql=${states.sql} 内置模块守卫=${states.builtinWasmGuard} `
+      + `messageToDart=${states.messageToDart}`);
   } catch (e) {
-    safeLog('安装异常（fail-open，绝不 abort 源）: ' + (e && e.message || e));
+    safeLog('安装异常（fail-open，绝不 abort 源）: ' + ((e && e.message) || e));
   }
 })();
 
 module.exports = {
   detectWebAssembly,
+  maskUnavailableUndiciGlobals,
+  ensureTLSModulesInitialized,
+  installTLSVerificationBypass,
+  installBuiltinWasmGuard,
   createMemoryDatabaseStub,
   installSQLModuleFallbackIfNeeded,
   installMessageToDartFallback,
