@@ -6,10 +6,14 @@ import Darwin
 
 /// Node 宿主原生插件（T02）：dlopen NodeMobile → node_start(argc, argv)。
 /// 移植 v63 NodeRunner 的 dlopen/dlsym/argv 构造范式（已验证 worker_threads 可用）。
-/// argv = ["node", hostJsPath, controlPort, token, tmpDir]，
-/// 对应 cat_host.js 的 process.argv.slice(2) = [controlPort, token, tmpDir]。
+/// argv = ["node", "--require=<tmpDir>/cat-compat.js", hostJsPath, controlPort, token, tmpDir]，
+/// --require 只进入 process.execArgv（Worker 自动继承），不污染 process.argv；
+/// 对应 cat_host.js 的 process.argv.slice(2) = [controlPort, token, tmpDir]（契约不变）。
 final class CatNodeRuntimePlugin: NSObject, FlutterPlugin {
     private typealias NodeStartFunc = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32
+
+    /// Worker 兼容垫片文件名，与 lib/engine/engine_bootstrap.dart 的 kCatCompatFileName 对齐。
+    private static let compatFileName = "cat-compat.js"
 
     private let lock = NSLock()
     private var launchGuard = false
@@ -116,20 +120,35 @@ final class CatNodeRuntimePlugin: NSObject, FlutterPlugin {
             }
             setvbuf(stdout, nil, _IOLBF, 0)
 
-            // argv: ["node", hostJsPath, controlPort, token, tmpDir]
+            // v64-R7：Worker 兼容垫片。--require 作为独立 argv 元素插在 hostJsPath 之前。
+            // 关键机制（已实测）：--require=<js> 只写入 process.execArgv，不污染 process.argv；
+            // Worker 自动继承 process.execArgv，主进程带一次即可让所有 Worker 自动装垫片。
+            // 路径含空格安全：预切好的 C 字符串数组元素，不会再被分词（v63 engine-boot 同理）。
+            // 文件名与 lib/engine/engine_bootstrap.dart 的 kCatCompatFileName 对齐。
+            let compatPath = (tmpDir as NSString).appendingPathComponent(CatNodeRuntimePlugin.compatFileName)
+            let compatExists = FileManager.default.fileExists(atPath: compatPath)
+            if !compatExists {
+                self.diag("compat.js 缺失，跳过 --require（fail-open）")
+            }
+
+            // argv: ["node", --require?, hostJsPath, controlPort, token, tmpDir]
             // cat_host.js: process.argv.slice(2) = [controlPort, token, tmpDir]（契约不变）。
             var arg0 = strdup("node")
+            var argRequire: UnsafeMutablePointer<CChar>? = compatExists ? strdup("--require=\(compatPath)") : nil
             var arg1 = strdup(hostJsPath)
             var arg2 = strdup(String(controlPort))
             var arg3 = strdup(token)
             var arg4 = strdup(tmpDir)
-            var args: [UnsafeMutablePointer<CChar>?] = [arg0, arg1, arg2, arg3, arg4, nil]
-            self.diag("node_start argv: node <host.js> \(controlPort) <token> \(tmpDir)")
+            var args: [UnsafeMutablePointer<CChar>?] = [arg0]
+            if let requireArg = argRequire { args.append(requireArg) }
+            args.append(contentsOf: [arg1, arg2, arg3, arg4, nil])
+            let requireDesc = compatExists ? "--require=<compat.js> " : ""
+            self.diag("node_start argv: node \(requireDesc)<host.js> \(controlPort) <token> \(tmpDir)")
 
             let result = args.withUnsafeMutableBufferPointer { buf in
                 nodeStart(Int32(buf.count - 1), buf.baseAddress)
             }
-            free(arg0); free(arg1); free(arg2); free(arg3); free(arg4)
+            free(arg0); free(argRequire); free(arg1); free(arg2); free(arg3); free(arg4)
             dlclose(handle)
             self.diag("node_start 返回 \(result)")
         }

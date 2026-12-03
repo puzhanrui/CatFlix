@@ -7,6 +7,10 @@ import 'package:path_provider/path_provider.dart';
 import '../core/logging/app_logger.dart';
 import 'source_manager.dart';
 
+/// Worker 兼容垫片文件名：原生 argv 的 --require 指向 tmpDir 下同名文件，
+/// 两侧必须保持一致（ios/Runner/Plugins/CatNodeRuntimePlugin.swift）。
+const String kCatCompatFileName = 'cat-compat.js';
+
 /// 引擎启动引导（T02/T05 集成）：
 /// 1. 从 assets 读 cat_host.js 字节（真抄件，不改字节）落到文件系统；
 /// 2. 调 SourceManager.ensureStarted（dlopen + node_start + /ping）。
@@ -38,6 +42,19 @@ class EngineBootstrap {
         try {
           final bootData = await rootBundle.load('assets/engine/engine-boot.js');
           await bootFile.writeAsBytes(bootData.buffer.asUint8List(), flush: true);
+        } on FlutterError {
+          // 垫片缺失不阻塞宿主启动。
+        }
+      }
+      // v64-R7：Worker 兼容垫片（sql.js 内存 stub + wasm 检测，绝不伪造）。
+      // 原生 argv 的 --require 指向同名落地文件；两侧常量必须对齐。
+      // 照抄 bootFile 落地写法，fail-open：资产缺失不阻塞宿主启动，
+      // 原生侧检测不到文件会跳过 --require。
+      final compatFile = File('$tmpDir/$kCatCompatFileName');
+      if (!await compatFile.exists()) {
+        try {
+          final compatData = await rootBundle.load('assets/engine/$kCatCompatFileName');
+          await compatFile.writeAsBytes(compatData.buffer.asUint8List(), flush: true);
         } on FlutterError {
           // 垫片缺失不阻塞宿主启动。
         }

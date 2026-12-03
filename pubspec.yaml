@@ -47,6 +47,8 @@ flutter:
     # 引擎层（真抄）：cat_host.js 逐字节一致，CI 加 shasum -a 256 断言。
     - assets/engine/cat_host.js
     - assets/engine/engine-boot.js
+    # v64-R7 Worker 兼容垫片（sql.js 内存 stub；--require 落地用）。
+    - assets/engine/cat-compat.js
     # Python 引擎（真抄，首版随包预留、阶段 C 启用）。
     - assets/engine/python/main.py
     - assets/engine/python/runner.py
