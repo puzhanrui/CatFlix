@@ -8,6 +8,9 @@ import '../../core/models/video_item.dart';
 import 'carousel.dart';
 import 'home_model.dart';
 
+/// 诊断版标识：让真机用户从首页标题一眼读出所装包名（v64-R2 = 回退到 416378d 可用基线）。
+const String kDiagVersion = 'v64-R2';
+
 /// 首页（视频 Tab，H01-H06）。首屏只走 TMDB/豆瓣，零 Node（H05）。
 class HomePage extends StatefulWidget {
   const HomePage({super.key, required this.store});
@@ -94,7 +97,7 @@ class _HomePageState extends State<HomePage> {
       builder: (context, _) {
         return Scaffold(
           appBar: AppBar(
-            title: const Text('CatFlix'),
+            title: const Text('CatFlix $kDiagVersion'),
             actions: [
               _dropdown(
                 value: _model.source,
