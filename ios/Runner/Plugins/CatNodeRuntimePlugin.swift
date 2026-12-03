@@ -49,68 +49,93 @@ final class CatNodeRuntimePlugin: NSObject, FlutterPlugin {
 
     // MARK: - 唯一启动路径（single-flight）
 
+    /// 受理引擎启动（同步签名保持不变，Flutter 侧契约不变）。
+    ///
+    /// 关键修复：node_start 因宿主常驻控制端点永不返回，绝不能在 Flutter method
+    /// channel 回调线程里同步调用——否则 result(_:) 永不回调、Dart 侧 engineStart
+    /// 的 await 永久挂起。此处只做 single-flight 检查 + 拉起后台线程，立即返回 true
+    /// 表示“启动已受理”；真正的 dlopen/dlsym/setenv/chdir/node_start 全部移入
+    /// 名为 catflix.node 的后台线程（照搬 v63 已验证范式）。引擎是否真就绪由
+    /// Dart 侧 engineStart 之后的 ping() 轮询 /ping 判定，该链路保持不变。
     private func start(controlPort: Int, token: String, tmpDir: String, hostJsPath: String) -> Bool {
         lock.lock()
         if launchGuard {
             lock.unlock()
-            diag("node_start 已调用过，跳过二次 dlopen（双份 V8 危险）")
+            diag("node_start 已受理，跳过二次 dlopen（双份 V8 危险）")
             return true
         }
         launchGuard = true
         lock.unlock()
 
-        guard let frameworkPath = Self.nodeFrameworkPath() else {
-            diag("找不到 NodeMobile.framework")
-            releaseLaunchGuard() // B6：失败回滚，允许后续重试
-            return false
-        }
-        guard let handle = dlopen(frameworkPath, RTLD_NOW | RTLD_LOCAL) else {
-            let err = String(cString: dlerror())
-            diag("dlopen 失败: \(err)")
-            releaseLaunchGuard() // B6
-            return false
-        }
-        guard let symbol = dlsym(handle, "node_start") else {
-            let err = String(cString: dlerror())
-            diag("dlsym node_start 失败: \(err)")
+        let thread = Thread { [weak self] in
+            guard let self = self else { return }
+
+            guard let frameworkPath = CatNodeRuntimePlugin.nodeFrameworkPath() else {
+                self.diag("找不到 NodeMobile.framework")
+                self.releaseLaunchGuard() // 失败回滚，允许后续重试
+                return
+            }
+            guard let handle = dlopen(frameworkPath, RTLD_NOW | RTLD_LOCAL) else {
+                let err = String(cString: dlerror())
+                self.diag("dlopen 失败: \(err)")
+                self.releaseLaunchGuard()
+                return
+            }
+            guard let symbol = dlsym(handle, "node_start") else {
+                let err = String(cString: dlerror())
+                self.diag("dlsym node_start 失败: \(err)")
+                dlclose(handle)
+                self.releaseLaunchGuard()
+                return
+            }
+            let nodeStart = unsafeBitCast(symbol, to: NodeStartFunc.self)
+
+            // 与 cat_host.js 契约：env 与 cwd。
+            // cat_host.js 启动即 fs.mkdirSync(process.env.NODE_PATH)，故 NODE_PATH 必须指向 tmpDir。
+            setenv("TMPDIR", tmpDir, 1)
+            setenv("HOME", tmpDir, 1)
+            setenv("NODE_ENV", "production", 1)
+            setenv("NODE_NO_WARNINGS", "1", 1)
+            setenv("HOST", "127.0.0.1", 1)
+            setenv("NODE_PATH", tmpDir, 1)
+            // controlPort 即 cat_host.js 的动态控制端口（argv[2]），环境变量指向同一端口，
+            // 让 Worker 内的源脚本能读到宿主端口；不臆造新端口。
+            setenv("PORT", String(controlPort), 1)
+            setenv("DEV_HTTP_PORT", String(controlPort), 1)
+            setenv("CATFLIX_CONTROL_PORT", String(controlPort), 1)
+            // v63 明确：绝不用 NODE_OPTIONS 注入 --require（路径含空格会被分词截断），此处清除残留。
+            unsetenv("NODE_OPTIONS")
+            tmpDir.withCString { chdir($0) }
+
+            // stdout 重定向到文件，避免污染 Flutter 日志。
+            let logPath = (tmpDir as NSString).appendingPathComponent("node-stdout.log")
+            try? FileManager.default.removeItem(atPath: logPath)
+            logPath.withCString { p in
+                _ = freopen(p, "a", stdout)
+                _ = freopen(p, "a", stderr)
+            }
+            setvbuf(stdout, nil, _IOLBF, 0)
+
+            // argv: ["node", hostJsPath, controlPort, token, tmpDir]
+            // cat_host.js: process.argv.slice(2) = [controlPort, token, tmpDir]（契约不变）。
+            var arg0 = strdup("node")
+            var arg1 = strdup(hostJsPath)
+            var arg2 = strdup(String(controlPort))
+            var arg3 = strdup(token)
+            var arg4 = strdup(tmpDir)
+            var args: [UnsafeMutablePointer<CChar>?] = [arg0, arg1, arg2, arg3, arg4, nil]
+            self.diag("node_start argv: node <host.js> \(controlPort) <token> \(tmpDir)")
+
+            let result = args.withUnsafeMutableBufferPointer { buf in
+                nodeStart(Int32(buf.count - 1), buf.baseAddress)
+            }
+            free(arg0); free(arg1); free(arg2); free(arg3); free(arg4)
             dlclose(handle)
-            releaseLaunchGuard() // B6
-            return false
+            self.diag("node_start 返回 \(result)")
         }
-        let nodeStart = unsafeBitCast(symbol, to: NodeStartFunc.self)
-
-        // 与 cat_host.js 契约：env 与 cwd。
-        setenv("TMPDIR", tmpDir, 1)
-        setenv("HOME", tmpDir, 1)
-        setenv("NODE_ENV", "production", 1)
-        setenv("NODE_NO_WARNINGS", "1", 1)
-        setenv("HOST", "127.0.0.1", 1)
-        tmpDir.withCString { chdir($0) }
-
-        // stdout 重定向到文件，避免污染 Flutter 日志；engine-boot 垫片可选注入。
-        let logPath = (tmpDir as NSString).appendingPathComponent("node-stdout.log")
-        try? FileManager.default.removeItem(atPath: logPath)
-        logPath.withCString { p in
-            _ = freopen(p, "a", stdout)
-            _ = freopen(p, "a", stderr)
-        }
-        setvbuf(stdout, nil, _IOLBF, 0)
-
-        // argv: ["node", hostJsPath, controlPort, token, tmpDir]
-        var arg0 = strdup("node")
-        var arg1 = strdup(hostJsPath)
-        var arg2 = strdup(String(controlPort))
-        var arg3 = strdup(token)
-        var arg4 = strdup(tmpDir)
-        var args: [UnsafeMutablePointer<CChar>?] = [arg0, arg1, arg2, arg3, arg4, nil]
-        diag("node_start argv: node <host.js> \(controlPort) <token> \(tmpDir)")
-
-        let result = args.withUnsafeMutableBufferPointer { buf in
-            nodeStart(Int32(buf.count - 1), buf.baseAddress)
-        }
-        free(arg0); free(arg1); free(arg2); free(arg3); free(arg4)
-        dlclose(handle)
-        diag("node_start 返回 \(result)")
+        thread.name = "catflix.node"
+        thread.stackSize = 8 * 1024 * 1024
+        thread.start()
         return true
     }
 
