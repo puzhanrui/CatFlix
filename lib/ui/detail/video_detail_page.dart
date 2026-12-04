@@ -1099,6 +1099,30 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     return null;
   }
 
+  /// 选集按钮标签（R23）：只显示短集号，不显示完整网盘文件名。
+  ///
+  /// 真实 name 形如 "[743.2MB]180x.mp4【D斗P苍q 2026/ximg】"，整串塞进 5 列
+  /// 小胶囊会被 maxLines:1 + ellipsis 裁成视觉上的空框。这里优先提取集号数字，
+  /// 提取不到时用序号兜底，保证按钮上一定有可读文字。仅用于显示，不影响播放。
+  String _episodeLabel(DetailEpisode ep, int i) {
+    final name = ep.name;
+    final patterns = <RegExp>[
+      RegExp(r'第(\d+)集'),
+      RegExp(r'(\d+)x', caseSensitive: false),
+      RegExp(r'E(\d+)', caseSensitive: false),
+      RegExp(r'^\[[^\]]*\]\s*(\d+)'),
+      RegExp(r'^\s*(\d+)'),
+    ];
+    for (final re in patterns) {
+      final m = re.firstMatch(name);
+      final num = m?.group(1);
+      if (num != null && num.isNotEmpty) {
+        return num.length > 4 ? num.substring(0, 4) : num;
+      }
+    }
+    return '${i + 1}';
+  }
+
   /// 点线路：有多集先弹选集，单集直接进播放页。
   void _onLineTap(PlayResult line, String siteKey) {
     final episodes = _lineEpisodes[_episodeKey(siteKey, line.line)] ??
@@ -1146,7 +1170,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                       borderRadius: BorderRadius.circular(20),
                     ),
                   ),
-                  child: Text(episodes[i].name,
+                  child: Text(_episodeLabel(episodes[i], i),
                       maxLines: 1, overflow: TextOverflow.ellipsis),
                 ),
               ),
