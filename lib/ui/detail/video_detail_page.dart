@@ -122,6 +122,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   bool _descExpanded = false; // 简介展开/收起
   bool _favorite = false; // 本地收藏态（Store 暂无收藏机制，不做持久化）
   int _activeCardIndex = 0; // 线路区「上一集/下一集」的轻量游标
+  // R20：横滑卡片列表的控制器，仅供「上一集/下一集」滚动联动，不参与任何播放逻辑。
+  final ScrollController _cardScrollController = ScrollController();
 
   int _generation = 0;
   _DetailSession? _session;
@@ -143,6 +145,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       session.client.dispose();
       _session = null;
     }
+    _cardScrollController.dispose();
     super.dispose();
   }
 
@@ -816,6 +819,15 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       _cardHint(delta < 0 ? '已经是第一集' : '已经是最后一集');
       return;
     }
+    // R20：横滑列表跟随游标滚到目标卡片；控制器未挂载时跳过，原反馈不变。
+    if (_cardScrollController.hasClients) {
+      final itemWidth = (MediaQuery.of(context).size.width - 28) * 0.45 + 10;
+      _cardScrollController.animateTo(
+        itemWidth * next,
+        duration: const Duration(milliseconds: 250),
+        curve: Curves.easeOut,
+      );
+    }
     _cardHint('已选中：${cards[next].fileName}（${next + 1}/${cards.length}）');
   }
 
@@ -887,7 +899,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
 
   /// R19 #6/#7：MiraPlay 式常驻线路区（去掉默认折叠 ExpansionTile）。
   /// 一行：左侧线路下拉（当前线路名）+ 右侧 搜索/上一集/下一集/更多；
-  /// 下方直接显示两列卡片网格（默认展开），普通线路选集入口收在其后。
+  /// 下方直接显示横向滑动卡片列表（默认展开），普通线路选集入口收在其后。
   /// 展开态/线路筛选均为纯 UI 状态，不参与 generation/session 探测逻辑。
   /// 旗标展示串隔离：卡片 flag 直接来自 detail 原始 flag，不经任何展示加工。
   List<Widget> _lineSlivers() {
@@ -902,6 +914,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       _selectedCardLine = '';
     }
     final visible = _visibleCards;
+    // R20：卡片宽约可用宽度（屏宽减左右各 14 内边距）的 45%，
+    // 一屏可见 2 张 + 第 3 张露边角（MiraPlay 横滑形态）。
+    final cardWidth = (MediaQuery.of(context).size.width - 28) * 0.45;
+    final cardHeight = cardWidth * 1.15;
 
     return [
       SliverToBoxAdapter(
@@ -981,20 +997,29 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                 ],
               ),
               const SizedBox(height: 10),
-              // R19 #7：两列卡片网格默认直接展示（纯缩略图，无遮挡播放图标）。
+              // R20：MiraPlay 式横向滑动卡片列表（往左滑看后面，非两列网格）。
               if (visible.isNotEmpty)
-                GridView.builder(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  padding: EdgeInsets.zero,
-                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 2,
-                    mainAxisSpacing: 12,
-                    crossAxisSpacing: 12,
-                    childAspectRatio: 1.15,
+                SizedBox(
+                  height: cardHeight,
+                  child: ListView.builder(
+                    controller: _cardScrollController,
+                    scrollDirection: Axis.horizontal,
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    padding: const EdgeInsets.only(right: 14),
+                    itemCount: visible.length,
+                    itemBuilder: (context, i) => Row(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        SizedBox(
+                          width: cardWidth,
+                          height: cardHeight,
+                          child: _resourceCardTile(visible[i]),
+                        ),
+                        const SizedBox(width: 10),
+                      ],
+                    ),
                   ),
-                  itemCount: visible.length,
-                  itemBuilder: (context, i) => _resourceCardTile(visible[i]),
                 ),
               // 无预解析直链的普通线路仍保留原选集入口（多集剧集），收在卡片后。
               for (final g in _groups)
@@ -1019,8 +1044,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     ];
   }
 
-  /// R19 #7：MiraPlay 式资源卡片 = 圆角封面缩略图（无播放图标遮挡）
-  /// + 下方一行文件名（含 [size] 前缀，如 `[743.2MB]180x.mp4…`）。
+  /// R20：MiraPlay 式资源卡片 = 圆角封面缩略图（BoxFit.cover，无播放图标遮挡）
+  /// + 下方最多两行文件名（含 [size] 前缀，如 `[743.2MB]180x.mp4…`）。
   Widget _resourceCardTile(ResourceCard card) {
     final label = card.name.isNotEmpty
         ? card.name
@@ -1049,7 +1074,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
               child: Text(
                 label,
-                maxLines: 1,
+                maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontSize: 12, color: Colors.white70),
               ),
