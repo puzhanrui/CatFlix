@@ -26,25 +26,75 @@ class DetailLine {
 
   /// 线路名（对应 vod_play_from 的一段，play 的 flag）。
   final String flag;
+
   /// 首集名称（仅用于展示）。
   final String name;
+
   /// 首集 token（play 的 id）。
   final String token;
+
   /// 线路序号。
   final int line;
+
   /// 该线路全部剧集（R14 详情页选集）；为空表示仅首集。
   final List<DetailEpisode> episodes;
 }
 
 /// 单集（R14 详情页选集）。
 class DetailEpisode {
-  const DetailEpisode({required this.name, required this.token, required this.index});
+  const DetailEpisode(
+      {required this.name, required this.token, required this.index});
   final String name;
   final String token;
   final int index;
 }
 
-/// 影片详情聚合（R14）：一次 detail 同时产出元信息与播放线路。
+/// 资源卡片（R18）：detail 里一条「文件名$token」条目即一张卡片。
+///
+/// 网盘源（如 nodejs_duoduo 的「迅雷原画」）真实结构：
+///   vod_play_from = "迅雷原画"
+///   vod_play_url  = "[71.2MB]片头.mp4【...】$<base64 网盘凭证>"
+///                   "#[55.9MB]片尾.mp4【...】$<base64 网盘凭证>#..."
+/// token 并非直链，需点击时再 play(flag, token) 解析；因此展示层不能依赖
+/// play 预解析成功与否来决定是否展示资源（未登录网盘时 play 会返回 500）。
+class ResourceCard {
+  const ResourceCard({
+    required this.flag,
+    required this.name,
+    required this.fileName,
+    required this.size,
+    required this.token,
+    required this.line,
+    required this.index,
+    this.cover = '',
+  });
+
+  /// 线路名 / 原始协议 flag（play 回传用，绝不拼展示后缀）。
+  final String flag;
+
+  /// 原始条目名（含大小与【】说明），如 "[71.2MB]片头.mp4【...】"。
+  final String name;
+
+  /// 提取的文件名，如 "片头.mp4"。
+  final String fileName;
+
+  /// 提取的大小标签，如 "71.2MB"；无则为空。
+  final String size;
+
+  /// play 的 id（网盘 base64 凭证或普通集 token）。
+  final String token;
+
+  /// 线路序号。
+  final int line;
+
+  /// 该线路内的条目序号。
+  final int index;
+
+  /// 卡片封面缩略图（detail.vod_pic，detail 无逐资源缩略图时兜底）。
+  final String cover;
+}
+
+/// 影片详情聚合（R14/R18）：一次 detail 同时产出元信息、播放线路与资源卡片。
 class VideoDetailInfo {
   const VideoDetailInfo({
     this.title = '',
@@ -56,6 +106,7 @@ class VideoDetailInfo {
     this.content = '',
     this.remarks = '',
     this.lines = const <DetailLine>[],
+    this.resources = const <ResourceCard>[],
   });
 
   final String title;
@@ -68,7 +119,11 @@ class VideoDetailInfo {
   final String remarks;
   final List<DetailLine> lines;
 
+  /// 从线路条目展开的资源卡片（R18 详情页卡片网格数据源）。
+  final List<ResourceCard> resources;
+
   bool get hasLines => lines.isNotEmpty;
+  bool get hasResources => resources.isNotEmpty;
 }
 
 /// 猫源业务客户端（N01-S08 数据入口）。
@@ -136,7 +191,10 @@ class NodeCatClient {
       throw HttpFailure('HTTP ${resp.statusCode}');
     }
     final decoded = jsonDecode(resp.body);
-    if (decoded is Map && decoded['message'] != null && decoded['list'] == null && decoded['url'] == null) {
+    if (decoded is Map &&
+        decoded['message'] != null &&
+        decoded['list'] == null &&
+        decoded['url'] == null) {
       // Fastify 404/路由错误：{"message":"Route ... not found"}，只弃该源。
       throw HttpFailure(decoded['message'].toString());
     }
@@ -146,11 +204,15 @@ class NodeCatClient {
   /// 搜索：POST /spider/{key}/{type}/search {kw,wd,key}。
   /// 猫源生态不同版本分别读取 body.wd / body.key / body.kw，三者同时携带以兼容。
   Future<List<VideoItem>> search(Site site, String keyword) async {
-    final data = await post(site, 'search', {
-      'kw': keyword,
-      'wd': keyword,
-      'key': keyword,
-    }, timeout: AppConfig.searchTimeout);
+    final data = await post(
+        site,
+        'search',
+        {
+          'kw': keyword,
+          'wd': keyword,
+          'key': keyword,
+        },
+        timeout: AppConfig.searchTimeout);
     if (data is! Map) return const [];
     final list = data['list'];
     if (list is! List) return const [];
@@ -163,7 +225,8 @@ class NodeCatClient {
 
   /// 详情：POST /spider/{key}/{type}/detail {id}。
   Future<Map<String, dynamic>?> detail(Site site, String id) async {
-    final data = await post(site, 'detail', {'id': id}, timeout: AppConfig.detailTimeout);
+    final data = await post(site, 'detail', {'id': id},
+        timeout: AppConfig.detailTimeout);
     return data is Map<String, dynamic> ? data : null;
   }
 
@@ -185,14 +248,38 @@ class NodeCatClient {
     return data;
   }
 
-  /// 纯解析：detail JSON -> VideoDetailInfo（元信息 + 每条线路的剧集列表）。
+  /// 从「[71.2MB]片头.mp4【说明】」提取展示用文件名与大小标签。
+  /// 保留“[size]”前缀在 name 内（与 MiraPlay 卡片一致），另给独立字段便于 UI 布局。
+  static Map<String, String> _parseResourceLabel(String rawName) {
+    final name = rawName.trim();
+    final sizeMatch = RegExp(r'^\[([^\]]+)\]').firstMatch(name);
+    final size = sizeMatch?.group(1) ?? '';
+    // 去掉大小前缀与【...】说明，得到干净文件名。
+    var fileName =
+        sizeMatch != null ? name.substring(sizeMatch.end).trim() : name;
+    final bracket = fileName.indexOf('【');
+    if (bracket >= 0) fileName = fileName.substring(0, bracket).trim();
+    return {'size': size, 'fileName': fileName.isEmpty ? name : fileName};
+  }
+
+  /// 纯解析：detail JSON -> VideoDetailInfo（元信息 + 每条线路的剧集列表 + 资源卡片）。
   ///
   /// 线路字段兼容 vod_play_from/play_from、vod_play_url/play_url；
-  /// 每条线路 `$$$` 分隔，集用 `#`，每集 `集名$token`。
+  /// 下载/网盘线路兼容 vod_down_from/vod_down_url（R18：部分源把资源放这里）。
+  /// 每条线路 `$$$` 分隔，集/资源用 `#`，每集 `集名$token`。
   static VideoDetailInfo parseDetailInfo(Map<String, dynamic> data) {
     final rec = _detailRecord(data);
-    final rawFrom = (rec['vod_play_from'] ?? rec['play_from'] ?? '').toString();
-    final rawUrl = (rec['vod_play_url'] ?? rec['play_url'] ?? '').toString();
+    final pic = (rec['vod_pic'] ?? rec['pic'] ?? '').toString();
+
+    // R18：优先播放线路；若为空则回退下载/网盘线路字段。
+    var rawFrom = (rec['vod_play_from'] ?? rec['play_from'] ?? '').toString();
+    var rawUrl = (rec['vod_play_url'] ?? rec['play_url'] ?? '').toString();
+    if (rawFrom.isEmpty || rawUrl.isEmpty) {
+      final downFrom = (rec['vod_down_from'] ?? '').toString();
+      final downUrl = (rec['vod_down_url'] ?? '').toString();
+      if (rawFrom.isEmpty) rawFrom = downFrom;
+      if (rawUrl.isEmpty) rawUrl = downUrl;
+    }
 
     // raw string 中 $ 无需转义，分隔符为字面 "$$$"。
     final flags = rawFrom
@@ -201,8 +288,12 @@ class NodeCatClient {
         .toList(growable: false);
     final blocks = rawUrl.split(r'$$$');
     final lines = <DetailLine>[];
+    final resources = <ResourceCard>[];
     for (var i = 0; i < blocks.length && i < flags.length; i++) {
-      final eps = blocks[i].split('#').where((s) => s.isNotEmpty).toList(growable: false);
+      final eps = blocks[i]
+          .split('#')
+          .where((s) => s.isNotEmpty)
+          .toList(growable: false);
       if (eps.isEmpty) continue;
       final episodes = <DetailEpisode>[];
       for (var j = 0; j < eps.length; j++) {
@@ -211,6 +302,17 @@ class NodeCatClient {
         final token = sep >= 0 ? eps[j].substring(sep + 1) : eps[j];
         if (token.isEmpty) continue;
         episodes.add(DetailEpisode(name: name, token: token, index: j));
+        final label = _parseResourceLabel(name);
+        resources.add(ResourceCard(
+          flag: flags[i],
+          name: name,
+          fileName: label['fileName'] ?? name,
+          size: label['size'] ?? '',
+          token: token,
+          line: i,
+          index: j,
+          cover: pic,
+        ));
       }
       if (episodes.isEmpty) continue;
       lines.add(DetailLine(
@@ -224,7 +326,7 @@ class NodeCatClient {
 
     return VideoDetailInfo(
       title: (rec['vod_name'] ?? rec['name'] ?? '').toString(),
-      pic: (rec['vod_pic'] ?? rec['pic'] ?? '').toString(),
+      pic: pic,
       year: (rec['vod_year'] ?? rec['year'] ?? '').toString(),
       area: (rec['vod_area'] ?? rec['area'] ?? '').toString(),
       actor: (rec['vod_actor'] ?? rec['actor'] ?? '').toString(),
@@ -232,6 +334,7 @@ class NodeCatClient {
       content: (rec['vod_content'] ?? rec['content'] ?? '').toString(),
       remarks: (rec['vod_remarks'] ?? rec['remarks'] ?? '').toString(),
       lines: List<DetailLine>.unmodifiable(lines),
+      resources: List<ResourceCard>.unmodifiable(resources),
     );
   }
 
@@ -243,10 +346,12 @@ class NodeCatClient {
 
   /// 播放：POST /spider/{key}/{type}/play {flag,id}（P04 多线路）。
   Future<List<PlayResult>> play(Site site, String flag, String id) async {
-    final data = await post(site, 'play', {'flag': flag, 'id': id}, timeout: AppConfig.playTimeout);
+    final data = await post(site, 'play', {'flag': flag, 'id': id},
+        timeout: AppConfig.playTimeout);
     if (data is! Map) return const [];
     // 单条：{url,header,...}；多条：{urls:[...]} / {list:[...]}。
-    if (data['url'] != null) return [PlayResult.fromJson(data.cast<String, dynamic>())];
+    if (data['url'] != null)
+      return [PlayResult.fromJson(data.cast<String, dynamic>())];
     for (final key in const ['urls', 'list']) {
       final list = data[key];
       if (list is List) {

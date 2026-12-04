@@ -66,7 +66,8 @@ class _SkeletonBarState extends State<_SkeletonBar>
         width: widget.width,
         height: widget.height,
         decoration: BoxDecoration(
-          color: Color.lerp(Colors.grey.shade800, Colors.grey.shade600, _controller.value),
+          color: Color.lerp(
+              Colors.grey.shade800, Colors.grey.shade600, _controller.value),
           borderRadius: BorderRadius.circular(widget.radius),
         ),
       ),
@@ -95,11 +96,22 @@ class VideoDetailPage extends StatefulWidget {
 
 class _VideoDetailPageState extends State<VideoDetailPage> {
   final List<MatchGroup> _groups = <MatchGroup>[];
+
   /// 线路标识 -> 该线路剧集列表（点线路时选集用）。
-  final Map<String, List<DetailEpisode>> _lineEpisodes = <String, List<DetailEpisode>>{};
+  final Map<String, List<DetailEpisode>> _lineEpisodes =
+      <String, List<DetailEpisode>>{};
+
   /// 线路标识 -> DetailLine 原始协议 flag（R14-QA-01：回传 play 必须用原始值，
   /// 绝不能用带"（N集）"的展示串）。
   final Map<String, String> _lineFlags = <String, String>{};
+
+  /// R18：detail 直接解析出的资源卡片（MiraPlay 式卡片网格数据源）。
+  /// 与 _groups（play 预解析成功的线路）解耦：网盘线路 play 需登录，预解析
+  /// 会失败，但 detail 已给出资源，仍应展示卡片供点击时再 play。
+  final List<ResourceCard> _cards = <ResourceCard>[];
+
+  /// 当前卡片网格选中的线路名（"全部"用空串表示）。
+  String _selectedCardLine = '';
   VideoDetailInfo? _info;
   bool _loading = false;
   bool _sourceError = false; // 探测到源不可用（区别于片子本身无线路）
@@ -159,9 +171,11 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     _session = session;
 
     void apply(void Function() body) {
-      if (!mounted || session.cancelled || session.generation != _generation) return;
+      if (!mounted || session.cancelled || session.generation != _generation)
+        return;
       setState(body);
     }
+
     bool alive() => !session.cancelled && session.generation == _generation;
 
     apply(() {
@@ -171,6 +185,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       _groups.clear();
       _lineEpisodes.clear();
       _lineFlags.clear();
+      _cards.clear();
+      _selectedCardLine = '';
     });
 
     final logger = AppLogger.instance;
@@ -203,23 +219,33 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         final site = siteOf(item);
         if (site == null || item.id.isEmpty) {
           if (alive()) {
-            logger.warn('gen=${session.generation} 跳过无效同源条目 '
+            logger.warn(
+                'gen=${session.generation} 跳过无效同源条目 '
                 'site=${item.siteKey} id=${item.id.isEmpty ? "空" : "有"}',
-                screen: '详情', operation: 'detail-load');
+                screen: '详情',
+                operation: 'detail-load');
           }
           continue;
         }
-        List<PlayResult> lines;
+        List<PlayResult> lines = const <PlayResult>[];
         VideoDetailInfo? info;
         try {
-          // 一次 detail 同时拿元信息 + 线路（真机实测该请求单独调用 200 且有线路）。
+          // 一次 detail 同时拿元信息 + 线路 + 资源卡片（真机实测该请求单独调用 200）。
           info = await client
               .fetchDetailInfo(site, item.id)
               .timeout(AppConfig.detailSiteTimeout);
           if (!alive()) return;
-          if (info == null || !info.hasLines) continue;
 
-          // 逐线路取真实播放 URL（首集），命中即作为该源线路。
+          // R18 根因修复：detail 是否产出资源卡片决定「该源是否有内容」，
+          // 而非 play() 预解析是否成功。网盘线路（如 duoduo「迅雷原画」）的
+          // token 是 base64 凭证，play 需登录网盘，未登录时返回 500；若仍以
+          // play 成功为前置条件，会把 detail 已给出的资源整源丢弃 → 误显示无线路。
+          final hasDetailContent =
+              info != null && (info.hasLines || info.hasResources);
+          if (!hasDetailContent) continue;
+
+          // 逐线路尽力预解析真实播放 URL（首集），成功则作为一键播放的直链。
+          // 失败（网盘需登录等）不再影响线路展示，点击卡片时再按需 play。
           final played = <PlayResult>[];
           for (final line in info.lines.take(AppConfig.matchLinesPerSite)) {
             if (!alive()) return;
@@ -239,11 +265,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                 ));
               }
             } catch (_) {
-              // 单线路失败不影响该源其它线路。
+              // 单线路预解析失败（含网盘未登录）不影响该源其它线路展示。
             }
           }
           if (!alive()) return;
-          if (played.isEmpty) continue;
           lines = played;
         } on TimeoutException {
           if (alive()) {
@@ -263,27 +288,40 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         }
 
         apply(() {
+          // 闭包内不做类型提升：固化非空 detail（走到此处 hasDetailContent 已保证）。
+          final detailInfo = info!;
           // 元信息取首个成功源的 detail。
-          if (_info == null && info != null) _info = info;
+          if (_info == null) _info = detailInfo;
           // 记录每条线路的剧集 + 原始协议 flag，供点线路选集时回传 play。
-          for (final line in info!.lines) {
+          for (final line in detailInfo.lines) {
             final key = _episodeKey(site.key, line.line);
             _lineEpisodes[key] = line.episodes;
             _lineFlags[key] = line.flag;
           }
-          _groups.add(MatchGroup(
-            siteKey: site.key,
-            siteName: site.displayName,
-            results: lines,
-          ));
-          session.collectedLines += lines.length;
+          // R18：detail 资源卡片是展示的一等数据源；即使 play 预解析为空也加入。
+          _cards.addAll(detailInfo.resources);
+          if (_groups.isEmpty) {
+            // 保留 _groups 供一键播放/选集；无预解析直链时也要建组，
+            // results 允许为空（此时一键播放走卡片点播路径）。
+            _groups.add(MatchGroup(
+              siteKey: site.key,
+              siteName: site.displayName,
+              results: lines,
+            ));
+          }
+          session.collectedLines += detailInfo.resources.isNotEmpty
+              ? detailInfo.resources.length
+              : lines.length;
           if (session.collectedLines >= AppConfig.detailTargetLines) {
             session.stop = true;
           }
         });
         if (alive()) {
-          logger.info('gen=${session.generation} 源 ${site.key} 得到 ${lines.length} 条线路',
-              screen: '详情', operation: 'detail-load');
+          logger.info(
+              'gen=${session.generation} 源 ${site.key} 得到 '
+              '${info?.resources.length ?? 0} 张资源卡片 / ${lines.length} 条直链',
+              screen: '详情',
+              operation: 'detail-load');
         }
       }
     }
@@ -310,16 +348,18 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     setState(() => _loading = false);
 
     final elapsed = DateTime.now().difference(startedAt).inMilliseconds;
-    if (_groups.isEmpty) {
+    if (_cards.isEmpty && _groups.isEmpty) {
       logger.warn(
-        'gen=${session.generation} 详情结束无线路: ${target.title} '
-        '源不可用=$_sourceError elapsed=${elapsed}ms',
-        screen: '详情', operation: 'detail-load');
+          'gen=${session.generation} 详情结束无资源: ${target.title} '
+          '源不可用=$_sourceError elapsed=${elapsed}ms',
+          screen: '详情',
+          operation: 'detail-load');
     } else {
       logger.info(
-        'gen=${session.generation} 详情完成 groups=${_groups.length} '
-        'lines=${session.collectedLines} elapsed=${elapsed}ms',
-        screen: '详情', operation: 'detail-load');
+          'gen=${session.generation} 详情完成 groups=${_groups.length} '
+          'cards=${_cards.length} resources=${session.collectedLines} elapsed=${elapsed}ms',
+          screen: '详情',
+          operation: 'detail-load');
     }
   }
 
@@ -373,7 +413,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                       fontWeight: FontWeight.bold,
                       color: Colors.white,
                       shadows: <Shadow>[
-                        Shadow(offset: Offset(0, 1), blurRadius: 4, color: Colors.black54),
+                        Shadow(
+                            offset: Offset(0, 1),
+                            blurRadius: 4,
+                            color: Colors.black54),
                       ],
                     ),
                   ),
@@ -386,14 +429,18 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                         fontSize: 12,
                         color: Colors.white70,
                         shadows: <Shadow>[
-                          Shadow(offset: Offset(0, 1), blurRadius: 3, color: Colors.black54),
+                          Shadow(
+                              offset: Offset(0, 1),
+                              blurRadius: 3,
+                              color: Colors.black54),
                         ],
                       ),
                     ),
                 ],
               ),
               background: displayPic.isNotEmpty
-                  ? Image.network(displayPic, fit: BoxFit.cover,
+                  ? Image.network(displayPic,
+                      fit: BoxFit.cover,
                       errorBuilder: (_, __, ___) => _coverPlaceholder())
                   : _coverPlaceholder(),
             ),
@@ -412,10 +459,12 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                     const _SkeletonBar(width: 120, height: 10),
                   ] else ...[
                     if (info != null && info.actor.isNotEmpty)
-                      Text('主演：${info.actor}', style: Theme.of(context).textTheme.bodySmall),
+                      Text('主演：${info.actor}',
+                          style: Theme.of(context).textTheme.bodySmall),
                     if (info != null && info.director.isNotEmpty) ...[
                       const SizedBox(height: 2),
-                      Text('导演：${info.director}', style: Theme.of(context).textTheme.bodySmall),
+                      Text('导演：${info.director}',
+                          style: Theme.of(context).textTheme.bodySmall),
                     ],
                   ],
                   const SizedBox(height: 10),
@@ -431,31 +480,36 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                       ],
                     )
                   else if (info != null && info.content.isNotEmpty)
-                    Text(info.content, style: Theme.of(context).textTheme.bodyMedium)
+                    Text(info.content,
+                        style: Theme.of(context).textTheme.bodyMedium)
                   else if (widget.target.remarks.isNotEmpty)
-                    Text(widget.target.remarks, style: Theme.of(context).textTheme.bodyMedium),
+                    Text(widget.target.remarks,
+                        style: Theme.of(context).textTheme.bodyMedium),
                   const SizedBox(height: 14),
                   // C. 一键播放：第一条线路就绪即可播，否则禁用显示「线路加载中…」。
                   _buildInstantPlayButton(),
                   const SizedBox(height: 16),
-                  Text('更多线路 / 选集', style: Theme.of(context).textTheme.titleMedium),
+                  Text('更多线路 / 选集',
+                      style: Theme.of(context).textTheme.titleMedium),
                   const SizedBox(height: 6),
                 ],
               ),
             ),
           ),
-          // B. 线路区渐进：有线路即显示（不等全部完成），无线路且加载中显示骨架，
-          // 只有加载完成且无线路才显示空态。删除了原纯 CircularProgressIndicator。
-          if (_groups.isNotEmpty) ..._lineSlivers() else if (_loading)
+          // B. 资源/线路区渐进（R18）：detail 有资源卡片即显示卡片网格（不依赖
+          // play 预解析成功），无内容且加载中显示骨架，加载完成仍无内容才显示空态。
+          if (_cards.isNotEmpty || _groups.isNotEmpty)
+            ..._lineSlivers()
+          else if (_loading)
             SliverToBoxAdapter(child: _lineSkeleton())
           else
             SliverToBoxAdapter(
               child: EmptyState(
                 icon: Icons.play_arrow,
-                title: _sourceError ? '该源暂时不可用' : '该源暂无可播放线路',
+                title: _sourceError ? '该源暂时不可用' : '该源暂无可用资源',
                 message: _sourceError
                     ? '仅显示你选择的这个源，本次请求失败或被限流，可稍后重试。'
-                    : '仅显示你选择的这个源，该片在此源暂无可用线路。',
+                    : '仅显示你选择的这个源，该片在此源暂无可用资源。',
                 actionLabel: '重试',
                 onAction: _load,
               ),
@@ -494,7 +548,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         ),
       );
 
-  /// 第一条可用线路（含其站点），供一键播放/按钮态判断。
+  /// 第一条已预解析出直链的线路（含其站点），供一键播放优先使用。
   _FirstLine? get _firstPlayable {
     for (final g in _groups) {
       if (g.results.isNotEmpty) return _FirstLine(g.siteKey, g.results.first);
@@ -502,26 +556,37 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     return null;
   }
 
+  /// 首张资源卡片（网盘线路也可能没有预解析直链，一键播放兜底走它）。
+  ResourceCard? get _firstCard => _cards.isEmpty ? null : _cards.first;
+
   Widget _buildInstantPlayButton() {
     final first = _firstPlayable;
+    final firstCard = _firstCard;
+    final canPlay = first != null || firstCard != null;
+    final label = first != null
+        ? '立即播放'
+        : (firstCard != null
+            ? '播放 · ${firstCard.fileName}'
+            : (_loading ? '资源加载中…' : '暂无资源'));
     return SizedBox(
       width: double.infinity,
       height: 48,
       child: ElevatedButton.icon(
-        onPressed: first == null
+        onPressed: !canPlay
             ? null
-            : () => _playFirst(first.siteKey, first.line),
+            : first != null
+                ? () => _playFirst(first.siteKey, first.line)
+                : () => _playCard(firstCard!),
         icon: const Icon(Icons.play_arrow_rounded),
-        label: Text(first == null
-            ? (_loading ? '线路加载中…' : '暂无线路')
-            : '立即播放'),
+        label: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
       ),
     );
   }
 
-  /// 一键播放：直接播第一条线路第一集；多集走选集首集（复用 flag 原始值隔离）。
+  /// 一键播放：优先直链；多集走选集首集（复用 flag 原始值隔离）。
   void _playFirst(String siteKey, PlayResult line) {
-    final episodes = _lineEpisodes[_episodeKey(siteKey, line.line)] ?? const <DetailEpisode>[];
+    final episodes = _lineEpisodes[_episodeKey(siteKey, line.line)] ??
+        const <DetailEpisode>[];
     if (episodes.length > 1) {
       _playEpisode(line, siteKey, episodes.first);
     } else {
@@ -531,11 +596,79 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         screen: '详情', operation: 'instant-play');
   }
 
-  /// MiraPlay 帧41：播放线路/选集收进默认折叠区（对应《免费分享》▾）。
-  /// 单源化后 _groups 最多 1 个，去掉「全部 + 各源」来源筛选横排。
-  /// 展开态由 _linesExpanded 跟踪，纯 UI 状态，不参与 generation/session 探测逻辑。
+  /// R18：点击资源卡片——用原始 flag/token 现场 play 拿到真实地址再播。
+  /// 网盘线路未登录时 play 会失败，给出明确引导，而不是误报「无线路」。
+  Future<void> _playCard(ResourceCard card, {String? siteKey}) async {
+    final key = siteKey ?? widget.target.siteKey;
+    final site = _siteOf(key);
+    if (site == null) return;
+    AppLogger.instance.info(
+        '卡片播放 site=$key flag=${card.flag} name=${card.name}',
+        screen: '详情',
+        operation: 'card-play');
+    final client = NodeCatClient(manager: AppRuntime.instance.manager);
+    try {
+      final urls = await client
+          .play(site, card.flag, card.token)
+          .timeout(AppConfig.playTimeout);
+      if (!mounted) return;
+      final real = urls.firstWhere((r) => r.url.isNotEmpty,
+          orElse: () => const PlayResult(url: ''));
+      if (real.url.isEmpty) {
+        _cardHint('该资源暂无可用播放地址，请检查网盘登录状态后重试。');
+        return;
+      }
+      _openPlayer(
+        PlayResult(
+          url: real.url,
+          headers: real.headers,
+          flag: card.flag,
+          line: card.line,
+        ),
+        key,
+        episodeIndex: card.index,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      final msg = e.toString();
+      final needLogin = msg.contains('登录') || msg.contains('500');
+      _cardHint(needLogin
+          ? '该线路需要先在配置中心登录对应网盘（如迅雷）后再播放。'
+          : '该资源解析失败：${card.fileName}');
+      AppLogger.instance.warn('卡片 play 失败 ${card.name}: $e',
+          screen: '详情', operation: 'card-play');
+    } finally {
+      client.dispose();
+    }
+  }
+
+  void _cardHint(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
+
+  /// MiraPlay 帧41/33：资源卡片收进默认折叠区，线路下拉 + 两列卡片网格。
+  /// 展开态/线路筛选均为纯 UI 状态，不参与 generation/session 探测逻辑。
+  /// 旗标展示串隔离：卡片 flag 直接来自 detail 原始 flag，不经任何展示加工。
   List<Widget> _lineSlivers() {
-    final lineCount = _groups.fold<int>(0, (n, g) => n + g.results.length);
+    // 线路名（保持 detail 原始顺序，如「迅雷原画」）。
+    final lineNames = <String>[];
+    for (final c in _cards) {
+      if (!lineNames.contains(c.flag)) lineNames.add(c.flag);
+    }
+    // 选中项失效时回退到「全部」。
+    if (_selectedCardLine.isNotEmpty &&
+        !lineNames.contains(_selectedCardLine)) {
+      _selectedCardLine = '';
+    }
+    final visible = _selectedCardLine.isEmpty
+        ? _cards
+        : _cards
+            .where((c) => c.flag == _selectedCardLine)
+            .toList(growable: false);
+
     return [
       SliverToBoxAdapter(
         child: Padding(
@@ -547,23 +680,63 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
               if (!mounted) return;
               setState(() => _linesExpanded = expanded);
             },
-            title: Text('播放线路 / 选集（$lineCount）',
+            title: Text('播放资源 / 选集（${_cards.length}）',
                 style: Theme.of(context).textTheme.titleMedium),
             children: [
-              for (final g in _groups) ...[
+              if (lineNames.isNotEmpty)
                 Padding(
-                  padding: const EdgeInsets.only(top: 4, bottom: 2),
-                  child: Text(g.siteName,
-                      style: const TextStyle(fontWeight: FontWeight.bold)),
-                ),
-                for (final r in g.results)
-                  ListTile(
-                    dense: true,
-                    leading: const Icon(Icons.play_circle_outline),
-                    title: Text(_displayFlag(g.siteKey, r)),
-                    onTap: () => _onLineTap(r, g.siteKey),
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: DropdownButton<String>(
+                      value:
+                          _selectedCardLine.isEmpty ? null : _selectedCardLine,
+                      isExpanded: true,
+                      hint: const Text('全部线路'),
+                      items: [
+                        const DropdownMenuItem<String>(
+                            value: '', child: Text('全部线路')),
+                        for (final name in lineNames)
+                          DropdownMenuItem<String>(
+                              value: name, child: Text(name)),
+                      ],
+                      onChanged: (v) {
+                        if (!mounted) return;
+                        setState(() => _selectedCardLine = v ?? '');
+                      },
+                    ),
                   ),
-              ],
+                ),
+              if (visible.isNotEmpty)
+                GridView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  padding: EdgeInsets.zero,
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 2,
+                    mainAxisSpacing: 10,
+                    crossAxisSpacing: 10,
+                    childAspectRatio: 1.35,
+                  ),
+                  itemCount: visible.length,
+                  itemBuilder: (context, i) => _resourceCardTile(visible[i]),
+                ),
+              // 无预解析直链的普通线路仍保留原选集入口（多集剧集）。
+              for (final g in _groups)
+                if (g.results.isNotEmpty) ...[
+                  Padding(
+                    padding: const EdgeInsets.only(top: 12, bottom: 2),
+                    child: Text(g.siteName,
+                        style: const TextStyle(fontWeight: FontWeight.bold)),
+                  ),
+                  for (final r in g.results)
+                    ListTile(
+                      dense: true,
+                      leading: const Icon(Icons.play_circle_outline),
+                      title: Text(_displayFlag(g.siteKey, r)),
+                      onTap: () => _onLineTap(r, g.siteKey),
+                    ),
+                ],
             ],
           ),
         ),
@@ -571,14 +744,109 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     ];
   }
 
+  /// MiraPlay 式资源卡片：封面缩略图 + 大小角标 + 文件名/线路名。
+  Widget _resourceCardTile(ResourceCard card) {
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      child: InkWell(
+        onTap: () => _playCard(card),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  card.cover.isNotEmpty
+                      ? Image.network(
+                          card.cover,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) =>
+                              _cardArtPlaceholder(card),
+                        )
+                      : _cardArtPlaceholder(card),
+                  const Center(
+                    child: Icon(Icons.play_circle_fill,
+                        color: Colors.white70, size: 38),
+                  ),
+                  if (card.size.isNotEmpty)
+                    Positioned(
+                      right: 6,
+                      bottom: 6,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withOpacity(0.65),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          card.size,
+                          style: const TextStyle(
+                              color: Colors.white, fontSize: 11),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    card.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        fontSize: 12, fontWeight: FontWeight.w500),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    card.flag,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 卡片封面失败兜底：用线路首字做渐变占位（真机证书校验失败不破图）。
+  Widget _cardArtPlaceholder(ResourceCard card) => Container(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            colors: [Colors.grey.shade700, Colors.grey.shade900],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ),
+        ),
+        child: Center(
+          child: Text(
+            card.flag.isNotEmpty ? card.flag.substring(0, 1) : '▶',
+            style: const TextStyle(fontSize: 30, color: Colors.white54),
+          ),
+        ),
+      );
+
   String _episodeKey(String siteKey, int line) => '$siteKey#$line';
 
   /// 仅用于 UI 展示：线路名 + 集数后缀。绝不作为 play/detail 的 flag 回传。
   String _displayFlag(String siteKey, PlayResult line) {
     final base = line.flag.isEmpty ? '' : line.flag;
     final eps = _lineEpisodes[_episodeKey(siteKey, line.line)];
-    final label = (eps != null && eps.length > 1) ? '$base（${eps.length}集）' : base;
-    return label.isEmpty ? '线路 ${line.line + 1}' : '线路 ${line.line + 1} · $label';
+    final label =
+        (eps != null && eps.length > 1) ? '$base（${eps.length}集）' : base;
+    return label.isEmpty
+        ? '线路 ${line.line + 1}'
+        : '线路 ${line.line + 1} · $label';
   }
 
   Site? _siteOf(String siteKey) {
@@ -590,7 +858,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
 
   /// 点线路：有多集先弹选集，单集直接进播放页。
   void _onLineTap(PlayResult line, String siteKey) {
-    final episodes = _lineEpisodes[_episodeKey(siteKey, line.line)] ?? const <DetailEpisode>[];
+    final episodes = _lineEpisodes[_episodeKey(siteKey, line.line)] ??
+        const <DetailEpisode>[];
     if (episodes.length <= 1) {
       _openPlayer(line, siteKey, episodeIndex: 0);
       return;
@@ -612,7 +881,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                 shrinkWrap: true,
                 padding: const EdgeInsets.all(10),
                 gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 5, mainAxisSpacing: 8, crossAxisSpacing: 8,
+                  crossAxisCount: 5,
+                  mainAxisSpacing: 8,
+                  crossAxisSpacing: 8,
                   childAspectRatio: 1.6,
                 ),
                 itemCount: episodes.length,
@@ -633,24 +904,27 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   }
 
   /// 选集：用该集 token 走 play(flag, token) 解析真实地址后播放。
-  Future<void> _playEpisode(PlayResult line, String siteKey, DetailEpisode ep) async {
+  Future<void> _playEpisode(
+      PlayResult line, String siteKey, DetailEpisode ep) async {
     final site = _siteOf(siteKey);
     if (site == null) return;
     // R14-QA-01：回传 play 的 flag 必须是 DetailLine 原始协议 flag，
     // 不含"（N集）"展示后缀；展示串只在 UI/播放器标题用。
-    final protocolFlag = _lineFlags[_episodeKey(siteKey, line.line)] ?? line.flag;
+    final protocolFlag =
+        _lineFlags[_episodeKey(siteKey, line.line)] ?? line.flag;
     final client = NodeCatClient(manager: AppRuntime.instance.manager);
     try {
       final urls = await client
           .play(site, protocolFlag, ep.token)
           .timeout(AppConfig.playTimeout);
       if (!mounted) return;
-      final real = urls.firstWhere((r) => r.url.isNotEmpty,
-          orElse: () => line);
+      final real = urls.firstWhere((r) => r.url.isNotEmpty, orElse: () => line);
       _openPlayer(
         PlayResult(
-          url: real.url, headers: real.headers,
-          flag: protocolFlag, line: line.line,
+          url: real.url,
+          headers: real.headers,
+          flag: protocolFlag,
+          line: line.line,
         ),
         siteKey,
         episodeIndex: ep.index,
@@ -663,8 +937,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         _openPlayer(line, siteKey);
         return;
       }
-      AppLogger.instance.warn('选集解析失败 ${ep.name}: $e',
-          screen: '详情', operation: 'episode');
+      AppLogger.instance
+          .warn('选集解析失败 ${ep.name}: $e', screen: '详情', operation: 'episode');
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('该集解析失败：${ep.name}')),
       );
@@ -674,10 +948,12 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   }
 
   void _openPlayer(PlayResult line, String siteKey, {int episodeIndex = 0}) {
-    final sessionKey = '$siteKey::${widget.target.id}::${line.line}::$episodeIndex';
+    final sessionKey =
+        '$siteKey::${widget.target.id}::${line.line}::$episodeIndex';
     AppLogger.instance.info(
-      '打开播放页 site=$siteKey flag=${line.flag} url=${line.url}',
-      screen: '详情', operation: 'open-player');
+        '打开播放页 site=$siteKey flag=${line.flag} url=${line.url}',
+        screen: '详情',
+        operation: 'open-player');
     Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) => PlayerPage(
         line: line,
