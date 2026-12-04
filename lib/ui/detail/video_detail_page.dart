@@ -769,31 +769,144 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     _cardHint(_favorite ? '已加入收藏' : '已取消收藏');
   }
 
-  /// R19 #3/#6：更多 —— 底部面板，简单可用的分享/复制入口。
+  /// R21：更多 —— 「剧集列表」底部面板（对齐 MiraPlay）。
+  /// 把所有线路/剧集入口集中在此展示；原页面底部的普通线路选集入口已移入这里。
   void _showMoreOptions() {
+    // 扁平化条目：分组标题 / 线路入口 / 资源卡片。用 Map 描述避免引入新类型，
+    // 保持 Dart 2.17 兼容；groups 有线路时优先列线路，否则列 cards 兜底。
+    final entries = <Map<String, dynamic>>[];
+    var itemIndex = 0;
+    for (final g in _groups) {
+      if (g.results.isEmpty) continue;
+      entries.add(<String, dynamic>{'kind': 'header', 'text': g.siteName});
+      for (final r in g.results) {
+        entries.add(<String, dynamic>{
+          'kind': 'line',
+          'line': r,
+          'siteKey': g.siteKey,
+          'index': itemIndex++,
+        });
+      }
+    }
+    final hasLine = entries.any((e) => e['kind'] == 'line');
+    if (!hasLine) {
+      for (final card in _cards) {
+        entries.add(<String, dynamic>{
+          'kind': 'card',
+          'card': card,
+          'index': itemIndex++,
+        });
+      }
+    }
+
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF1E1E1E),
       builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.share),
-              title: Text('分享影片：${widget.target.title}'),
-              onTap: () {
-                Navigator.of(ctx).pop();
-                _cardHint('已准备好分享：${widget.target.title}');
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.content_copy),
-              title: const Text('复制片名'),
-              onTap: () {
-                Navigator.of(ctx).pop();
-                _cardHint('已复制片名：${widget.target.title}');
-              },
-            ),
-          ],
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(ctx).size.height * 0.75,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // 顶部灰色拖拽条。
+              Container(
+                margin: const EdgeInsets.only(top: 8, bottom: 4),
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: Colors.grey.shade600,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              // 标题 + 右上角两个图标（全屏/排序，SnackBar 反馈，不死按钮）。
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Row(
+                  children: [
+                    const Text(
+                      '剧集列表',
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      icon: const Icon(Icons.fullscreen),
+                      tooltip: '全屏',
+                      onPressed: () => _cardHint('全屏播放即将上线'),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.swap_vert),
+                      tooltip: '排序',
+                      onPressed: () => _cardHint('排序功能即将上线'),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              // 剧集/资源列表：可上下滚动，当前项(index==0)白底黑字高亮。
+              Flexible(
+                child: entries.isEmpty
+                    ? const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 48),
+                        child: Center(child: Text('暂无剧集')),
+                      )
+                    : ListView.builder(
+                        itemCount: entries.length,
+                        itemBuilder: (_, i) {
+                          final e = entries[i];
+                          final kind = e['kind'] as String;
+                          if (kind == 'header') {
+                            return Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                              child: Text(
+                                e['text'] as String,
+                                style: const TextStyle(
+                                    fontSize: 15, fontWeight: FontWeight.bold),
+                              ),
+                            );
+                          }
+                          final selected = e['index'] == 0;
+                          final title = kind == 'line'
+                              ? _displayFlag(e['siteKey'] as String,
+                                  e['line'] as PlayResult)
+                              : (e['card'] as ResourceCard).name;
+                          return Container(
+                            color: selected ? Colors.white : null,
+                            child: ListTile(
+                              dense: true,
+                              leading: Icon(
+                                kind == 'line'
+                                    ? Icons.play_circle_outline
+                                    : Icons.movie_outlined,
+                                color: selected ? Colors.black87 : null,
+                              ),
+                              title: Text(
+                                title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: selected
+                                    ? const TextStyle(color: Colors.black87)
+                                    : null,
+                              ),
+                              onTap: () {
+                                Navigator.of(ctx).pop();
+                                if (kind == 'line') {
+                                  _onLineTap(e['line'] as PlayResult,
+                                      e['siteKey'] as String);
+                                } else {
+                                  _playCard(e['card'] as ResourceCard);
+                                }
+                              },
+                            ),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -899,7 +1012,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
 
   /// R19 #6/#7：MiraPlay 式常驻线路区（去掉默认折叠 ExpansionTile）。
   /// 一行：左侧线路下拉（当前线路名）+ 右侧 搜索/上一集/下一集/更多；
-  /// 下方直接显示横向滑动卡片列表（默认展开），普通线路选集入口收在其后。
+  /// 下方直接显示横向滑动卡片列表（默认展开）；普通线路选集入口（原页面
+  /// 底部那段）已于 R21 移入「更多」剧集列表面板。
   /// 展开态/线路筛选均为纯 UI 状态，不参与 generation/session 探测逻辑。
   /// 旗标展示串隔离：卡片 flag 直接来自 detail 原始 flag，不经任何展示加工。
   List<Widget> _lineSlivers() {
@@ -1021,22 +1135,6 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                     ),
                   ),
                 ),
-              // 无预解析直链的普通线路仍保留原选集入口（多集剧集），收在卡片后。
-              for (final g in _groups)
-                if (g.results.isNotEmpty) ...[
-                  Padding(
-                    padding: const EdgeInsets.only(top: 12, bottom: 2),
-                    child: Text(g.siteName,
-                        style: const TextStyle(fontWeight: FontWeight.bold)),
-                  ),
-                  for (final r in g.results)
-                    ListTile(
-                      dense: true,
-                      leading: const Icon(Icons.play_circle_outline),
-                      title: Text(_displayFlag(g.siteKey, r)),
-                      onTap: () => _onLineTap(r, g.siteKey),
-                    ),
-                ],
             ],
           ),
         ),
