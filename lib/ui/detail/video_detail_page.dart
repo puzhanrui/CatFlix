@@ -907,10 +907,14 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       _selectedCardLine = '';
     }
     final visible = _visibleCards;
-    // R20：卡片宽约可用宽度（屏宽减左右各 14 内边距）的 45%，
-    // 一屏可见 2 张 + 第 3 张露边角（MiraPlay 横滑形态）。
+    // R26：对齐 MiraPlay 高清录屏实测——卡片封面是横向宽图（宽高比≈1.77，
+    // 首张描边实测 499×282），旧版 cardHeight=cardWidth*1.15 做成了竖图（0.87:1），
+    // 方向拧了。改为封面宽高比 1.77，下方另留文件名两行高度。
+    // 一屏可见 2 张 + 第 3 张露边角（横滑形态不变）。
     final cardWidth = (MediaQuery.of(context).size.width - 28) * 0.45;
-    final cardHeight = cardWidth * 1.15;
+    // 封面=宽/1.77；文件名两行约 46；整卡高度=封面+文字。
+    final coverHeight = cardWidth / 1.77;
+    final cardHeight = coverHeight + 46;
 
     return [
       SliverToBoxAdapter(
@@ -1007,7 +1011,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                         SizedBox(
                           width: cardWidth,
                           height: cardHeight,
-                          child: _resourceCardTile(visible[i]),
+                          child: _resourceCardTile(visible[i],
+                              selected: i == _activeCardIndex),
                         ),
                         const SizedBox(width: 10),
                       ],
@@ -1021,9 +1026,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     ];
   }
 
-  /// R20：MiraPlay 式资源卡片 = 圆角封面缩略图（BoxFit.cover，无播放图标遮挡）
-  /// + 下方最多两行文件名（含 [size] 前缀，如 `[743.2MB]180x.mp4…`）。
-  Widget _resourceCardTile(ResourceCard card) {
+  /// R26：对齐 MiraPlay 高清录屏——资源卡片 = 横向宽图封面（≈1.77:1）
+  /// + 下方两行白色文件名；选中态白色描边（Mira 首张卡片高亮）。
+  /// 播放逻辑 _playCard 零改动，仅外观。
+  Widget _resourceCardTile(ResourceCard card, {bool selected = false}) {
     final label = card.name.isNotEmpty
         ? card.name
         : (card.size.isNotEmpty
@@ -1031,29 +1037,40 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             : card.fileName);
     return Card(
       clipBehavior: Clip.antiAlias,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      elevation: 1,
+      color: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        // Mira 选中卡片白色描边高亮
+        side: selected
+            ? const BorderSide(color: Colors.white, width: 2.5)
+            : BorderSide.none,
+      ),
+      elevation: 0,
       child: InkWell(
         onTap: () => _playCard(card),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Expanded(
-              child: card.cover.isNotEmpty
-                  ? Image.network(
-                      card.cover,
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => _cardArtPlaceholder(card),
-                    )
-                  : _cardArtPlaceholder(card),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: card.cover.isNotEmpty
+                    ? Image.network(
+                        card.cover,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => _cardArtPlaceholder(card),
+                      )
+                    : _cardArtPlaceholder(card),
+              ),
             ),
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
               child: Text(
                 label,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 12, color: Colors.white70),
+                // Mira：文件名白字、略大
+                style: const TextStyle(fontSize: 13, color: Colors.white),
               ),
             ),
           ],
