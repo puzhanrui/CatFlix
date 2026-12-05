@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../api/node_cat_client.dart';
 import '../../core/logging/app_logger.dart';
@@ -33,14 +34,63 @@ class _SearchPageState extends State<SearchPage> {
   String _selectedKey = 'all';
   bool _searched = false;
 
+  /// R27：搜索历史（对齐 MiraPlay 搜索页的「搜索历史」词云区，旧版完全没有）。
+  /// 只存关键词字符串列表，SharedPreferences 持久化，最多 20 条、最近在前。
+  static const String _historyKey = 'search_history_v1';
+  static const int _historyMax = 20;
+  List<String> _history = <String>[];
+
   /// 站点清单直接读全局 Store（换源后 sourceChanged → Store.setSites 自动刷新）。
   List<Site> get _sites => widget.store.sites;
+
+  /// R27：左栏与进度必须用同一个「搜索池」口径。旧版左栏直接用全量
+  /// _sites（含 searchable=0 的配置站/豆瓣首页等），总数 96；而收集器内部
+  /// buildSearchPool 过滤后是 95——录屏里「全部（50/96）」与「已匹配 86/95」
+  /// 两套数字互相打架，且点左栏的配置站永远筛不出结果。此处统一走池。
+  List<Site> get _pool => _collector.buildSearchPool(_sites);
 
   @override
   void initState() {
     super.initState();
     _client = NodeCatClient(manager: _managerForSearch());
     widget.store.addListener(_onStoreChanged);
+    _loadHistory();
+  }
+
+  Future<void> _loadHistory() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getStringList(_historyKey) ?? <String>[];
+      if (!mounted) return;
+      setState(() => _history = saved);
+    } catch (_) {
+      // 历史读不到不影响搜索主链路，静默降级为无历史。
+    }
+  }
+
+  Future<void> _rememberKeyword(String kw) async {
+    final next = <String>[kw, ..._history.where((h) => h != kw)];
+    if (next.length > _historyMax) next.removeRange(_historyMax, next.length);
+    setState(() => _history = next);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(_historyKey, next);
+    } catch (_) {
+      // 写失败只影响历史持久化，不影响本次搜索。
+    }
+  }
+
+  Future<void> _clearHistory() async {
+    setState(() => _history = <String>[]);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_historyKey);
+    } catch (_) {}
+  }
+
+  void _submitHistory(String kw) {
+    _controller.text = kw;
+    _submit(kw);
   }
 
   void _onStoreChanged() {
@@ -61,6 +111,7 @@ class _SearchPageState extends State<SearchPage> {
   void _submit(String keyword) {
     final kw = keyword.trim();
     if (kw.isEmpty) return;
+    _rememberKeyword(kw);
     AppLogger.instance.info('搜索开始 kw=$kw 源池=${_sites.length}', screen: '搜索', operation: 'submit');
     final serial = ++_searchSerial; // 代次 +1，迟到回调作废。
     setState(() {
@@ -114,17 +165,32 @@ class _SearchPageState extends State<SearchPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('搜索')),
+      // R27：对齐 MiraPlay——去掉单独占一整行的大标题 AppBar「搜索」，
+      // 搜索框直接顶到页首（胶囊形、深色填充），结果区多出一行高度。
       body: Column(
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
             child: TextField(
               controller: _controller,
               decoration: InputDecoration(
-                hintText: '输入片名搜索猫源…',
+                hintText: '请输入影片名称',
                 prefixIcon: const Icon(Icons.search),
-                border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                filled: true,
+                fillColor: Theme.of(context).cardColor,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(24),
+                  borderSide: BorderSide.none,
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(24),
+                  borderSide: BorderSide.none,
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(24),
+                  borderSide: BorderSide(
+                      color: Theme.of(context).colorScheme.primary, width: 1.2),
+                ),
                 contentPadding: const EdgeInsets.symmetric(vertical: 10),
               ),
               textInputAction: TextInputAction.search,
@@ -138,7 +204,7 @@ class _SearchPageState extends State<SearchPage> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   SourceCategoryRail(
-                    sites: _sites,
+                    sites: _pool,
                     countsByKey: _countsBySite(),
                     selectedKey: _selectedKey,
                     onSelect: (key) => setState(() => _selectedKey = key),
@@ -156,11 +222,54 @@ class _SearchPageState extends State<SearchPage> {
               ),
             )
           else
-            Expanded(
-              child: Center(
-                child: Text('输入片名，全源并发搜索', style: Theme.of(context).textTheme.bodyMedium),
+            Expanded(child: _historyView(context)),
+        ],
+      ),
+    );
+  }
+
+  /// R27：未搜索时的落地页——对齐 MiraPlay 的「搜索历史」词云：
+  /// 标题行 + 右侧清空垃圾桶，下方历史词以圆角胶囊 Wrap 排列，点词直接搜。
+  /// 无历史时回退到旧版一行提示文案，不留大片空白误导。
+  Widget _historyView(BuildContext context) {
+    if (_history.isEmpty) {
+      return Center(
+        child: Text('输入片名，全源并发搜索', style: Theme.of(context).textTheme.bodyMedium),
+      );
+    }
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Text('搜索历史',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+              const Spacer(),
+              IconButton(
+                icon: const Icon(Icons.delete_outline, size: 20),
+                tooltip: '清空搜索历史',
+                onPressed: _clearHistory,
               ),
-            ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 10,
+            children: [
+              for (final kw in _history)
+                ActionChip(
+                  label: Text(kw, style: const TextStyle(fontSize: 13)),
+                  backgroundColor: Theme.of(context).cardColor,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  onPressed: () => _submitHistory(kw),
+                ),
+            ],
+          ),
         ],
       ),
     );

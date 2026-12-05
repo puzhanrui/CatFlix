@@ -2,6 +2,15 @@ import 'package:flutter/material.dart';
 
 import '../../core/models/video_item.dart';
 
+/// R27：豆瓣图床防盗链需 Referer，否则轮播大图 403 只剩灰占位（录屏实证）。
+/// 与 home_page.dart 的 picHeadersFor 同规则（两文件互相 import 会成环，故各留一份）。
+Map<String, String>? _picHeaders(String pic) {
+  if (pic.contains('doubanio.com')) {
+    return const {'Referer': 'https://movie.douban.com/'};
+  }
+  return null;
+}
+
 /// 大幅 hero 轮播（H04）：可滑动；resetKey 变化时归位到第 0 页（切分类防越界）。
 class HeroCarousel extends StatefulWidget {
   const HeroCarousel({super.key, required this.items, required this.resetKey, this.onTap});
@@ -90,7 +99,11 @@ class _HeroCarouselState extends State<HeroCarousel> {
             fit: StackFit.expand,
             children: [
               if (item.pic.isNotEmpty)
-                Image.network(item.pic, fit: BoxFit.cover, errorBuilder: (_, __, ___) => _fallback())
+                Image.network(item.pic, fit: BoxFit.cover,
+                    headers: _picHeaders(item.pic),
+                    loadingBuilder: (_, child, progress) =>
+                        progress == null ? child : _fallback(),
+                    errorBuilder: (_, __, ___) => _fallback())
               else
                 _fallback(),
               Container(

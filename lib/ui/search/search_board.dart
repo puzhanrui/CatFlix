@@ -34,21 +34,15 @@ class SearchBoard extends StatelessWidget {
   }
 
   Widget _progressBar(BuildContext context) {
+    // R27：对齐 MiraPlay——进度只体现在左侧栏「全部（命中源/总源）」计数里，
+    // 结果区不再单占一行文字+进度条（旧版文字口径 95 与左栏 96 还互相打架，
+    // 录屏实证）。搜索中仅保留一条 3pt 细进度线，搜完即消失。
+    if (progress.finished) return const SizedBox(height: 4);
     final total = progress.total;
     final ratio = total == 0 ? 0.0 : (progress.searched / total).clamp(0.0, 1.0);
-    final text = progress.finished
-        ? '已搜完 $total 个源 · 共 ${progress.found} 条结果'
-        : '已匹配 ${progress.searched} / $total 个源 · 已找到 ${progress.found} 条';
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          LinearProgressIndicator(value: ratio, minHeight: 3),
-          const SizedBox(height: 6),
-          Text(text, style: Theme.of(context).textTheme.bodySmall),
-        ],
-      ),
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
+      child: LinearProgressIndicator(value: ratio, minHeight: 3),
     );
   }
 
@@ -69,7 +63,9 @@ class SearchBoard extends StatelessWidget {
       padding: const EdgeInsets.all(10),
       gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: 2,
-        childAspectRatio: 0.72,
+        // R27：0.72 时海报被标题/附注挤成近正方形（录屏实证），
+        // MiraPlay 海报约为 0.80 宽高比；降到 0.66 给海报让高。
+        childAspectRatio: 0.66,
         crossAxisSpacing: 10,
         mainAxisSpacing: 12,
       ),
@@ -89,7 +85,7 @@ class SearchBoard extends StatelessWidget {
       padding: const EdgeInsets.all(10),
       gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: 2,
-        childAspectRatio: 0.72,
+        childAspectRatio: 0.66,
         crossAxisSpacing: 10,
         mainAxisSpacing: 12,
       ),
@@ -121,45 +117,23 @@ class SearchBoard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Expanded(
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
-                  child: item.pic.isNotEmpty
-                      ? Image.network(item.pic, fit: BoxFit.cover,
-                          errorBuilder: (_, __, ___) => _coverPlaceholder())
-                      : _coverPlaceholder(),
-                ),
-                if (item.categoryPrefix.isNotEmpty)
-                  Positioned(
-                    left: 4,
-                    top: 4,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                      color: Colors.orange.withOpacity(0.85),
-                      child: Text('「${item.categoryPrefix}」',
-                          style: const TextStyle(fontSize: 9, color: Colors.white)),
-                    ),
-                  ),
-                Positioned(
-                  right: 4,
-                  bottom: 4,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                    color: Colors.black54,
-                    child: Text(
-                      siteNames[item.siteKey] ?? item.siteKey,
-                      maxLines: 1,
-                      style: const TextStyle(fontSize: 9, color: Colors.white),
-                    ),
-                  ),
-                ),
-              ],
+            // R27：对齐 MiraPlay——海报上不压任何角标/源名浮层（旧版左上橙色
+            // 分类角标 + 右下源名浮层让画面很碎，录屏对比实证）；分类前缀
+            // 改到标题行以【】形式呈现（见下方标题），源归属看左侧栏即可。
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: item.pic.isNotEmpty
+                  ? Image.network(item.pic, fit: BoxFit.cover,
+                      errorBuilder: (_, __, ___) => _coverPlaceholder())
+                  : _coverPlaceholder(),
             ),
           ),
           const SizedBox(height: 4),
-          Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis,
+          Text(
+              item.categoryPrefix.isNotEmpty
+                  ? '【${item.categoryPrefix}】${item.title}'
+                  : item.title,
+              maxLines: 1, overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontSize: 12)),
           if (item.remarks.isNotEmpty)
             Text(item.remarks, maxLines: 1, overflow: TextOverflow.ellipsis,

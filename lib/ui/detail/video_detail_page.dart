@@ -1176,6 +1176,12 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                           _playEpisode(line, siteKey, episodes[i]);
                         },
                         style: OutlinedButton.styleFrom(
+                          // R27：对齐 MiraPlay 剧集列表——深灰实心填充行 +
+                          // 白字（旧版粉色描边空心按钮与 Mira 观感差最远，
+                          // 录屏对比实证）；播放逻辑 _playEpisode 零改动。
+                          backgroundColor: const Color(0xFF2A2A33),
+                          foregroundColor: Colors.white,
+                          side: BorderSide.none,
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(12),
                           ),
@@ -1184,9 +1190,13 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                         ),
                         // 名字原样完整显示：不设 maxLines/overflow，
                         // 检索到什么就显示什么，长名字自动换行不截断。
-                        child: Text(
-                          episodes[i].name,
-                          textAlign: TextAlign.center,
+                        // R27：行内文字改为左对齐（Mira 剧集列表为左对齐）。
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            episodes[i].name,
+                            textAlign: TextAlign.left,
+                          ),
                         ),
                       ),
                     ),

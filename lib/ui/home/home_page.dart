@@ -9,7 +9,17 @@ import 'carousel.dart';
 import 'home_model.dart';
 
 /// 诊断版标识：让真机用户从首页标题一眼读出所装包名（v64-R2 = 回退到 416378d 可用基线）。
-const String kDiagVersion = 'v64-R26';
+const String kDiagVersion = 'v64-R27';
+
+/// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
+/// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
+/// 仅对 doubanio 域名补 Referer，其余图源不带多余 header。
+Map<String, String>? picHeadersFor(String pic) {
+  if (pic.contains('doubanio.com')) {
+    return const {'Referer': 'https://movie.douban.com/'};
+  }
+  return null;
+}
 
 /// 首页（视频 Tab，H01-H06）。首屏只走 TMDB/豆瓣，零 Node（H05）。
 class HomePage extends StatefulWidget {
@@ -198,12 +208,27 @@ class _HomePageState extends State<HomePage> {
         child: Column(
           children: [
             Expanded(
+              // R27：加载中/失败都给深色占位底 + 图标，避免录屏里出现的
+              // 「海报整片黑、只剩标题浮在空中」；豆瓣图补 Referer 防 403。
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(8),
-                child: item.pic.isNotEmpty
-                    ? Image.network(item.pic, fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => const ColoredBox(color: Colors.grey))
-                    : const ColoredBox(color: Colors.grey),
+                child: Container(
+                  color: const Color(0xFF1C1C22),
+                  child: item.pic.isNotEmpty
+                      ? Image.network(item.pic, fit: BoxFit.cover,
+                          headers: picHeadersFor(item.pic),
+                          loadingBuilder: (_, child, progress) => progress == null
+                              ? child
+                              : const Center(
+                                  child: Icon(Icons.movie_rounded,
+                                      color: Colors.white24, size: 28)),
+                          errorBuilder: (_, __, ___) => const Center(
+                              child: Icon(Icons.movie_rounded,
+                                  color: Colors.white24, size: 28)))
+                      : const Center(
+                          child: Icon(Icons.movie_rounded,
+                              color: Colors.white24, size: 28)),
+                ),
               ),
             ),
             const SizedBox(height: 4),

@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import '../../core/models/site.dart';
 
 /// 左侧站点分类栏（对齐 MiraPlay 帧30/37）：「全部（N/M）」置顶蓝色高亮横条 +
-/// 每个源名带橙色数字角标；132pt 宽 + 不截断。
+/// 每个源名带橙色数字角标；R27 起 116pt 宽、选中整条实心蓝填充白字。
 class SourceCategoryRail extends StatelessWidget {
   const SourceCategoryRail({
     super.key,
@@ -23,7 +23,9 @@ class SourceCategoryRail extends StatelessWidget {
     // MiraPlay 帧30：N 为「有结果的源个数」（命中源数），非结果条数，保证 N<=M。
     final found = countsByKey.values.where((c) => c > 0).length;
     return SizedBox(
-      width: 132,
+      // R27：132 → 116，接近 MiraPlay 左栏约占屏宽 29% 的比例，
+      // 给右侧海报网格让出宽度（录屏对比实证）。
+      width: 116,
       child: ListView.builder(
         itemCount: sites.length + 1,
         itemBuilder: (context, index) {
@@ -51,8 +53,9 @@ class SourceCategoryRail extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
         decoration: BoxDecoration(
-          // MiraPlay：选中项整条蓝色高亮 + 左侧蓝色色条。
-          color: selected ? Colors.blue.withOpacity(0.16) : Colors.transparent,
+          // R27：MiraPlay 选中项是整条实心蓝填充（录屏里「全部」与选中源
+          // 均为亮蓝整条、白字），旧版 0.16 透明蓝在深底上几乎看不出选中。
+          color: selected ? Colors.blue : Colors.transparent,
           border: Border(
             left: BorderSide(
               color: selected ? Colors.blue : Colors.transparent,
@@ -80,20 +83,25 @@ class SourceCategoryRail extends StatelessWidget {
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: selected ? FontWeight.bold : FontWeight.normal,
-                  color: selected ? Colors.blue : null,
+                  // R27：实心蓝底上选中文字改白（旧版蓝字蓝底会糊成一团）。
+                  color: selected ? Colors.white : null,
                 ),
               ),
             ),
-            // MiraPlay：命中数字角标橙色。
+            // MiraPlay：命中数字角标橙色（选中蓝底上用实心橙+白字保证可读）。
             if (count > 0)
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
                 decoration: BoxDecoration(
-                  color: Colors.orange.withOpacity(0.18),
+                  color: selected
+                      ? Colors.orange
+                      : Colors.orange.withOpacity(0.18),
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text('$count',
-                    style: const TextStyle(fontSize: 10, color: Colors.orange)),
+                    style: TextStyle(
+                        fontSize: 10,
+                        color: selected ? Colors.white : Colors.orange)),
               ),
           ],
         ),
