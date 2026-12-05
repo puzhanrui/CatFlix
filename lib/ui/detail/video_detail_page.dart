@@ -1125,29 +1125,39 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                 ),
               ),
             ),
+            // R24：一行一集，剧集名原样完整显示——检索到什么名字就显示什么，
+            // 不改写文本、不截断。旧版 5 列固定胶囊 + maxLines:1 会把
+            // [743.2MB]180x.mp4【...】这类长名字裁成视觉空框（数据其实有值）。
+            // 改 ListView 全宽项：每集占满整行，长名字自动换行不截断。
+            // 仅改展示布局；_playEpisode 播放逻辑、下方卡片区一律零改动。
             Flexible(
-              child: GridView.builder(
-                shrinkWrap: true,
+              child: ListView.builder(
                 padding: const EdgeInsets.all(10),
-                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 5,
-                  mainAxisSpacing: 8,
-                  crossAxisSpacing: 8,
-                  childAspectRatio: 1.6,
-                ),
                 itemCount: episodes.length,
-                itemBuilder: (_, i) => OutlinedButton(
-                  onPressed: () {
-                    Navigator.of(ctx).pop();
-                    _playEpisode(line, siteKey, episodes[i]);
-                  },
-                  style: OutlinedButton.styleFrom(
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(20),
+                itemBuilder: (_, i) => Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton(
+                      onPressed: () {
+                        Navigator.of(ctx).pop();
+                        _playEpisode(line, siteKey, episodes[i]);
+                      },
+                      style: OutlinedButton.styleFrom(
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 10),
+                      ),
+                      // 名字原样完整显示：不设 maxLines/overflow，
+                      // 检索到什么就显示什么，长名字自动换行不截断。
+                      child: Text(
+                        episodes[i].name,
+                        textAlign: TextAlign.center,
+                      ),
                     ),
                   ),
-                  child: Text(episodes[i].name,
-                      maxLines: 1, overflow: TextOverflow.ellipsis),
                 ),
               ),
             ),
