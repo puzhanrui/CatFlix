@@ -16,6 +16,8 @@ import Flutter
         if let r = self.registrar(forPlugin: "CatHLSProxyPlugin") { CatHLSProxyPlugin.register(with: r) }
         if let r = self.registrar(forPlugin: "CatLogPlugin") { CatLogPlugin.register(with: r) }
         if let r = self.registrar(forPlugin: "CatConfigWebViewPlugin") { CatConfigWebViewPlugin.register(with: r) }
+        // R28：Python 通道边界插件（阶段 C：serious_python 接入点）。
+        if let r = self.registrar(forPlugin: "CatPythonPlugin") { CatPythonPlugin.register(with: r) }
 
         return super.application(application, didFinishLaunchingWithOptions: launchOptions)
     }

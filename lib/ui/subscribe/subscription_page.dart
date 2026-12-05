@@ -100,7 +100,7 @@ class _SubscriptionPageState extends State<SubscriptionPage> {
               controller: _address,
               maxLines: _mode == 0 ? 6 : 1,
               decoration: InputDecoration(
-                labelText: _mode == 0 ? 'JSON 内容' : (_mode == 1 ? '源地址（.md5 / index.js）' : '订阅地址'),
+                labelText: _mode == 0 ? 'JSON 内容' : (_mode == 1 ? '源地址（.md5 / index.js / .py）' : '订阅地址'),
                 border: const OutlineInputBorder(),
               ),
             ),

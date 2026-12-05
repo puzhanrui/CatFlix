@@ -48,8 +48,25 @@ class SubscriptionScriptCache {
     await file.writeAsString(jsonEncode(_index));
   }
 
-  /// 计算字节 md5（hex）。
+  /// 计算字节 md5（hex，恒为小写）。
   static String md5Hex(Uint8List bytes) => md5.convert(bytes).toString();
+
+  /// R28：从 .md5 文件正文提取期望 md5 并归一化为小写。
+  ///
+  /// .md5 文件常见形态：纯 32 位 hex（大小写不定）、`hex  filename` 的
+  /// md5sum 格式、带 BOM/空白/换行。旧版在调用方提取后原样与小写 actual
+  /// 做大小写敏感比较，服务端只要给大写 hex 就必然 mismatch——这是
+  /// 「切换 md5 猫源都不成功」的头号成因。此处统一 trim + lowercase。
+  static String? extractMd5(String text) {
+    final m = RegExp(r'[0-9a-fA-F]{32}').firstMatch(text);
+    return m?.group(0)?.trim().toLowerCase();
+  }
+
+  /// R28：期望值归一化（去空白 + 小写），与 [md5Hex] 的小写输出对齐。
+  static String? normalizeMd5(String? value) {
+    final v = value?.trim().toLowerCase();
+    return (v == null || v.isEmpty) ? null : v;
+  }
 
   /// 校验通过后落盘：写入 {md5}.js；同一 md5 只存一份。
   Future<String> store({
@@ -59,8 +76,9 @@ class SubscriptionScriptCache {
   }) async {
     final dir = await _ensureDir();
     final actual = md5Hex(data);
-    if (expectedMd5 != null && expectedMd5.isNotEmpty && expectedMd5 != actual) {
-      throw ArgumentError('md5 mismatch: expected $expectedMd5, actual $actual');
+    final expected = normalizeMd5(expectedMd5);
+    if (expected != null && expected != actual) {
+      throw ArgumentError('md5 mismatch: expected $expected, actual $actual');
     }
     final file = File('$dir/$actual.js');
     if (!await file.exists()) await file.writeAsBytes(data, flush: true);
@@ -86,10 +104,12 @@ class SubscriptionScriptCache {
   /// 读取并自证：文件实际 md5 必须等于 key，否则视为坏数据返回 null（不破坏当前源）。
   Future<Uint8List?> readVerified(String md5) async {
     final dir = await _ensureDir();
-    final file = File('$dir/$md5.js');
+    // R28：key 同样归一化，避免外部传入大写 md5 时文件名对不上误判坏数据。
+    final key = normalizeMd5(md5) ?? md5;
+    final file = File('$dir/$key.js');
     if (!await file.exists()) return null;
     final data = await file.readAsBytes();
-    if (md5Hex(data) != md5) return null;
+    if (md5Hex(data) != key) return null;
     return data;
   }
 

@@ -7,6 +7,7 @@ import '../core/models/play_result.dart';
 import '../core/models/site.dart';
 import '../core/models/video_item.dart';
 import '../engine/source_manager.dart';
+import 'python_spider_client.dart';
 
 /// 从 detail 解析出的“一条线路 + 首集 token”。
 ///
@@ -131,11 +132,17 @@ class VideoDetailInfo {
 /// 所有请求 URL 都基于 SourceManager.activePort（动态端口唯一真相源），
 /// 任何方法不得缓存旧端口（架构 §9）。
 class NodeCatClient {
-  NodeCatClient({http.Client? client, required this.manager})
-      : _client = client ?? http.Client();
+  NodeCatClient({http.Client? client, required this.manager, PythonSpiderClient? python})
+      : _client = client ?? http.Client(),
+        _python = python ?? PythonSpiderClient();
 
   final http.Client _client;
   final SourceManager manager;
+
+  /// R28：PY 源派发目标。站点 api 以 .py 结尾时 search/detail/play 走
+  /// Python 桥，不再拼到 Node 宿主的 /spider/{key}/{type} 路径上注定 404，
+  /// 也不会把 .py 文件地址当绝对 URL 直接 POST（旧行为，两条路都必失败）。
+  final PythonSpiderClient _python;
 
   /// 当前业务基址：完全来自 /load 返回值。
   String get _base {
@@ -204,6 +211,8 @@ class NodeCatClient {
   /// 搜索：POST /spider/{key}/{type}/search {kw,wd,key}。
   /// 猫源生态不同版本分别读取 body.wd / body.key / body.kw，三者同时携带以兼容。
   Future<List<VideoItem>> search(Site site, String keyword) async {
+    // R28：PY 源走 Python 桥（运行时不可用时桥抛明确错误，收集器只弃该源）。
+    if (site.isPython) return _python.search(site, keyword);
     final data = await post(
         site,
         'search',
@@ -225,6 +234,8 @@ class NodeCatClient {
 
   /// 详情：POST /spider/{key}/{type}/detail {id}。
   Future<Map<String, dynamic>?> detail(Site site, String id) async {
+    // R28：PY 源走 Python 桥。
+    if (site.isPython) return _python.detail(site, id);
     final data = await post(site, 'detail', {'id': id},
         timeout: AppConfig.detailTimeout);
     return data is Map<String, dynamic> ? data : null;
@@ -346,6 +357,8 @@ class NodeCatClient {
 
   /// 播放：POST /spider/{key}/{type}/play {flag,id}（P04 多线路）。
   Future<List<PlayResult>> play(Site site, String flag, String id) async {
+    // R28：PY 源走 Python 桥（runner method 名为 player，客户端已对齐）。
+    if (site.isPython) return _python.play(site, flag, id);
     final data = await post(site, 'play', {'flag': flag, 'id': id},
         timeout: AppConfig.playTimeout);
     if (data is! Map) return const [];

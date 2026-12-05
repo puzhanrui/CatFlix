@@ -20,6 +20,8 @@ class SubscriptionEntry {
       var last = uri.pathSegments.isNotEmpty ? uri.pathSegments.last : uri.host;
       if (last.endsWith('.md5')) last = last.substring(0, last.length - 4);
       if (last.endsWith('.js')) last = last.substring(0, last.length - 3);
+      // R28：PY 源地址同样去后缀派生名称。
+      if (last.endsWith('.py')) last = last.substring(0, last.length - 3);
       return last.isEmpty ? uri.host : last;
     } catch (_) {
       return address;
@@ -35,8 +37,8 @@ class SubscriptionEntry {
       );
 }
 
-/// 订阅地址形态（照 v63 SubscriptionDescriptor）。
-enum SubscriptionKind { md5, js, json }
+/// 订阅地址形态（照 v63 SubscriptionDescriptor；R28 新增 py）。
+enum SubscriptionKind { md5, js, json, py }
 
 class SubscriptionDescriptor {
   final SubscriptionKind kind;
@@ -44,23 +46,61 @@ class SubscriptionDescriptor {
   final String? jsUrl;
   final String? jsonUrl;
 
+  /// R28：PY 源直链（.py 蜘蛛文件地址）。
+  final String? pyUrl;
+
   const SubscriptionDescriptor({
     required this.kind,
     this.md5Url,
     this.jsUrl,
     this.jsonUrl,
+    this.pyUrl,
   });
 
-  /// 根据地址形态分类：.md5 直链 / index.js 直链 / JSON 订阅。
+  /// 列表角标文案（R28：对齐 biecuile 资源页的类型标识）。
+  String get kindLabel {
+    switch (kind) {
+      case SubscriptionKind.md5:
+        return 'MD5';
+      case SubscriptionKind.js:
+        return 'JS';
+      case SubscriptionKind.json:
+        return 'JSON';
+      case SubscriptionKind.py:
+        return 'PY';
+    }
+  }
+
+  /// 根据地址形态分类：.md5 直链 / index.js 直链 / .py 直链 / JSON 订阅。
+  ///
+  /// R28 修复：旧版直接对整串地址 endsWith 判后缀，地址只要带 query
+  /// （`index.js?token=…`、`….md5?v=2`、CDN 签名参数）或 fragment 就全部
+  /// 落进 json 分支，随后被当成 JS 脚本部署、验活必失败——这是「md5 猫源
+  /// 切换不成功」的一个确定性成因。现先剥离 ?/# 之后的部分再判后缀，
+  /// 后缀比较不区分大小写；派生 URL 保留原始 query。
   static SubscriptionDescriptor classify(String raw) {
     final trimmed = raw.trim();
-    final lowered = trimmed.toLowerCase();
+    var pathEnd = trimmed.length;
+    for (final sep in const ['?', '#']) {
+      final i = trimmed.indexOf(sep);
+      if (i >= 0 && i < pathEnd) pathEnd = i;
+    }
+    final pathPart = trimmed.substring(0, pathEnd);
+    final suffix = trimmed.substring(pathEnd); // 原始 query/fragment（可为空）
+    final lowered = pathPart.toLowerCase();
+    if (lowered.endsWith('.py')) {
+      return SubscriptionDescriptor(kind: SubscriptionKind.py, pyUrl: trimmed);
+    }
     if (lowered.endsWith('.md5')) {
-      final jsUrl = trimmed.substring(0, trimmed.length - 4);
+      final jsUrl = pathPart.substring(0, pathPart.length - 4);
       return SubscriptionDescriptor(kind: SubscriptionKind.md5, md5Url: trimmed, jsUrl: jsUrl);
     }
     if (lowered.endsWith('.js')) {
-      return SubscriptionDescriptor(kind: SubscriptionKind.js, jsUrl: trimmed, md5Url: '$trimmed.md5');
+      return SubscriptionDescriptor(
+        kind: SubscriptionKind.js,
+        jsUrl: trimmed,
+        md5Url: '$pathPart.md5$suffix',
+      );
     }
     return SubscriptionDescriptor(kind: SubscriptionKind.json, jsonUrl: trimmed);
   }
