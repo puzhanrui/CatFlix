@@ -54,6 +54,14 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  # R29 编译修复：本工程 pbxproj 为手工构造（R28 手加 NodeMobile.framework），
+  # 缺 Flutter 3.44 SPM 自动注入所需的标准 PBXFrameworksBuildPhase 关联，
+  # `flutter build ios --config-only` 会因 "Unable to find PBXFrameworksBuildPhase"
+  # 失败；且 serious_python_darwin 走 SPM 路线注入失败会两头落空。
+  # 按 Flutter 3.44 官方文档关闭 SPM，令所有插件回归 CocoaPods
+  # （与 SERIOUS_PYTHON_DARWIN_SPM=0 及仓库内 Podfile 一致）。
+  config:
+    enable-swift-package-manager: false
   assets:
     # 引擎层（真抄）：cat_host.js 逐字节一致，CI 加 shasum -a 256 断言。
     - assets/engine/cat_host.js

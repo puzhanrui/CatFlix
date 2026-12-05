@@ -82,6 +82,15 @@ jobs:
           grep -q 'version: 2.0.0+64' pubspec.yaml || { echo "ERROR: pubspec version 不同步"; exit 1; }
           grep -q 'PRODUCT_BUNDLE_IDENTIFIER = com.catflix.catflix;' ios/Runner.xcodeproj/project.pbxproj || { echo "ERROR: Bundle ID 被改"; exit 1; }
 
+      # R29 编译修复：本工程 pbxproj 为手工构造（R28 手加 NodeMobile.framework），
+      # 缺 Flutter 3.44 SPM 自动注入所需的标准 PBXFrameworksBuildPhase 关联，
+      # `flutter build ios --config-only` 会因 "Unable to find PBXFrameworksBuildPhase"
+      # 失败，且 serious_python_darwin 会被 SPM 路线接管却注入失败、两头落空。
+      # 关闭 Flutter SPM，令所有插件（含 serious_python_darwin）走 CocoaPods，
+      # 与作者设定的 SERIOUS_PYTHON_DARWIN_SPM=0 及仓库内 Podfile 一致。
+      # R29 编译修复：SPM 关闭由 pubspec.yaml 的
+      # flutter.config.enable-swift-package-manager: false 项目级配置完成
+      # （Flutter 3.44 官方文档方式，对所有构建环境生效，不依赖 CLI 参数拼写）。
       - name: Flutter pub get
         run: flutter pub get
 
