@@ -146,8 +146,8 @@ class _SourcesPageState extends State<SourcesPage> {
   /// Dart 侧能做的都在这里做完：下载 .py 落地缓存 → ping Python 桥确认
   /// 运行时 → 运行时可用时把该源注册为当前站点清单（单个 PY 站点，
   /// 搜索/详情/播放经 NodeCatClient 自动派发到 Python 桥）。
-  /// 运行时未激活时明确失败并保持当前源，绝不假装换源成功——原生
-  /// serious_python 的接入步骤见 R28 说明（包内 R28-修改说明.md）。
+  /// 运行时启动失败时明确失败并保持当前源，绝不假装换源成功——R29 起
+  /// serious_python 已接入（见包内 R29-修改说明.md），失败即解释器未就绪。
   Future<void> _swapToPython(SubscriptionEntry entry, SubscriptionDescriptor descriptor) async {
     final pyUrl = descriptor.pyUrl ?? entry.address;
     final store = PyFileStore();
@@ -159,8 +159,8 @@ class _SourcesPageState extends State<SourcesPage> {
     final bridge = PythonBridge.instance;
     final available = await bridge.probe();
     if (!available) {
-      throw 'PY 运行时未激活：.py 源已下载缓存，但本机缺少 serious_python '
-          '原生运行时，暂时无法启用（接入步骤见 R28 说明）';
+      throw 'PY 运行时启动失败：.py 源已下载缓存，但 serious_python '
+          '解释器未能就绪，暂时无法启用（排查见 R29 说明）';
     }
     final site = Site(
       key: 'py_${SubscriptionScriptCache.md5Hex(utf8.encode(pyUrl)).substring(0, 12)}',

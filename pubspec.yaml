@@ -1,45 +1,56 @@
 name: catflix
-description: CatFlix v64 —— Flutter 完全重写 + 别催了引擎架构移植（阶段 A 首版）
+description: CatFlix v64 —— Flutter 完全重写 + 别催了引擎架构移植。R29：工具链升级 Flutter 3.44.2 / Dart 3.12，serious_python 4.7.2 接通 PY 源运行时（Python 3.13.15 + dart_bridge 进程内传输，与 biecuile 一致）。
 publish_to: "none"
-# version 语义：2.0.0 为对外版本，+64 为 build number，与 iOS CFBundleVersion=64 同步。
+# version 语义：2.0.0 为对外版本，+64 为 build number，与 iOS CFBundleVersion=64 同步（CI 有一致性断言，勿改）。
 version: 2.0.0+64
 
 environment:
-  # CI 使用 Flutter 3.16.9 / Dart 3.2；本地 Flutter 3.0/Dart 2.17 仅做静态检查。
-  sdk: ">=3.2.0 <4.0.0"
+  # R29：CI 使用 Flutter 3.44.2 / Dart 3.12（旧值 >=3.2.0 对应 Flutter 3.16.9 / Dart 3.2）。
+  sdk: ">=3.12.0 <4.0.0"
+  flutter: ">=3.44.2"
 
 dependencies:
   flutter:
     sdk: flutter
 
-  # MPV 播放器（Q2）：版本【精确锁定】Flutter 3.16.9 / Dart 3.2 兼容。
-  # 关键：不能用 ^ —— ^1.1.11 会升到 1.2.x（1.2.0 "bump web to 1.1.0"），
-  # ^1.2.5 会升到 1.3.x（依赖 web ^1.1.0），二者都会与 flutter_test(web 0.3.0) 冲突（CI 实证报错）。
-  # media_kit_video 1.2.5 依赖 media_kit ^1.1.11；精确锁 1.1.11/1.2.5 可避开整条冲突链。
-  media_kit: 1.1.11
-  media_kit_video: 1.2.5
-  media_kit_libs_ios_video: ^1.0.4 # IPA 实证版本，MinimumOSVersion 15.0（其余保持不动）
+  # MPV 播放器（Q2）：R29 升至当前稳定线。
+  # 旧版精确锁定 1.1.11/1.2.5 的原因（Flutter 3.16.9 时期）：^1.1.11 会升到 1.2.x、
+  # ^1.2.5 会升到 1.3.x 并引入 web ^1.1.0，与旧 flutter_test(web 0.3.0) 冲突（CI 实证）。
+  # 新工具链下该冲突链不存在，改用官方当前推荐组合：media_kit ^1.2.6 +
+  # media_kit_video ^2.0.1 + media_kit_libs_ios_video ^1.0.7。
+  # media_kit_video 2.0 起移除 screen_brightness / volume_controller 依赖；
+  # 本工程只用 Player / Media / VideoController / Video 核心 API，不受影响。
+  media_kit: ^1.2.6
+  media_kit_video: ^2.0.1
+  media_kit_libs_ios_video: ^1.0.7
 
   # C01 配置页 WebView 透传（trust-all 由原生插件承担）。
-  # 4.8/4.7/4.6 要 Dart ^3.2.3，4.4.0 兼容 Dart 3.2。
-  webview_flutter: ^4.4.0
+  # 旧注「4.4.0 兼容 Dart 3.2」已过时；4.13+ 要求 Dart ^3.10，正合 Dart 3.12。
+  webview_flutter: ^4.13.0
 
   # 订阅 / 设置 / 缓存索引持久化。
-  shared_preferences: ^2.2.3
-  sqflite: ^2.3.2      # 2.3.3 要 Dart >=3.3
-  path_provider: ^2.1.4
+  shared_preferences: ^2.5.3
+  sqflite: ^2.4.2
+  path_provider: ^2.1.5
 
-  http: ^1.2.0         # 1.2.2 要 Dart ^3.3
-  intl: ^0.19.0
-  uuid: ^4.4.2
+  http: ^1.5.0
+  intl: ^0.20.2
+  uuid: ^4.5.2
   crypto: ^3.0.3
-  wakelock_plus: ^1.1.4 # 1.2.x 要 Dart >=3.3
+  wakelock_plus: ^1.7.0 # 1.7.0 起适配 Flutter 3.44（旧注「1.2.x 要 Dart >=3.3」的限制已反转）
   cupertino_icons: ^1.0.8
+
+  # R29 新增：PY 源运行时（Flet serious_python）。取 4.x 最新版 4.7.2：
+  # 其 darwin 运行时线含 CPython 3.13.15（与 biecuile 内嵌 Python.framework 同版本），
+  # 进程内 dart_bridge 传输自 3.0.0 起即为该线默认（与包内 main.py 的宿主契约一致）。
+  # serious_python_darwin 是 endorsed 实现包，随 serious_python 自动引入，不要单独声明。
+  # 不升 5.x/6.x：无收益，且 6.0 起 darwin 最低 iOS 抬到 15.0。
+  serious_python: 4.7.2
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-  flutter_lints: ^4.0.0
+  flutter_lints: ^6.0.0
 
 flutter:
   uses-material-design: true
@@ -49,11 +60,10 @@ flutter:
     - assets/engine/engine-boot.js
     # v64-R7 Worker 兼容垫片（sql.js 内存 stub；--require 落地用）。
     - assets/engine/cat-compat.js
-    # Python 引擎（真抄，首版随包预留、阶段 C 启用）。
-    - assets/engine/python/main.py
-    - assets/engine/python/runner.py
-    - assets/engine/python/base/spider.py
-    - assets/engine/python/base/localProxy.py
+    # Python 宿主（真抄）：R29 起不再逐个声明为 Flutter assets——
+    # 改由 serious_python 打包命令在构建期处理（CI「Package Python app」步骤，
+    # 见 assets/engine/python/requirements.txt），产物经 SERIOUS_PYTHON_APP /
+    # SERIOUS_PYTHON_SITE_PACKAGES 嵌入 app 包（4.x 已取消 app.zip 资产约定）。
     # 文案（照 P0 中文组织）。
     - assets/i18n/zh.json
     - assets/i18n/en.json

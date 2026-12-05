@@ -1,7 +1,9 @@
 platform :ios, '15.0'
 
-# Flutter 3.16.9 / iOS 15.3 兼容（Q4）。
-# media_kit_libs_ios_video 1.0.4 最低 iOS 15.0；Mpv.framework 9.0；均满足。
+# Flutter 3.44.2 / iOS 15.3 兼容（Q4；R29 工具链升级，部署目标仍为 15.0）。
+# media_kit_libs_ios_video 1.0.7 最低 iOS 15.0；Mpv.framework 9.0；均满足。
+# serious_python_darwin 4.x 最低 iOS 13.0，满足；CI 以 SERIOUS_PYTHON_DARWIN_SPM=0
+# 固定走 CocoaPods 路径（本工程未迁移 SPM），勿删 platform 行。
 ENV['COCOAPODS_DISABLE_STATS'] = 'true'
 
 project 'Runner', {

@@ -1,0 +1,11 @@
+# R29：serious_python 打包命令的第三方依赖清单（CI「Package Python app」步骤
+# 以 -r -r -r 传入）。选型对齐 biecuile 包内 python.bundle 的 site-packages
+# 实证构成：宿主 runner.py 直接 import requests；lxml / pycryptodome /
+# cssselect / certifi 是 TVBox 系 PY 蜘蛛的通用依赖（蜘蛛代码运行时 import，
+# 缺了会在 init 时直接抛错）。版本不钉死：打包机按 CPython 3.13 的可用轮子解析，
+# 与 biecuile 的做法一致（其 bundle 内亦为当期版本）。
+requests
+lxml
+pycryptodome
+cssselect
+certifi

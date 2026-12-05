@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Linux 侧静态检查（本地 Flutter 3.0/Dart 2.17 太老，不编 iOS，只做能做的检查）。
-# iOS 编译唯一权威是 CI（macos-latest + Flutter 3.16.9）。
+# iOS 编译唯一权威是 CI（macos-latest + Flutter 3.44.2，R29 起）。
 set -u
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"

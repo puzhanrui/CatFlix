@@ -21,17 +21,35 @@ permissions:
 jobs:
   build:
     runs-on: macos-latest
-    timeout-minutes: 45
+    # R29：Python 打包步骤要下载 CPython 运行时与第三方轮子，时限放宽到 60。
+    timeout-minutes: 60
 
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      # 架构 §8.2 step2：与本地老版本解耦，固定 Flutter 3.16.9。
-      - name: Setup Flutter 3.16.9
+      # R29：serious_python 构建期环境变量（写入 GITHUB_ENV 供后续所有步骤继承，
+      # 包括 pod install 与 xcodebuild 阶段 podspec 的 prepare_command 读取）。
+      # SERIOUS_PYTHON_VERSION 必须显式钉 3.13：不设时打包命令默认取最新 3.14，
+      # 且该值是单向输入，运行时版本据此定版（目标：CPython 3.13.15，与 biecuile 一致）。
+      # SERIOUS_PYTHON_DARWIN_SPM=0：本工程仍走 CocoaPods（Podfile 在仓），
+      # 关闭打包命令默认的 SPM 暂存，改由 podspec 在构建期嵌入 app/ 与 site-packages。
+      - name: Set serious_python build env (R29)
+        run: |
+          set -e
+          echo "SERIOUS_PYTHON_VERSION=3.13" >> "$GITHUB_ENV"
+          echo "SERIOUS_PYTHON_APP=$GITHUB_WORKSPACE/build/python/app" >> "$GITHUB_ENV"
+          echo "SERIOUS_PYTHON_SITE_PACKAGES=$GITHUB_WORKSPACE/build/python/site-packages" >> "$GITHUB_ENV"
+          echo "SERIOUS_PYTHON_BUNDLE_ID=com.catflix.catflix" >> "$GITHUB_ENV"
+          echo "SERIOUS_PYTHON_DARWIN_SPM=0" >> "$GITHUB_ENV"
+
+      # 架构 §8.2 step2：与本地老版本解耦，固定 Flutter 版本。
+      # R29：3.16.9 → 3.44.2（Dart 3.12），为 serious_python 4.x 的硬性要求；
+      # Flutter 3.44 线最低 iOS 为 13，本应用部署目标 15.0 / 用户设备 15.3 均满足。
+      - name: Setup Flutter 3.44.2
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.16.9'
+          flutter-version: '3.44.2'
           channel: stable
           cache: true
 
@@ -66,6 +84,22 @@ jobs:
 
       - name: Flutter pub get
         run: flutter pub get
+
+      # R29：打包 Python 应用（serious_python 4.7.2 的 package 命令）：
+      # 把 assets/engine/python（main.py 入口 + runner.py + base/）暂存到
+      # SERIOUS_PYTHON_APP，并按 requirements.txt 把第三方包（requests/lxml/
+      # pycryptodome/cssselect/certifi，对齐 biecuile 的 site-packages 构成）
+      # 装进 SERIOUS_PYTHON_SITE_PACKAGES；构建期由 serious_python_darwin 的
+      # podspec 一并嵌入 app 包。-r -r -r 是该命令文档给定的 requirements 传参形式。
+      - name: Package Python app (serious_python, R29)
+        run: |
+          set -e
+          dart run serious_python:main package assets/engine/python -p iOS -r -r -r assets/engine/python/requirements.txt
+          echo "=== staged python app ==="
+          ls -la "$SERIOUS_PYTHON_APP"
+          test -f "$SERIOUS_PYTHON_APP/main.py" || { echo "ERROR: main.py 未进入 Python app 暂存目录"; exit 1; }
+          echo "=== staged site-packages ==="
+          ls "$SERIOUS_PYTHON_SITE_PACKAGES" | head -30
 
       # R13 播放链路修复：CI 静态分析仅供参考（历史 lint 会令非零退出），
       # 权威编译由后续 xcodebuild archive 保证，故此处不阻断构建。

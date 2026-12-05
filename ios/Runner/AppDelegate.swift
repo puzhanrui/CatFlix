@@ -16,8 +16,9 @@ import Flutter
         if let r = self.registrar(forPlugin: "CatHLSProxyPlugin") { CatHLSProxyPlugin.register(with: r) }
         if let r = self.registrar(forPlugin: "CatLogPlugin") { CatLogPlugin.register(with: r) }
         if let r = self.registrar(forPlugin: "CatConfigWebViewPlugin") { CatConfigWebViewPlugin.register(with: r) }
-        // R28：Python 通道边界插件（阶段 C：serious_python 接入点）。
-        if let r = self.registrar(forPlugin: "CatPythonPlugin") { CatPythonPlugin.register(with: r) }
+        // R29：Python 运行时改由 serious_python_darwin 插件经
+        // GeneratedPluginRegistrant 自动注册（进程内 dart_bridge 直连），
+        // R28 的 CatPythonPlugin 通道边界插件已删除，不再显式注册。
 
         return super.application(application, didFinishLaunchingWithOptions: launchOptions)
     }
