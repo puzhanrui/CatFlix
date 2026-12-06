@@ -29,8 +29,20 @@ class AppConfig {
   /// /unload /ping 短超时。
   static const Duration controlTimeout = Duration(seconds: 5);
 
-  /// 源业务端点 /config 探活超时。
+  /// 源业务端点 /config 探活超时（单次尝试）。
   static const Duration configProbeTimeout = Duration(seconds: 3);
+
+  /// R30：/config 验活轮询总预算与间隔。v63 Swift 探针即为轮询
+  /// （200ms × 10s，见 CatFlix/SourceProbe.swift）；Flutter 初版单次
+  /// 3s 判死是真机换源失败的主要成因之一（源 /config 首调常现拉
+  /// 远程配置，普遍慢于 3s）。现总预算 12s、间隔 500ms 轮询重试。
+  static const Duration configProbeTotalTimeout = Duration(seconds: 12);
+  static const Duration configProbeInterval = Duration(milliseconds: 500);
+
+  /// R30：源脚本 / 配置 / PY 文件的下载超时。index.js 常达数 MB、
+  /// 源站多为慢速 CDN/家用服务器，详情页的 detailTimeout(8s) 预算
+  /// 此前被误用于整个换源下载链，慢源必然超时。统一放宽到 30s。
+  static const Duration sourceDownloadTimeout = Duration(seconds: 30);
 
   /// 搜索单源独立超时 12s；detail/play/config 8s（PRD S07）。
   static const Duration searchTimeout = Duration(seconds: 12);

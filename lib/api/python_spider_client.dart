@@ -41,7 +41,9 @@ class PyFileStore {
     if (!await file.exists()) {
       final resp = await _client
           .get(Uri.parse(trimmed))
-          .timeout(AppConfig.detailTimeout);
+          // R30：与 JS 源下载统一走 sourceDownloadTimeout(30s)，
+          // 不再误用详情页的 detailTimeout(8s)（慢源 .py 必断）。
+          .timeout(AppConfig.sourceDownloadTimeout);
       if (resp.statusCode != 200) {
         throw PythonCallException('PY 源文件下载失败 HTTP ${resp.statusCode}: $trimmed');
       }

@@ -92,7 +92,11 @@ class SubscriptionDescriptor {
       return SubscriptionDescriptor(kind: SubscriptionKind.py, pyUrl: trimmed);
     }
     if (lowered.endsWith('.md5')) {
-      final jsUrl = pathPart.substring(0, pathPart.length - 4);
+      // R30 修复：R28 版派生 jsUrl 时丢掉了 query/fragment 后缀——
+      // 带签名参数的 .md5 地址（…/index.js.md5?token=…）校验文件能
+      // 下（md5Url 是全串），派生出的 JS 地址却没了 token，下载
+      // 403/404，换源死在 download 阶段。与下方 .js 分支一致保留后缀。
+      final jsUrl = pathPart.substring(0, pathPart.length - 4) + suffix;
       return SubscriptionDescriptor(kind: SubscriptionKind.md5, md5Url: trimmed, jsUrl: jsUrl);
     }
     if (lowered.endsWith('.js')) {

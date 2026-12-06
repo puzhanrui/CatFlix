@@ -156,11 +156,28 @@ class SourceManager {
     final oldId = _activeId;
     // 同一 id 重复 /load 宿主直接返回已有 ready（cat_host.js:42-43），
     // 这里视为幂等成功，不再重复部署。
+    // R30：no-op 成功也要重发快照。此前 PY 登记流程只改 Store 不改
+    // 本管理器：用户先启 PY 源、再点回这个 JS 源时，旧版 no-op 直接
+    // 返回 ok 却不发 onSourceChanged，Store 里仍是 PY 的单站点清单，
+    // 与订阅侧「当前使用」标记分叉。重发快照让 Store 回同步到本
+    // 管理器持有的真实站点清单。
     if (!isFirst && id == oldId && _activePort > 0) {
+      _changed.add(SourceSnapshot(
+        activeId: _activeId,
+        activePort: _activePort,
+        sites: _sites,
+        generation: _generation,
+      ));
+      AppLogger.instance.info(
+        '换源 no-op：已是当前源，已重新同步站点清单 sites=${_sites.length}',
+        screen: '源管理', operation: 'swap',
+      );
       return SwapResult(ok: true, oldId: oldId, newId: id, newPort: _activePort);
     }
 
     // 1) 字节级搬运到新目录（红线 R2：不改 index.js 内容）。
+    // R30：以下各阶段失败的 error 一律带阶段前缀（deploy/load/verify），
+    // UI 与日志据此定位，不再只有一句笼统的「换源失败」。
     final dir = await _bridge.deploySource(
       id,
       bytes,
@@ -168,29 +185,32 @@ class SourceManager {
       tmpDir: _tmpDir,
     );
     if (dir == null || dir.isEmpty) {
+      AppLogger.instance.error('换源失败[deploy]: deploySource 未返回目录', screen: '源管理', operation: 'swap');
       return SwapResult(
         ok: false, oldId: oldId, newId: id,
-        error: 'deploySource 失败',
+        error: 'deploy: deploySource 失败（原生部署未返回目录）',
       );
     }
 
     // 2) /load(新)，旧 Worker 此刻仍在服务。
     final loaded = await _host.load(id, dir);
     if (loaded.isFail) {
-      return SwapResult(ok: false, oldId: oldId, newId: id, error: loaded.error ?? 'load fail');
+      AppLogger.instance.error('换源失败[load]: ${loaded.error}', screen: '源管理', operation: 'swap');
+      return SwapResult(ok: false, oldId: oldId, newId: id, error: 'load: ${loaded.error ?? 'load fail'}');
     }
     final newPort = loaded.valueOr(0);
 
-    // 3) 验活：/config 200 + JSON + 站点 key 非空。
+    // 3) 验活：/config 200 + JSON + 站点 key 非空（R30 起为轮询版，
+    // 总预算见 AppConfig.configProbeTotalTimeout，不再单次 3s 判死）。
     final ready = await _probe.configReady(newPort);
     if (!ready) {
       // 失败分支：unload 新源，保持旧 active，绝不进 SafeMode。
       await _host.unload(id);
       await _bridge.deleteSourceDir(id, tmpDir: _tmpDir);
-      AppLogger.instance.warn('新源验活失败，已回滚', screen: '源管理', operation: 'swap');
+      AppLogger.instance.error('换源失败[verify]: 新源 /config 验活失败，已回滚', screen: '源管理', operation: 'swap');
       return SwapResult(
         ok: false, oldId: oldId, newId: id,
-        error: '新源 /config 验活失败',
+        error: 'verify: 新源 /config 验活失败（轮询超时内未返回合法站点清单）',
       );
     }
 
@@ -200,6 +220,20 @@ class SourceManager {
         .whereType<Map<String, dynamic>>()
         .map(Site.fromJson)
         .toList(growable: false);
+    // R30：站点清单为空绝不提交切换。旧版 fetchSites 单次 3s 超时即
+    // 静默返回空表，切换照常「成功」、Store 被刷成 0 站点（首页/搜索/
+    // 资源页全空）。现 fetchSites 已带重试；重试后仍为空按 verify
+    // 阶段失败处理：回滚新源、保持旧 active 与旧站点清单不动
+    // （与 v63 SourceSwapGuard.mayReplaceSources 同语义）。
+    if (newSites.isEmpty) {
+      await _host.unload(id);
+      await _bridge.deleteSourceDir(id, tmpDir: _tmpDir);
+      AppLogger.instance.error('换源失败[verify]: /config 站点清单为空，已回滚', screen: '源管理', operation: 'swap');
+      return SwapResult(
+        ok: false, oldId: oldId, newId: id,
+        error: 'verify: /config 已就绪但站点清单为空，已保持当前源',
+      );
+    }
     _activeId = id;
     _activePort = newPort;
     _sites = newSites;

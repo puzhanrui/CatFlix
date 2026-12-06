@@ -4,10 +4,10 @@ import '../../data/store.dart';
 import '../../widgets/theme.dart';
 import '../detail/video_detail_page.dart';
 import '../home/home_page.dart';
-import '../match/match_resources_page.dart';
 import '../search/search_page.dart';
 import '../../core/models/video_item.dart';
 import '../subscribe/sources_page.dart';
+import 'settings_tab_page.dart';
 
 /// 6 Tab 平铺悬浮胶囊（N01-N04，照 v63 ContentView）。
 ///
@@ -97,9 +97,21 @@ class _MainShellState extends State<MainShell> {
           },
         );
       case 4:
-        return MatchResourcesPage(store: widget.store);
+        // R30 修复（用户实报「资源菜单没有变化，里面还是空的」）：
+        // 旧版这里挂的是 MatchResourcesPage 且不传 target——该页是
+        // 「单个影片的匹配线路页」，target 为空时 initState/_load
+        // 双双早退，build 只剩一个假空态，作为 Tab 永远是空的；
+        // 而真正的源管理（订阅与源）却藏在 case 5「设置」下。
+        // 现资源 Tab 直接挂 SourcesPage（添加/切换猫源与 PY 源、
+        // 当前使用标记、当前源站点总览），与 biecuile 资源页同位。
+        // MatchResourcesPage 类保留在 lib/ui/match/，其设计入口是
+        // 带 target 的流程内页（全工程此前仅有此处一处无 target
+        // 的误挂实例化，搜索/详情流程并不经过它，不受影响）。
+        return SourcesPage(store: widget.store);
       case 5:
-        return const SourcesPage();
+        // R30：设置 Tab 改挂真正的设置页（配置中心/日志中心/缓存/
+        // 关于 + 跳回资源页），不再与资源页重复挂同一页。
+        return SettingsTabPage(store: widget.store);
       default:
         return HomePage(store: widget.store);
     }
