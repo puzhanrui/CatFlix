@@ -38,6 +38,66 @@ try {
 
 const sources = new Map();
 
+// R34 修复：探测某个本地端口的 /config 是否返回合法站点清单（video.sites 非空）。
+// 聚合源（如带 token 鉴权的猫爪系）会监听两个端口：管理口 /config 返回 401，
+// 业务口 /config 返回 {video:{sites:[...]}}。旧版 load() 取 worker 第一个上报的
+// 端口，若管理口先 listen 就会把管理口当业务口回传给 App，验活连到它拿到 401 而回滚。
+function probeSites(port, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok) => {
+      if (!done) {
+        done = true;
+        resolve(ok);
+      }
+    };
+    let req;
+    try {
+      req = http.get(
+        { host: '127.0.0.1', port: port, path: '/config', timeout: timeoutMs },
+        (res) => {
+          if (res.statusCode !== 200) {
+            res.resume();
+            finish(false);
+            return;
+          }
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (c) => {
+            body += c;
+            if (body.length > 4 * 1024 * 1024) {
+              req.destroy();
+              finish(false);
+            }
+          });
+          res.on('end', () => {
+            try {
+              const j = JSON.parse(body);
+              finish(
+                !!(j && j.video && Array.isArray(j.video.sites) && j.video.sites.length > 0)
+              );
+            } catch (_) {
+              finish(false);
+            }
+          });
+        }
+      );
+    } catch (_) {
+      finish(false);
+      return;
+    }
+    req.on('error', () => finish(false));
+    req.on('timeout', () => {
+      req.destroy();
+      finish(false);
+    });
+  });
+}
+
+// 多端口收集窗口（收齐同批上报的端口）与单端口探测超时。
+const PORT_COLLECT_WINDOW_MS = 1000;
+const PORT_PROBE_TIMEOUT_MS = 2000;
+
 function load(id, dir) {
   const running = sources.get(id);
   if (running) return running.ready;
@@ -49,12 +109,46 @@ function load(id, dir) {
   });
   const ready = new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('源启动超时')), 60000);
+    const ports = [];
+    let collectTimer = null;
+    let settled = false;
+    const settle = async () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const uniq = [];
+      for (const p of ports) if (!uniq.includes(p)) uniq.push(p);
+      // 单端口源：与旧版完全一致，直接回传第一个端口（最快路径）。
+      if (uniq.length <= 1) return resolve(uniq[0] || 0);
+      // 多端口源：逐个探测 /config，挑出返回合法 sites 的业务口。
+      for (const p of uniq) {
+        if (await probeSites(p, PORT_PROBE_TIMEOUT_MS)) return resolve(p);
+      }
+      // 全部探测失败：回退首个端口（Dart 侧验活按原逻辑失败并回滚，不比现状差）。
+      console.error('[cat_host] multi-port probe: no port returned valid sites, ports=' + uniq.join(','));
+      resolve(uniq[0]);
+    };
     worker.on('message', (m) => {
       if (!m || (!m.port && !m.error)) return;
-      clearTimeout(timer);
-      m.port ? resolve(m.port) : reject(new Error(m.error));
+      if (m.error) {
+        clearTimeout(timer);
+        if (collectTimer) clearTimeout(collectTimer);
+        if (!settled) {
+          settled = true;
+          reject(new Error(m.error));
+        }
+        return;
+      }
+      if (settled || ports.includes(m.port)) return;
+      ports.push(m.port);
+      // 每收到新端口就续一个收集窗口，给同一批端口上报留出时间。
+      if (collectTimer) clearTimeout(collectTimer);
+      collectTimer = setTimeout(settle, PORT_COLLECT_WINDOW_MS);
     });
-    worker.once('error', (e) => { clearTimeout(timer); reject(e); });
+    worker.once('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
     worker.once('exit', (code) => {
       clearTimeout(timer);
       if (sources.get(id) && sources.get(id).worker === worker) sources.delete(id);
@@ -78,7 +172,9 @@ http.createServer((req, res) => {
   if (req.url === '/ping') return send(200, { ok: true, node: process.version });
   let text = '';
   req.setEncoding('utf8');
-  req.on('data', (chunk) => { text += chunk; });
+  req.on('data', (chunk) => {
+    text += chunk;
+  });
   req.on('end', async () => {
     try {
       const body = text ? JSON.parse(text) : {};
