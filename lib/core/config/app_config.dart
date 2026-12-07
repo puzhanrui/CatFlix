@@ -44,6 +44,11 @@ class AppConfig {
   /// 此前被误用于整个换源下载链，慢源必然超时。统一放宽到 30s。
   static const Duration sourceDownloadTimeout = Duration(seconds: 30);
 
+  /// R31：资源页卡片测速的单次超时。测速只等响应头到达即停表，
+  /// 6s 足够区分快慢；超时记为测速失败（卡片红色「超时」），
+  /// 不复用下载/详情超时，避免语义混杂。
+  static const Duration latencyProbeTimeout = Duration(seconds: 6);
+
   /// 搜索单源独立超时 12s；detail/play/config 8s（PRD S07）。
   static const Duration searchTimeout = Duration(seconds: 12);
   static const Duration detailTimeout = Duration(seconds: 8);

@@ -4,15 +4,20 @@ import '../../data/store.dart';
 import '../../widgets/theme.dart';
 import '../detail/video_detail_page.dart';
 import '../home/home_page.dart';
+import '../my/my_page.dart';
 import '../search/search_page.dart';
 import '../../core/models/video_item.dart';
 import '../subscribe/sources_page.dart';
 import 'settings_tab_page.dart';
 
-/// 6 Tab 平铺悬浮胶囊（N01-N04，照 v63 ContentView）。
+/// R33：4 Tab 悬浮胶囊（照 biecuile 截图）+ 右下角独立圆形搜索按钮。
 ///
-/// N01: 6 个 Tab 平铺无折叠；N02: 深色毛玻璃悬浮胶囊；
-/// N03: 实心图标 + 粉橙渐变选中方块；N04: switch 只加载当前页。
+/// Tab：媒体 / 我的 / 资源 / 设置。选中 = 粉色图标 + 粉色文字（无渐变
+/// 方块，选中图标外套一圈深色圆底，与 biecuile 一致）；未选中白色。
+/// 搜索不再是 Tab，改为胶囊外右下角的独立圆形按钮，点按 push SearchPage。
+/// 旧 6 Tab（video/favorite/history/search/resource/settings）已移除，
+/// 收藏/历史改为「我的」页内的子 Tab（见 my_page.dart）。
+/// N04 保留：switch 只构建当前页，切 tab 重建，避免多页同时触发副作用。
 class MainShell extends StatefulWidget {
   const MainShell({super.key, required this.store});
 
@@ -30,24 +35,56 @@ class _TabDef {
 }
 
 class _MainShellState extends State<MainShell> {
-  // 顺序与 key 与 v63 selectedTabV3 一致，升级用户保留选中位置。
+  // biecuile 底部栏顺序：媒体 / 我的 / 资源 / 设置。
+  // 媒体图标：biecuile 是圆角方框里的播放三角，Material 里最接近的是
+  // smart_display_rounded（圆角矩形 + 播放三角）；我的用爱心，
+  // 资源用收件箱（biecuile 是收纳盒/收件箱造型），设置用齿轮。
   static const List<_TabDef> _tabs = <_TabDef>[
-    _TabDef(key: 'video', label: '视频', icon: Icons.play_arrow_rounded),
-    _TabDef(key: 'favorite', label: '收藏', icon: Icons.favorite_rounded),
-    _TabDef(key: 'history', label: '历史', icon: Icons.history_rounded),
-    _TabDef(key: 'search', label: '搜索', icon: Icons.search_rounded),
-    _TabDef(key: 'resource', label: '资源', icon: Icons.inventory_2_rounded),
+    _TabDef(key: 'media', label: '媒体', icon: Icons.smart_display_rounded),
+    _TabDef(key: 'my', label: '我的', icon: Icons.favorite_rounded),
+    _TabDef(key: 'resource', label: '资源', icon: Icons.inbox_rounded),
     _TabDef(key: 'settings', label: '设置', icon: Icons.settings_rounded),
   ];
 
-  @override
-  void initState() {
-    super.initState();
-    // 默认落在视频页（index 0），与 H05 首屏零 Node 一致。
+  /// 旧版持久化 selectedTab 可能仍是 6 Tab 时代的 key（store.dart 未改，
+  /// 此处只在读取时归一化，不写回）：
+  /// 'video'→media, 'favorite'→my（子 Tab 收藏）, 'history'→my（子 Tab 历史）,
+  /// 'search'→media, 'resource'→resource, 'settings'→settings, 未知→media。
+  String get _normalizedTabKey {
+    switch (widget.store.selectedTab) {
+      case 'media':
+      case 'video':
+      case 'search':
+        return 'media';
+      case 'my':
+      case 'favorite':
+      case 'history':
+        return 'my';
+      case 'resource':
+        return 'resource';
+      case 'settings':
+        return 'settings';
+      default:
+        return 'media';
+    }
+  }
+
+  /// 旧 key 落在「我的」时，初始子 Tab 跟着旧 key 走；
+  /// 新 key 'my' 或其他情况默认历史（与 biecuile 默认子 Tab 一致）。
+  /// 只在 MyPage 首次创建时生效，页内切换后由 MyPage 自己的 state 保持。
+  String get _myInitialTab {
+    switch (widget.store.selectedTab) {
+      case 'favorite':
+        return 'favorite';
+      case 'history':
+      case 'my':
+      default:
+        return 'history';
+    }
   }
 
   int get _currentIndex {
-    final idx = _tabs.indexWhere((t) => t.key == widget.store.selectedTab);
+    final idx = _tabs.indexWhere((t) => t.key == _normalizedTabKey);
     return idx < 0 ? 0 : idx;
   }
 
@@ -62,7 +99,7 @@ class _MainShellState extends State<MainShell> {
             child: Stack(
               children: [
                 Positioned.fill(
-                  bottom: 84,
+                  bottom: 92,
                   child: _pageFor(_currentIndex),
                 ),
                 Align(
@@ -77,26 +114,14 @@ class _MainShellState extends State<MainShell> {
     );
   }
 
-  /// N04：switch 只构建当前页，切 tab 重建，避免 6 页同时触发副作用。
+  /// N04：switch 只构建当前页，切 tab 重建，避免 4 页同时触发副作用。
   Widget _pageFor(int index) {
     switch (index) {
       case 0:
         return HomePage(store: widget.store);
       case 1:
-        return _PlaceholderPage(title: '收藏', icon: Icons.favorite_rounded, store: widget.store);
+        return MyPage(store: widget.store, initialTab: _myInitialTab);
       case 2:
-        return _PlaceholderPage(title: '历史', icon: Icons.history_rounded, store: widget.store);
-      case 3:
-        return SearchPage(
-          store: widget.store,
-          onTapItem: (VideoItem item) {
-            // R14：搜索结果一步进入影片详情页（封面/简介/线路），不再跳纯线路页。
-            Navigator.of(context).push(MaterialPageRoute<void>(
-              builder: (_) => VideoDetailPage(store: widget.store, target: item),
-            ));
-          },
-        );
-      case 4:
         // R30 修复（用户实报「资源菜单没有变化，里面还是空的」）：
         // 旧版这里挂的是 MatchResourcesPage 且不传 target——该页是
         // 「单个影片的匹配线路页」，target 为空时 initState/_load
@@ -108,7 +133,7 @@ class _MainShellState extends State<MainShell> {
         // 带 target 的流程内页（全工程此前仅有此处一处无 target
         // 的误挂实例化，搜索/详情流程并不经过它，不受影响）。
         return SourcesPage(store: widget.store);
-      case 5:
+      case 3:
         // R30：设置 Tab 改挂真正的设置页（配置中心/日志中心/缓存/
         // 关于 + 跳回资源页），不再与资源页重复挂同一页。
         return SettingsTabPage(store: widget.store);
@@ -117,9 +142,39 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
+  /// R14 的搜索入口：搜索结果一步进入影片详情页（封面/简介/线路），
+  /// 不再跳纯线路页。旧版是第 3 个 Tab 的页面，现由右下角独立圆形
+  /// 搜索按钮调用，行为与旧 Tab 完全一致。
+  void _openSearch() {
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => SearchPage(
+        store: widget.store,
+        onTapItem: (VideoItem item) {
+          Navigator.of(context).push(MaterialPageRoute<void>(
+            builder: (_) => VideoDetailPage(store: widget.store, target: item),
+          ));
+        },
+      ),
+    ));
+  }
+
   Widget _bottomBar(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          Expanded(child: _capsule()),
+          const SizedBox(width: 10),
+          _searchButton(),
+        ],
+      ),
+    );
+  }
+
+  /// 深色毛玻璃悬浮胶囊（N02 保留，4 项）。
+  Widget _capsule() {
     return Container(
-      margin: const EdgeInsets.fromLTRB(14, 0, 14, 8),
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 9),
       decoration: BoxDecoration(
         color: Colors.black.withOpacity(0.55),
@@ -138,6 +193,8 @@ class _MainShellState extends State<MainShell> {
     );
   }
 
+  /// biecuile 选中态：粉色图标 + 粉色文字，图标外套深色圆底；
+  /// 未选中：白色图标 + 白色文字，无圆底、无渐变方块。
   Widget _tabButton(_TabDef tab, int index) {
     final selected = index == _currentIndex;
     return Expanded(
@@ -148,18 +205,18 @@ class _MainShellState extends State<MainShell> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Container(
-              width: 38,
-              height: 36,
+              width: 46,
+              height: 46,
               decoration: selected
-                  ? const BoxDecoration(
-                      gradient: AppTheme.accentGradient,
-                      borderRadius: BorderRadius.all(Radius.circular(11)),
+                  ? BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: Colors.white.withOpacity(0.08),
                     )
                   : null,
               child: Icon(
                 tab.icon,
-                size: 22,
-                color: selected ? Colors.white : Colors.white.withOpacity(0.9),
+                size: 24,
+                color: selected ? AppTheme.pink : Colors.white.withOpacity(0.9),
               ),
             ),
             const SizedBox(height: 3),
@@ -178,28 +235,27 @@ class _MainShellState extends State<MainShell> {
       ),
     );
   }
-}
 
-/// 收藏/历史占位页：保留行为入口（Library 逻辑阶段 C 精修，首版不丢 Tab）。
-class _PlaceholderPage extends StatelessWidget {
-  const _PlaceholderPage({required this.title, required this.icon, required this.store});
-
-  final String title;
-  final IconData icon;
-  final Store store;
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: Text(title)),
-      body: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 48, color: Theme.of(context).colorScheme.primary),
-            const SizedBox(height: 12),
-            Text('$title功能（本地记录）', style: Theme.of(context).textTheme.bodyMedium),
+  /// biecuile 式独立圆形搜索按钮：胶囊外右下角，深色圆底 + 白色放大镜。
+  Widget _searchButton() {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: _openSearch,
+      child: Container(
+        width: 56,
+        height: 56,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: Colors.black.withOpacity(0.55),
+          border: Border.all(color: Colors.white.withOpacity(0.16), width: 0.8),
+          boxShadow: [
+            BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 18, offset: const Offset(0, 6)),
           ],
+        ),
+        child: const Icon(
+          Icons.search_rounded,
+          size: 26,
+          color: Colors.white,
         ),
       ),
     );

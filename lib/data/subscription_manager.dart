@@ -10,8 +10,34 @@ class SubscriptionEntry {
   String name;
   String address;
 
-  SubscriptionEntry({String? id, required this.name, required this.address})
-      : id = id ?? const Uuid().v4();
+  /// R31：添加时间（epoch ms）。新条目由 [SubscriptionManager.addEntry]
+  /// 盖戳；R31 之前添加的老条目无此数据，为 null —— 卡片日期位显示
+  /// 「—」，绝不伪造日期。
+  int? addedAt;
+
+  /// R31：最近一次测速耗时（ms）。null 且 [latencyFailed] 为 false =
+  /// 从未测速（卡片显示灰色「未检测」）。
+  int? lastLatencyMs;
+
+  /// R31：最近一次测速超时/失败（卡片显示红色「超时」）。
+  bool latencyFailed;
+
+  /// R31：最近一次换源成功时该源的站点总数 / 可搜索数（与资源页
+  /// 站点总览同口径，见 sources_page 的 buildSearchPool 计数）。
+  /// 从未成功激活过的源为 null，卡片显示「-」，绝不编造。
+  int? lastSiteCount;
+  int? lastSearchableCount;
+
+  SubscriptionEntry({
+    String? id,
+    required this.name,
+    required this.address,
+    this.addedAt,
+    this.lastLatencyMs,
+    this.latencyFailed = false,
+    this.lastSiteCount,
+    this.lastSearchableCount,
+  }) : id = id ?? const Uuid().v4();
 
   /// 从地址派生可读名称（照 v63：优先路径末段去 .md5/.js，否则 host）。
   static String deriveName(String address) {
@@ -28,12 +54,28 @@ class SubscriptionEntry {
     }
   }
 
-  Map<String, dynamic> toJson() => {'id': id, 'name': name, 'address': address};
+  /// R31：可选字段仅在有值时写入，老版本读到多出的键自动忽略、
+  /// 本版本读老数据时缺键即 null —— 双向兼容。
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'address': address,
+        if (addedAt != null) 'addedAt': addedAt,
+        if (lastLatencyMs != null) 'lastLatencyMs': lastLatencyMs,
+        if (latencyFailed) 'latencyFailed': true,
+        if (lastSiteCount != null) 'lastSiteCount': lastSiteCount,
+        if (lastSearchableCount != null) 'lastSearchableCount': lastSearchableCount,
+      };
 
   factory SubscriptionEntry.fromJson(Map<String, dynamic> json) => SubscriptionEntry(
         id: json['id']?.toString(),
         name: (json['name'] ?? '').toString(),
         address: (json['address'] ?? '').toString(),
+        addedAt: (json['addedAt'] as num?)?.toInt(),
+        lastLatencyMs: (json['lastLatencyMs'] as num?)?.toInt(),
+        latencyFailed: json['latencyFailed'] == true,
+        lastSiteCount: (json['lastSiteCount'] as num?)?.toInt(),
+        lastSearchableCount: (json['lastSearchableCount'] as num?)?.toInt(),
       );
 }
 
@@ -168,6 +210,8 @@ class SubscriptionManager extends ChangeNotifier {
     final entry = SubscriptionEntry(
       name: (name == null || name.trim().isEmpty) ? SubscriptionEntry.deriveName(addr) : name.trim(),
       address: addr,
+      // R31：新条目盖添加时间戳，卡片可显示真实日期。
+      addedAt: DateTime.now().millisecondsSinceEpoch,
     );
     _entries.add(entry);
     _persist();
@@ -197,6 +241,36 @@ class SubscriptionManager extends ChangeNotifier {
   void deleteEntry(String id) {
     _entries.removeWhere((e) => e.id == id);
     if (_activeId == id) _activeId = _entries.isNotEmpty ? _entries.first.id : '';
+    _persist();
+    notifyListeners();
+  }
+
+  /// R31：记录一次测速成功（毫秒），并持久化。
+  void recordLatency(String id, int elapsedMs) {
+    final idx = _entries.indexWhere((e) => e.id == id);
+    if (idx < 0) return;
+    _entries[idx].lastLatencyMs = elapsedMs;
+    _entries[idx].latencyFailed = false;
+    _persist();
+    notifyListeners();
+  }
+
+  /// R31：记录一次测速超时/失败，并持久化。
+  void recordLatencyFailure(String id) {
+    final idx = _entries.indexWhere((e) => e.id == id);
+    if (idx < 0) return;
+    _entries[idx].lastLatencyMs = null;
+    _entries[idx].latencyFailed = true;
+    _persist();
+    notifyListeners();
+  }
+
+  /// R31：记录换源成功后的站点计数（总数 / 可搜索数），并持久化。
+  void recordSiteCounts(String id, int siteCount, int searchableCount) {
+    final idx = _entries.indexWhere((e) => e.id == id);
+    if (idx < 0) return;
+    _entries[idx].lastSiteCount = siteCount;
+    _entries[idx].lastSearchableCount = searchableCount;
     _persist();
     notifyListeners();
   }

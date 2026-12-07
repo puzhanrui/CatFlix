@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 
 import '../../data/store.dart';
-import '../../data/subscription_script_cache.dart';
+import '../../widgets/theme.dart';
 import '../config/config_page.dart';
 import '../home/home_page.dart' show kDiagVersion;
+import 'data_storage_page.dart';
+import 'user_agreement_page.dart';
 
 /// R30：设置 Tab 本页。
 ///
@@ -14,6 +16,45 @@ import '../home/home_page.dart' show kDiagVersion;
 ///   脚本缓存、关于；每项都复用既有页面/逻辑，不新造设置项。
 /// 与资源页重复出现的入口（配置中心/日志/缓存）是全局工具，两处可达
 /// 是有意保留，避免老用户在原位置找不到（见 R30 说明的取舍说明）。
+///
+/// R33：视觉对齐 biecuile 设置页（用户 2026-12-07 截图 eb0716fe）：
+/// 去掉 AppBar，改用与 R32 资源页一致的页内大标题「设置」；5 个真实
+/// 入口按「源与内容 / 诊断与存储 / 关于」分组，每组一张圆角深色卡片，
+/// 每行彩色圆图标 + 粗标题 + 灰色副标题 + 右箭头。biecuile 的外观 /
+/// 首页与导航 / 组件 / 搜索与输入 / 播放 / 媒体徽章 / 账号管理 /
+/// AI 大模型 / AI 写改源在 CatFlix 没有对应功能（无播放设置页、无
+/// AI、无组件与账号体系），一律省略，不造死行、开关或占位。5 个入口
+/// 的导航与行为与 R32 完全一致，只改呈现。
+///
+/// R33 修订版：按用户 2026-12-07 晚新发的两张 biecuile 设置页全截图
+/// （b57c2535…、ca1464a8…）逐行核对 CatFlix 真实能力后扩展，分组改
+/// 为 biecuile 的「账号与服务 / 数据 / 关于」：
+/// - 「猫源配置与网盘登录」→ 既有 ConfigPage（v1 的「配置中心」同
+///   一个入口，仅改用 biecuile 的行名；副标题只写实话：打开当前源
+///   自带配置页，网盘登录在该配置页内完成——CatFlix 没有独立的网盘
+///   登录流程，见 video_detail_page.dart 的网盘未登录引导）。
+/// - 「数据与存储」→ 新建 DataStoragePage：脚本缓存（实时大小 +
+///   清除，原 v1 行原样移入）与搜索历史（条数 + 清除，复用
+///   SearchPage 的 search_history_v1 键）；备份恢复、下载管理、观看
+///   历史没有对应功能，不写进副标题、不做占位行。
+/// - 「用户协议」→ 新建 UserAgreementPage：纯静态页，CatFlix 自己
+///   写的简短协议文本 + 版本行，不抄 biecuile 的协议。
+/// - 「关于 CatFlix」保留在「关于」组，行为与 v1 一致（无箭头、不可点）。
+/// - 「通用」组整体省略：外观（app.dart 把 theme/darkTheme/themeMode
+///   硬编码为 AppTheme.dark()/ThemeMode.dark，没有任何主题偏好存取，
+///   本文件无权改 app.dart，存一个没人读的偏好就是假开关）、播放
+///   （PlayerPage/MediaKitController 没有倍速、字幕、手势等任何用户
+///   可调设置）、首页与导航 / 搜索与输入 / 媒体徽章（无栏目显隐、轮播
+///   开关、搜索上限偏好；lib 内 badge/4K/HDR/Dolby 零命中）都没有
+///   真实对应物。
+/// - 仍省略：组件、AI 大模型、AI 写/改源、TV友好功能、推送识别——
+///   CatFlix 完全没有对应功能；账号管理也省略：TmdbService 的 apiKey
+///   恒为空串（home_page.dart 直接 TmdbService()），没有任何设置入口
+///   或偏好键能读到/写入它，Trakt/Bangumi/服务代理同样不存在——做一
+///   个 key 输入页将是没人读的死设置。
+/// - 右上角粉色搜索图标是真实的：点按展开搜索框，按标题/副标题过滤
+///   本页各行，空结果显示「没有匹配的设置」；过滤后空组整组隐藏。
+/// 其余 5 个原入口的导航与行为与 v1 完全一致，只改呈现与分组位置。
 class SettingsTabPage extends StatefulWidget {
   const SettingsTabPage({super.key, required this.store});
 
@@ -24,70 +65,282 @@ class SettingsTabPage extends StatefulWidget {
 }
 
 class _SettingsTabPageState extends State<SettingsTabPage> {
-  late final SubscriptionScriptCache _cache;
-  String _cacheSize = '—';
+  final TextEditingController _searchController = TextEditingController();
+  bool _searching = false;
+  String _query = '';
 
   @override
-  void initState() {
-    super.initState();
-    _cache = SubscriptionScriptCache();
-    _refreshCacheSize();
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
   }
 
-  Future<void> _refreshCacheSize() async {
-    final size = await _cache.totalSizeBytes();
-    if (!mounted) return;
-    setState(() => _cacheSize = _cache.formattedSize(size));
+  Color _surfaceColor() => Theme.of(context).brightness == Brightness.dark
+      ? AppTheme.darkSurface
+      : AppTheme.lightSurface;
+
+  /// 搜索过滤：标题或副标题含查询串即保留；查询为空时全部保留。
+  bool _matches(String title, String subtitle) {
+    final q = _query.trim();
+    if (q.isEmpty) return true;
+    return title.contains(q) || subtitle.contains(q);
+  }
+
+  void _toggleSearch() {
+    setState(() {
+      _searching = !_searching;
+      if (!_searching) {
+        _query = '';
+        _searchController.clear();
+      }
+    });
   }
 
   @override
   Widget build(BuildContext context) {
+    // 每组先按查询过滤行，空组整组不渲染（_buildCard 会跳过 null 行，
+    // 这里再以 any 决定组标题是否出现）。
+    final accountRows = <Widget?>[
+      _matches('资源（订阅与源）', '添加 / 切换猫源与 PY 源、查看当前源站点')
+          ? _buildRow(
+              color: const Color(0xFF4A90E2),
+              icon: Icons.inventory_2_rounded,
+              title: '资源（订阅与源）',
+              subtitle: '添加 / 切换猫源与 PY 源、查看当前源站点',
+              onTap: () => widget.store.setSelectedTab('resource'),
+            )
+          : null,
+      _matches('猫源配置与网盘登录', '打开当前源自带配置页，可在其中登录网盘')
+          ? _buildRow(
+              color: const Color(0xFFFF3B30),
+              icon: Icons.public,
+              title: '猫源配置与网盘登录',
+              subtitle: '打开当前源自带配置页，可在其中登录网盘',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                    builder: (_) => const ConfigPage()),
+              ),
+            )
+          : null,
+    ];
+    final dataRows = <Widget?>[
+      _matches('日志中心', '运行日志 / 引擎诊断 / 崩溃快照，可复制导出')
+          ? _buildRow(
+              color: const Color(0xFF34C759),
+              icon: Icons.article_outlined,
+              title: '日志中心',
+              subtitle: '运行日志 / 引擎诊断 / 崩溃快照，可复制导出',
+              onTap: () => Navigator.of(context).pushNamed('/logs'),
+            )
+          : null,
+      _matches('数据与存储', '脚本缓存、搜索历史清理')
+          ? _buildRow(
+              color: const Color(0xFF8E8E93),
+              icon: Icons.archive,
+              title: '数据与存储',
+              subtitle: '脚本缓存、搜索历史清理',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                    builder: (_) => const DataStoragePage()),
+              ),
+            )
+          : null,
+    ];
+    final aboutRows = <Widget?>[
+      _matches('用户协议', 'CatFlix 使用协议')
+          ? _buildRow(
+              color: const Color(0xFF5856D6),
+              icon: Icons.description_outlined,
+              title: '用户协议',
+              subtitle: 'CatFlix 使用协议',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                    builder: (_) => const UserAgreementPage()),
+              ),
+            )
+          : null,
+      _matches('关于 CatFlix', 'CatFlix $kDiagVersion · 部署目标 iOS 15.0')
+          ? _buildRow(
+              color: const Color(0xFF14B8A6),
+              icon: Icons.info_outline,
+              title: '关于 CatFlix',
+              subtitle: 'CatFlix $kDiagVersion · 部署目标 iOS 15.0',
+              onTap: null,
+              showChevron: false,
+            )
+          : null,
+    ];
+
+    final hasAnyRow = accountRows.any((r) => r != null) ||
+        dataRows.any((r) => r != null) ||
+        aboutRows.any((r) => r != null);
+
     return Scaffold(
-      appBar: AppBar(title: const Text('设置')),
-      body: ListView(
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          ListTile(
-            leading: const Icon(Icons.inventory_2_rounded),
-            title: const Text('资源（订阅与源）'),
-            subtitle: const Text('添加 / 切换猫源与 PY 源、查看当前源站点'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => widget.store.setSelectedTab('resource'),
-          ),
-          ListTile(
-            leading: const Icon(Icons.settings_applications),
-            title: const Text('配置中心'),
-            subtitle: const Text('打开当前源自带配置页（WebView 透传）'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(builder: (_) => const ConfigPage()),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 2),
+            child: Row(
+              children: [
+                const Text('设置',
+                    style:
+                        TextStyle(fontSize: 26, fontWeight: FontWeight.bold)),
+                const Spacer(),
+                IconButton(
+                  icon: const Icon(Icons.search,
+                      color: AppTheme.pink, size: 26),
+                  tooltip: '搜索设置',
+                  onPressed: _toggleSearch,
+                ),
+              ],
             ),
           ),
-          ListTile(
-            leading: const Icon(Icons.article_outlined),
-            title: const Text('日志中心'),
-            subtitle: const Text('运行日志 / 引擎诊断 / 崩溃快照，可复制导出'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => Navigator.of(context).pushNamed('/logs'),
-          ),
-          ListTile(
-            leading: const Icon(Icons.storage),
-            title: const Text('脚本缓存'),
-            subtitle: Text('当前 $_cacheSize'),
-            trailing: TextButton(
-              onPressed: () async {
-                await _cache.clearCache();
-                await _refreshCacheSize();
-              },
-              child: const Text('清除'),
+          if (_searching)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 6, 16, 2),
+              child: TextField(
+                controller: _searchController,
+                autofocus: true,
+                decoration: InputDecoration(
+                  hintText: '搜索设置',
+                  prefixIcon: const Icon(Icons.search, size: 20),
+                  suffixIcon: _query.isEmpty
+                      ? null
+                      : IconButton(
+                          icon: const Icon(Icons.clear, size: 20),
+                          onPressed: () {
+                            _searchController.clear();
+                            setState(() => _query = '');
+                          },
+                        ),
+                  filled: true,
+                  fillColor: _surfaceColor(),
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+                onChanged: (v) => setState(() => _query = v),
+              ),
             ),
-          ),
-          const Divider(),
-          const ListTile(
-            leading: Icon(Icons.info_outline),
-            title: Text('关于 CatFlix'),
-            subtitle: Text('CatFlix $kDiagVersion · 部署目标 iOS 15.0'),
+          Expanded(
+            child: hasAnyRow
+                ? ListView(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+                    children: [
+                      if (accountRows.any((r) => r != null)) ...[
+                        _buildSectionHeader('账号与服务'),
+                        _buildCard(accountRows),
+                      ],
+                      if (dataRows.any((r) => r != null)) ...[
+                        _buildSectionHeader('数据'),
+                        _buildCard(dataRows),
+                      ],
+                      if (aboutRows.any((r) => r != null)) ...[
+                        _buildSectionHeader('关于'),
+                        _buildCard(aboutRows),
+                      ],
+                    ],
+                  )
+                : const Center(
+                    child: Text('没有匹配的设置',
+                        style: TextStyle(fontSize: 15, color: Colors.grey)),
+                  ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// biecuile 式分组标题：卡片上方的小号灰字。
+  Widget _buildSectionHeader(String text) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 18, 4, 8),
+      child: Text(
+        text,
+        style: const TextStyle(fontSize: 13, color: Colors.grey),
+      ),
+    );
+  }
+
+  /// biecuile 式分组卡片：一张圆角深色卡片，行与行之间细分隔线
+  /// （分隔线从图标右侧起，与 biecuile 截图一致）。null 行（被搜索
+  /// 过滤掉的）直接跳过，不留空位与分隔线。
+  Widget _buildCard(List<Widget?> rows) {
+    final visible = rows.whereType<Widget>().toList();
+    final children = <Widget>[];
+    for (var i = 0; i < visible.length; i++) {
+      if (i > 0) {
+        children.add(const Divider(height: 1, indent: 72, endIndent: 0));
+      }
+      children.add(visible[i]);
+    }
+    return Container(
+      decoration: BoxDecoration(
+        color: _surfaceColor(),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Column(children: children),
+    );
+  }
+
+  /// biecuile 式行：彩色圆图标 + 粗标题 + 灰色副标题（最多 2 行）+
+  /// 右箭头。onTap 为 null 时整行不可点（关于行沿用 R32 的行为：无动作）。
+  Widget _buildRow({
+    required Color color,
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required VoidCallback? onTap,
+    Widget? trailing,
+    bool showChevron = true,
+  }) {
+    final row = Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+      child: Row(
+        children: [
+          Container(
+            width: 44,
+            height: 44,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+            child: Icon(icon, color: Colors.white, size: 22),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(title,
+                    style: const TextStyle(
+                        fontSize: 17, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13, color: Colors.grey),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          trailing ??
+              (showChevron
+                  ? const Icon(Icons.chevron_right, color: Colors.grey)
+                  : const SizedBox.shrink()),
+        ],
+      ),
+    );
+    if (onTap == null) return row;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(20),
+        child: row,
       ),
     );
   }
