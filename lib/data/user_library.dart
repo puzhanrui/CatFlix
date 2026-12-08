@@ -60,8 +60,8 @@ class LibraryEntry {
   final int? traktId;
 
   /// R36：TMDB id（Trakt 匹配的辅助键；同上，只留在本条目里）。
-  /// 注意：TmdbService(apiKey='') 是空实现且无设置键，无法用它
-  /// 反查海报/标题——Trakt-only 条目只显示 Trakt 标题 + 通用占位图，
+  /// 注意：Trakt-only 条目没有 TMDB 海报反查（详情页不用 TMDB
+  /// 补资料，见 R41 说明 §6），只显示 Trakt 标题 + 通用占位图，
   /// 绝不编造海报。
   final int? tmdbId;
 

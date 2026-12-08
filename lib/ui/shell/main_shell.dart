@@ -2,6 +2,7 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 
+import '../../data/cache_store.dart';
 import '../../data/store.dart';
 import '../../widgets/theme.dart';
 import '../detail/video_detail_page.dart';
@@ -22,9 +23,12 @@ import 'settings_tab_page.dart';
 /// 收藏/历史改为「我的」页内的子 Tab（见 my_page.dart）。
 /// N04 保留：switch 只构建当前页，切 tab 重建，避免多页同时触发副作用。
 class MainShell extends StatefulWidget {
-  const MainShell({super.key, required this.store});
+  const MainShell({super.key, required this.store, required this.cacheStore});
 
   final Store store;
+
+  /// R41：首页磁盘快照缓存（App 注入，直传 HomePage）。
+  final CacheStore cacheStore;
 
   @override
   State<MainShell> createState() => _MainShellState();
@@ -121,7 +125,7 @@ class _MainShellState extends State<MainShell> {
   Widget _pageFor(int index) {
     switch (index) {
       case 0:
-        return HomePage(store: widget.store);
+        return HomePage(store: widget.store, cacheStore: widget.cacheStore);
       case 1:
         return MyPage(store: widget.store, initialTab: _myInitialTab);
       case 2:
@@ -141,7 +145,7 @@ class _MainShellState extends State<MainShell> {
         // 关于 + 跳回资源页），不再与资源页重复挂同一页。
         return SettingsTabPage(store: widget.store);
       default:
-        return HomePage(store: widget.store);
+        return HomePage(store: widget.store, cacheStore: widget.cacheStore);
     }
   }
 

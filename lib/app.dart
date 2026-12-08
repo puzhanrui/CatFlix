@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'core/logging/app_logger.dart';
+import 'core/root_messenger.dart';
+import 'data/cache_store.dart';
 import 'data/store.dart';
 import 'engine/source_manager.dart';
 import 'ui/log/log_center_page.dart';
@@ -61,12 +63,17 @@ class CatFlixApp extends StatefulWidget {
     this.manager,
     required this.controlPort,
     this.bootReport = const BootReport(),
+    this.cacheStore,
   });
 
   final Store? store;
   final SourceManager? manager;
   final int controlPort;
   final BootReport bootReport;
+
+  /// R41：首页磁盘快照缓存（main() 构造后注入；为 null 时回退内存占位，
+  /// 只用于构造失败的兜底路径）。
+  final CacheStore? cacheStore;
 
   @override
   State<CatFlixApp> createState() => _CatFlixAppState();
@@ -88,18 +95,21 @@ class _CatFlixAppState extends State<CatFlixApp> {
     // store 在正常路径下必定非空（main 已注入）；?? 兜底保证即使构造失败
     // 也能给出可用页面，绝不因空实例让首帧崩溃。
     final store = widget.store ?? Store();
+    final cacheStore = widget.cacheStore ?? CacheStore(MemoryPrefs());
     return MaterialApp(
       title: 'CatFlix',
       debugShowCheckedModeBanner: false,
+      // R41：根 messenger key，供页面在 dispose 时收掉残留 SnackBar。
+      scaffoldMessengerKey: rootMessengerKey,
       theme: AppTheme.dark(),
       darkTheme: AppTheme.dark(),
       themeMode: ThemeMode.dark,
-      home: MainShell(store: store),
+      home: MainShell(store: store, cacheStore: cacheStore),
       routes: <String, WidgetBuilder>{
         '/logs': (_) => const LogCenterPage(),
       },
       onUnknownRoute: (settings) => MaterialPageRoute<void>(
-        builder: (_) => MainShell(store: store),
+        builder: (_) => MainShell(store: store, cacheStore: cacheStore),
       ),
       builder: (context, child) {
         // 全局未捕获 Flutter 错误写入日志（L01）。

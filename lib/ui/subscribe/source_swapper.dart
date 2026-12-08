@@ -16,6 +16,34 @@ import '../../data/subscription_script_cache.dart';
 import '../../engine/python_bridge.dart';
 import '../../engine/runtime.dart';
 
+/// 切源成功提示（R41，对标 biecuile 资源页底部的黑药丸「已切换到 唐三」）：
+/// 深色圆角小 pill，居中浮于底栏上方，2 秒自动消失。旧版是屏底浅色通栏
+/// SnackBar（文案还带「缓存命中，未重新下载」），与 biecuile 不一致。
+/// 缓存命中信息只留日志（见 _tryCachedSwap 的 stage=cache-hit 日志）。
+/// 调用位置必须在弹层 pop 之前（见 source_switch_sheet.dart 的注释）：
+/// sheet 自身 context 一旦 pop 即失活；根 ScaffoldMessenger 会让提示
+/// 在弹层关闭后仍留满 2 秒。
+void showSourceSwitchedToast(BuildContext context, String name) {
+  final messenger = ScaffoldMessenger.of(context);
+  messenger.hideCurrentSnackBar(); // 连点换源不排队
+  messenger.showSnackBar(
+    SnackBar(
+      content: Text(
+        '已切换到 $name',
+        textAlign: TextAlign.center,
+        style: const TextStyle(color: Colors.white, fontSize: 14),
+      ),
+      backgroundColor: Colors.black.withOpacity(0.85),
+      behavior: SnackBarBehavior.floating,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      // 底栏占屏底 8+62=70pt，margin bottom 92pt 让药丸浮在其上方 22pt；
+      // 左右各留 24pt 收窄成 pill，不再是通栏。
+      margin: const EdgeInsets.fromLTRB(24, 0, 24, 92),
+      duration: const Duration(seconds: 2),
+    ),
+  );
+}
+
 /// 换源全链（Y05）：下载 md5→校验→部署→SourceManager.swap（含最小回滚）。
 ///
 /// R35修正：从 SourcesPage 整段移出、一字未改逻辑——首页「切换资源」
@@ -271,9 +299,9 @@ class SourceSwapper {
     String? expectedMd5,
     Uint8List? configBytes,
     void Function(String)? setStage,
-    // R38 追加：true = 本次部署用的是缓存字节（未重新下载 JS），成功
-    // 提示如实写「缓存命中」，用户能直接看到缓存生效；默认 false。
-    bool cacheHit = false,
+    // R41：cacheHit 参数已删——成功提示不再区分缓存命中与否（统一黑药丸
+    // 「已切换到 X」）；缓存命中只留日志（见 _tryCachedSwap 的
+    // stage=cache-hit 日志）。
   }) async {
     setStage?.call('cache');
     // 校验后落盘（Y02：坏数据不落盘）。md5 mismatch 在此抛错，stage=cache。
@@ -299,14 +327,18 @@ class SourceSwapper {
     if (result.ok) {
       subscriptions.setActive(entry.id);
       AppRuntime.instance.store.setActiveSource(entry.id);
+      // R41：名字直接同步进 Store（entry.name 是本次换源已知值，不读
+      // prefs）。旧链路只靠 main.dart 的 _wireActiveSourceName 在
+      // manager.swap 的 _changed 事件里重读 prefs，但该事件在
+      // setActive 落盘之前就发出，读到的是旧源名，药丸从此卡住；
+      // 且之后再无第二次同步。见 R41 说明 §1。
+      AppRuntime.instance.store.setActiveSourceName(entry.name);
       // R31：把本次部署成功的站点计数记回条目（manager.sites 在
       // swap 返回前已同步更新），卡片可显示站点数 / 可搜索数。
       _recordSiteCounts(subscriptions, entry.id, manager.sites);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(cacheHit ? '换源成功（缓存命中，未重新下载）' : '换源成功'),
-        ),
-      );
+      // R41：成功提示改成 biecuile 黑药丸（见 showSourceSwitchedToast）；
+      // 缓存命中只留日志（_tryCachedSwap 的 stage=cache-hit 日志不动）。
+      showSourceSwitchedToast(context, entry.name);
       return true;
     } else {
       AppLogger.instance.error(
@@ -400,7 +432,6 @@ class SourceSwapper {
     return await _finishSwap(context, entry, bytes, subscriptions,
         expectedMd5: cachedMd5,
         configBytes: configBytes,
-        cacheHit: true,
         setStage: setStage);
   }
 
@@ -509,12 +540,20 @@ class SourceSwapper {
     AppRuntime.instance.store.setSites(<Site>[site]);
     subscriptions.setActive(entry.id);
     AppRuntime.instance.store.setActiveSource(entry.id);
+    // R41：PY 路径原来完全不走 SourceManager.swap，不发 _changed，
+    // _wireActiveSourceName 一次都不会触发，药丸必定卡住；这里与
+    // _finishSwap 一样直接同步名字。
+    AppRuntime.instance.store.setActiveSourceName(entry.name);
     // R31：PY 源同样记站点计数（单站点），与 JS 路径一致。
     _recordSiteCounts(subscriptions, entry.id, <Site>[site]);
     if (!context.mounted) return false;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('PY 源已启用（Python ${bridge.pythonVersion}）')),
+    // R41：Python 版本只留日志，不进 UI 文案；成功提示走黑药丸。
+    AppLogger.instance.info(
+      'PY 源已启用 Python ${bridge.pythonVersion}',
+      screen: '订阅',
+      operation: 'swap',
     );
+    showSourceSwitchedToast(context, entry.name);
     return true;
   }
 

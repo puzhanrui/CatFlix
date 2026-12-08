@@ -77,6 +77,9 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
   void initState() {
     super.initState();
     _swapper = SourceSwapper(store: widget.store);
+    // R41：同时监听 Store——当前源以 Store.activeSourceId 为准，换源
+    // 成功后 Store 通知到本弹层时勾选立即跟上，不依赖本页 manager 实例。
+    widget.store.addListener(_onStoreChanged);
     SharedPreferences.getInstance().then((prefs) {
       if (!mounted) return;
       final manager = SubscriptionManager(prefs);
@@ -87,13 +90,27 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
 
   @override
   void dispose() {
+    widget.store.removeListener(_onStoreChanged);
     _subscriptions?.removeListener(_onSubscriptionsChanged);
     _searchController.dispose();
     super.dispose();
   }
 
+  void _onStoreChanged() {
+    if (mounted) setState(() {});
+  }
+
   void _onSubscriptionsChanged() {
     if (mounted) setState(() {});
+  }
+
+  /// R41：当前源以 Store.activeSourceId 为准（与资源页顶栏「当前源」
+  /// 同一真相源）。旧版只读本弹层 SubscriptionManager 实例的 activeId，
+  /// 换源由另一页的实例执行 setActive 时收不到通知，勾选会停在旧源上
+  ///（视频里弹层打开时勾选已是错的）。Store 为空时回退到 subs.activeId。
+  String _activeId(SubscriptionManager subs) {
+    final id = widget.store.activeSourceId;
+    return id.isNotEmpty ? id : subs.activeId;
   }
 
   /// 点行换源：与「资源」Tab 的卡片点按同一条链（见 [SourceSwapper]）。
@@ -101,7 +118,7 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
   /// 内，[stage] 报错已由换源链弹出。点已是当前源的行不做任何事。
   Future<void> _startSwap(SubscriptionEntry entry) async {
     final subs = _subscriptions;
-    if (subs == null || _swapping || entry.id == subs.activeId) return;
+    if (subs == null || _swapping || entry.id == _activeId(subs)) return;
     setState(() {
       _swapping = true;
       _swappingId = entry.id;
@@ -378,7 +395,7 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
   /// 源行（对标截图）：圆角胶片图标 + 源名 + 类型副文案 + 当前源
   /// 右侧粉色 ✓；换源中的行显示粉色转圈、其它行禁用。
   Widget _buildRow(SubscriptionEntry entry, SubscriptionManager subs) {
-    final active = entry.id == subs.activeId;
+    final active = entry.id == _activeId(subs);
     final swappingThis = _swappingId == entry.id;
     return Material(
       color: Colors.transparent,

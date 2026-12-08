@@ -1,21 +1,50 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
 import '../core/config/app_config.dart';
 import '../core/models/video_item.dart';
+import 'tmdb_config.dart';
 
 /// TMDB 首页数据源（H01/H03）：四栏目（每周趋势/今日趋势/热播剧集/高分电影）。
 /// 与 v63 TmdbService 行为对齐；API key 由用户在设置填入（不内置密钥）。
 class TmdbService {
-  TmdbService({http.Client? client, this.apiKey = '', this.language = 'zh-CN'})
-      : _client = client ?? http.Client();
+  TmdbService({
+    http.Client? client,
+    this.apiKey = '',
+    this.language = 'zh-CN',
+    this.region = 'CN',
+    String? baseUrl,
+    String? imageBase,
+  })  : _client = client ?? http.Client(),
+        _baseUrl = baseUrl ?? TmdbConfig.defaultBaseUrl,
+        _imageBase = imageBase ?? TmdbConfig.defaultImageBase;
+
+  /// R41：从已加载的 TmdbConfig 构造（首页唯一构造入口，见
+  /// home_page.dart）。Key/地址/代理/语言/地区全部取自用户设置。
+  factory TmdbService.fromConfig(TmdbConfig config, {http.Client? client}) {
+    return TmdbService(
+      client: client,
+      apiKey: config.apiKey,
+      language: config.language,
+      region: config.region,
+      baseUrl: config.effectiveBaseUrl,
+      imageBase: config.effectiveImageBase,
+    );
+  }
 
   final http.Client _client;
   final String apiKey;
   final String language;
-  static const String _base = 'https://api.themoviedb.org/3';
-  static const String _img = 'https://image.tmdb.org/t/p/w500';
+
+  /// R41 新增：资料地区（TMDB region 参数，影响返回内容的地区排序）。
+  final String region;
+
+  /// R41：_base/_img 由 static const 改为实例字段（取自 TmdbConfig，
+  /// 含代理改写与 /3、/t/p 归一化）；默认值与旧常量一致。
+  final String _baseUrl;
+  final String _imageBase;
 
   static const String sectionWeekly = '每周趋势';
   static const String sectionToday = '今日趋势';
@@ -23,7 +52,10 @@ class TmdbService {
   static const String sectionTopMovie = '高分电影';
 
   /// 按栏目取数据；分类筛选「全部/电影/剧集」作用于 mediaType。
+  /// R41：apiKey 为空直接返回空列表（不发必败的请求；也是「Key 为空
+  /// 时首页 TMDB 开关无效」在服务层的保证）。
   Future<List<VideoItem>> fetch(String section, {String category = 'all'}) async {
+    if (apiKey.isEmpty) return const [];
     String endpoint = '/trending/all/week';
     if (section == sectionToday) {
       endpoint = '/trending/all/day';
@@ -32,9 +64,10 @@ class TmdbService {
     } else if (section == sectionTopMovie) {
       endpoint = '/movie/top_rated';
     }
-    final uri = Uri.parse('$_base$endpoint').replace(queryParameters: {
+    final uri = Uri.parse('$_baseUrl$endpoint').replace(queryParameters: {
       'api_key': apiKey,
       'language': language,
+      'region': region,
       'page': '1',
     });
     try {
@@ -53,6 +86,29 @@ class TmdbService {
     }
   }
 
+  /// R41：保存并测试用——GET {base}/configuration?api_key={key}，轻量
+  /// 验 key，不依赖榜单数据。成功返回；失败抛 String（页面直接展示，
+  /// 不记日志——错误里不含 Key，但请求本身绝不打印完整 URI）。
+  Future<void> testConnection() async {
+    if (apiKey.isEmpty) throw '请先填写 API Key';
+    final uri = Uri.parse('$_baseUrl/configuration').replace(queryParameters: {
+      'api_key': apiKey,
+    });
+    try {
+      final resp = await _client.get(uri).timeout(AppConfig.detailTimeout);
+      if (resp.statusCode == 200) return;
+      if (resp.statusCode == 401) {
+        throw 'Key 无效（401）：请检查 API Key（v3）是否正确';
+      }
+      throw '连接失败：HTTP ${resp.statusCode}';
+    } on TimeoutException {
+      throw '连接超时：请检查接口地址 / API 代理是否可达';
+    } catch (e) {
+      if (e is String) rethrow;
+      throw '连接失败：$e';
+    }
+  }
+
   VideoItem _toItem(Map<String, dynamic> m, String section) {
     final isMovie = m['title'] != null;
     final title = (m['title'] ?? m['name'] ?? '').toString();
@@ -64,7 +120,9 @@ class TmdbService {
     return VideoItem(
       id: (m['id'] ?? '').toString(),
       title: title,
-      pic: poster.isEmpty ? '' : '$_img$poster',
+      // R41：图片根地址取自配置（含图片代理），尺寸段 /w500 在此拼接；
+      // 未配代理时 _imageBase 即默认 image.tmdb.org/t/p，与旧常量一致。
+      pic: poster.isEmpty ? '' : '$_imageBase/w500$poster',
       remarks: isMovie ? 'movie' : 'tv',
       siteKey: 'tmdb:$section',
       groupKey: title,

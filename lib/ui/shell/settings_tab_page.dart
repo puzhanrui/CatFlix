@@ -1,11 +1,13 @@
 import 'package:flutter/material.dart';
 
 import '../../data/store.dart';
+import '../../player/play_settings.dart';
 import '../../services/trakt/trakt_service.dart';
 import '../../widgets/theme.dart';
 import '../config/config_page.dart';
 import '../home/home_page.dart' show kDiagVersion;
-import '../trakt/trakt_settings_page.dart';
+import '../player/play_settings_page.dart';
+import '../settings/account_management_page.dart';
 import 'data_storage_page.dart';
 import 'user_agreement_page.dart';
 
@@ -44,24 +46,21 @@ import 'user_agreement_page.dart';
 /// - 「关于 CatFlix」保留在「关于」组，行为与 v1 一致（无箭头、不可点）。
 /// - 「通用」组整体省略：外观（app.dart 把 theme/darkTheme/themeMode
 ///   硬编码为 AppTheme.dark()/ThemeMode.dark，没有任何主题偏好存取，
-///   本文件无权改 app.dart，存一个没人读的偏好就是假开关）、播放
-///   （PlayerPage/MediaKitController 没有倍速、字幕、手势等任何用户
-///   可调设置）、首页与导航 / 搜索与输入 / 媒体徽章（无栏目显隐、轮播
-///   开关、搜索上限偏好；lib 内 badge/4K/HDR/Dolby 零命中）都没有
-///   真实对应物。
+///   本文件无权改 app.dart，存一个没人读的偏好就是假开关）、播放的
+///   倍速/字幕/手势（仍无用户可调设置；R41 起默认内核与失败自动切换
+///   是真实设置，见本页「播放」组）、首页与导航 / 搜索与输入 /
+///   媒体徽章（无栏目显隐、轮播开关、搜索上限偏好；lib 内
+///   badge/4K/HDR/Dolby 零命中）都没有真实对应物。
 /// - 仍省略：组件、AI 大模型、AI 写/改源、TV友好功能、推送识别——
-///   CatFlix 完全没有对应功能；账号管理也省略：TmdbService 的 apiKey
-///   恒为空串（home_page.dart 直接 TmdbService()），没有任何设置入口
-///   或偏好键能读到/写入它；Bangumi/服务代理同样不存在。Trakt 在
-///   R36 接入（见本注释末尾 R36 注），不再属此列。
+///   CatFlix 完全没有对应功能；账号管理：R41 起为真实入口（TMDB +
+///   Trakt，见本页「账号管理」行）；Bangumi/服务代理同样不存在。
 /// - 右上角粉色搜索图标是真实的：点按展开搜索框，按标题/副标题过滤
 ///   本页各行，空结果显示「没有匹配的设置」；过滤后空组整组隐藏。
-/// R36：账号与服务组新增「Trakt 账号」行（副标题与右侧状态文案均由
-/// TraktService.instance 在 build 时计算；监听 TraktService 变化
-/// 刷新，无需重进设置页；点按进 lib/ui/trakt/trakt_settings_page.dart）。
-/// R33 修订版注释里「Trakt 不存在」的前提至此失效，账号管理仍只
-/// 有 Trakt 这一项真实服务，TMDB 密钥恒空故仍无行。
-/// 其余 5 个原入口的导航与行为与 v1 完全一致，只改呈现与分组位置。
+/// R41：账号与服务组改挂「账号管理」容器行（TMDB + Trakt 两项，
+/// 见 lib/ui/settings/account_management_page.dart）；「播放」组
+/// 新增（默认内核 MPV/AVPlayer + 失败自动切换，见
+/// lib/ui/player/play_settings_page.dart）。其余原入口的导航与
+/// 行为与 v1 完全一致，只改呈现与分组位置。
 class SettingsTabPage extends StatefulWidget {
   const SettingsTabPage({super.key, required this.store});
 
@@ -81,11 +80,13 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
     super.initState();
     TraktService.instance.load();
     TraktService.instance.addListener(_onTraktChanged);
+    PlaySettings.instance.addListener(_onTraktChanged);
   }
 
   @override
   void dispose() {
     TraktService.instance.removeListener(_onTraktChanged);
+    PlaySettings.instance.removeListener(_onTraktChanged);
     _searchController.dispose();
     super.dispose();
   }
@@ -148,31 +149,37 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
               ),
             )
           : null,
-      _matches('Trakt 账号', traktSubtitle)
+      // R41：Trakt 行移入「账号管理」容器页（TMDB + Trakt 两行），
+      // 本页只留一个入口行；_matches 的标题/副标题含 TMDB、Trakt、
+      // 账号管理关键词，搜索三词都能命中本行。
+      _matches('账号管理 TMDB Trakt', 'TMDB 与 Trakt 账号 $traktSubtitle')
           ? _buildRow(
               color: AppTheme.pink,
-              icon: Icons.sync,
-              title: 'Trakt 账号',
-              subtitle: traktSubtitle,
-              // _buildRow 的 trailing 会替代默认箭头，所以状态文案
-              // 与箭头一起包进 trailing，行尾两者并存。
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    trakt.isLoggedIn
-                        ? (trakt.username ?? '已登录')
-                        : '未登录',
-                    style:
-                        const TextStyle(fontSize: 13, color: Colors.grey),
-                  ),
-                  const SizedBox(width: 2),
-                  const Icon(Icons.chevron_right, color: Colors.grey),
-                ],
-              ),
+              icon: Icons.manage_accounts,
+              title: '账号管理',
+              subtitle: 'TMDB 与 Trakt 账号',
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
-                    builder: (_) => const TraktSettingsPage()),
+                    builder: (_) => const AccountManagementPage()),
+              ),
+            )
+          : null,
+    ];
+    // R41：播放组（默认内核 + 失败自动切换，真实设置，见
+    // lib/ui/player/play_settings_page.dart）。
+    final playSettings = PlaySettings.instance;
+    final playSubtitle =
+        '默认内核 ${playSettings.kernel.label} · 失败自动切换内核${playSettings.autoSwitchKernel ? '开' : '关'}';
+    final playRows = <Widget?>[
+      _matches('播放 内核', playSubtitle)
+          ? _buildRow(
+              color: const Color(0xFFFF9500),
+              icon: Icons.play_circle_outline,
+              title: '播放',
+              subtitle: playSubtitle,
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                    builder: (_) => const PlaySettingsPage()),
               ),
             )
           : null,
@@ -226,6 +233,7 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
     ];
 
     final hasAnyRow = accountRows.any((r) => r != null) ||
+        playRows.any((r) => r != null) ||
         dataRows.any((r) => r != null) ||
         aboutRows.any((r) => r != null);
 
@@ -288,6 +296,10 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
                       if (accountRows.any((r) => r != null)) ...[
                         _buildSectionHeader('账号与服务'),
                         _buildCard(accountRows),
+                      ],
+                      if (playRows.any((r) => r != null)) ...[
+                        _buildSectionHeader('播放'),
+                        _buildCard(playRows),
                       ],
                       if (dataRows.any((r) => r != null)) ...[
                         _buildSectionHeader('数据'),

@@ -120,6 +120,10 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 否则本页的锁与遮罩永远置不上。
   Future<void> _startSwap(SubscriptionEntry entry) async {
     if (_swapping) return;
+    // R41：点当前源卡片不做事（与卡片「当前使用」标记同一真相源
+    // Store.activeSourceId；旧版会重跑一次完整换源，白白转圈下载）。
+    final storeActiveId = _store?.activeSourceId ?? '';
+    if (storeActiveId.isNotEmpty && entry.id == storeActiveId) return;
     setState(() {
       _swapping = true;
       _swappingId = entry.id;
@@ -363,6 +367,11 @@ class _SourcesPageState extends State<SourcesPage> {
           TextButton(
             onPressed: () {
               _subscriptions?.renameEntry(entry.id, controller.text);
+              // R41：重命名当前源后同步 Store 里的显示名，否则首页药丸
+              // 仍显示旧名（与切源卡住同病根）。
+              if (entry.id == _store?.activeSourceId) {
+                _store?.setActiveSourceName(entry.name);
+              }
               Navigator.pop(ctx);
               setState(() {});
             },
@@ -748,14 +757,22 @@ class _SourcesPageState extends State<SourcesPage> {
   /// Spacer 吸剩余约 2；统计行 14px 图标 ≈ 16。
   /// 固定项合计 ≈ 114 ≤ 116，无溢出余量约 2px。
   Widget _buildCard(SubscriptionEntry entry, SubscriptionManager subs) {
-    final active = entry.id == subs.activeId;
+    // R41：卡片「当前使用」标记以 Store.activeSourceId 为准（与顶栏
+    // 「当前源」同一真相源）。旧版读本页 SubscriptionManager 实例的
+    // activeId，而换源由另一页的实例执行 setActive，本页实例的内存
+    // 值收不到通知，直到重进 tab 重建实例才跟上——视频里顶栏已是
+    // 唐三、豆儿卡还挂「当前使用」就是这个滞后。Store 为空时回退
+    // 到 subs.activeId。
+    final storeActiveId = _store?.activeSourceId ?? '';
+    final active =
+        entry.id == (storeActiveId.isNotEmpty ? storeActiveId : subs.activeId);
     final descriptor = SubscriptionDescriptor.classify(entry.address);
     final swappingThis = _swappingId == entry.id;
     // 站点计数：激活且与 Store 当前源一致时显示实时值，否则显示
     // 上次换源成功记下的值，未激活过显示「-」。
     int? siteCount = entry.lastSiteCount;
     int? searchableCount = entry.lastSearchableCount;
-    if (active && entry.id == (_store?.activeSourceId ?? '')) {
+    if (active && storeActiveId.isNotEmpty) {
       final sites = _store?.sites ?? const <Site>[];
       if (sites.isNotEmpty) {
         siteCount = sites.length;

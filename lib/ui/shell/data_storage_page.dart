@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../data/cache_store.dart';
 import '../../data/subscription_script_cache.dart';
 import '../../widgets/theme.dart';
 
@@ -19,8 +20,10 @@ import '../../widgets/theme.dart';
 /// - 搜索历史：SearchPage 以 SharedPreferences 键 search_history_v1
 ///   存的关键词列表（最多 20 条），显示实时条数 + 一键清除；清除后
 ///   搜索页下次打开重新读键，历史即为空。
-/// 搜索结果/首页快照缓存不列：CacheStore 在本工程只以内存占位
-/// （home_page.dart 的 MemoryPrefs）构造，没有落盘的真实缓存可清。
+/// - 首页快照缓存（R41）：CacheStore 已接磁盘（SharedPreferencesPrefs，
+///   main() 经 App 注入 HomePage），显示实时条数 + 总大小 + 一键清除。
+/// 搜索结果缓存仍不列：saveSearch/loadSearch 尚无调用方（见 R38 结论），
+/// 本轮只接首页。
 /// 日志导出仍在「日志中心」，不在此重复。
 class DataStoragePage extends StatefulWidget {
   const DataStoragePage({super.key});
@@ -35,6 +38,8 @@ class _DataStoragePageState extends State<DataStoragePage> {
   int _cacheCount = 0;
   List<Map<String, dynamic>> _cacheEntries = const <Map<String, dynamic>>[];
   int _historyCount = 0;
+  String _homeCacheSize = '—';
+  int _homeCacheCount = 0;
 
   @override
   void initState() {
@@ -48,12 +53,18 @@ class _DataStoragePageState extends State<DataStoragePage> {
     final entries = await _cache.entries();
     final prefs = await SharedPreferences.getInstance();
     final history = prefs.getStringList(_historyKey) ?? <String>[];
+    // R41：首页快照缓存的实时条数与大小（与 HomePage 用同一份 prefs）。
+    final homeCache = CacheStore(SharedPreferencesPrefs(prefs));
+    final homeBytes = homeCache.bytesOfPrefix(CacheStore.homePrefix);
+    final homeCount = homeCache.countOfPrefix(CacheStore.homePrefix);
     if (!mounted) return;
     setState(() {
       _cacheSize = _cache.formattedSize(size);
       _cacheCount = entries.length;
       _cacheEntries = entries;
       _historyCount = history.length;
+      _homeCacheSize = _cache.formattedSize(homeBytes);
+      _homeCacheCount = homeCount;
     });
   }
 
@@ -80,6 +91,16 @@ class _DataStoragePageState extends State<DataStoragePage> {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
         .showSnackBar(const SnackBar(content: Text('脚本缓存已清除')));
+  }
+
+  /// R41：清除全部首页快照（douban + tmdb），清除后首页下次打开重新拉取。
+  Future<void> _clearHomeCache() async {
+    final prefs = await SharedPreferences.getInstance();
+    await CacheStore(SharedPreferencesPrefs(prefs)).clearHomeCache();
+    await _refresh();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('首页快照缓存已清除')));
   }
 
   @override
@@ -116,6 +137,18 @@ class _DataStoragePageState extends State<DataStoragePage> {
                   subtitle: '搜索页保存的关键词，当前 $_historyCount 条',
                   trailing: TextButton(
                     onPressed: _historyCount == 0 ? null : _clearHistory,
+                    child: const Text('清除'),
+                  ),
+                ),
+                const Divider(height: 1, indent: 72, endIndent: 0),
+                _buildRow(
+                  color: const Color(0xFF34C759),
+                  icon: Icons.photo_library,
+                  title: '首页快照缓存',
+                  subtitle:
+                      '首页栏目上次内容（秒显用），当前 $_homeCacheCount 条 · 共 $_homeCacheSize',
+                  trailing: TextButton(
+                    onPressed: _homeCacheCount == 0 ? null : _clearHomeCache,
                     child: const Text('清除'),
                   ),
                 ),

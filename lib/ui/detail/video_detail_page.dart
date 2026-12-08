@@ -9,9 +9,11 @@ import '../../core/logging/app_logger.dart';
 import '../../core/models/play_result.dart';
 import '../../core/models/site.dart';
 import '../../core/models/video_item.dart';
+import '../../core/root_messenger.dart';
 import '../../data/store.dart';
 import '../../data/user_library.dart';
 import '../../engine/runtime.dart';
+import '../../player/play_settings.dart';
 import '../../services/trakt/trakt_models.dart';
 import '../../services/trakt/trakt_service.dart';
 import '../../widgets/empty_state.dart';
@@ -156,6 +158,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
 
   @override
   void dispose() {
+    // R41：收掉本页残留的 SnackBar（视频实证：播放失败的报错条跟随
+    // 页面返回、盖在搜索页底部一直不消失）。本页的 SnackBar 挂在根
+    // ScaffoldMessenger 上，页面 pop 后仍按原时长停留。
+    rootMessengerKey.currentState?.hideCurrentSnackBar();
     final session = _session;
     if (session != null) {
       session.cancelled = true;
@@ -747,7 +753,14 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   Widget _buildPlayButton(List<DetailLine> lines) {
     final first = _firstPlayable;
     final firstCard = _firstCard;
-    final canPlay = first != null || firstCard != null;
+    // R41（视频实证 + 代码）：有线路、有分集，但无预解析直链、无资源卡
+    // 时旧版 canPlay=false，按钮灰掉「暂无资源」，点按零反应。现加第
+    // 三路：当前线路首集可走现场 play(flag, token)（与分集行同一条
+    // _playResultForLine → _playEpisode 链路），按钮不再死掉；失败
+    // 时 _playEpisode 弹 SnackBar 报错，不再无声。
+    final hasEpisodes = lines.isNotEmpty &&
+        _episodesOfLine(lines[_selectedLineClamped(lines)].line).isNotEmpty;
+    final canPlay = first != null || firstCard != null || hasEpisodes;
     // 首播集名：优先当前线路首集，否则首张卡片名。
     String epLabel = '';
     if (lines.isNotEmpty) {
@@ -779,7 +792,21 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             ? null
             : first != null
                 ? () => _playFirst(first.siteKey, first.line)
-                : () => _playCard(firstCard!),
+                : firstCard != null
+                    ? () => _playCard(firstCard)
+                    : () {
+                        // R41：无预解析直链、无卡片时的第三路——当前线路
+                        // 首集现场 play（与分集行同一链路）。
+                        final lineIndex =
+                            lines[_selectedLineClamped(lines)].line;
+                        final eps = _episodesOfLine(lineIndex);
+                        _playEpisode(
+                          _playResultForLine(lineIndex),
+                          widget.target.siteKey,
+                          eps.first,
+                          totalEpisodes: eps.length,
+                        );
+                      },
         icon: busy
             ? const SizedBox(
                 width: 20,
@@ -1529,8 +1556,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
 
     /// 拉取某月 Trakt 日历并筛出本片的播出日。匹配：优先 entry.traktId
     ///（详情页关注后 stamp 写回的 id），否则标题归一化相等（best-effort）。
-    /// 注意：TmdbService(apiKey='') 为空，无 TMDB 海报/标题反查，
-    /// 这里只用 Trakt 自身的标题与 id 做匹配。失败时静默留空（无圈）。
+    /// 注意：详情页不用 TMDB 反查海报/标题（无详情元数据刮削功能，
+    /// 见 R41 说明 §6），这里只用 Trakt 自身的标题与 id 做匹配。
     Future<void> loadAirDays(
         DateTime month, void Function(void Function()) setSheetState) async {
       final key = '${month.year}-${month.month}';
@@ -2094,7 +2121,15 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   Future<void> _playCard(ResourceCard card, {String? siteKey}) async {
     final key = siteKey ?? widget.target.siteKey;
     final site = _siteOf(key);
-    if (site == null) return;
+    if (site == null) {
+      // R41：与 _playEpisode 同理，静默 return 改为日志 + 可操作提示。
+      AppLogger.instance.warn('卡片播放失败：站点已不在当前源 $key',
+          screen: '详情', operation: 'episode');
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('该源已切换，请重新搜索后播放')),
+      );
+      return;
+    }
     AppLogger.instance.info(
         '卡片播放 site=$key flag=${card.flag} name=${card.name}',
         screen: '详情',
@@ -2172,9 +2207,24 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   }) async {
     // R40 F5：防重入——进行中再次点按直接 return（快速连点曾并发跑
     // 多个 play、各自记日志、各自推 PlayerPage）。
-    if (_isPlayingEpisode) return;
+    if (_isPlayingEpisode) {
+      // R41：旧版静默丢弃重复点按（8 秒解析期内无任何反馈）。记日志，
+      // 用户在日志中心能看到「进行中，忽略重复点按」。
+      AppLogger.instance.info('选集 play 进行中，忽略重复点按 ${ep.name}',
+          screen: '详情', operation: 'episode');
+      return;
+    }
     final site = _siteOf(siteKey);
-    if (site == null) return;
+    if (site == null) {
+      // R41：旧版静默 return。触发条件是切源后旧结果的 siteKey 已不
+      // 在当前源站点表里；给用户可操作的提示，不再无声。
+      AppLogger.instance.warn('选集 play 失败：站点已不在当前源 $siteKey',
+          screen: '详情', operation: 'episode');
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('该源已切换，请重新搜索后播放')),
+      );
+      return;
+    }
     // R14-QA-01：回传 play 的 flag 必须是 DetailLine 原始协议 flag，
     // 不含"（N集）"展示后缀；展示串只在 UI/播放器标题用。
     final protocolFlag =
@@ -2277,7 +2327,50 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         sessionKey: sessionKey,
         store: widget.store,
         title: widget.target.title,
+        // R41：播放中失败（内核已尽力切换仍失败）由播放页回传，详情页
+        // 按「自动换线路」偏好试下一条同源线路（见 _tryNextLine）。
+        onPlaybackFailed: () => _tryNextLine(line, siteKey),
       ),
     ));
+  }
+
+  /// R41：播放中失败后自动换线路（设置 → 播放 → 播放失败自动换线路，
+  /// 默认关）。只换同一站点的下一条线路（_info.lines 是本站点的线路
+  /// 表，DetailLine 无 siteKey，跨站换源不在本轮）；按当前线路的下一
+  /// 条顺序试，一条失败后不再自动连试（避免连环弹播放器），失败时
+  /// SnackBar 报「已是最后一条线路」，用户可手动再点。
+  void _tryNextLine(PlayResult line, String siteKey) {
+    if (!PlaySettings.instance.autoSwitchLine) return;
+    final info = _info;
+    if (info == null || info.lines.length < 2) return;
+    final current = info.lines.indexWhere((l) => l.line == line.line);
+    final nextIndex = current < 0 ? 0 : current + 1;
+    if (nextIndex >= info.lines.length) {
+      AppLogger.instance.info('播放失败已是最后一条线路，不再自动换线路',
+          screen: '详情', operation: 'line-switch');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('播放失败，已是最后一条线路')),
+        );
+      }
+      return;
+    }
+    final nextLine = info.lines[nextIndex];
+    final eps = _episodesOfLine(nextLine.line);
+    if (eps.isEmpty) return;
+    AppLogger.instance.info(
+        '播放失败自动换线路：第 ${nextIndex + 1}/${info.lines.length} 条 ${nextLine.flag}',
+        screen: '详情', operation: 'line-switch');
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('播放失败，已自动换到第 ${nextIndex + 1} 条线路')),
+      );
+    }
+    _playEpisode(
+      _playResultForLine(nextLine.line),
+      siteKey,
+      eps.first,
+      totalEpisodes: eps.length,
+    );
   }
 }

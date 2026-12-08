@@ -24,6 +24,12 @@ dependencies:
   media_kit_video: ^2.0.1
   media_kit_libs_ios_video: ^1.0.7
 
+  # R41：第二个真实播放内核——AVPlayer（video_player，走 AVFoundation）。
+  # 与 media_kit（MPV）并列，供设置 → 播放选择默认内核、播放失败自动
+  # 切换。KSPlayer/MDK 不在此列：二者无官方 Flutter 插件，需手写原生
+  # 插件 + 原生 View 嵌套，是独立的大任务，见 R41 说明 §4。
+  video_player: ^2.10.0
+
   # C01 配置页 WebView 透传（trust-all 由原生插件承担）。
   # 旧注「4.4.0 兼容 Dart 3.2」已过时；4.13+ 要求 Dart ^3.10，正合 Dart 3.12。
   webview_flutter: ^4.13.0

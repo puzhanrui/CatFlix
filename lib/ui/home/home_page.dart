@@ -2,9 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../api/douban_service.dart';
+import '../../api/tmdb_config.dart';
 import '../../api/tmdb_service.dart';
 import '../../core/logging/app_logger.dart';
-import '../../data/cache_store.dart' show CacheStore, MemoryPrefs;
+import '../../data/cache_store.dart' show CacheStore;
 import '../../data/store.dart';
 import '../../core/models/video_item.dart';
 import 'carousel.dart';
@@ -24,7 +25,7 @@ import 'source_switch_sheet.dart';
 /// R38：合并 R34/R35/R36 到用户 R37 树 + 四项修复（搜索安全区、Trakt 行、
 /// 换源提速、首页海报 UA）；换源链见 source_swapper.dart（O1/O2/O6）。
 /// R33：首页无 AppBar，kDiagVersion 不再显示于首页，仍由设置页引用；协调方统一 bump。
-const String kDiagVersion = 'v64-R40';
+const String kDiagVersion = 'v64-R41';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -54,9 +55,13 @@ Map<String, String>? picHeadersFor(String pic) {
 /// 底部居中一列：年份 + 评分 chips + dots）；海报未加载/失败时标题行
 /// 仍在，hero 不留空白；第一栏目标题随之顶到 hero 下方。
 class HomePage extends StatefulWidget {
-  const HomePage({super.key, required this.store});
+  const HomePage({super.key, required this.store, required this.cacheStore});
 
   final Store store;
+
+  /// R41：首页快照缓存（磁盘版，由 App 在 main() 构造后注入；
+  /// 见 lib/data/cache_store.dart 的 SharedPreferencesPrefs）。
+  final CacheStore cacheStore;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -91,18 +96,30 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
-    _tmdb = TmdbService();
+    _tmdb = TmdbService.fromConfig(TmdbConfig.instance);
     _douban = DoubanService();
-    _model = HomeModel(_emptyCachePlaceholder());
+    _model = HomeModel(widget.cacheStore, source: _defaultHomeSource());
     _model.restoreFromCache(_sections);
     _loadAll();
   }
 
-  /// 首版无 SharedPreferences 实例时用一个空壳 CacheStore 占位；真实实例由 App 注入。
-  CacheStore _emptyCachePlaceholder() => CacheStore(MemoryPrefs());
+  /// R41：默认首页源——TMDB 开关开着且已填 Key 时走 TMDB，否则走豆瓣。
+  /// Key 为空时开关无效（TmdbService 没 Key 必返回空列表，首页会变
+  /// 空白骨架），见 TMDB 设置页的同一约束。
+  String _defaultHomeSource() {
+    final config = TmdbConfig.instance;
+    return config.homeEnabled && config.apiKey.isNotEmpty ? 'tmdb' : 'douban';
+  }
 
+  /// R41（2026-12-08 日志）：加载循环加 mounted 守卫——_loadAll 按顺序
+  /// 拉 4 个栏目，加载中途页面被销毁（切 tab 时 shell 只构建当前页）
+  /// 会关掉 DoubanService/TmdbService 共用的 client，剩余栏目全死
+  ///（「Client is already closed」×2 + 1 个进行中请求被掐断）。
+  /// 守卫后销毁只影响当次正在跑的那一栏（被 refreshSection 兜住、
+  /// 保留旧数据），不再级联杀死后面几栏。
   Future<void> _loadAll() async {
     for (final section in _sections) {
+      if (!mounted) return;
       await _model.refreshSection(section, () => _fetch(section));
     }
   }
@@ -149,8 +166,11 @@ class _HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
+    // R41：同时监听 Store——首页药丸读 store.activeSourceName，旧版
+    // 只监听 _model，药丸全靠 MainShell 重建父级兜底；父级一旦不重建
+    // 药丸就读不到新值。直接监听 Store 后切源成功即刷新，不依赖兜底。
     return AnimatedBuilder(
-      animation: _model,
+      animation: Listenable.merge([_model, widget.store]),
       builder: (context, _) {
         // R33：main_shell 在外层包了 SafeArea(top)，会把页面顶出状态栏高度；
         // 全幅 hero 要求海报顶到屏幕上缘，故把 body 上移被 SafeArea 吃掉的那部分。

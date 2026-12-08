@@ -7,18 +7,21 @@ import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'api/tmdb_config.dart';
 import 'app.dart';
 import 'core/channels/cat_bridge.dart';
 import 'core/config/app_config.dart';
 import 'core/http_client.dart';
 import 'core/logging/app_logger.dart';
 import 'core/logging/log_reporter.dart';
+import 'data/cache_store.dart';
 import 'data/store.dart';
 import 'data/subscription_manager.dart';
 import 'data/subscription_script_cache.dart';
 import 'data/user_library.dart';
 import 'engine/runtime.dart';
 import 'engine/source_manager.dart';
+import 'player/play_settings.dart';
 import 'services/trakt/trakt_service.dart';
 
 /// 单个启动阶段允许的最长等待时间。
@@ -83,22 +86,23 @@ class _BootGuard {
 }
 
 /// R34 §九.1：把当前订阅的显示名（如「唐三」）同步进 Store，供首页
-/// 源胶囊显示。每次换源快照后都重读一次 SharedPreferences（新建
+/// 源胶囊显示。启动时读一次 SharedPreferences（新建
 /// SubscriptionManager 实例，不用长驻实例，避免读到旧内存表）。
 /// 全程 try/catch：拿不到名字时胶囊回退显示数据源名，绝不影响启动与换源。
-Future<void> _wireActiveSourceName(Store? store, SourceManager? manager) async {
-  if (store == null || manager == null) return;
+///
+/// R41：删掉了原来挂在 manager.onSourceChanged 上的每次换源重读——
+/// 它是药丸卡住的帮凶：_changed 事件在 SourceManager.swap 内部发出，
+/// 早于 SourceSwapper._finishSwap 的 subscriptions.setActive 落盘，
+/// 事件到达时 prefs 里还是旧 activeId，读到的永远是旧源名，还会把
+/// _finishSwap 刚写对的名字再覆盖回旧值。换源后的名字现在由
+/// _finishSwap / _swapToPython 直接用 entry.name 同步（不读 prefs，
+/// 无竞态）；冷启动恢复走同一份 prefs，启动时这一次同步已足够。
+Future<void> _wireActiveSourceName(Store? store) async {
+  if (store == null) return;
   try {
     final prefs = await SharedPreferences.getInstance();
-    Future<void> syncName() async {
-      try {
-        final name = SubscriptionManager(prefs).active?.name ?? '';
-        store.setActiveSourceName(name);
-      } catch (_) {}
-    }
-
-    await syncName();
-    manager.onSourceChanged.listen((_) => unawaited(syncName()));
+    final name = SubscriptionManager(prefs).active?.name ?? '';
+    store.setActiveSourceName(name);
   } catch (_) {}
 }
 
@@ -263,17 +267,34 @@ Future<void> main() async {
   // load() 内部已 try/catch，读不到只留空态，绝不阻塞启动。
   await guard.run('TraktService.load', () => TraktService.instance.load());
 
+  // R41：播放器设置与 TMDB 配置（SharedPreferences）在首帧前加载完成，
+  // load() 内部已 try/catch，读不到只留默认值，绝不阻塞启动。
+  await guard.run('PlaySettings.load', () => PlaySettings.instance.load());
+  await guard.run('TmdbConfig.load', () => TmdbConfig.instance.load());
+
+  // R41：首页磁盘快照缓存——SharedPreferences 适配器在启动期构造一次，
+  // 经 CatFlixApp → MainShell → HomePage 注入。之前 HomePage 用
+  // MemoryPrefs 占位，冷启动/回 tab 每次都重新拉栏目。
+  final CacheStore homeCacheStore;
+  try {
+    homeCacheStore = CacheStore(
+        SharedPreferencesPrefs(await SharedPreferences.getInstance()));
+  } catch (_) {
+    homeCacheStore = CacheStore(MemoryPrefs());
+  }
+
   // 关键：无论上面发生什么，runApp 一定执行，把启动报告交给 UI 显示。
   runApp(CatFlixApp(
     store: store,
     manager: manager,
     controlPort: AppConfig.controlPort,
     bootReport: guard.report,
+    cacheStore: homeCacheStore,
   ));
   // R34 §九.1：当前订阅名同步进 Store（首页源胶囊显示「唐三」用），
-  // fire-and-forget；每次换源快照后重读一次（新建 SubscriptionManager
-  // 实例读 prefs，不用长驻实例，避免重命名/新增后读到旧内存表）。
-  unawaited(_wireActiveSourceName(store, manager));
+  // 启动时读一次；换源后的名字由 SourceSwapper 直接同步（R41，见
+  // _wireActiveSourceName 的注释——旧版每次换源重读会读到旧名）。
+  unawaited(_wireActiveSourceName(store));
   // 远程日志上报：runApp 之后 fire-and-forget，绝不阻塞首帧与触控。
   unawaited(LogReporter.instance.start());
   // 冷启动恢复上次 active 源（v64-R9）：runApp 之后 fire-and-forget，
