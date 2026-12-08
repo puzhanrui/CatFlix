@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../data/store.dart';
+import '../../player/media_badge.dart';
 import '../../player/play_settings.dart';
 import '../../services/trakt/trakt_service.dart';
 import '../../widgets/theme.dart';
@@ -8,6 +9,7 @@ import '../config/config_page.dart';
 import '../home/home_page.dart' show kDiagVersion;
 import '../player/play_settings_page.dart';
 import '../settings/account_management_page.dart';
+import '../settings/media_badge_settings_page.dart';
 import 'data_storage_page.dart';
 import 'user_agreement_page.dart';
 
@@ -183,6 +185,36 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
               ),
             )
           : null,
+      // R43：媒体徽章（参考设置页「通用」组的同名行；CatFlix 无
+      // 通用组，挂在播放组——徽章主要出现在播放页与资源卡片）。
+      // 开关/徽章包是真实设置，见 media_badge_settings_page。
+      _matches('媒体徽章', '4K、杜比、HDR 等规格徽章的开关、显示位置和徽章包')
+          ? ListenableBuilder(
+              listenable: MediaBadgeSettings.instance,
+              builder: (context, _) {
+                final badge = MediaBadgeSettings.instance;
+                return _buildRow(
+                  color: const Color(0xFFAF52DE),
+                  icon: Icons.workspace_premium_outlined,
+                  title: '媒体徽章',
+                  subtitle: '4K、杜比、HDR 等规格徽章的开关、显示位置和徽章包',
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(badge.enabled ? '徽章包' : '已关闭',
+                          style: const TextStyle(
+                              fontSize: 15, color: Colors.grey)),
+                      const Icon(Icons.chevron_right, color: Colors.grey),
+                    ],
+                  ),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                        builder: (_) => const MediaBadgeSettingsPage()),
+                  ),
+                );
+              },
+            )
+          : null,
     ];
     final dataRows = <Widget?>[
       _matches('日志中心', '运行日志 / 引擎诊断 / 崩溃快照，可复制导出')
@@ -194,15 +226,15 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
               onTap: () => Navigator.of(context).pushNamed('/logs'),
             )
           : null,
-      _matches('数据与存储', '脚本缓存、搜索历史清理')
+      _matches('数据与存储', '备份恢复、下载管理、缓存与观看历史')
           ? _buildRow(
               color: const Color(0xFF8E8E93),
               icon: Icons.archive,
               title: '数据与存储',
-              subtitle: '脚本缓存、搜索历史清理',
+              subtitle: '备份恢复、下载管理、缓存与观看历史',
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
-                    builder: (_) => const DataStoragePage()),
+                    builder: (_) => DataStoragePage(store: widget.store)),
               ),
             )
           : null,

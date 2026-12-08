@@ -11,9 +11,10 @@ import '../../widgets/theme.dart';
 /// - 播放失败自动切换内核：默认开
 /// - 播放失败自动换线路：默认关（只换同一站点的下一条线路）
 ///
-/// 省掉的项（见 R41 说明 §4）：默认解码（硬件解码）——media_kit
-/// 与 video_player 的 Dart 层都不暴露软硬解切换，AVPlayer 侧硬解
-/// 本就是系统默认，做不出真开关；内核设置（缓冲/磁盘缓存/渲染器/
+/// R43 补：MPV 硬件解码开关（mpv hwdec 属性 auto/no，经
+/// mpv_props.dart 隔离层下发，播放页顶栏「硬解」同源）；AVPlayer
+/// 侧硬解是系统默认，无开关，行内说明写明。
+/// 省掉的项（见 R41 说明 §4）：内核设置（缓冲/磁盘缓存/渲染器/
 /// 播放日志）——两个 Dart 播放器都不暴露这些参数，日志已在日志中心；
 /// KSPlayer/MDK——无官方 Flutter 插件，需手写原生插件，是独立的
 /// 大任务，不列为可选。
@@ -131,6 +132,19 @@ class _PlaySettingsPageState extends State<PlaySettingsPage> {
                   activeColor: AppTheme.pink,
                   onChanged: (v) =>
                       settings.setAutoSwitchKernel(v),
+                ),
+                const Divider(height: 1, indent: 16, endIndent: 0),
+                SwitchListTile(
+                  title: const Text('MPV 硬件解码',
+                      style:
+                          TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                  subtitle: const Text(
+                    'MPV 内核的硬解开关（hwdec）；关闭走软解。AVPlayer 为系统硬解，不受此开关影响',
+                    style: TextStyle(fontSize: 13, color: Colors.grey),
+                  ),
+                  value: settings.hwdec,
+                  activeColor: AppTheme.pink,
+                  onChanged: (v) => settings.setHwdec(v),
                 ),
                 const Divider(height: 1, indent: 16, endIndent: 0),
                 SwitchListTile(

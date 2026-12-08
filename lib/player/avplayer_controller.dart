@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'dart:ui' show Size;
+
 import 'package:video_player/video_player.dart';
 
 import '../core/channels/cat_bridge.dart';
@@ -31,9 +33,15 @@ class AvPlayerController {
       StreamController<Duration>.broadcast();
   final StreamController<String> _errors =
       StreamController<String>.broadcast();
+  final StreamController<void> _changes = StreamController<void>.broadcast();
 
   Stream<Duration> get position => _position.stream;
   Stream<String> get errors => _errors.stream;
+
+  /// R43：value 变化通知（播放/暂停/缓冲/尺寸/时长）。
+  /// video_player 的 value 是 ChangeNotifier，暂停时 position
+  /// 轮询不再推进，控件层靠这条流即时刷新播放按钮与徽章。
+  Stream<void> get changes => _changes.stream;
 
   Duration _lastPosition = Duration.zero;
   Duration get lastPosition => _lastPosition;
@@ -49,6 +57,26 @@ class AvPlayerController {
   /// 暴露底层 controller，供 PlayerPage 构建 VideoPlayer 视图。
   VideoPlayerController? get controller => _controller;
 
+  // ---- R43：控件层要读的真实状态（取不到就是 zero/null） ----
+  Duration get duration => _controller?.value.duration ?? Duration.zero;
+  Size get videoSize => _controller?.value.size ?? Size.zero;
+  bool get isBuffering => _controller?.value.isBuffering ?? false;
+  double get playbackSpeed => _controller?.value.playbackSpeed ?? 1.0;
+
+  /// 已缓冲前沿（buffered 区间最大 end）；无区间时为 zero。
+  Duration get buffered {
+    final ranges = _controller?.value.buffered;
+    if (ranges == null || ranges.isEmpty) return Duration.zero;
+    var max = Duration.zero;
+    for (final range in ranges) {
+      if (range.end > max) max = range.end;
+    }
+    return max;
+  }
+
+  Future<void> setPlaybackSpeed(double speed) async =>
+      _controller?.setPlaybackSpeed(speed);
+
   /// 打开 PreparedPlay：url 是本地代理 http（proxied）或真实地址。
   /// startAt > 0 时从断点续播。
   Future<void> open(PreparedPlay prepared,
@@ -59,14 +87,20 @@ class AvPlayerController {
     final c = VideoPlayerController.networkUrl(Uri.parse(prepared.url),
         httpHeaders: prepared.headers);
     _controller = c;
+    bool current() => generation == _openGeneration && identical(_controller, c);
+    // R43：value 监听只挂在本代 controller 上，disposeController
+    // 时随 controller 一起释放；迟到通知按 generation 丢弃。
+    c.addListener(() {
+      if (!current()) return;
+      _isPlaying = c.value.isPlaying;
+      if (!_changes.isClosed) _changes.add(null);
+    });
     _errorReported = false;
     _firstFrameSeen = false;
     _initializeDone = false;
     _isPlaying = false;
     _lastPosition = startAt;
     final startedAt = DateTime.now();
-
-    bool current() => generation == _openGeneration && identical(_controller, c);
 
     // 看门狗先于 initialize 启动：initialize 挂起也能按时报失败，
     // PlayerPage 据此进错误页/换线路，不再无限转圈。
@@ -182,5 +216,6 @@ class AvPlayerController {
     unawaited(disposeController());
     _position.close();
     _errors.close();
+    _changes.close();
   }
 }

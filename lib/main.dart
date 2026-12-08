@@ -15,12 +15,14 @@ import 'core/http_client.dart';
 import 'core/logging/app_logger.dart';
 import 'core/logging/log_reporter.dart';
 import 'data/cache_store.dart';
+import 'data/download_manager.dart';
 import 'data/store.dart';
 import 'data/subscription_manager.dart';
 import 'data/subscription_script_cache.dart';
 import 'data/user_library.dart';
 import 'engine/runtime.dart';
 import 'engine/source_manager.dart';
+import 'player/media_badge.dart';
 import 'player/play_settings.dart';
 import 'services/trakt/trakt_service.dart';
 
@@ -271,6 +273,14 @@ Future<void> main() async {
   // load() 内部已 try/catch，读不到只留默认值，绝不阻塞启动。
   await guard.run('PlaySettings.load', () => PlaySettings.instance.load());
   await guard.run('TmdbConfig.load', () => TmdbConfig.instance.load());
+  // R43：媒体徽章开关/徽章包选择在首帧前加载，播放页与资源卡片
+  // 直接读单例；load() 内部 try/catch，读不到只留默认值。
+  await guard.run(
+      'MediaBadgeSettings.load', () => MediaBadgeSettings.instance.load());
+  // R43：下载任务清单恢复（进程被杀时进行中的任务恢复为已暂停，
+  // 不假装还在下载）；load() 内部 try/catch，不阻塞启动。
+  await guard.run(
+      'DownloadManager.load', () => DownloadManager.instance.load());
 
   // R41：首页磁盘快照缓存——SharedPreferences 适配器在启动期构造一次，
   // 经 CatFlixApp → MainShell → HomePage 注入。之前 HomePage 用

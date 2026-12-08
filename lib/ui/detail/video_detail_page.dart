@@ -10,10 +10,13 @@ import '../../core/logging/app_logger.dart';
 import '../../core/models/play_result.dart';
 import '../../core/models/site.dart';
 import '../../core/models/video_item.dart';
+import '../../data/download_manager.dart';
 import '../../data/store.dart';
 import '../../data/user_library.dart';
 import '../../engine/runtime.dart';
+import '../../player/media_badge.dart';
 import '../../player/play_settings.dart';
+import '../../player/player_session.dart';
 import '../../services/trakt/trakt_models.dart';
 import '../../services/trakt/trakt_service.dart';
 import '../../widgets/empty_state.dart';
@@ -29,6 +32,21 @@ class _FirstLine {
   const _FirstLine(this.siteKey, this.line);
   final String siteKey;
   final PlayResult line;
+}
+
+/// R43 对照修正：下载选集弹层的一行。episode/card 二选一；
+/// directResult 是无集数结构时已预解析的单条直链。
+class _DownloadChoice {
+  const _DownloadChoice({
+    required this.name,
+    this.episode,
+    this.card,
+    this.directResult,
+  });
+  final String name;
+  final DetailEpisode? episode;
+  final ResourceCard? card;
+  final PlayResult? directResult;
 }
 
 /// R42：成功详情的内存缓存条目。只缓存 detail 解析结果（线路/集数/
@@ -163,6 +181,21 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   bool _following = false; // R34：UserLibrary 持久化追剧态
   final GlobalKey _moreButtonKey = GlobalKey(); // 「…」菜单锚点
 
+  // ---- R43：小窗停靠宿主状态 ----
+  // 会话归属按 ownerKey 尾段 id 判断：sessionKey 里的 siteKey 是
+  // 实际播放站点（多源时可能不是 target.siteKey），id 才是本片标识。
+  bool get _sessionMine {
+    final session = PlayerSession.instance;
+    return session.active &&
+        session.ownerKey.endsWith('::${widget.target.id}');
+  }
+
+  /// 下拉进小窗的累计下拉距离（overscroll/负偏移），驱动提示文案
+  /// 与松手判定；_pullArmed 只在手指按下期间为 true，避免回弹
+  /// 动画期间提示闪烁/误触发。
+  double _pullDownDistance = 0;
+  bool _pullArmed = false;
+
   int _generation = 0;
   _DetailSession? _session;
 
@@ -172,11 +205,19 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     final key = UserLibrary.keyFor(widget.target);
     _favorite = UserLibrary.instance.isFavorite(key);
     _following = UserLibrary.instance.isFollowing(key);
+    // R43：会话状态变化（停靠/收起/停止/进度）驱动停靠窗显隐。
+    PlayerSession.instance.addListener(_onSessionChanged);
     _load();
   }
 
   @override
   void dispose() {
+    PlayerSession.instance.removeListener(_onSessionChanged);
+    // R43 取舍：详情页销毁时若本标题会话还在（停靠/收起/全屏），
+    // 真停止会话。停靠窗宿主就是本页，页面没了会话无处停靠，
+    // 继续播只会音频泄漏且失败回调指向已销毁页面；用户从详情
+    // 返回列表即视为结束观看，与旧版退出播放页停播一致。
+    if (_sessionMine) PlayerSession.instance.stop();
     // R41/R42：收掉本页残留的提示药丸（视频实证：播放失败的报错条
     // 跟随页面返回、盖在搜索页底部一直不消失）。提示挂在根
     // ScaffoldMessenger 上，页面 pop 后仍按原时长停留。
@@ -191,6 +232,107 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       _session = null;
     }
     super.dispose();
+  }
+
+  void _onSessionChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// 展开停靠/收起中的会话到全屏：先 beginFullscreen 让停靠窗
+  /// 卸载同一 GlobalKey 表面，等一帧再 push，避免 duplicate key。
+  Future<void> _expandSession() async {
+    final session = PlayerSession.instance;
+    if (!session.active) return;
+    session.beginFullscreen();
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => PlayerPage.session(session),
+    ));
+  }
+
+  /// R43：详情页下拉进小窗。仅当本标题会话处于收起（hidden）
+  /// 状态时响应：下拉显示「继续下拉进入小窗播放」，超过阈值
+  /// 变「松手进入小窗播放」，松手停靠。iOS 弹性滚动下偏移为负，
+  /// Android 钳制滚动走 OverscrollNotification，两路都累计。
+  bool _onScrollNotification(ScrollNotification notification) {
+    final session = PlayerSession.instance;
+    if (!_pullArmed ||
+        !_sessionMine ||
+        session.dockState != DockState.hidden) {
+      return false;
+    }
+    double? pull;
+    if (notification is ScrollUpdateNotification &&
+        notification.metrics.pixels <
+            notification.metrics.minScrollExtent) {
+      pull = notification.metrics.minScrollExtent -
+          notification.metrics.pixels;
+    } else if (notification is OverscrollNotification &&
+        notification.overscroll < 0) {
+      pull = _pullDownDistance - notification.overscroll;
+    }
+    if (pull != null && (pull - _pullDownDistance).abs() > 1) {
+      setState(() => _pullDownDistance = pull!);
+    }
+    return false;
+  }
+
+  void _onPullPointerUp() {
+    final session = PlayerSession.instance;
+    if (_pullArmed &&
+        _sessionMine &&
+        session.dockState == DockState.hidden &&
+        _pullDownDistance > 70) {
+      session.showDock();
+    }
+    _pullArmed = false;
+    if (_pullDownDistance != 0 && mounted) {
+      setState(() => _pullDownDistance = 0);
+    }
+  }
+
+  /// 收起状态的细条：标题 + 播放/暂停 + 展开 + 关闭。窗口虽
+  /// 收起，会话仍在播，细条让用户随时能控制/找回（下拉同样恢复）。
+  Widget _hiddenSessionBar(PlayerSession session) {
+    return Container(
+      height: 48,
+      color: Colors.black.withOpacity(0.92),
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Row(
+        children: [
+          const Icon(Icons.graphic_eq, color: AppTheme.pink, size: 20),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              session.episodeName == null
+                  ? session.title
+                  : '${session.title}  ${session.episodeName}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.white, fontSize: 14),
+            ),
+          ),
+          IconButton(
+            icon: Icon(
+                session.isPlaying ? Icons.pause : Icons.play_arrow,
+                color: Colors.white),
+            tooltip: session.isPlaying ? '暂停' : '播放',
+            onPressed: () => unawaited(session.togglePlay()),
+          ),
+          IconButton(
+            icon: const Icon(Icons.fullscreen, color: Colors.white),
+            tooltip: '全屏播放',
+            onPressed: () => unawaited(_expandSession()),
+          ),
+          IconButton(
+            icon: const Icon(Icons.close, color: Colors.white),
+            tooltip: '关闭并停止播放',
+            onPressed: session.stop,
+          ),
+        ],
+      ),
+    );
   }
 
   void _invalidateSession() {
@@ -589,6 +731,14 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     final desc = (info != null && info.content.isNotEmpty)
         ? info.content
         : widget.target.remarks;
+    // R43：小窗停靠宿主。停靠窗固定在页顶（16:9），下方详情
+    // 内容照常滚动；收起时顶部只剩细条。spacer sliver 把滚动
+    // 内容顶到窗下，初始位置不被窗遮住。
+    final session = PlayerSession.instance;
+    final docked = _sessionMine && session.dockState == DockState.docked;
+    final hidden = _sessionMine && session.dockState == DockState.hidden;
+    final topInset = MediaQuery.paddingOf(context).top;
+    final dockHeight = MediaQuery.sizeOf(context).width * 9 / 16;
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -597,9 +747,24 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           // R34：整页通底模糊海报（biecuile 详情页背景就是模糊海报），
           // 海报失败时退回纯黑，不破图。
           Positioned.fill(child: _blurredBackground(displayPic)),
-          CustomScrollView(
-            slivers: [
-              SliverAppBar(
+          Listener(
+            onPointerDown: (_) => _pullArmed = true,
+            onPointerUp: (_) => _onPullPointerUp(),
+            onPointerCancel: (_) => _onPullPointerUp(),
+            child: NotificationListener<ScrollNotification>(
+              onNotification: _onScrollNotification,
+              child: CustomScrollView(
+                // R43：弹性滚动让顶部下拉有真实负偏移，下拉进
+                // 小窗的手势与提示才成立（内容不足一屏也可拉）。
+                physics: const BouncingScrollPhysics(
+                    parent: AlwaysScrollableScrollPhysics()),
+                slivers: [
+                  if (docked || hidden)
+                    SliverToBoxAdapter(
+                      child: SizedBox(
+                          height: topInset + (docked ? dockHeight : 48)),
+                    ),
+                  SliverAppBar(
                 // biecuile：海报约占屏高 55%，标题压在海报底部。
                 expandedHeight: (MediaQuery.of(context).size.height * 0.55)
                     .clamp(360.0, 440.0)
@@ -776,8 +941,55 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                     ),
                   ),
                 ),
-            ],
+                ],
+              ),
+            ),
           ),
+          // R43：停靠窗本体。全屏视图卸载后才挂载（pop 动画期间
+          // 先占位黑框），同一 GlobalKey 表面不双挂。
+          if (docked)
+            Positioned(
+              top: topInset,
+              left: 0,
+              right: 0,
+              child: session.fullscreenMounted
+                  ? SizedBox(height: dockHeight)
+                  : DockedPlayerView(
+                      session: session,
+                      onExpand: () => unawaited(_expandSession()),
+                    ),
+            ),
+          if (hidden)
+            Positioned(
+              top: topInset,
+              left: 0,
+              right: 0,
+              child: _hiddenSessionBar(session),
+            ),
+          // R43：下拉进小窗提示（参考同款文案）。
+          if (hidden && _pullDownDistance > 12)
+            Positioned(
+              top: topInset + 56,
+              left: 0,
+              right: 0,
+              child: Center(
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withOpacity(0.75),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(
+                    _pullDownDistance > 70
+                        ? '松手进入小窗播放'
+                        : '继续下拉进入小窗播放',
+                    style:
+                        const TextStyle(color: Colors.white, fontSize: 13),
+                  ),
+                ),
+              ),
+            ),
         ],
       ),
     );
@@ -1021,8 +1233,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     );
   }
 
-  /// R34：搜索 / 收藏 / 日历 / … 四个圆形操作按钮（录像款，56 圆）。
-  /// 下载无对应功能故省略（见 R34 说明）；每个按钮都有真实动作。
+  /// R34：搜索 / 下载 / 收藏 / 日历 / … 五个圆形操作按钮（录像款，56 圆）。
+  /// R43 下载已接通（直链文件真下载，HLS 明确提示不支持）；每个按钮都有真实动作。
   Widget _buildActionRow() {
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
@@ -1031,6 +1243,12 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           icon: Icons.search,
           tooltip: '搜索',
           onPressed: _openSearch,
+        ),
+        const SizedBox(width: 24),
+        _circleAction(
+          icon: Icons.download_outlined,
+          tooltip: '下载',
+          onPressed: _showDownloadSheet,
         ),
         const SizedBox(width: 24),
         _circleAction(
@@ -1444,8 +1662,13 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     final trailing = resume > 0
         ? '已看到 ${_formatClock(resume)}'
         : (size.isNotEmpty && !ep.name.contains(size) ? size : '');
+    // R43 媒体徽章：从真实集名+大小解析（4K/1080P/HDR/杜比/WEB-DL/大小等），
+    // 解析不到不显示；受「启用 + 在资源卡片中显示」开关控制。
+    // 注：资源页订阅卡（源名无规格信息）不挂徽章，挂在详情页资源行。
+    final badgeLabels = nameBadgeLabels(
+        size.isEmpty ? ep.name : '${ep.name} $size');
     return Container(
-      height: 48,
+      constraints: const BoxConstraints(minHeight: 48),
       decoration: BoxDecoration(
         color: const Color(0xFF26262E).withOpacity(0.85),
         borderRadius: BorderRadius.circular(10),
@@ -1459,15 +1682,38 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           totalEpisodes: totalEpisodes,
         ),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
           child: Row(
             children: [
               Expanded(
-                child: Text(
-                  _episodeLabel(lineIndex, ep),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 14, color: Colors.white),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      _episodeLabel(lineIndex, ep),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style:
+                          const TextStyle(fontSize: 14, color: Colors.white),
+                    ),
+                    ListenableBuilder(
+                      listenable: MediaBadgeSettings.instance,
+                      builder: (_, __) {
+                        final s = MediaBadgeSettings.instance;
+                        if (!s.enabled ||
+                            !s.showOnCards ||
+                            badgeLabels.isEmpty) {
+                          return const SizedBox.shrink();
+                        }
+                        return Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: MediaBadgeRow(
+                              labels: badgeLabels, compact: true),
+                        );
+                      },
+                    ),
+                  ],
                 ),
               ),
               if (trailing.isNotEmpty) ...[
@@ -2239,6 +2485,312 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     _cardHint(nowFav ? '已加入收藏' : '已取消收藏');
   }
 
+  /// R43 对照修正：参考视频里详情页下载按钮打开选集弹层，可逐集
+  /// 多选/全选后批量加入下载。当前线路有集数时列全部集；只有资源
+  /// 卡片时列卡片；都没有时退回已预解析的单条资源。确认后逐集现场
+  /// 解析并入队（直链真下载，HLS/DASH 由 DownloadManager 明确拒绝），
+  /// 解析失败/不支持的集数计数汇总提示，绝不假装全部成功。
+  Future<void> _showDownloadSheet() async {
+    final info = _info;
+    var choices = <_DownloadChoice>[];
+    var lineIndex = 0;
+    var protocolFlag = '';
+    var unit = '集';
+    if (info != null && info.lines.isNotEmpty) {
+      lineIndex = info.lines[_selectedLineClamped(info.lines)].line;
+      protocolFlag =
+          _lineFlags[_episodeKey(widget.target.siteKey, lineIndex)] ??
+              info.lines[_selectedLineClamped(info.lines)].flag;
+      final eps = List<DetailEpisode>.of(_episodesOfLine(lineIndex))
+        ..sort((a, b) => a.index.compareTo(b.index));
+      choices = <_DownloadChoice>[
+        for (final ep in eps) _DownloadChoice(name: ep.name, episode: ep),
+      ];
+    }
+    if (choices.isEmpty && _cards.isNotEmpty) {
+      final cards = List<ResourceCard>.of(_cards)
+        ..sort((a, b) {
+          final byLine = a.line.compareTo(b.line);
+          return byLine != 0 ? byLine : a.index.compareTo(b.index);
+        });
+      choices = <_DownloadChoice>[
+        for (final card in cards)
+          _DownloadChoice(name: _cardLabel(card), card: card),
+      ];
+      unit = '项';
+    }
+    if (choices.isEmpty && _firstPlayable != null) {
+      choices = <_DownloadChoice>[
+        _DownloadChoice(name: '当前资源', directResult: _firstPlayable!.line),
+      ];
+      unit = '项';
+    }
+    if (choices.isEmpty) {
+      _cardHint('暂无可下载的资源，请等资源加载完成后再试。');
+      return;
+    }
+
+    final selected = await showModalBottomSheet<Set<int>>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) {
+        final picked = <int>{};
+        return StatefulBuilder(
+          builder: (context, setSheetState) {
+            final allPicked = picked.length == choices.length;
+            return Container(
+              height: MediaQuery.of(context).size.height * 0.88,
+              decoration: const BoxDecoration(
+                color: Colors.black,
+                borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+              ),
+              child: SafeArea(
+                top: false,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const SizedBox(height: 10),
+                    Center(
+                      child: Container(
+                        width: 44,
+                        height: 5,
+                        decoration: BoxDecoration(
+                          color: Colors.grey.shade700,
+                          borderRadius: BorderRadius.circular(3),
+                        ),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 18, 12, 0),
+                      child: Row(
+                        children: [
+                          const Text('下载',
+                              style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 28,
+                                  fontWeight: FontWeight.bold)),
+                          const Spacer(),
+                          IconButton(
+                            icon: const Icon(Icons.close, color: Colors.grey),
+                            onPressed: () => Navigator.of(context).pop(),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 2, 20, 12),
+                      child: Row(
+                        children: [
+                          Text('共 ${choices.length} $unit，已选 ${picked.length} $unit',
+                              style: const TextStyle(
+                                  color: Colors.grey, fontSize: 15)),
+                          const Spacer(),
+                          GestureDetector(
+                            onTap: () => setSheetState(() {
+                              if (allPicked) {
+                                picked.clear();
+                              } else {
+                                picked.addAll(
+                                    List<int>.generate(choices.length, (i) => i));
+                              }
+                            }),
+                            child: Text(allPicked ? '取消全选' : '全选',
+                                style: const TextStyle(
+                                    color: AppTheme.pink, fontSize: 16)),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Expanded(
+                      child: ListView.builder(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                        itemCount: choices.length,
+                        itemBuilder: (context, i) {
+                          final isPicked = picked.contains(i);
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 10),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(18),
+                              onTap: () => setSheetState(() {
+                                if (isPicked) {
+                                  picked.remove(i);
+                                } else {
+                                  picked.add(i);
+                                }
+                              }),
+                              child: Container(
+                                height: 58,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 18),
+                                decoration: BoxDecoration(
+                                  color: isPicked
+                                      ? const Color(0xFF3A0E1E)
+                                      : AppTheme.darkSurface,
+                                  borderRadius: BorderRadius.circular(18),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(choices[i].name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 17)),
+                                    ),
+                                    Icon(
+                                      isPicked
+                                          ? Icons.check_circle
+                                          : Icons.radio_button_unchecked,
+                                      color: isPicked
+                                          ? AppTheme.pink
+                                          : Colors.grey,
+                                      size: 26,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                      child: SizedBox(
+                        height: 56,
+                        child: FilledButton(
+                          onPressed: picked.isEmpty
+                              ? null
+                              : () => Navigator.of(context)
+                                  .pop(Set<int>.of(picked)),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: AppTheme.pink,
+                            disabledBackgroundColor: const Color(0xFF7A1038),
+                            disabledForegroundColor: Colors.white54,
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(18)),
+                            textStyle: const TextStyle(
+                                fontSize: 17, fontWeight: FontWeight.bold),
+                          ),
+                          child: Text(picked.isEmpty
+                              ? '选择要下载的${unit == '集' ? '集数' : '资源'}'
+                              : '下载 ${picked.length} $unit'),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+    if (selected == null || selected.isEmpty || !mounted) return;
+    final ordered = selected.toList()..sort();
+    await _enqueueDownloadChoices(
+      <_DownloadChoice>[for (final i in ordered) choices[i]],
+      lineIndex: lineIndex,
+      protocolFlag: protocolFlag,
+      unit: unit,
+    );
+  }
+
+  /// 逐集解析并入队。解析走独立 client，不占用播放防重入状态，
+  /// 失败不逐集弹 toast，最后汇总一次。
+  Future<void> _enqueueDownloadChoices(
+    List<_DownloadChoice> choices, {
+    required int lineIndex,
+    required String protocolFlag,
+    required String unit,
+  }) async {
+    final title = widget.target.title.isNotEmpty
+        ? widget.target.title
+        : (_info?.title ?? '影片');
+    final poster = widget.target.pic.isNotEmpty
+        ? widget.target.pic
+        : (_info?.pic ?? '');
+    final site = _siteOf(widget.target.siteKey);
+    var added = 0;
+    var failed = 0;
+    String? firstReason;
+    for (final choice in choices) {
+      PlayResult? result = choice.directResult;
+      if (result == null && site != null) {
+        final flag = choice.card?.flag ?? protocolFlag;
+        final token = choice.card?.token ?? choice.episode?.token ?? '';
+        if (flag.isNotEmpty && token.isNotEmpty) {
+          final client = NodeCatClient(manager: AppRuntime.instance.manager);
+          try {
+            final urls = await client
+                .play(site, flag, token)
+                .timeout(AppConfig.playTimeout);
+            final real = urls.firstWhere((r) => r.url.isNotEmpty,
+                orElse: () => const PlayResult(url: ''));
+            if (real.url.isNotEmpty) {
+              result = PlayResult(
+                url: real.url,
+                headers: real.headers,
+                flag: flag,
+                line: choice.card?.line ?? lineIndex,
+                needsWebParse: real.needsWebParse,
+              );
+            }
+          } catch (e) {
+            AppLogger.instance.warn(
+                '下载解析失败 ${choice.name} type=${e.runtimeType}',
+                screen: '详情',
+                operation: 'download-resolve');
+          } finally {
+            client.dispose();
+          }
+        }
+      }
+      // 首集预解析直链兜底（与播放链一致，只对首集成立）。
+      if ((result == null || result.url.isEmpty) &&
+          choice.episode != null &&
+          choice.episode!.index == 0) {
+        final fallback = _playResultForLine(lineIndex);
+        if (fallback.url.isNotEmpty) result = fallback;
+      }
+      final webPageOnly = result != null &&
+          result.needsWebParse &&
+          !RegExp(r'\.(mp4|mkv|mov|m4v|webm|ts|flv|avi)(\?|#|$)')
+              .hasMatch(result.url.toLowerCase());
+      if (result == null || result.url.isEmpty || webPageOnly) {
+        failed++;
+        firstReason ??= webPageOnly
+            ? '该资源需要网页嗅探解析，暂不支持下载。'
+            : '部分集数解析失败，请检查网盘登录状态后重试。';
+        continue;
+      }
+      final reason = await DownloadManager.instance.enqueue(
+        title: title,
+        episodeName: choice.name,
+        url: result.url,
+        headers: result.headers,
+        posterUrl: poster,
+      );
+      if (reason == null) {
+        added++;
+      } else {
+        failed++;
+        firstReason ??= reason;
+      }
+    }
+    if (!mounted) return;
+    if (added > 0) {
+      final suffix = failed > 0 ? '，$failed $unit未能加入' : '';
+      showAppToast(
+          context,
+          '已加入下载：$added $unit$suffix，可在 设置 › 数据与存储 › 下载管理 查看');
+    } else {
+      _cardHint(firstReason ?? '未能加入下载，请稍后重试。');
+    }
+  }
+
   /// 当前线路总集数（收藏/追更记录用；无线路时为 null，不写假数）。
   int? _totalEpisodesForSelectedLine() {
     final info = _info;
@@ -2313,15 +2865,18 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         screen: '详情', operation: 'instant-play');
   }
 
-  /// R18：点击资源卡片——用原始 flag/token 现场 play 拿到真实地址再播。
-  /// 网盘线路未登录时 play 会失败，给出明确引导，而不是误报「无线路」。
-  Future<void> _playCard(ResourceCard card, {String? siteKey}) async {
+  /// R43：解析一张资源卡片的播放地址（原 _playCard 主体抽出，
+  /// 供卡片点播与小窗/全屏的上一集/下一集/选集共用同一解析链）。
+  /// 失败返回 null 且已 toast；成功返回可直接喂会话的 PlayResult，
+  /// 历史记录由调用方记（点播走 _openPlayer，切集走上下文 resolve）。
+  Future<PlayResult?> _resolveCard(ResourceCard card,
+      {String? siteKey}) async {
     // R42：与 _playEpisode 共用防重入/忙碌态；旧卡片路连点会并发
     // 多次 play、可能推多个 PlayerPage，按钮也不转圈。
     if (_isPlayingEpisode) {
       AppLogger.instance.info('卡片 play 进行中，忽略重复点按 ${card.name}',
           screen: '详情', operation: 'card-play');
-      return;
+      return null;
     }
     final key = siteKey ?? widget.target.siteKey;
     final site = _siteOf(key);
@@ -2330,7 +2885,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       AppLogger.instance.warn('卡片播放失败：站点已不在当前源 $key',
           screen: '详情', operation: 'episode');
       showAppToast(context, '该源已切换，请重新搜索后播放', isError: true);
-      return;
+      return null;
     }
     AppLogger.instance.info(
         '卡片播放 site=$key flag=${card.flag} name=${card.name}',
@@ -2342,30 +2897,22 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       final urls = await client
           .play(site, card.flag, card.token)
           .timeout(AppConfig.playTimeout);
-      if (!mounted) return;
+      if (!mounted) return null;
       final real = urls.firstWhere((r) => r.url.isNotEmpty,
           orElse: () => const PlayResult(url: ''));
       if (real.url.isEmpty) {
         _cardHint('该资源暂无可用播放地址，请检查网盘登录状态后重试。');
-        return;
+        return null;
       }
-      // 同线路卡片总数 = 该线路总集数（历史/追剧记录用）。
-      final total = _cards.where((c) => c.flag == card.flag).length;
-      _openPlayer(
-        PlayResult(
-          url: real.url,
-          headers: real.headers,
-          flag: card.flag,
-          line: card.line,
-          needsWebParse: real.needsWebParse,
-        ),
-        key,
-        episodeIndex: card.index,
-        episodeName: card.fileName,
-        totalEpisodes: total > 0 ? total : null,
+      return PlayResult(
+        url: real.url,
+        headers: real.headers,
+        flag: card.flag,
+        line: card.line,
+        needsWebParse: real.needsWebParse,
       );
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted) return null;
       final msg = e.toString();
       final needLogin = msg.contains('登录') || msg.contains('500');
       _cardHint(needLogin
@@ -2373,10 +2920,65 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           : '该资源解析失败：${card.fileName}');
       AppLogger.instance.warn('卡片 play 失败 ${card.name}: $e',
           screen: '详情', operation: 'card-play');
+      return null;
     } finally {
       client.dispose();
       if (mounted) setState(() => _isPlayingEpisode = false);
     }
+  }
+
+  /// R18：点击资源卡片——用原始 flag/token 现场 play 拿到真实地址再播。
+  /// 网盘线路未登录时 play 会失败，给出明确引导，而不是误报「无线路」。
+  /// R43：同线路卡片组成集数上下文，播放页上一集/下一集/选集
+  /// 在同线路卡片间切换（文件名即集名，徽章解析也用它）。
+  Future<void> _playCard(ResourceCard card, {String? siteKey}) async {
+    final key = siteKey ?? widget.target.siteKey;
+    final result = await _resolveCard(card, siteKey: key);
+    if (result == null || !mounted) return;
+    final siblings = _cards.where((c) => c.flag == card.flag).toList()
+      ..sort((a, b) => a.index.compareTo(b.index));
+    // 同线路卡片总数 = 该线路总集数（历史/追剧记录用）。
+    final total = siblings.length;
+    _openPlayer(
+      result,
+      key,
+      episodeIndex: card.index,
+      episodeName: card.fileName,
+      totalEpisodes: total > 0 ? total : null,
+      episodeContext: siblings.length > 1
+          ? _cardContextFor(key, siblings, card)
+          : null,
+    );
+  }
+
+  /// R43：同线路资源卡片的集数上下文。
+  EpisodeContext _cardContextFor(
+      String siteKey, List<ResourceCard> siblings, ResourceCard current) {
+    var pos = siblings.indexWhere((c) => c.index == current.index);
+    if (pos < 0) pos = 0;
+    String sessionKeyFor(int p) =>
+        '$siteKey::${widget.target.id}::${siblings[p].line}::${siblings[p].index}';
+    return EpisodeContext(
+      episodes: <EpisodeEntry>[
+        for (final c in siblings)
+          EpisodeEntry(name: c.fileName, index: c.index),
+      ],
+      currentPos: pos,
+      sessionKeyFor: sessionKeyFor,
+      resolve: (p) async {
+        final result = await _resolveCard(siblings[p], siteKey: siteKey);
+        if (result != null) {
+          unawaited(UserLibrary.instance.recordWatch(
+            widget.target,
+            episodeIndex: siblings[p].index,
+            episodeName: siblings[p].fileName,
+            totalEpisodes: siblings.length,
+            positionSeconds: widget.store.resumePosition(sessionKeyFor(p)),
+          ));
+        }
+        return result;
+      },
+    );
   }
 
   void _cardHint(String message) {
@@ -2393,7 +2995,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     return null;
   }
 
-  /// 选集：用该集 token 走 play(flag, token) 解析真实地址后播放。
+  /// R43：解析一集的播放地址（原 _playEpisode 主体抽出，供选集
+  /// 点播与播放页上一集/下一集/选集面板/片尾自动下一集共用）。
+  /// 失败返回 null 且已 toast；首集回退预解析直链的 R40/R42
+  /// 语义原样保留。历史记录由调用方记。
   ///
   /// R40（诚实标注）：2026-12-08 日志的 `Stack Overflow` 未定罪到单行——
   /// 两个候选递归点都真实可达：(a) NodeCatClient.post 里的 jsonDecode
@@ -2402,7 +3007,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   /// “已是 ***”守卫——旧版 app_logger 副本连该守卫都没有，值已是 ***
   /// 后还会再替换再递归）。此处 F0 把 catch 改为 catch (e, s)，日志追加
   /// runtimeType 与栈顶前 5 行，下次真机复现看栈帧定罪，不要再靠猜。
-  Future<void> _playEpisode(
+  Future<PlayResult?> _resolveEpisode(
     PlayResult line,
     String siteKey,
     DetailEpisode ep, {
@@ -2415,7 +3020,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       // 用户在日志中心能看到「进行中，忽略重复点按」。
       AppLogger.instance.info('选集 play 进行中，忽略重复点按 ${ep.name}',
           screen: '详情', operation: 'episode');
-      return;
+      return null;
     }
     final site = _siteOf(siteKey);
     if (site == null) {
@@ -2424,7 +3029,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       AppLogger.instance.warn('选集 play 失败：站点已不在当前源 $siteKey',
           screen: '详情', operation: 'episode');
       showAppToast(context, '该源已切换，请重新搜索后播放', isError: true);
-      return;
+      return null;
     }
     // R14-QA-01：回传 play 的 flag 必须是 DetailLine 原始协议 flag，
     // 不含"（N集）"展示后缀；展示串只在 UI/播放器标题用。
@@ -2438,7 +3043,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       final urls = await client
           .play(site, protocolFlag, ep.token)
           .timeout(AppConfig.playTimeout);
-      if (!mounted) return;
+      if (!mounted) return null;
       // R42：play 返回 200 但无可用 URL（网盘未登录/签名失效常见）
       // 时旧版 orElse 回退到 line——第三路 line.url 为空会打开一个
       // 空地址播放器黑屏，非首集还会误播首集直链。现明确报错；
@@ -2447,11 +3052,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           orElse: () => const PlayResult(url: ''));
       if (real.url.isEmpty) {
         if (ep.index == 0 && line.url.isNotEmpty) {
-          _openPlayer(line, siteKey,
-              episodeIndex: ep.index,
-              episodeName: ep.name,
-              totalEpisodes: totalEpisodes);
-          return;
+          return line;
         }
         AppLogger.instance.warn(
             '[stage=episode-empty-url] 选集 play 无可用地址 ${ep.name} '
@@ -2460,30 +3061,24 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             operation: 'episode');
         showAppToast(context, '该集暂无可用播放地址，请检查网盘登录状态后重试',
             isError: true);
-        return;
+        return null;
       }
-      _openPlayer(
-        PlayResult(
-          url: real.url,
-          headers: real.headers,
-          flag: protocolFlag,
-          line: line.line,
-          needsWebParse: real.needsWebParse,
-        ),
-        siteKey,
-        episodeIndex: ep.index,
-        episodeName: ep.name,
-        totalEpisodes: totalEpisodes,
+      return PlayResult(
+        url: real.url,
+        headers: real.headers,
+        flag: protocolFlag,
+        line: line.line,
+        needsWebParse: real.needsWebParse,
       );
-    } catch (e, s) {
-      if (!mounted) return;
+    } catch (e, stack) {
+      if (!mounted) return null;
       // R40 F0：定罪信息——runtimeType + 栈顶前 5 行（截断）。
       // 下次真机复现时，日志里出现 jsonDecode 内帧定罪候选 (a)，
       // 出现 _redactKeyValue 内帧定罪候选 (b)。
-      final frames = s.toString().split('\n').take(5).join(' | ');
+      final frames = stack.toString().split('\n').take(5).join(' | ');
       // R40 F3：StackOverflowError 不回退——栈溢出说明本次解析链本身
       // 不可信，回退到首集 URL 既播不对集，又把 Dart 侧崩溃伪装成
-      // “播放失败”掩盖根因。直接报错，不 _openPlayer。
+      // “播放失败”掩盖根因。直接报错。
       if (e is StackOverflowError) {
         AppLogger.instance.warn(
             '选集 play 栈溢出，不回退 ${ep.name}：type=${e.runtimeType} stack=$frames',
@@ -2491,33 +3086,91 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             operation: 'episode');
         showAppToast(context, '该集打开失败（解析栈溢出）：${ep.name}，请把日志发回定位',
             isError: true);
-        return;
+        return null;
       }
       // R40 F4：回退不得偷换集数——line.url 是探测期预解析的首集直链，
-      // 只有当用户点的正是首集（ep.index == 0）时它才是当前集的 URL，
-      // 此时回退并透传当前集信息（episodeIndex/episodeName/totalEpisodes，
-      // 按 _openPlayer 签名）；点了 E219 之类非首集时直接报错，
-      // 绝不静默播第 1 集、绝不把历史记成第 0 集。
+      // 只有当用户点的正是首集（ep.index == 0）时它才是当前集的 URL；
+      // 点了 E219 之类非首集时直接报错，绝不静默播第 1 集、
+      // 绝不把历史记成第 0 集。
       if (line.url.isNotEmpty && ep.index == 0) {
         AppLogger.instance.warn(
             '选集 play 异常，回退首集 URL ${ep.name}：type=${e.runtimeType} error=$e stack=$frames',
             screen: '详情',
             operation: 'episode');
-        _openPlayer(line, siteKey,
-            episodeIndex: ep.index,
-            episodeName: ep.name,
-            totalEpisodes: totalEpisodes);
-        return;
+        return line;
       }
       AppLogger.instance.warn(
           '选集解析失败 ${ep.name}：type=${e.runtimeType} error=$e stack=$frames',
           screen: '详情',
           operation: 'episode');
       showAppToast(context, '该集解析失败：${ep.name}（$e）', isError: true);
+      return null;
     } finally {
       client.dispose();
       if (mounted) setState(() => _isPlayingEpisode = false);
     }
+  }
+
+  /// 选集点播：解析成功后带集数上下文打开会话（R43）。
+  Future<void> _playEpisode(
+    PlayResult line,
+    String siteKey,
+    DetailEpisode ep, {
+    int? totalEpisodes,
+  }) async {
+    final result =
+        await _resolveEpisode(line, siteKey, ep, totalEpisodes: totalEpisodes);
+    if (result == null || !mounted) return;
+    final episodes =
+        _lineEpisodes[_episodeKey(siteKey, line.line)] ?? <DetailEpisode>[ep];
+    _openPlayer(
+      result,
+      siteKey,
+      episodeIndex: ep.index,
+      episodeName: ep.name,
+      totalEpisodes: totalEpisodes,
+      episodeContext: episodes.length > 1
+          ? _episodeContextFor(line, siteKey, episodes, ep,
+              totalEpisodes: totalEpisodes)
+          : null,
+    );
+  }
+
+  /// R43：当前线路的集数上下文。resolve 内部走 _resolveEpisode
+  /// 的 play 解析并记观看历史，失败返回 null 且已 toast；
+  /// sessionKey 构造与 _openPlayer 同格式（站点::id::线路::集序号）。
+  EpisodeContext _episodeContextFor(
+    PlayResult line,
+    String siteKey,
+    List<DetailEpisode> episodes,
+    DetailEpisode current, {
+    int? totalEpisodes,
+  }) {
+    var pos = episodes.indexWhere((e) => e.index == current.index);
+    if (pos < 0) pos = 0;
+    String sessionKeyFor(int p) =>
+        '$siteKey::${widget.target.id}::${line.line}::${episodes[p].index}';
+    return EpisodeContext(
+      episodes: <EpisodeEntry>[
+        for (final e in episodes) EpisodeEntry(name: e.name, index: e.index),
+      ],
+      currentPos: pos,
+      sessionKeyFor: sessionKeyFor,
+      resolve: (p) async {
+        final result = await _resolveEpisode(line, siteKey, episodes[p],
+            totalEpisodes: totalEpisodes ?? episodes.length);
+        if (result != null) {
+          unawaited(UserLibrary.instance.recordWatch(
+            widget.target,
+            episodeIndex: episodes[p].index,
+            episodeName: episodes[p].name,
+            totalEpisodes: totalEpisodes ?? episodes.length,
+            positionSeconds: widget.store.resumePosition(sessionKeyFor(p)),
+          ));
+        }
+        return result;
+      },
+    );
   }
 
   void _openPlayer(
@@ -2526,6 +3179,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     int episodeIndex = 0,
     String? episodeName,
     int? totalEpisodes,
+    EpisodeContext? episodeContext,
   }) {
     // R42：空地址绝不进播放器（黑屏转圈且无错误原因）。
     if (line.url.isEmpty) {
@@ -2573,17 +3227,40 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         'headerKeys=${line.headers.keys.join(',')}',
         screen: '详情',
         operation: 'open-player');
+    // R43：会话制播放。同集已在播（停靠/收起中）时直接展开，
+    // 不重开、不打断；否则 start 新会话（旧会话先停）再 push
+    // 全屏视图。播放失败在会话停止时回传（见 PlayerSession.stop），
+    // 详情页按「自动换线路」偏好试下一条同源线路（_tryNextLine）；
+    // 集号取失败当刻的当前集（用户可能已切集），不是打开时的集。
+    final session = PlayerSession.instance;
+    if (session.active &&
+        session.sessionKey == sessionKey &&
+        session.phase != PlayerPhase.error) {
+      unawaited(_expandSession());
+      return;
+    }
+    session.start(
+      line: line,
+      sessionKey: sessionKey,
+      store: widget.store,
+      title: widget.target.title,
+      episodeName: episodeName,
+      episodeContext: episodeContext,
+      canDock: true,
+      onPlaybackFailed: (_) {
+        final ctx = episodeContext;
+        final pos = session.currentEpisodePos;
+        final failedIndex = (ctx != null &&
+                pos >= 0 &&
+                pos < ctx.episodes.length)
+            ? ctx.episodes[pos].index
+            : episodeIndex;
+        _tryNextLine(line, siteKey, episodeIndex: failedIndex);
+      },
+    );
+    session.beginFullscreen();
     Navigator.of(context).push(MaterialPageRoute<void>(
-      builder: (_) => PlayerPage(
-        line: line,
-        sessionKey: sessionKey,
-        store: widget.store,
-        title: widget.target.title,
-        // R41：播放中失败（内核已尽力切换仍失败）由播放页回传，详情页
-        // 按「自动换线路」偏好试下一条同源线路（见 _tryNextLine）。
-        onPlaybackFailed: (_) =>
-            _tryNextLine(line, siteKey, episodeIndex: episodeIndex),
-      ),
+      builder: (_) => PlayerPage.session(session),
     ));
   }
 

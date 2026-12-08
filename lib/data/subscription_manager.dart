@@ -275,6 +275,38 @@ class SubscriptionManager extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// R43：拖拽排序落位——按 [orderedIds] 给出的完整 id 顺序重排
+  /// [_entries] 并持久化。顺序即 entries 顺序：[_persist] 按列表序
+  /// 写 JSON、[_load] 按 JSON 序读回不重排，重启后保持；首页
+  /// 「切换资源」弹层与资源页都按 entries 序显示，排序后自动跟随。
+  /// 校验：id 集合必须与现有条目完全一致（不多不少不重复），否则
+  /// 拒绝且不写盘；顺序未变同样不写盘不通知。返回是否真的重排了。
+  bool reorderEntries(List<String> orderedIds) {
+    if (orderedIds.length != _entries.length) return false;
+    final byId = <String, SubscriptionEntry>{
+      for (final e in _entries) e.id: e,
+    };
+    if (orderedIds.toSet().length != orderedIds.length) return false;
+    final reordered = <SubscriptionEntry>[];
+    for (final id in orderedIds) {
+      final entry = byId[id];
+      if (entry == null) return false;
+      reordered.add(entry);
+    }
+    var changed = false;
+    for (var i = 0; i < _entries.length; i++) {
+      if (_entries[i].id != reordered[i].id) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) return false;
+    _entries = reordered;
+    _persist();
+    notifyListeners();
+    return true;
+  }
+
   /// 切换当前订阅（触发换源由上层 SourceManager 完成）。
   void setActive(String id) {
     if (!_entries.any((e) => e.id == id)) return;

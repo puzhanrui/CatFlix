@@ -70,6 +70,25 @@ class _SourcesPageState extends State<SourcesPage> {
   /// showMenu 锚在该点弹出；菜单项与 R31 的 PopupMenuButton 一致）。
   Offset? _menuTapPosition;
 
+  /// R43：长按拖拽排序状态（对标参考视频：长按浮起、其它卡动画
+  /// 让位、松手落位）。[_dragOrder] 是拖动中的预览顺序（条目 id），
+  /// 只驱动网格排位、不写盘；松手时卡中心落在网格内才经
+  /// SubscriptionManager.reorderEntries 写盘，拖出网格松手直接
+  /// 丢弃预览恢复 [_dragOriginalOrder]。[_dragGrabOffset] 是按下点
+  /// 在卡内的偏移，用于把指针位置换算成浮起卡的中心来算目标格。
+  String? _draggingId;
+  List<String>? _dragOrder;
+  List<String>? _dragOriginalOrder;
+  Offset _dragGrabOffset = Offset.zero;
+  final GlobalKey _gridKey = GlobalKey();
+
+  /// R43：可拖条件——默认顺序 + 全部类型 + 无名称搜索时可见顺序
+  /// 与 entries 顺序完全一致，落位映射无歧义；其余状态长按只提示
+  /// 不进拖动（见 [_buildGridCell]）。换源锁定（_swapping）另行
+  /// 禁止，连提示都不弹（全页遮罩本就盖住卡片）。
+  bool get _reorderEnabled =>
+      _sort == _SourceSort.original && _typeFilter == null && _nameQuery.isEmpty;
+
   /// R30：站点总览的数据源。优先用壳层注入的 Store（与 MainShell 同一
   /// 实例）；未注入时回落 AppRuntime 的全局实例（main() 已 inject，
   /// 两者本就是同一个对象）。
@@ -715,27 +734,240 @@ class _SourcesPageState extends State<SourcesPage> {
         ),
       ];
     }
+    // R43：网格改为绝对定位（Stack + AnimatedPositioned，key=条目
+    // id）替代 GridView.builder——几何与 R33 完全一致（横边距 16、
+    // 2 列、列/行间距 12、固定行高 116：实测 biecuile 真机截图
+    // 卡片高约 115.7pt、宽 493px≈164.3pt @3x，行高验算见
+    // _buildCard 注释），但顺序变化时每张卡会动画滑到新格，拖拽
+    // 让位、排序切换都靠它。拖动中按预览顺序 _dragOrder 排位，
+    // 其余时候按 visible。网格仍在外层 ListView 内、自身不滚动，
+    // 行为与旧 shrinkWrap + NeverScrollable 一致。
+    final byId = <String, SubscriptionEntry>{
+      for (final e in visible) e.id: e,
+    };
+    final preview = _dragOrder;
+    final ordered = preview == null
+        ? visible
+        : <SubscriptionEntry>[
+            for (final id in preview)
+              if (byId[id] != null) byId[id]!,
+          ];
+    // 防御：预览顺序与可见集对不上时回落 visible。理论上不会发生
+    // ——拖动只在无筛选/默认顺序时启用，此时 visible == entries，
+    // 且拖动中指针被占住、筛选/排序改不了。
+    final display = ordered.length == visible.length ? ordered : visible;
     return [
-      GridView.builder(
-        shrinkWrap: true,
-        physics: const NeverScrollableScrollPhysics(),
+      Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16),
-        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: 2,
-          crossAxisSpacing: 12,
-          mainAxisSpacing: 12,
-          // R33：固定行高 116——实测 biecuile 真机截图卡片高约 115.7pt
-          // （1125×2436 @3x，卡片 y 504→848px，宽 493px ≈ 164.3pt，
-          // 行间距 12-13pt）；R32 的 110 略矮，且副文案在真机上会
-          // 折两行、类型图标约 35pt。固定行高而非宽高比，高度与
-          // 屏宽无关，窄屏也不会溢出。行高验算见本文件 _buildCard 注释。
-          mainAxisExtent: 116,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            // 卡宽 =（可用宽 - 列间距 12）/ 2；可用宽即屏宽 - 32。
+            final cardWidth = (constraints.maxWidth - 12) / 2;
+            final rows = (display.length + 1) ~/ 2;
+            final gridHeight = (rows * 116 + (rows - 1) * 12).toDouble();
+            return SizedBox(
+              key: _gridKey,
+              height: gridHeight,
+              child: Stack(
+                // 让位动画途中卡片不被网格边界裁掉（ListView 视口
+                // 本身仍会裁，页面观感不受影响）。
+                clipBehavior: Clip.none,
+                children: [
+                  for (var i = 0; i < display.length; i++)
+                    AnimatedPositioned(
+                      key: ValueKey<String>(display[i].id),
+                      duration: const Duration(milliseconds: 240),
+                      curve: Curves.easeOutCubic,
+                      left: (i % 2) * (cardWidth + 12),
+                      top: (i ~/ 2) * 128.0,
+                      width: cardWidth,
+                      height: 116,
+                      child: _buildGridCell(display[i], subs, cardWidth),
+                    ),
+                ],
+              ),
+            );
+          },
         ),
-        itemCount: visible.length,
-        itemBuilder: (_, i) => _buildCard(visible[i], subs),
       ),
     ];
   }
+
+  /// R43：网格单格。换源锁定期原样渲染卡片（点按已禁用、不弹
+  /// 提示）；筛选/搜索/非默认排序时长按只弹提示不进拖动；可拖时
+  /// 用 LongPressDraggable 包卡：长按 400ms 浮起（同尺寸 + 阴影 +
+  /// 放大 1.04，跟随手指），原格留 25% 透明度的影子卡占位并随
+  /// 预览顺序移动。点按切源与「…」菜单都在卡内，长按获胜后点按
+  /// 手势已被手势竞技场拒绝，松手不会误触发切源。网格在 ListView
+  /// 内：手指先动则页面滚动获胜、按住不动到长按触发则拖拽接管，
+  /// 两者不打架。已知限制：拖到屏幕边缘不自动滚动页面（长卡片
+  /// 列表跨屏拖动需先滚到目标附近再长按），不假装支持。
+  Widget _buildGridCell(
+      SubscriptionEntry entry, SubscriptionManager subs, double cardWidth) {
+    if (_swapping) return _buildCard(entry, subs);
+    if (!_reorderEnabled) {
+      return _buildCard(
+        entry,
+        subs,
+        onLongPress: () =>
+            showAppToast(context, '切回全部 / 默认顺序后可拖动排序'),
+      );
+    }
+    return LongPressDraggable<String>(
+      data: entry.id,
+      delay: const Duration(milliseconds: 400),
+      feedback: SizedBox(
+        width: cardWidth,
+        height: 116,
+        child: Transform.scale(
+          scale: 1.04,
+          child: Material(
+            // 透明 Material 只为给浮起卡提供默认文字样式（overlay
+            // 里没有 Scaffold 的 DefaultTextStyle 兜底）；阴影由
+            // 内层 DecoratedBox 的 boxShadow 画，卡面仍是卡片
+            // 自己的 surface 色。
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(14),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(14),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Color(0x59000000),
+                    blurRadius: 18,
+                    offset: Offset(0, 8),
+                  ),
+                ],
+              ),
+              child: _buildCard(entry, subs, interactive: false),
+            ),
+          ),
+        ),
+      ),
+      childWhenDragging: Opacity(
+        opacity: 0.25,
+        child: _buildCard(entry, subs, interactive: false),
+      ),
+      onDragStarted: () => _onDragStarted(entry, subs),
+      onDragUpdate: (details) => _onDragUpdate(details, cardWidth),
+      onDragEnd: (details) => _onDragEnd(details, subs, cardWidth),
+      child: Listener(
+        // 记录按下点在卡内的偏移（被动监听，不参与手势竞技场），
+        // 拖动时用它把指针位置换算成浮起卡中心算目标格。
+        onPointerDown: (event) => _dragGrabOffset = event.localPosition,
+        child: _buildCard(entry, subs),
+      ),
+    );
+  }
+
+  /// R43：长按抬起——触感 + 以当前 entries 顺序为预览顺序起点
+  /// （可拖条件保证此时 visible == entries）。
+  void _onDragStarted(SubscriptionEntry entry, SubscriptionManager subs) {
+    HapticFeedback.mediumImpact();
+    setState(() {
+      _draggingId = entry.id;
+      _dragOriginalOrder = subs.entries.map((e) => e.id).toList();
+      _dragOrder = List<String>.of(_dragOriginalOrder!);
+    });
+  }
+
+  /// R43：拖动中——浮起卡中心落入哪一格，预览顺序就把被拖条目
+  /// 移到哪一格，其余卡经 AnimatedPositioned 动画让位；换格时
+  /// 轻触感。中心拖出网格（含 28pt 容差）时预览恢复原顺序，
+  /// 提示松手即取消。只改预览、不写盘。
+  void _onDragUpdate(DragUpdateDetails details, double cardWidth) {
+    final draggingId = _draggingId;
+    final order = _dragOrder;
+    final original = _dragOriginalOrder;
+    if (draggingId == null || order == null || original == null) return;
+    final local = _dragCenterLocal(details.globalPosition, cardWidth);
+    if (local == null) return;
+    if (!_insideGrid(local, order.length, cardWidth)) {
+      if (!_sameOrder(order, original)) {
+        setState(() => _dragOrder = List<String>.of(original));
+      }
+      return;
+    }
+    final rows = (order.length + 1) ~/ 2;
+    final col = _clampInt(
+        ((local.dx - cardWidth / 2) / (cardWidth + 12)).round(), 0, 1);
+    final row = _clampInt(((local.dy - 58) / 128).round(), 0, rows - 1);
+    var target = row * 2 + col;
+    if (target > order.length - 1) target = order.length - 1;
+    final current = order.indexOf(draggingId);
+    if (current < 0 || current == target) return;
+    HapticFeedback.selectionClick();
+    setState(() {
+      final next = List<String>.of(order);
+      next.removeAt(current);
+      next.insert(target, draggingId);
+      _dragOrder = next;
+    });
+  }
+
+  /// R43：松手落位——以松手瞬间浮起卡中心是否在网格内（含 28pt
+  /// 容差）为准：在内且顺序变了才 reorderEntries 写盘 + 触感；
+  /// 在外（拖出网格取消）或顺序没变则丢弃预览、恢复原顺序，
+  /// 不写盘。details.offset 是浮起卡左上角的全局坐标，加回抓取
+  /// 偏移即指针全局坐标，走与拖动中同一套中心换算。
+  void _onDragEnd(
+      DragEndDetails details, SubscriptionManager subs, double cardWidth) {
+    final order = _dragOrder;
+    final original = _dragOriginalOrder;
+    final local =
+        _dragCenterLocal(details.offset + _dragGrabOffset, cardWidth);
+    final commit = order != null &&
+        original != null &&
+        local != null &&
+        _insideGrid(local, order.length, cardWidth) &&
+        !_sameOrder(order, original);
+    if (commit) {
+      subs.reorderEntries(order);
+      HapticFeedback.selectionClick();
+    }
+    if (mounted) {
+      setState(() {
+        _draggingId = null;
+        _dragOrder = null;
+        _dragOriginalOrder = null;
+      });
+    }
+  }
+
+  /// R43：指针全局坐标 → 浮起卡中心在网格内的局部坐标。网格
+  /// 尚未布局（理论上不会）时返回 null，调用方按取消处理。
+  Offset? _dragCenterLocal(Offset globalPointer, double cardWidth) {
+    final gridContext = _gridKey.currentContext;
+    if (gridContext == null) return null;
+    final box = gridContext.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return null;
+    final centerGlobal =
+        globalPointer - _dragGrabOffset + Offset(cardWidth / 2, 58);
+    return box.globalToLocal(centerGlobal);
+  }
+
+  /// R43：卡中心是否在网格矩形内（四边各放宽 28pt 容差，贴边
+  /// 松手仍算落位；拖到页头/底栏一带松手则算取消）。
+  bool _insideGrid(Offset local, int count, double cardWidth) {
+    final rows = (count + 1) ~/ 2;
+    final width = cardWidth * 2 + 12;
+    final height = (rows * 116 + (rows - 1) * 12).toDouble();
+    return local.dx >= -28 &&
+        local.dx <= width + 28 &&
+        local.dy >= -28 &&
+        local.dy <= height + 28;
+  }
+
+  bool _sameOrder(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  int _clampInt(int value, int low, int high) =>
+      value < low ? low : (value > high ? high : value);
 
   /// R31 源卡片（对齐 biecuile f026）：深色圆角卡——类型小图标 +
   /// 粗体源名 + 「…」菜单 / 类型·host 副文案（激活时蓝色「当前
@@ -753,7 +985,12 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 多余空间由 Spacer 吸收）+ 间隙 4 + 延迟行 12px ≈ 15；
   /// Spacer 吸剩余约 2；统计行 14px 图标 ≈ 16。
   /// 固定项合计 ≈ 114 ≤ 116，无溢出余量约 2px。
-  Widget _buildCard(SubscriptionEntry entry, SubscriptionManager subs) {
+  /// [interactive] 为 false 时渲染纯展示卡（R43 拖拽浮起卡与原格
+  /// 影子卡）：点按/菜单全禁用。[onLongPress] 只在不可拖状态传入
+  /// （弹提示）；可拖状态必须为 null，否则 InkWell 的长按识别器会
+  /// 与 LongPressDraggable 抢手势、拖拽起不来。
+  Widget _buildCard(SubscriptionEntry entry, SubscriptionManager subs,
+      {bool interactive = true, VoidCallback? onLongPress}) {
     // R41：卡片「当前使用」标记以 Store.activeSourceId 为准（与顶栏
     // 「当前源」同一真相源）。旧版读本页 SubscriptionManager 实例的
     // activeId，而换源由另一页的实例执行 setActive，本页实例的内存
@@ -781,7 +1018,8 @@ class _SourcesPageState extends State<SourcesPage> {
       borderRadius: BorderRadius.circular(14),
       child: InkWell(
         borderRadius: BorderRadius.circular(14),
-        onTap: _swapping ? null : () => _startSwap(entry),
+        onTap: (_swapping || !interactive) ? null : () => _startSwap(entry),
+        onLongPress: interactive ? onLongPress : null,
         child: Container(
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(14),
@@ -822,8 +1060,12 @@ class _SourcesPageState extends State<SourcesPage> {
                     // showMenu，菜单项与 R31 完全一致（见 _showCardMenu）。
                     GestureDetector(
                       behavior: HitTestBehavior.opaque,
-                      onTapDown: (d) => _menuTapPosition = d.globalPosition,
-                      onTap: _swapping ? null : () => _showCardMenu(entry),
+                      onTapDown: interactive
+                          ? (d) => _menuTapPosition = d.globalPosition
+                          : null,
+                      onTap: (_swapping || !interactive)
+                          ? null
+                          : () => _showCardMenu(entry),
                       child: const Padding(
                         padding: EdgeInsets.all(4),
                         child: Icon(Icons.more_horiz, size: 20),

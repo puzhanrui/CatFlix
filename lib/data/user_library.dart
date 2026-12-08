@@ -451,6 +451,22 @@ class UserLibrary extends ChangeNotifier {
     return added;
   }
 
+  /// R43 对照修正：清空观看历史（数据与存储 → 清空观看历史）。
+  /// 只清历史表，收藏/追剧不动；内存与落盘同步。
+  Future<void> clearHistory() async {
+    await _ensureLoaded();
+    _history = <LibraryEntry>[];
+    notifyListeners();
+    await _persist(_historyKey, _history);
+  }
+
+  /// 备份恢复后强制重读三张表（恢复直接写 SharedPreferences，
+  /// 不重读的话我的页仍显示旧内存表）。
+  Future<void> reloadFromPrefs() async {
+    _loaded = false;
+    await load();
+  }
+
   /// R36：按 key 删一条追剧；不存在时不做任何事。
   Future<void> removeFollowingByKey(String key) async {
     await _ensureLoaded();

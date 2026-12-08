@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:media_kit/media_kit.dart';
 
 import '../api/douban_service.dart';
 import '../core/channels/cat_bridge.dart';
 import '../core/logging/app_logger.dart';
+import 'mpv_props.dart';
+import 'play_settings.dart';
 
 /// MPV 播放器封装（P01）：Media.httpHeaders 传 header，进度/错误流，
 /// 失败由 native_hls_safety 看门狗报告给 PlayerPage 切内核。
@@ -50,9 +53,72 @@ class MediaKitController {
   bool _buffering = false;
   bool get buffering => _buffering;
 
+  // ---- R43：播放页控件层要读的真实流状态（全部来自 mpv 本身，
+  // 取不到就是 0/null，UI 据此不显示，绝不编造） ----
+
+  /// 已缓冲到的位置（mpv demuxer cache 前沿）。
+  Duration get buffered => _player.state.buffer;
+  Stream<Duration> get bufferedStream => _player.stream.buffer;
+
+  /// 视频流宽高（首帧后才有值，未知时为 null）。
+  int? get videoWidth => _player.state.width;
+  int? get videoHeight => _player.state.height;
+  Stream<int?> get widthStream => _player.stream.width;
+  Stream<int?> get heightStream => _player.stream.height;
+
+  Stream<bool> get playingStream => _player.stream.playing;
+  Stream<bool> get bufferingStream => _player.stream.buffering;
+  Stream<Duration> get durationStream => _player.stream.duration;
+  Stream<bool> get completedStream => _player.stream.completed;
+  Stream<double> get rateStream => _player.stream.rate;
+  double get rate => _player.state.rate;
+
+  /// 流内轨道表与当前选中轨道（字幕/音轨面板数据源）。
+  Tracks get tracks => _player.state.tracks;
+  Track get track => _player.state.track;
+  Stream<Tracks> get tracksStream => _player.stream.tracks;
+  Stream<Track> get trackStream => _player.stream.track;
+
+  Future<void> setRate(double rate) => _player.setRate(rate);
+  Future<void> setVolume(double volume) => _player.setVolume(volume);
+  Future<void> setAudioTrack(AudioTrack track) =>
+      _player.setAudioTrack(track);
+  Future<void> setSubtitleTrack(SubtitleTrack track) =>
+      _player.setSubtitleTrack(track);
+
+  /// 截当前帧（JPEG 字节）；无帧/失败返回 null，调用方如实提示。
+  Future<Uint8List?> screenshot() async {
+    try {
+      return await _player.screenshot();
+    } catch (e) {
+      AppLogger.instance.warn('[stage=mpv-screenshot-failed] $e',
+          screen: '播放', operation: 'mpv');
+      return null;
+    }
+  }
+
   /// 打开 PreparedPlay：url 是本地代理 http（proxied）或真实地址，headers 原样透传。
   Future<void> open(PreparedPlay prepared,
       {Duration startAt = Duration.zero}) async {
+    // R43：新一集/刷新重开时清掉上一集的时长，否则首帧日志的
+    // first 判据与看门狗快照会拿旧时长冒充本集已回清单。
+    _lastDuration = Duration.zero;
+    _buffering = false;
+    // R43：打开前下发持久化的硬解与画面调节（mpv 属性）。
+    // 失败只记日志（MpvProps 内部已吞异常），不阻断播放。
+    final settings = PlaySettings.instance;
+    await MpvProps.set(_player, 'hwdec', settings.hwdec ? 'auto' : 'no');
+    if (settings.brightness != 0) {
+      await MpvProps.set(
+          _player, 'brightness', settings.brightness.toString());
+    }
+    if (settings.contrast != 0) {
+      await MpvProps.set(_player, 'contrast', settings.contrast.toString());
+    }
+    if (settings.saturation != 0) {
+      await MpvProps.set(
+          _player, 'saturation', settings.saturation.toString());
+    }
     // 先订阅再 open：清单/缓冲事件可能在 open 返回前就到达，
     // 后订阅会漏掉首帧前的关键活动信号。
     _posSub?.cancel();

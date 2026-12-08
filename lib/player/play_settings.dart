@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -32,6 +34,12 @@ class PlaySettings extends ChangeNotifier {
   static const String _kKernel = 'play.kernel.v1';
   static const String _kAutoSwitchKernel = 'play.auto_switch_kernel.v1';
   static const String _kAutoSwitchLine = 'play.auto_switch_line.v1';
+  static const String _kHwdec = 'play.hwdec.v1';
+  static const String _kFitMode = 'play.fit_mode.v1';
+  static const String _kBrightness = 'play.picture.brightness.v1';
+  static const String _kContrast = 'play.picture.contrast.v1';
+  static const String _kSaturation = 'play.picture.saturation.v1';
+  static const String _kSkipMarks = 'play.skip_marks.v1';
 
   /// 默认内核：MPV（现有行为不变）。
   PlayKernel kernel = PlayKernel.mpv;
@@ -45,6 +53,38 @@ class PlaySettings extends ChangeNotifier {
   /// 只换同一站点的下一条线路；跨站换源不在本轮。
   bool autoSwitchLine = false;
 
+  /// R43：MPV 硬件解码开关（mpv hwdec 属性 auto/no）。
+  /// 默认开（auto）：与此前不设 hwdec 时 mpv 的默认行为一致，
+  /// 老用户升级后解码路径不变。仅 MPV 内核可调；AVPlayer 走系统
+  /// 硬解，无此开关（播放页/设置页均会说明，不做死开关）。
+  bool hwdec = true;
+
+  /// R43：画面比例模式（contain 适应 / cover 填充 / fill 拉伸），
+  /// 播放页「比例」按钮切换并持久化，下次播放沿用。
+  String fitMode = 'contain';
+
+  /// R43：MPV 画面调节（mpv brightness/contrast/saturation 属性，
+  /// 取值 -100..100，0 为原始画面）。仅 MPV；持久化后每次打开
+  /// MPV 时重新下发，AVPlayer 不受影响。
+  int brightness = 0;
+  int contrast = 0;
+  int saturation = 0;
+
+  /// R43：片头/片尾标记，key = 历史条目 key（站点::id，即
+  /// sessionKey 前两段），value = {'intro': 秒, 'outro': 秒}。
+  /// 语义（播放页顶栏按钮）：点「片头」把当前进度记为本剧片头
+  /// 结束点，之后每集打开时若断点在片头点之前自动跳过；点
+  /// 「片尾」记片尾开始点，播放到达时自动下一集（无下一集则
+  /// 暂停）；点「跳过」立即跳到片头点（无记录快进 85 秒）；
+  /// 长按「片头」/「片尾」清除对应记录。按剧持久化，换线路/
+  /// 换集不失效。
+  final Map<String, Map<String, double>> _skipMarks =
+      <String, Map<String, double>>{};
+
+  double? introEndFor(String libraryKey) => _skipMarks[libraryKey]?['intro'];
+  double? outroStartFor(String libraryKey) =>
+      _skipMarks[libraryKey]?['outro'];
+
   /// 启动期预读（main() 调用）；读不到只留默认值，绝不抛错。
   Future<void> load() async {
     try {
@@ -52,6 +92,26 @@ class PlaySettings extends ChangeNotifier {
       kernel = PlayKernel.fromStored(prefs.getString(_kKernel));
       autoSwitchKernel = prefs.getBool(_kAutoSwitchKernel) ?? true;
       autoSwitchLine = prefs.getBool(_kAutoSwitchLine) ?? false;
+      hwdec = prefs.getBool(_kHwdec) ?? true;
+      fitMode = prefs.getString(_kFitMode) ?? 'contain';
+      brightness = prefs.getInt(_kBrightness) ?? 0;
+      contrast = prefs.getInt(_kContrast) ?? 0;
+      saturation = prefs.getInt(_kSaturation) ?? 0;
+      final rawMarks = prefs.getString(_kSkipMarks);
+      if (rawMarks != null && rawMarks.isNotEmpty) {
+        final decoded = jsonDecode(rawMarks);
+        if (decoded is Map) {
+          decoded.forEach((key, value) {
+            if (value is Map) {
+              final marks = <String, double>{};
+              value.forEach((k, v) {
+                if (v is num) marks[k.toString()] = v.toDouble();
+              });
+              if (marks.isNotEmpty) _skipMarks[key.toString()] = marks;
+            }
+          });
+        }
+      }
       notifyListeners();
     } catch (_) {}
   }
@@ -77,6 +137,60 @@ class PlaySettings extends ChangeNotifier {
     autoSwitchLine = value;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kAutoSwitchLine, value);
+    notifyListeners();
+  }
+
+  Future<void> setHwdec(bool value) async {
+    if (hwdec == value) return;
+    hwdec = value;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kHwdec, value);
+    notifyListeners();
+  }
+
+  Future<void> setFitMode(String value) async {
+    if (fitMode == value) return;
+    fitMode = value;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kFitMode, value);
+    notifyListeners();
+  }
+
+  /// 画面调节三项一起写（滑杆拖动时节流由调用方负责，松手落盘）。
+  Future<void> setPicture({
+    required int brightness,
+    required int contrast,
+    required int saturation,
+  }) async {
+    this.brightness = brightness;
+    this.contrast = contrast;
+    this.saturation = saturation;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_kBrightness, brightness);
+    await prefs.setInt(_kContrast, contrast);
+    await prefs.setInt(_kSaturation, saturation);
+    notifyListeners();
+  }
+
+  /// 记录/清除片头结束点（seconds 为 null 表示清除）。
+  Future<void> setIntroEnd(String libraryKey, double? seconds) =>
+      _setSkipMark(libraryKey, 'intro', seconds);
+
+  /// 记录/清除片尾开始点（seconds 为 null 表示清除）。
+  Future<void> setOutroStart(String libraryKey, double? seconds) =>
+      _setSkipMark(libraryKey, 'outro', seconds);
+
+  Future<void> _setSkipMark(
+      String libraryKey, String kind, double? seconds) async {
+    final marks = _skipMarks.putIfAbsent(libraryKey, () => <String, double>{});
+    if (seconds == null) {
+      marks.remove(kind);
+    } else {
+      marks[kind] = seconds;
+    }
+    if (marks.isEmpty) _skipMarks.remove(libraryKey);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kSkipMarks, jsonEncode(_skipMarks));
     notifyListeners();
   }
 }

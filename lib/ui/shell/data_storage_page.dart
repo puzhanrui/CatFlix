@@ -1,33 +1,39 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/app_toast.dart';
+import '../../core/logging/app_logger.dart';
 import '../../data/cache_store.dart';
+import '../../data/download_manager.dart';
+import '../../data/store.dart';
 import '../../data/subscription_script_cache.dart';
+import '../../data/user_library.dart';
+import '../../player/media_badge.dart';
+import '../../services/trakt/trakt_service.dart';
 import '../../widgets/theme.dart';
+import '../settings/backup_restore_page.dart';
+import '../settings/download_settings_page.dart';
+import '../settings/downloads_page.dart';
+import '../settings/media_badge_settings_page.dart';
 
-/// R33 修订版：数据与存储子页（biecuile 设置页「数据」组下的
-/// 「数据与存储」行）。
+/// R43 对照修正：数据与存储整页。
 ///
-/// 只含本机真实存在的数据清理项，不写备份恢复、下载管理、观看历史
-/// （CatFlix 没有这些功能）：
-/// - 脚本缓存：SubscriptionScriptCache 的实时总大小 + 一键清除，
-///   逻辑与 v1 设置页上的「脚本缓存」行完全一致，只是从设置页主列
-///   表移入本页（v1 行的 totalSizeBytes/formattedSize/clearCache
-///   调用原样保留）。
-///   R38 追加：行副标题显示缓存源数（index.json 项数）+ 总大小；下方
-///   「已缓存的源」组逐条列 host、大小、缓存时间（只显示 host，完整
-///   地址可能带签名参数）；清空缓存后条目随之一并消失。
-/// - 搜索历史：SearchPage 以 SharedPreferences 键 search_history_v1
-///   存的关键词列表（最多 20 条），显示实时条数 + 一键清除；清除后
-///   搜索页下次打开重新读键，历史即为空。
-/// - 首页快照缓存（R41）：CacheStore 已接磁盘（SharedPreferencesPrefs，
-///   main() 经 App 注入 HomePage），显示实时条数 + 总大小 + 一键清除。
-/// 搜索结果缓存仍不列：saveSearch/loadSearch 尚无调用方（见 R38 结论），
-/// 本轮只接首页。
-/// 日志导出仍在「日志中心」，不在此重复。
+/// 对照参考视频：设置 → 数据与存储，首组「数据」按参考顺序排列
+/// 备份与恢复 / 下载管理 / 下载设置 / 媒体徽章包（参考的源图标包
+/// CatFlix 无对应功能，以真实存在的媒体徽章包映射）/ 清除图片缓存 /
+/// 清理 TMDB 缓存 / 清空观看历史，均为真实数据与真实动作。
+/// CatFlix 特有的脚本缓存、首页快照、搜索历史、日志、收藏/追剧/
+/// Trakt 与已缓存的源保留在下方分组，不编造占用数字。
+/// 清理均为破坏性动作，全部底部弹层二次确认。
 class DataStoragePage extends StatefulWidget {
-  const DataStoragePage({super.key});
+  const DataStoragePage({super.key, this.store});
+
+  /// 全局 Store（离线播放续播用）；未传时下载页用兜底 Store。
+  final Store? store;
 
   @override
   State<DataStoragePage> createState() => _DataStoragePageState();
@@ -35,12 +41,36 @@ class DataStoragePage extends StatefulWidget {
 
 class _DataStoragePageState extends State<DataStoragePage> {
   late final SubscriptionScriptCache _cache;
-  String _cacheSize = '—';
-  int _cacheCount = 0;
+
+  /// 与 lib/ui/search/search_page.dart 的 _historyKey 同值；该键在
+  /// SearchPage 内是私有的，此处按字面值复用（改键需两处同步）。
+  static const String _historyKey = 'search_history_v1';
+
+  bool _loaded = false;
+  bool _busy = false;
+  int _refreshGen = 0;
+
+  // 以下字节/条数均为真实读取结果；null = 读取失败（不编数字、
+  // 不计入总览），加载完成前由 _loaded 区分占位文案。
+  int? _scriptBytes;
+  int? _scriptCount;
   List<Map<String, dynamic>> _cacheEntries = const <Map<String, dynamic>>[];
-  int _historyCount = 0;
-  String _homeCacheSize = '—';
-  int _homeCacheCount = 0;
+  int? _homeBytes;
+  int? _homeCount;
+  int? _tmdbBytes;
+  int? _tmdbCount;
+  int? _historyCount;
+  int? _historyBytes;
+  int? _badgeBytes;
+  int? _badgePackCount;
+  int? _downloadBytes;
+  int? _downloadCount;
+  int? _libHistoryCount;
+  int? _libFavoritesCount;
+  int? _libFollowingCount;
+  bool? _traktLoggedIn;
+  String? _traktUsername;
+  int _logMemoryLines = 0;
 
   @override
   void initState() {
@@ -50,149 +80,540 @@ class _DataStoragePageState extends State<DataStoragePage> {
   }
 
   Future<void> _refresh() async {
-    final size = await _cache.totalSizeBytes();
-    final entries = await _cache.entries();
-    final prefs = await SharedPreferences.getInstance();
-    final history = prefs.getStringList(_historyKey) ?? <String>[];
-    // R41：首页快照缓存的实时条数与大小（与 HomePage 用同一份 prefs）。
-    final homeCache = CacheStore(SharedPreferencesPrefs(prefs));
-    final homeBytes = homeCache.bytesOfPrefix(CacheStore.homePrefix);
-    final homeCount = homeCache.countOfPrefix(CacheStore.homePrefix);
-    if (!mounted) return;
+    final gen = ++_refreshGen;
+
+    int? scriptBytes;
+    int? scriptCount;
+    var entries = const <Map<String, dynamic>>[];
+    try {
+      scriptBytes = await _cache.totalSizeBytes();
+      entries = await _cache.entries();
+      scriptCount = entries.length;
+    } catch (_) {}
+
+    int? homeBytes;
+    int? homeCount;
+    int? tmdbBytes;
+    int? tmdbCount;
+    int? historyCount;
+    int? historyBytes;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final store = CacheStore(SharedPreferencesPrefs(prefs));
+      final tmdbPrefix = '${CacheStore.homePrefix}tmdb.';
+      homeBytes = store.bytesOfPrefix(CacheStore.homePrefix);
+      tmdbBytes = store.bytesOfPrefix(tmdbPrefix);
+      // 条数只数栏目快照本身，不数伴随的 .ts 时间戳键（字节含 .ts）。
+      homeCount = _snapshotCount(prefs, CacheStore.homePrefix);
+      tmdbCount = _snapshotCount(prefs, tmdbPrefix);
+      final history = prefs.getStringList(_historyKey) ?? <String>[];
+      historyCount = history.length;
+      historyBytes =
+          history.fold<int>(0, (sum, s) => sum + utf8.encode(s).length);
+    } catch (_) {}
+
+    int? badgeBytes;
+    int? badgePackCount;
+    try {
+      // load() 重读 prefs 并解析文档目录，deletePack 依赖它定位文件。
+      await MediaBadgeSettings.instance.load();
+      badgePackCount = MediaBadgeSettings.instance.packs.length;
+      badgeBytes = await _badgePacksBytes();
+    } catch (_) {}
+
+    int? downloadBytes;
+    int? downloadCount;
+    try {
+      // load() 由协调员在 main 接；此处兜底调用，假设幂等。
+      await DownloadManager.instance.load();
+      downloadBytes = await DownloadManager.instance.totalStorageBytes();
+      downloadCount = DownloadManager.instance.tasks.length;
+    } catch (_) {}
+
+    int? libHistory;
+    int? libFavorites;
+    int? libFollowing;
+    try {
+      await UserLibrary.instance.load();
+      libHistory = UserLibrary.instance.history.length;
+      libFavorites = UserLibrary.instance.favorites.length;
+      libFollowing = UserLibrary.instance.following.length;
+    } catch (_) {}
+
+    bool? traktLoggedIn;
+    String? traktUsername;
+    try {
+      await TraktService.instance.load();
+      traktLoggedIn = TraktService.instance.isLoggedIn;
+      traktUsername = TraktService.instance.username;
+    } catch (_) {}
+
+    if (!mounted || gen != _refreshGen) return;
     setState(() {
-      _cacheSize = _cache.formattedSize(size);
-      _cacheCount = entries.length;
+      _loaded = true;
+      _scriptBytes = scriptBytes;
+      _scriptCount = scriptCount;
       _cacheEntries = entries;
-      _historyCount = history.length;
-      _homeCacheSize = _cache.formattedSize(homeBytes);
-      _homeCacheCount = homeCount;
+      _homeBytes = homeBytes;
+      _homeCount = homeCount;
+      _tmdbBytes = tmdbBytes;
+      _tmdbCount = tmdbCount;
+      _historyCount = historyCount;
+      _historyBytes = historyBytes;
+      _badgeBytes = badgeBytes;
+      _badgePackCount = badgePackCount;
+      _downloadBytes = downloadBytes;
+      _downloadCount = downloadCount;
+      _libHistoryCount = libHistory;
+      _libFavoritesCount = libFavorites;
+      _libFollowingCount = libFollowing;
+      _traktLoggedIn = traktLoggedIn;
+      _traktUsername = traktUsername;
+      _logMemoryLines = AppLogger.instance.memoryLines.length;
     });
   }
 
-  /// 与 lib/ui/search/search_page.dart:39 的 _historyKey 同值；该键
-  /// 在 SearchPage 内是私有的，此处按字面值复用（改键需两处同步）。
-  static const String _historyKey = 'search_history_v1';
+  int _snapshotCount(SharedPreferences prefs, String prefix) => prefs
+      .getKeys()
+      .where((k) => k.startsWith(prefix) && !k.endsWith('.ts'))
+      .length;
+
+  /// Documents/badge_packs 下全部文件的真实字节（导入包图标）。
+  Future<int> _badgePacksBytes() async {
+    final docs = (await getApplicationDocumentsDirectory()).path;
+    final dir = Directory('$docs/badge_packs');
+    if (!await dir.exists()) return 0;
+    var total = 0;
+    await for (final entity
+        in dir.list(recursive: true, followLinks: false)) {
+      if (entity is File) {
+        try {
+          total += await entity.length();
+        } catch (_) {}
+      }
+    }
+    return total;
+  }
+
+  String _formatBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    if (bytes < 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  }
+
+  /// 「N 条 · 共 X」；未加载完显示占位，读取失败明说。
+  String _countSize(int? count, int? bytes, String unit) {
+    if (!_loaded) return '统计中…';
+    if (count == null || bytes == null) return '读取失败';
+    return '$count $unit · 共 ${_formatBytes(bytes)}';
+  }
+
+  String _countOnly(int? count, String unit) {
+    if (!_loaded) return '统计中…';
+    if (count == null) return '读取失败';
+    return '$count $unit';
+  }
 
   Color _surfaceColor() => Theme.of(context).brightness == Brightness.dark
       ? AppTheme.darkSurface
       : AppTheme.lightSurface;
 
-  Future<void> _clearHistory() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_historyKey);
-    await _refresh();
-    if (!mounted) return;
-    showAppToast(context, '搜索历史已清除');
+  /// 破坏性清理的统一入口：底部弹层二次确认 → 执行 → 刷新 → toast。
+  Future<void> _confirmAndClear({
+    required String title,
+    required String content,
+    required String confirmLabel,
+    required Future<void> Function() action,
+    required String successToast,
+  }) async {
+    if (_busy) return;
+    final confirm = await showModalBottomSheet<bool>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) => Container(
+        decoration: const BoxDecoration(
+          color: Colors.black,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+        ),
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
+        child: SafeArea(
+          top: false,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 44,
+                  height: 5,
+                  decoration: BoxDecoration(
+                    color: Colors.grey.shade700,
+                    borderRadius: BorderRadius.circular(3),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(title,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 26,
+                            fontWeight: FontWeight.bold)),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.close, color: Colors.grey),
+                    onPressed: () => Navigator.of(sheetContext).pop(false),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text(content,
+                  style: const TextStyle(
+                      color: Colors.grey, fontSize: 15, height: 1.5)),
+              const SizedBox(height: 20),
+              Row(
+                children: [
+                  Expanded(
+                    child: SizedBox(
+                      height: 54,
+                      child: FilledButton(
+                        onPressed: () =>
+                            Navigator.of(sheetContext).pop(false),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: AppTheme.darkSurface,
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(16)),
+                        ),
+                        child: const Text('取消'),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: SizedBox(
+                      height: 54,
+                      child: FilledButton(
+                        onPressed: () => Navigator.of(sheetContext).pop(true),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0xFFFF2D55),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(16)),
+                        ),
+                        child: Text(confirmLabel),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (confirm != true || !mounted) return;
+    setState(() => _busy = true);
+    try {
+      await action();
+      await _refresh();
+      if (!mounted) return;
+      showAppToast(context, successToast);
+    } catch (_) {
+      if (!mounted) return;
+      showAppToast(context, '清理失败，请重试', isError: true);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
-  Future<void> _clearCache() async {
-    await _cache.clearCache();
-    await _refresh();
-    if (!mounted) return;
-    showAppToast(context, '脚本缓存已清除');
+  Widget _trailingValue(String value) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(value, style: const TextStyle(color: Colors.grey, fontSize: 15)),
+        const SizedBox(width: 4),
+        const Icon(Icons.chevron_right, color: Colors.grey),
+      ],
+    );
   }
 
-  /// R41：清除全部首页快照（douban + tmdb），清除后首页下次打开重新拉取。
-  Future<void> _clearHomeCache() async {
-    final prefs = await SharedPreferences.getInstance();
-    await CacheStore(SharedPreferencesPrefs(prefs)).clearHomeCache();
-    await _refresh();
-    if (!mounted) return;
-    showAppToast(context, '首页快照缓存已清除');
+  Widget _clearButton({
+    required bool enabled,
+    required VoidCallback onPressed,
+  }) {
+    return TextButton(
+      onPressed: enabled && !_busy ? onPressed : null,
+      child: const Text('清除'),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('数据与存储')),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-        children: [
-          _buildSectionHeader('本机数据'),
-          Container(
-            decoration: BoxDecoration(
-              color: _surfaceColor(),
-              borderRadius: BorderRadius.circular(20),
-            ),
-            child: Column(
-              children: [
-                _buildRow(
-                  color: const Color(0xFFAF52DE),
-                  icon: Icons.storage,
-                  title: '脚本缓存',
-                  subtitle:
-                      '订阅下发的源脚本字节，当前 $_cacheCount 个源 · 共 $_cacheSize',
-                  trailing: TextButton(
-                    onPressed: _clearCache,
-                    child: const Text('清除'),
-                  ),
-                ),
-                const Divider(height: 1, indent: 72, endIndent: 0),
-                _buildRow(
-                  color: const Color(0xFF4A90E2),
-                  icon: Icons.history,
-                  title: '搜索历史',
-                  subtitle: '搜索页保存的关键词，当前 $_historyCount 条',
-                  trailing: TextButton(
-                    onPressed: _historyCount == 0 ? null : _clearHistory,
-                    child: const Text('清除'),
-                  ),
-                ),
-                const Divider(height: 1, indent: 72, endIndent: 0),
-                _buildRow(
-                  color: const Color(0xFF34C759),
-                  icon: Icons.photo_library,
-                  title: '首页快照缓存',
-                  subtitle:
-                      '首页栏目上次内容（秒显用），当前 $_homeCacheCount 条 · 共 $_homeCacheSize',
-                  trailing: TextButton(
-                    onPressed: _homeCacheCount == 0 ? null : _clearHomeCache,
-                    child: const Text('清除'),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          _buildSectionHeader('已缓存的源'),
-          if (_cacheEntries.isEmpty)
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 2, 16, 0),
-              child: Text(
-                '暂无缓存：换源成功后这里会列出已缓存的源（地址 host、大小、缓存时间）。',
-                style: TextStyle(color: Colors.grey, fontSize: 12),
-              ),
-            )
-          else
-            Container(
-              decoration: BoxDecoration(
-                color: _surfaceColor(),
-                borderRadius: BorderRadius.circular(20),
-              ),
-              child: Column(
+      backgroundColor: Colors.black,
+      body: SafeArea(
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 8, 16, 0),
+              child: Row(
                 children: [
-                  for (var i = 0; i < _cacheEntries.length; i++) ...[
-                    if (i > 0) const Divider(height: 1, indent: 72, endIndent: 0),
-                    _buildRow(
-                      color: const Color(0xFFAF52DE),
-                      icon: Icons.description,
-                      title: _cacheHost(
-                        _cacheEntries[i]['address']?.toString() ?? '',
-                      ),
-                      subtitle:
-                          '${_cache.formattedSize(_cacheEntries[i]['size'] as int? ?? 0)} · 缓存于 ${_formatCachedAt(_cacheEntries[i]['ts']?.toString() ?? '')}',
-                      trailing: const SizedBox.shrink(),
-                    ),
-                  ],
+                  IconButton(
+                    icon: const Icon(Icons.chevron_left,
+                        color: Colors.white, size: 30),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                  const Text('数据与存储',
+                      style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 24,
+                          fontWeight: FontWeight.bold)),
                 ],
               ),
             ),
-        ],
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+                children: [
+                  _buildSectionHeader('数据'),
+                  _buildCard([
+                    _buildRow(
+                      icon: Icons.folder,
+                      color: const Color(0xFF0A84FF),
+                      title: '备份与恢复',
+                      subtitle: '把资源、收藏等导出成文件，或从文件恢复',
+                      trailing: const Icon(Icons.chevron_right,
+                          color: Colors.grey),
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const BackupRestorePage(),
+                        ),
+                      ),
+                    ),
+                    _buildRow(
+                      icon: Icons.download,
+                      color: AppTheme.pink,
+                      title: '下载管理',
+                      trailing:
+                          _trailingValue(_countOnly(_downloadCount, '个')),
+                      onTap: () async {
+                        await Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => DownloadsPage(store: widget.store),
+                          ),
+                        );
+                        if (mounted) _refresh();
+                      },
+                    ),
+                    _buildRow(
+                      icon: Icons.tune,
+                      color: const Color(0xFFBF5AF2),
+                      title: '下载设置',
+                      subtitle: '同时下载数、限速、重试',
+                      trailing: const Icon(Icons.chevron_right,
+                          color: Colors.grey),
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const DownloadSettingsPage(),
+                        ),
+                      ),
+                    ),
+                    _buildRow(
+                      icon: Icons.workspace_premium,
+                      color: const Color(0xFF5E5CE6),
+                      title: '媒体徽章包',
+                      subtitle: '导入 JSON 徽章包、开关与显示位置，${_countSize(_badgePackCount, _badgeBytes, '个导入包')}',
+                      trailing: const Icon(Icons.chevron_right,
+                          color: Colors.grey),
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const MediaBadgeSettingsPage(),
+                        ),
+                      ),
+                    ),
+                    _buildRow(
+                      icon: Icons.image,
+                      color: const Color(0xFF64D2FF),
+                      title: '清除图片缓存',
+                      trailing: const Icon(Icons.chevron_right,
+                          color: Colors.grey),
+                      onTap: () => _confirmAndClear(
+                        title: '清除图片缓存？',
+                        content: '清除内存中的图片缓存，海报下次显示时会重新加载。',
+                        confirmLabel: '清除',
+                        action: () async {
+                          PaintingBinding.instance.imageCache.clear();
+                          PaintingBinding.instance.imageCache
+                              .clearLiveImages();
+                        },
+                        successToast: '图片缓存已清除',
+                      ),
+                    ),
+                    _buildRow(
+                      icon: Icons.movie_filter,
+                      color: const Color(0xFFFF9F0A),
+                      title: '清理 TMDB 缓存',
+                      subtitle: 'TMDB 首页快照；清理后下次打开会重新拉取',
+                      trailing: _trailingValue(!_loaded ? '统计中…' : _tmdbBytes == null ? '读取失败' : _formatBytes(_tmdbBytes!)),
+                      onTap: () => _confirmAndClear(
+                        title: '清理 TMDB 缓存？',
+                        content: 'TMDB 首页快照将被删除，下次打开媒体页会重新拉取。',
+                        confirmLabel: '清理',
+                        action: () async {
+                          final prefs =
+                              await SharedPreferences.getInstance();
+                          await CacheStore(SharedPreferencesPrefs(prefs))
+                              .clearTmdbHomeCache();
+                        },
+                        successToast: 'TMDB 缓存已清理',
+                      ),
+                    ),
+                    _buildRow(
+                      icon: Icons.history,
+                      color: const Color(0xFF30D158),
+                      title: '清空观看历史',
+trailing: _trailingValue(_countOnly(_libHistoryCount, '条')),
+                      onTap: () => _confirmAndClear(
+                        title: '清空观看历史？',
+                        content: '观看历史将被删除，收藏和追剧不会受影响。',
+                        confirmLabel: '清空',
+                        action: UserLibrary.instance.clearHistory,
+                        successToast: '观看历史已清空',
+                      ),
+                    ),
+                  ]),
+                  const SizedBox(height: 24),
+                  _buildSectionHeader('缓存与数据'),
+                  _buildCard([
+                    _buildRow(
+                      icon: Icons.code,
+                      color: const Color(0xFFBF5AF2),
+                      title: '脚本缓存',
+                      subtitle: '订阅下发的源脚本，${_countSize(_scriptCount, _scriptBytes, '个源')}',
+                      trailing: _clearButton(
+                        enabled: (_scriptCount ?? 0) > 0,
+                        onPressed: () => _confirmAndClear(
+                          title: '清理脚本缓存？',
+                          content: '已缓存的源脚本将被删除，下次切换该源时需重新下载。',
+                          confirmLabel: '清理',
+                          action: _cache.clearCache,
+                          successToast: '脚本缓存已清理',
+                        ),
+                      ),
+                    ),
+                    _buildRow(
+                      icon: Icons.home,
+                      color: const Color(0xFF0A84FF),
+                      title: '首页快照缓存',
+                      subtitle: '首页栏目上次内容（秒显用，含 TMDB），${_countSize(_homeCount, _homeBytes, '条')}',
+                      trailing: _clearButton(
+                        enabled: (_homeCount ?? 0) > 0,
+                        onPressed: () => _confirmAndClear(
+                          title: '清理首页快照？',
+                          content: '首页快照将被删除，下次打开媒体页会重新加载。',
+                          confirmLabel: '清理',
+                          action: () async {
+                          final prefs =
+                              await SharedPreferences.getInstance();
+                          await CacheStore(SharedPreferencesPrefs(prefs))
+                              .clearHomeCache();
+                        },
+                          successToast: '首页快照已清理',
+                        ),
+                      ),
+                    ),
+                    _buildRow(
+                      icon: Icons.search,
+                      color: const Color(0xFF64D2FF),
+                      title: '搜索历史',
+                      subtitle: '搜索页保存的关键词，${_countSize(_historyCount, _historyBytes, '条')}',
+                      trailing: _clearButton(
+                        enabled: (_historyCount ?? 0) > 0,
+                        onPressed: () => _confirmAndClear(
+                          title: '清空搜索历史？',
+                          content: '搜索记录将被删除。',
+                          confirmLabel: '清空',
+                          action: () async {
+                          final prefs =
+                              await SharedPreferences.getInstance();
+                          await prefs.remove(_historyKey);
+                        },
+                          successToast: '搜索历史已清空',
+                        ),
+                      ),
+                    ),
+                    _buildRow(
+                      icon: Icons.article,
+                      color: const Color(0xFF8E8E93),
+                      title: '日志',
+                      subtitle: _loaded ? '内存中 $_logMemoryLines 条（上限 500），查看与导出在日志中心' : '统计中…',
+                      trailing: const Icon(Icons.chevron_right,
+                          color: Colors.grey),
+                      onTap: () =>
+                          Navigator.of(context).pushNamed('/logs'),
+                    ),
+                    _buildRow(
+                      icon: Icons.favorite,
+                      color: AppTheme.pink,
+                      title: '收藏',
+                      subtitle: _countOnly(_libFavoritesCount, '条'),
+                      trailing: const SizedBox.shrink(),
+                    ),
+                    _buildRow(
+                      icon: Icons.bookmark,
+                      color: const Color(0xFF5E5CE6),
+                      title: '追剧',
+                      subtitle: _countOnly(_libFollowingCount, '部'),
+                      trailing: const SizedBox.shrink(),
+                    ),
+                    _buildRow(
+                      icon: Icons.account_circle,
+                      color: const Color(0xFFFF453A),
+                      title: 'Trakt',
+                      subtitle: !_loaded
+                          ? '统计中…'
+                          : _traktLoggedIn == null
+                              ? '读取失败'
+                              : _traktLoggedIn!
+                                  ? '已登录${_traktUsername != null && _traktUsername!.isNotEmpty ? '：$_traktUsername' : ''}'
+                                  : '未登录',
+                      trailing: const SizedBox.shrink(),
+                    ),
+                  ]),
+                  const SizedBox(height: 24),
+                  _buildSectionHeader('已缓存的源'),
+                  _buildCard([
+                    if (_cacheEntries.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(18, 16, 18, 16),
+                        child: Text('暂无已缓存的源',
+                            style:
+                                TextStyle(color: Colors.grey, fontSize: 15)),
+                      )
+                    else
+                      for (final entry in _cacheEntries)
+                        _buildRow(
+                          icon: Icons.cloud,
+                          color: const Color(0xFF0A84FF),
+                          title: _cacheHost(entry['address']?.toString() ?? ''),
+                          subtitle:
+                              '${_formatBytes(entry['size'] as int? ?? 0)} · 缓存于 ${_formatCachedAt(entry['ts']?.toString() ?? '')}',
+                          trailing: const SizedBox.shrink(),
+                        ),
+                  ]),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
 
-  /// index.json 的 ts 是 UTC ISO 字符串，转本地时间只取到分钟。
-  /// 解析失败时原样截断前 16 字符，绝不抛错。
   String _formatCachedAt(String ts) {
     final dt = DateTime.tryParse(ts)?.toLocal();
     if (dt == null) return ts.length > 16 ? ts.substring(0, 16) : ts;
@@ -208,10 +629,27 @@ class _DataStoragePageState extends State<DataStoragePage> {
 
   Widget _buildSectionHeader(String text) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(4, 6, 4, 8),
+      padding: const EdgeInsets.fromLTRB(4, 18, 4, 8),
       child: Text(
         text,
         style: const TextStyle(fontSize: 13, color: Colors.grey),
+      ),
+    );
+  }
+
+  Widget _buildCard(List<Widget> rows) {
+    return Container(
+      decoration: BoxDecoration(
+        color: _surfaceColor(),
+        borderRadius: BorderRadius.circular(24),
+      ),
+      child: Column(
+        children: [
+          for (var i = 0; i < rows.length; i++) ...[
+            if (i > 0) const Divider(height: 1, indent: 72, endIndent: 0),
+            rows[i],
+          ],
+        ],
       ),
     );
   }
@@ -220,10 +658,11 @@ class _DataStoragePageState extends State<DataStoragePage> {
     required Color color,
     required IconData icon,
     required String title,
-    required String subtitle,
+    String subtitle = '',
     required Widget trailing,
+    VoidCallback? onTap,
   }) {
-    return Padding(
+    final row = Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
       child: Row(
         children: [
@@ -240,14 +679,18 @@ class _DataStoragePageState extends State<DataStoragePage> {
               children: [
                 Text(title,
                     style: const TextStyle(
-                        fontSize: 17, fontWeight: FontWeight.bold)),
-                const SizedBox(height: 2),
-                Text(
-                  subtitle,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 13, color: Colors.grey),
-                ),
+                        color: Colors.white,
+                        fontSize: 18,
+                        fontWeight: FontWeight.w600)),
+                if (subtitle.isNotEmpty) ...[
+                  const SizedBox(height: 3),
+                  Text(
+                    subtitle,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 13, color: Colors.grey),
+                  ),
+                ],
               ],
             ),
           ),
@@ -255,6 +698,12 @@ class _DataStoragePageState extends State<DataStoragePage> {
           trailing,
         ],
       ),
+    );
+    if (onTap == null) return row;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(24),
+      child: row,
     );
   }
 }
