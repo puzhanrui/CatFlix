@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/app_toast.dart';
 import '../../core/channels/cat_bridge.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/logging/log_reporter.dart';
@@ -31,9 +32,7 @@ class _LogCenterPageState extends State<LogCenterPage> {
 
   void _copy(BuildContext context, String text) {
     Clipboard.setData(ClipboardData(text: text));
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('已复制（敏感值已脱敏）')),
-    );
+    showAppToast(context, '已复制（敏感值已脱敏）');
   }
 
   void _onUploadChanged(bool value) {

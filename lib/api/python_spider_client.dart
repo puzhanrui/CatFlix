@@ -132,21 +132,9 @@ class PythonSpiderClient {
   /// 播放：playerContent(flag, id, vipFlags=[])；返回口径同 NodeCatClient.play。
   Future<List<PlayResult>> play(Site site, String flag, String id) async {
     final data = await _callJson(site, 'player', <dynamic>[flag, id, <dynamic>[]]);
-    if (data is! Map) return const [];
-    if (data['url'] != null) {
-      return [PlayResult.fromJson(data.cast<String, dynamic>())];
-    }
-    for (final key in const ['urls', 'list']) {
-      final list = data[key];
-      if (list is List) {
-        return list
-            .whereType<Map<String, dynamic>>()
-            .map((m) => PlayResult.fromJson(m))
-            .where((r) => r.url.isNotEmpty)
-            .toList();
-      }
-    }
-    return const [];
+    // R42：统一兼容 url/urls/list/顶层 List，url 为空串时继续看
+    // urls/list，并保留 parse/header 的非标准形状。
+    return PlayResult.listFromResponse(data);
   }
 
   void dispose() => _files.dispose();

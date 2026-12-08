@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
 import '../../api/python_spider_client.dart';
+import '../../core/app_toast.dart';
 import '../../core/config/app_config.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/models/site.dart';
@@ -16,32 +17,17 @@ import '../../data/subscription_script_cache.dart';
 import '../../engine/python_bridge.dart';
 import '../../engine/runtime.dart';
 
-/// 切源成功提示（R41，对标 biecuile 资源页底部的黑药丸「已切换到 唐三」）：
-/// 深色圆角小 pill，居中浮于底栏上方，2 秒自动消失。旧版是屏底浅色通栏
-/// SnackBar（文案还带「缓存命中，未重新下载」），与 biecuile 不一致。
-/// 缓存命中信息只留日志（见 _tryCachedSwap 的 stage=cache-hit 日志）。
+/// 切源成功提示（对标 biecuile 资源页底部的黑药丸「已切换到 唐三」）。
+/// R41 版是 floating SnackBar + 左右各 24pt margin，真机上几乎通栏
+/// 成一条宽黑框，用户明确不要；R42 起走全 App 统一的 [showAppToast]
+/// （贴合文字宽度的小黑 pill，见 lib/core/app_toast.dart），本函数
+/// 只保留切源文案的薄封装。缓存命中信息只留日志（见 _tryCachedSwap
+/// 的 stage=cache-hit 日志），不进 UI 文案。
 /// 调用位置必须在弹层 pop 之前（见 source_switch_sheet.dart 的注释）：
 /// sheet 自身 context 一旦 pop 即失活；根 ScaffoldMessenger 会让提示
-/// 在弹层关闭后仍留满 2 秒。
+/// 在弹层关闭后仍留满时长。
 void showSourceSwitchedToast(BuildContext context, String name) {
-  final messenger = ScaffoldMessenger.of(context);
-  messenger.hideCurrentSnackBar(); // 连点换源不排队
-  messenger.showSnackBar(
-    SnackBar(
-      content: Text(
-        '已切换到 $name',
-        textAlign: TextAlign.center,
-        style: const TextStyle(color: Colors.white, fontSize: 14),
-      ),
-      backgroundColor: Colors.black.withOpacity(0.85),
-      behavior: SnackBarBehavior.floating,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-      // 底栏占屏底 8+62=70pt，margin bottom 92pt 让药丸浮在其上方 22pt；
-      // 左右各留 24pt 收窄成 pill，不再是通栏。
-      margin: const EdgeInsets.fromLTRB(24, 0, 24, 92),
-      duration: const Duration(seconds: 2),
-    ),
-  );
+  showAppToast(context, '已切换到 $name');
 }
 
 /// 换源全链（Y05）：下载 md5→校验→部署→SourceManager.swap（含最小回滚）。
@@ -177,9 +163,7 @@ class SourceSwapper {
       if (!context.mounted) return false;
       AppLogger.instance.error('换源失败[stage=$stage]: $e',
           screen: '订阅', operation: 'swap');
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('换源失败[$stage]，已保持当前源：$e')),
-      );
+      showAppToast(context, '换源失败[$stage]，已保持当前源：$e', isError: true);
       return false;
     } finally {
       _swapping = false;
@@ -354,9 +338,7 @@ class SourceSwapper {
       final snackText = result.error.startsWith(verifyPrefix)
           ? '换源失败[verify]：${result.error.substring(verifyPrefix.length)}'
           : '换源失败，已保持当前源：${result.error}';
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(snackText)),
-      );
+      showAppToast(context, snackText, isError: true);
       return false;
     }
   }

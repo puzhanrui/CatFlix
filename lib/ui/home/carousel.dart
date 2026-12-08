@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../core/logging/app_logger.dart';
@@ -48,26 +50,133 @@ class HeroCarousel extends StatefulWidget {
 }
 
 class _HeroCarouselState extends State<HeroCarousel> {
+  /// R42：自动轮播间隔/动画时长。间隔从上一页停稳（或用户松手）起算。
+  static const Duration _autoInterval = Duration(milliseconds: 4500);
+  static const Duration _autoAnimDuration = Duration(milliseconds: 600);
+
   final PageController _controller = PageController(viewportFraction: 1.0);
   String _lastResetKey = '';
 
-  @override
-  void didUpdateWidget(covariant HeroCarousel oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.resetKey != _lastResetKey) {
-      _lastResetKey = widget.resetKey;
-      if (_controller.hasClients) _controller.jumpToPage(0);
+  /// R42 自动滚动状态机：单次 Timer 用完即弃、每次重新武装（不用
+  /// periodic），故 reset/松手/停稳都只需 cancel+重建，永远至多一个
+  /// Timer，不会叠加。[_autoTimer] 为 null 表示未武装（动画中、用户
+  /// 触摸中或 items<2）。
+  Timer? _autoTimer;
+  /// 当前页（onPageChanged 同步），items 缩短时据此防越界。
+  int _currentPage = 0;
+  /// 落在轮播上的手指个数（多指时全部抬起才算松手）。
+  int _activePointers = 0;
+  /// 自动 animateToPage 进行中，防并发 animate / 重复武装。
+  bool _animating = false;
+
+  bool get _userInteracting => _activePointers > 0;
+  bool get _autoEligible => widget.items.length >= 2;
+
+  /// 取消现有 Timer 后重新武装一个完整间隔（reset、松手、滚动停稳时用）。
+  /// 不满足条件（items<2 / 用户触摸中）时只取消、不武装。
+  void _restartAuto() {
+    _autoTimer?.cancel();
+    _autoTimer = null;
+    // dispose 后迟到的 pointerUp/ScrollEnd 不得再武装 Timer。
+    if (!mounted || !_autoEligible || _userInteracting) return;
+    _autoTimer = Timer(_autoInterval, _advance);
+  }
+
+  /// 仅在未武装且不在动画/触摸中时武装（父级普通 rebuild、动画完成时
+  /// 用）：已有 Timer 时绝不重置，否则 home_page 每次 rebuild（自动翻页
+  /// 本身就会触发）都会把间隔推后。
+  void _ensureAuto() {
+    if (_autoTimer != null || _animating) return;
+    _restartAuto();
+  }
+
+  void _cancelAuto() {
+    _autoTimer?.cancel();
+    _autoTimer = null;
+  }
+
+  /// Timer 到期：前进一页，最后一张 animateToPage(0) 回到第一张。
+  /// 取舍：回绕是 600ms 反向滑过中间页（hero 至多 6 张，是一次快速
+  /// 倒带）；jumpToPage(0) 是生硬切图；无限 itemCount+取模虽能正向
+  /// 无缝回绕，但 reset/缩短/下标映射都变复杂且无真机验证条件，
+  /// 故选简单可靠的 animateToPage(0)。
+  void _advance() {
+    _autoTimer = null;
+    if (!mounted || _userInteracting || _animating) {
+      // 触摸中：松手时 _restartAuto 会重新武装；动画中：动画完成时
+      // _ensureAuto 会武装。此处不补 Timer，避免与那两条路径叠加。
+      return;
     }
+    final count = widget.items.length;
+    if (count < 2) return;
+    if (!_controller.hasClients) {
+      // PageView 尚未 attach（items 刚异步到达的极端时序）：隔一个
+      // 间隔再试，而不是就此停摆。
+      _ensureAuto();
+      return;
+    }
+    final current = (_controller.page?.round() ?? _currentPage)
+        .clamp(0, count - 1)
+        .toInt();
+    final next = current + 1 >= count ? 0 : current + 1;
+    _animating = true;
+    _controller
+        .animateToPage(next,
+            duration: _autoAnimDuration, curve: Curves.easeInOut)
+        .whenComplete(() {
+      // 动画被用户拖动打断 / reset 的 jumpToPage 打断时 future 同样
+      // 完成；_ensureAuto 会按当时状态决定是否武装（触摸中则等松手）。
+      _animating = false;
+      if (mounted) _ensureAuto();
+    });
   }
 
   @override
   void initState() {
     super.initState();
     _lastResetKey = widget.resetKey;
+    // items 可能已就绪（home_page 只在 hero 非空时构建本组件）；
+    // 异步到达的情形由 didUpdateWidget 的长度变化分支武装。
+    _ensureAuto();
+  }
+
+  @override
+  void didUpdateWidget(covariant HeroCarousel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.resetKey != _lastResetKey) {
+      _lastResetKey = widget.resetKey;
+      _currentPage = 0;
+      if (_controller.hasClients) _controller.jumpToPage(0);
+      // 归位后从头计时（items<2 时 _restartAuto 只取消不武装）。
+      _restartAuto();
+      return;
+    }
+    final count = widget.items.length;
+    if (count != oldWidget.items.length) {
+      if (count < 2) {
+        _cancelAuto();
+      }
+      if (count > 0 && _currentPage >= count) {
+        // items 缩短到当前页之外：钳到最后一张并跳过去，防越界/空白页。
+        _currentPage = count - 1;
+        if (_controller.hasClients) _controller.jumpToPage(_currentPage);
+        _restartAuto();
+      } else if (count >= 2) {
+        // 空/1 张变多张在此启动；已在跑的 Timer 不重置（数据刷新
+        // 不应无限推后自动滚动）。
+        _ensureAuto();
+      }
+    } else {
+      // 长度与 resetKey 均未变（父级普通 rebuild）：只补武装，不重置。
+      _ensureAuto();
+    }
   }
 
   @override
   void dispose() {
+    // 切 tab 时 shell 销毁本组件：Timer 与 controller 一并释放，
+    // 重建时 initState 重新武装，不泄漏、不叠加。
+    _cancelAuto();
     _controller.dispose();
     super.dispose();
   }
@@ -78,19 +187,51 @@ class _HeroCarouselState extends State<HeroCarousel> {
     if (items.isEmpty) return SizedBox(height: widget.height, child: _fallback());
     return SizedBox(
       height: widget.height,
-      child: PageView.builder(
-        controller: _controller,
-        itemCount: items.length,
-        onPageChanged: (i) {
-          // jumpToPage(0) 也可能触发本回调（reset 时发生在父 build 期间），
-          // 直接 setState 会报 build 期 setState，故统一推迟一帧再通知。
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) widget.onPageChanged?.call(i);
-          });
+      // Listener 只旁听指针、不参与手势竞技：不吞点击、不影响
+      // PageView 拖动与卡片 onTap。手指落下即暂停并取消 Timer，
+      // 全部抬起后重新武装完整间隔。
+      child: Listener(
+        onPointerDown: (_) {
+          _activePointers++;
+          _cancelAuto();
         },
-        itemBuilder: (context, i) => _card(items[i]),
+        onPointerUp: (_) => _pointerReleased(),
+        onPointerCancel: (_) => _pointerReleased(),
+        // 手动滑动松手后还有惯性停稳过程：ScrollEnd 时再重置一次
+        // 计时，保证手动滑到新页后有完整间隔才被自动推进。
+        // 自动动画的 ScrollEnd 同样触发，与 whenComplete 的
+        // _ensureAuto 只会留下一个 Timer（后者见已有 Timer 即跳过）。
+        // return false 不拦截通知冒泡，保持原有行为。
+        child: NotificationListener<ScrollNotification>(
+          onNotification: (notification) {
+            if (notification.depth == 0 &&
+                notification is ScrollEndNotification &&
+                !_userInteracting) {
+              _restartAuto();
+            }
+            return false;
+          },
+          child: PageView.builder(
+            controller: _controller,
+            itemCount: items.length,
+            onPageChanged: (i) {
+              _currentPage = i;
+              // jumpToPage(0) 也可能触发本回调（reset 时发生在父 build 期间），
+              // 直接 setState 会报 build 期 setState，故统一推迟一帧再通知。
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted) widget.onPageChanged?.call(i);
+              });
+            },
+            itemBuilder: (context, i) => _card(items[i]),
+          ),
+        ),
       ),
     );
+  }
+
+  void _pointerReleased() {
+    if (_activePointers > 0) _activePointers--;
+    if (!_userInteracting) _restartAuto();
   }
 
   Widget _card(VideoItem item) {

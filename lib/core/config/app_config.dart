@@ -81,10 +81,25 @@ class AppConfig {
   /// 不复用下载/详情超时，避免语义混杂。
   static const Duration latencyProbeTimeout = Duration(seconds: 6);
 
-  /// 搜索单源独立超时 12s；detail/play/config 8s（PRD S07）。
+  /// 搜索单源独立超时 12s；通用 detail/config 8s（PRD S07）。
+  /// R42：详情页 detail 请求单独走 [detailSiteTimeout]/[detailRetryTimeout]，
+  /// 不再被这里的 8s 截断（真机日志：瓜子 detail 成功总耗时 8.5s/9.6s，
+  /// 一次恰在 8.0s 被判超时、集数全空）。
   static const Duration searchTimeout = Duration(seconds: 12);
   static const Duration detailTimeout = Duration(seconds: 8);
-  static const Duration playTimeout = Duration(seconds: 8);
+
+  /// play 解析超时：网盘/慢蜘蛛现取下载链接常超过 8s，R42 放宽到 15s。
+  /// 详情页预解析在后台跑、不阻塞集数展示；用户点播时有转圈反馈。
+  static const Duration playTimeout = Duration(seconds: 15);
+
+  /// 详情后台预解析单线超时：只为一键播放直链探路，不阻塞集数，
+  /// 也不应与用户点播长时间抢同一蜘蛛/网盘会话。
+  static const Duration detailPreparseTimeout = Duration(seconds: 8);
+
+  /// 播放首帧看门狗：本地 HLS 代理要先整段下载清单/KEY/分片才回包，
+  /// 加密/慢 CDN 5s 常不够（真机日志 MPV 5s 无首帧后切 AVPlayer 仍黑屏）。
+  /// R42 放宽到 12s，并给 AVPlayer initialize 同等上限，避免无限转圈。
+  static const Duration playFirstFrameTimeout = Duration(seconds: 12);
 
   /// 匹配页（点影片→选线路）探测策略。
   /// 修前：93 源 × 8s 串行 = 最坏 744s 干转圈（真机 14s 无线路）。
@@ -103,8 +118,15 @@ class AppConfig {
   /// 并发降到 4、单源 9s、整页 8s 软截止，命中源优先，凑够 6 条线路即收工。
   static const int detailConcurrency = 4;
   static const int detailTargetLines = 6;
-  static const Duration detailSiteTimeout = Duration(seconds: 9);
-  static const Duration detailTotalTimeout = Duration(seconds: 8);
+
+  /// R42：详情 detail 请求分步超时。首试 15s；超时/5xx/空结果自动重试
+  /// 一次、放宽到 20s（蜘蛛侧慢/偶发 500 时给第二次机会）。旧版内层
+  /// post 8s + 外层 9s + 整页 8s 软截止三重打架：成功总耗时 9.6s 的
+  /// 详情在 8s 时先被软截止翻成「暂无可用资源」假空态，42s 才出集数
+  /// （视频实证）。R42 取消整页软截止，detail 一回来先展示集数，
+  /// 预解析直链转后台。
+  static const Duration detailSiteTimeout = Duration(seconds: 15);
+  static const Duration detailRetryTimeout = Duration(seconds: 20);
 
   /// 搜索结果上限（软降权全展示，PRD S03/v60 keywordDefaultLimit=2000）。
   static const int searchDefaultLimit = 2000;

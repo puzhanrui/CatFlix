@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/app_toast.dart';
 import '../../services/trakt/trakt_models.dart';
 import '../../services/trakt/trakt_service.dart';
 import '../../widgets/theme.dart';
@@ -164,8 +165,7 @@ class _TraktSheetState extends State<_TraktSheet> {
     if (code == null) return;
     await Clipboard.setData(ClipboardData(text: code.userCode));
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('已复制')));
+    showAppToast(context, '已复制');
   }
 
   @override

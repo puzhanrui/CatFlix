@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../core/app_toast.dart';
 import '../../data/cache_store.dart';
 import '../../data/subscription_script_cache.dart';
 import '../../widgets/theme.dart';
@@ -81,16 +82,14 @@ class _DataStoragePageState extends State<DataStoragePage> {
     await prefs.remove(_historyKey);
     await _refresh();
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('搜索历史已清除')));
+    showAppToast(context, '搜索历史已清除');
   }
 
   Future<void> _clearCache() async {
     await _cache.clearCache();
     await _refresh();
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('脚本缓存已清除')));
+    showAppToast(context, '脚本缓存已清除');
   }
 
   /// R41：清除全部首页快照（douban + tmdb），清除后首页下次打开重新拉取。
@@ -99,8 +98,7 @@ class _DataStoragePageState extends State<DataStoragePage> {
     await CacheStore(SharedPreferencesPrefs(prefs)).clearHomeCache();
     await _refresh();
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('首页快照缓存已清除')));
+    showAppToast(context, '首页快照缓存已清除');
   }
 
   @override

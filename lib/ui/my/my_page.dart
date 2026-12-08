@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/app_toast.dart';
 import '../../core/models/video_item.dart';
 import '../../data/store.dart';
 import '../../data/user_library.dart';
@@ -185,9 +186,8 @@ class _MyPageState extends State<MyPage> {
       _lastTraktSync = DateTime.now();
     } on TraktException catch (e) {
       if (!silent && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Trakt 同步失败：${e.message}，本地追剧未变')),
-        );
+        showAppToast(context, 'Trakt 同步失败：${e.message}，本地追剧未变',
+            isError: true);
       }
     } catch (_) {
       // 非 TraktException 的异常同样静默：本地追剧是真相源，不受影响。

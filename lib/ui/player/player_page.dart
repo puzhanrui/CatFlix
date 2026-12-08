@@ -5,7 +5,9 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:video_player/video_player.dart';
 
+import '../../core/app_toast.dart';
 import '../../core/channels/cat_bridge.dart';
+import '../../core/config/app_config.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/models/play_result.dart';
 import '../../data/store.dart';
@@ -64,7 +66,14 @@ class _PlayerPageState extends State<PlayerPage> {
   String? _error;
 
   StreamSubscription<Duration>? _mpvPosSub;
+  StreamSubscription<Duration>? _avPosSub;
   StreamSubscription<String>? _avErrorSub;
+
+  /// R42：首帧日志去重 + 打开计时。日志里切内核后没有任何结果行，
+  /// 无法区分 AVPlayer 是首帧慢、initialize 挂起还是已报错被吞。
+  final Set<PlayKernel> _firstFrameLogged = <PlayKernel>{};
+  DateTime? _openStartedAt;
+  Duration _currentStartAt = Duration.zero;
 
   /// R34：最近一次上报给 UserLibrary 的进度（秒）与时间——
   /// 进度流每秒都来，写 SharedPreferences 节流到每 10 秒一次，
@@ -77,37 +86,86 @@ class _PlayerPageState extends State<PlayerPage> {
     super.initState();
     _videoController = VideoController(_controller.player);
     _safety = NativeHlsSafety(controller: _controller);
-    // AVPlayer 的错误流只订阅一次（控制器内部的 _errors 在多次 open
-    // 间保持不变）；错误到达即走内核切换流程。
-    _avErrorSub =
-        _avController.errors.listen((msg) => _handleKernelFailure(msg, _avController.lastPosition));
+    // AVPlayer 的错误/进度流只订阅一次（控制器内部流在多次 open 间
+    // 保持不变）。R42 前 AVPlayer 进度流无人订阅：续播断点不回写、
+    // 首帧也无日志。错误带明确内核标识，防旧内核迟到错误误触发。
+    _avErrorSub = _avController.errors.listen((msg) =>
+        _handleKernelFailure(msg, _avController.lastPosition,
+            failedKernel: PlayKernel.avplayer));
+    _avPosSub = _avController.position.listen((pos) {
+      if (_currentKernel != PlayKernel.avplayer) return;
+      if (pos > _currentStartAt + const Duration(milliseconds: 500)) {
+        _logFirstFrame(PlayKernel.avplayer, pos);
+      }
+      _onPosition(pos);
+    });
     _open();
   }
 
-  Future<void> _open() async {
+  void _logFirstFrame(PlayKernel kernel, Duration pos) {
+    if (!_firstFrameLogged.add(kernel)) return;
+    final elapsed = _openStartedAt == null
+        ? -1
+        : DateTime.now().difference(_openStartedAt!).inMilliseconds;
+    AppLogger.instance.info(
+        '[stage=first-frame] kernel=${kernel.label} pos=${pos.inMilliseconds}ms '
+        'elapsed=${elapsed}ms',
+        screen: '播放',
+        operation: 'playback');
+  }
+
+  Future<void> _open({bool forcePrepare = false}) async {
     if (_opening) return;
     _opening = true;
+    _openStartedAt = DateTime.now();
     try {
       _triedKernels.clear();
+      _firstFrameLogged.clear();
       if (mounted) {
         setState(() {
           _error = null;
           _prepared = false;
         });
       }
+      if (widget.line.url.isEmpty) {
+        _finalizeFailure(
+            PlaySettings.instance.kernel, '[stage=prepare-empty] 播放地址为空');
+        return;
+      }
       // P03：Swift 安全链前置，把 m3u8/分片/KEY 改写为本地 http（trust-all）。
-      // 只准备一次，内核切换复用同一份 PreparedPlay。
-      _preparedPlay ??=
-          await CatBridge.instance.prepare(widget.line.url, widget.line.headers);
+      // 只准备一次，内核切换复用同一份 PreparedPlay；错误页重试时
+      // forcePrepare 重新走一遍代理准备（刷新代理 header 快照）。
+      if (forcePrepare) _preparedPlay = null;
+      try {
+        _preparedPlay ??= await CatBridge.instance
+            .prepare(widget.line.url, widget.line.headers)
+            .timeout(const Duration(seconds: 10));
+      } catch (e) {
+        // prepare 失败与内核无关，绝不拿它去触发切内核（旧版会把
+        // prepared=null 的二次失败吞在 _switchingKernel 里无限转圈）。
+        _finalizeFailure(PlaySettings.instance.kernel,
+            '[stage=prepare] 播放地址准备失败：$e');
+        return;
+      }
+      final prepared = _preparedPlay!;
+      final preparedUri = Uri.tryParse(prepared.url);
+      AppLogger.instance.info(
+          '[stage=prepared] proxied=${prepared.proxied} '
+          'host=${preparedUri?.host ?? '?'} '
+          'headerKeys=${prepared.headers.keys.join(',')}',
+          screen: '播放',
+          operation: 'playback');
       final resume = widget.store.resumePosition(widget.sessionKey);
       final kernel = PlaySettings.instance.kernel;
       _triedKernels.add(kernel);
-      await _openWithKernel(
-          kernel, Duration(seconds: resume.toInt()));
-    } catch (e) {
-      if (!mounted) return;
-      await _handleKernelFailure(e.toString(),
-          Duration(seconds: widget.store.resumePosition(widget.sessionKey).toInt()));
+      try {
+        await _openWithKernel(kernel, Duration(seconds: resume.toInt()));
+      } catch (e) {
+        if (!mounted) return;
+        await _handleKernelFailure(e.toString(),
+            Duration(seconds: resume.toInt()),
+            failedKernel: kernel);
+      }
     } finally {
       _opening = false;
     }
@@ -116,8 +174,14 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 用指定内核打开（失败时抛错，由 _open / _handleKernelFailure 接住）。
   Future<void> _openWithKernel(PlayKernel kernel, Duration startAt) async {
     _currentKernel = kernel;
+    _currentStartAt = startAt;
     final prepared = _preparedPlay;
-    if (prepared == null) throw '播放地址尚未准备好';
+    if (prepared == null) throw '[stage=prepare] 播放地址尚未准备好';
+    AppLogger.instance.info(
+        '[stage=kernel-open] kernel=${kernel.label} '
+        'startAt=${startAt.inSeconds}s proxied=${prepared.proxied}',
+        screen: '播放',
+        operation: 'playback');
     if (kernel == PlayKernel.mpv) {
       // MPV 初始化兜底（Q2/P01）：若启动期 MediaKit.ensureInitialized() 失败，
       // 这里在真正播放前再尝试一次。media_kit 内部幂等，重复调用安全。
@@ -130,47 +194,111 @@ class _PlayerPageState extends State<PlayerPage> {
           operation: 'mpv',
         );
       }
-      await _controller.open(prepared, startAt: startAt);
+      await _controller
+          .open(prepared, startAt: startAt)
+          .timeout(AppConfig.playFirstFrameTimeout, onTimeout: () {
+        throw TimeoutException(
+            '[stage=mpv-open-timeout] '
+            '${AppConfig.playFirstFrameTimeout.inSeconds}s 未完成 open');
+      });
       if (!mounted) return;
+      if (_error != null) {
+        await _controller.stop();
+        return;
+      }
       setState(() => _prepared = true);
       _mpvPosSub?.cancel();
       _mpvPosSub = _controller.position.listen(_onPosition);
       _safety.watch(
-        onFirstFrame: () {},
-        onFailure: (reason, pos) => _handleKernelFailure(reason, pos),
+        startAt: startAt,
+        onFirstFrame: () =>
+            _logFirstFrame(PlayKernel.mpv, _controller.lastPosition),
+        onFailure: (reason, pos) => _handleKernelFailure(reason, pos,
+            failedKernel: PlayKernel.mpv),
       );
     } else {
       await _avController.open(prepared, startAt: startAt);
       if (!mounted) return;
+      if (_error != null) {
+        await _avController.stop();
+        return;
+      }
       setState(() => _prepared = true);
+      AppLogger.instance.info(
+          '[stage=kernel-open-ok] kernel=${kernel.label} initialize 已返回，等待首帧',
+          screen: '播放',
+          operation: 'playback');
     }
+  }
+
+  void _finalizeFailure(PlayKernel kernel, String reason) {
+    if (!mounted || _error != null) return;
+    AppLogger.instance.warn(
+        '[stage=playback-failed] kernel=${kernel.label} '
+        'tried=${_triedKernels.map((k) => k.label).join(',')} reason=$reason',
+        screen: '播放',
+        operation: 'playback');
+    setState(() {
+      _prepared = false;
+      _error = '播放失败：$reason';
+    });
   }
 
   /// 某内核播放失败：按设置决定真切换另一内核（从失败位置续播），
   /// 或两个内核都试过/开关关闭 → 进错误页。
-  Future<void> _handleKernelFailure(String reason, Duration pos) async {
-    if (_switchingKernel || _error != null) return;
-    final failed = _currentKernel;
+  ///
+  /// R42 状态机修复：旧版第二内核同步打开失败时，catch 里递归调用
+  /// 本函数，但 _switchingKernel 仍为 true，递归被直接吞掉，最终
+  /// 无错误页、无日志、黑屏无限转圈（视频 56-64s 实证）。现改为：
+  /// 切换前先把另一内核记入 _triedKernels，切换尝试的失败直接
+  /// _finalizeFailure；切换期间旧内核的迟到错误按 failedKernel 识别
+  /// 并忽略，不误杀正在打开的新内核。
+  Future<void> _handleKernelFailure(String reason, Duration pos,
+      {PlayKernel? failedKernel}) async {
+    if (_error != null) return;
+    final failed = failedKernel ?? _currentKernel;
+    if (_switchingKernel) {
+      if (failed != _currentKernel) {
+        AppLogger.instance.info(
+            '[stage=kernel-stale-error] 忽略旧内核 ${failed.label} 迟到错误：$reason',
+            screen: '播放',
+            operation: 'kernel-switch');
+        return;
+      }
+      _switchingKernel = false;
+      _finalizeFailure(failed, reason);
+      return;
+    }
+    if (failed != _currentKernel) {
+      AppLogger.instance.info(
+          '[stage=kernel-stale-error] 忽略非当前内核 ${failed.label} 错误：$reason',
+          screen: '播放',
+          operation: 'kernel-switch');
+      return;
+    }
     final settings = PlaySettings.instance;
     if (settings.autoSwitchKernel && !_triedKernels.contains(failed.other)) {
+      final other = failed.other;
       _switchingKernel = true;
+      _triedKernels.add(other);
       AppLogger.instance.warn(
-          '播放失败自动切换内核：${failed.label} → ${failed.other.label}（$reason）',
+          '[stage=kernel-switch] ${failed.label} → ${other.label}（$reason）',
           screen: '播放',
           operation: 'kernel-switch');
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              content: Text('${failed.label} 播放失败，正在切换到 ${failed.other.label}…')),
-        );
+        showAppToast(context, '${failed.label} 播放失败，正在切换到 ${other.label}…');
       }
-      _triedKernels.add(failed);
       // 停掉失败的内核：MPV 停播后可复用；AVPlayer 下次 open 时内部释放。
-      if (failed == PlayKernel.mpv) {
-        _safety.dispose();
-        await _controller.stop();
-      } else {
-        await _avController.stop();
+      try {
+        if (failed == PlayKernel.mpv) {
+          _safety.dispose();
+          await _controller.stop();
+        } else {
+          await _avController.stop();
+        }
+      } catch (e) {
+        AppLogger.instance.warn('停掉失败内核 ${failed.label} 异常: $e',
+            screen: '播放', operation: 'kernel-switch');
       }
       if (!mounted) {
         _switchingKernel = false;
@@ -178,21 +306,19 @@ class _PlayerPageState extends State<PlayerPage> {
       }
       setState(() => _prepared = false);
       try {
-        await _openWithKernel(failed.other, pos);
+        await _openWithKernel(other, pos);
+        AppLogger.instance.info(
+            '[stage=kernel-switch-open-ok] kernel=${other.label}，等待首帧',
+            screen: '播放',
+            operation: 'kernel-switch');
       } catch (e) {
-        if (!mounted) return;
-        await _handleKernelFailure(e.toString(), pos);
+        if (mounted) _finalizeFailure(other, e.toString());
       } finally {
         _switchingKernel = false;
       }
       return;
     }
-    // 两个内核都试过（或开关关闭）：进错误页；页面退出时经
-    // onPlaybackFailed 把原因回传详情页（见 dispose）。
-    if (!mounted) return;
-    AppLogger.instance.warn('播放失败（${failed.label}）：$reason',
-        screen: '播放', operation: 'playback');
-    setState(() => _error = '播放失败：$reason');
+    _finalizeFailure(failed, reason);
   }
 
   /// 续播记忆（P02）：进度统一写 Store；同一进度节流回写
@@ -233,6 +359,7 @@ class _PlayerPageState extends State<PlayerPage> {
       Future.microtask(() => onFailed(error));
     }
     _mpvPosSub?.cancel();
+    _avPosSub?.cancel();
     _avErrorSub?.cancel();
     _safety.dispose();
     _controller.dispose();
@@ -283,7 +410,9 @@ class _PlayerPageState extends State<PlayerPage> {
               style: TextStyle(color: Colors.white38, fontSize: 12)),
         ],
         const SizedBox(height: 16),
-        FilledButton(onPressed: _open, child: const Text('重试')),
+        FilledButton(
+            onPressed: () => _open(forcePrepare: true),
+            child: const Text('重试')),
       ],
     );
   }

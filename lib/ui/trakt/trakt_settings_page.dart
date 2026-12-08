@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/app_toast.dart';
 import '../../services/trakt/trakt_models.dart';
 import '../../services/trakt/trakt_service.dart';
 import '../../widgets/theme.dart';
@@ -54,10 +55,9 @@ class _TraktSettingsPageState extends State<TraktSettingsPage> {
       ? AppTheme.darkSurface
       : AppTheme.lightSurface;
 
-  void _showSnack(String text) {
+  void _showSnack(String text, {bool isError = false}) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(text)));
+    showAppToast(context, text, isError: isError);
   }
 
   /// 保存密钥：两空都非空才调 saveCredentials；已保存的密钥不回显，
@@ -66,7 +66,7 @@ class _TraktSettingsPageState extends State<TraktSettingsPage> {
     final id = _clientIdController.text.trim();
     final secret = _clientSecretController.text.trim();
     if (id.isEmpty || secret.isEmpty) {
-      _showSnack('请先填写 Client ID 与 Client Secret');
+      _showSnack('请先填写 Client ID 与 Client Secret', isError: true);
       return;
     }
     TraktService.instance.saveCredentials(id, secret);
@@ -97,10 +97,10 @@ class _TraktSettingsPageState extends State<TraktSettingsPage> {
       }
     } on TraktException catch (e) {
       if (!mounted) return;
-      _showSnack(e.message);
+      _showSnack(e.message, isError: true);
     } catch (_) {
       if (!mounted) return;
-      _showSnack('同步失败，请稍后重试');
+      _showSnack('同步失败，请稍后重试', isError: true);
     } finally {
       if (mounted) setState(() => _syncing = false);
     }

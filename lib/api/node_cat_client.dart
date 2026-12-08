@@ -202,7 +202,24 @@ class NodeCatClient {
         )
         .timeout(timeout ?? AppConfig.detailTimeout);
     if (resp.statusCode != 200) {
-      throw HttpFailure('HTTP ${resp.statusCode}');
+      // R42：只提取响应 JSON 的 message/msg/error 摘要（脱敏截断），
+      // 让 401/500 能区分需登录/cookie 失效/蜘蛛崩溃；不记录整包
+      // body，避免把 token/cookie 带进日志。
+      var detail = '';
+      try {
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map) {
+          final raw = decoded['message'] ?? decoded['msg'] ?? decoded['error'];
+          if (raw != null) {
+            var text = AppLogger.redact(raw.toString().trim());
+            if (text.length > 160) text = text.substring(0, 160);
+            if (text.isNotEmpty) detail = '：$text';
+          }
+        }
+      } catch (_) {
+        // 非 JSON 错误体不记录原文。
+      }
+      throw HttpFailure('HTTP ${resp.statusCode}$detail');
     }
     // R40 F1：jsonDecode 是递归下降解析，蜘蛛 play 响应若嵌套极深会在
     // 此处抛 StackOverflowError（播放审计候选点 a，未定罪到单行——
@@ -262,17 +279,21 @@ class NodeCatClient {
   }
 
   /// 详情：POST /spider/{key}/{type}/detail {id}。
-  Future<Map<String, dynamic>?> detail(Site site, String id) async {
+  /// R42：[timeout] 由详情页分步传入（首试/重试不同预算）；PY 路径同样
+  /// 受此上限约束，旧版 PY detail 无超时、只靠外层 9s 截断。
+  Future<Map<String, dynamic>?> detail(Site site, String id,
+      {Duration? timeout}) async {
+    final budget = timeout ?? AppConfig.detailTimeout;
     // R28：PY 源走 Python 桥。
-    if (site.isPython) return _python.detail(site, id);
-    final data = await post(site, 'detail', {'id': id},
-        timeout: AppConfig.detailTimeout);
+    if (site.isPython) return _python.detail(site, id).timeout(budget);
+    final data = await post(site, 'detail', {'id': id}, timeout: budget);
     return data is Map<String, dynamic> ? data : null;
   }
 
   /// 一次 detail 同时产出元信息 + 线路（R14 详情页，避免元信息与线路各请求一次）。
-  Future<VideoDetailInfo?> fetchDetailInfo(Site site, String id) async {
-    final data = await detail(site, id);
+  Future<VideoDetailInfo?> fetchDetailInfo(Site site, String id,
+      {Duration? timeout}) async {
+    final data = await detail(site, id, timeout: timeout);
     if (data == null) return null;
     return parseDetailInfo(data);
   }
@@ -281,11 +302,40 @@ class NodeCatClient {
   static Map<String, dynamic> _detailRecord(Map<String, dynamic> data) {
     final list = data['list'];
     if (list is List && list.isNotEmpty) {
-      final first = list.first;
-      if (first is Map<String, dynamic>) return first;
-      if (first is Map) return first.cast<String, dynamic>();
+      Map<String, dynamic>? firstRecord;
+      for (final item in list) {
+        Map<String, dynamic>? record;
+        if (item is Map<String, dynamic>) {
+          record = item;
+        } else if (item is Map) {
+          record = item.cast<String, dynamic>();
+        }
+        if (record == null) continue;
+        firstRecord ??= record;
+        // R42：多条记录时取首条真有播放/下载线路字段的记录，避免
+        // list[0] 无线路、list[1] 有线路时整源误判空。
+        final hasLines =
+            _fieldText(record['vod_play_url'] ?? record['play_url'])
+                    .isNotEmpty ||
+                _fieldText(record['vod_down_url']).isNotEmpty;
+        if (hasLines) return record;
+      }
+      if (firstRecord != null) return firstRecord;
     }
     return data;
+  }
+
+  /// detail 线路字段兼容 String / List / Map 形状；List 以 $$$ 拼接，
+  /// 与标准多线路分隔口径一致。
+  static String _fieldText(dynamic raw) {
+    if (raw == null) return '';
+    if (raw is List) {
+      return raw.map((e) => e?.toString() ?? '').join(r'$$$');
+    }
+    if (raw is Map) {
+      return raw.values.map((e) => e?.toString() ?? '').join(r'$$$');
+    }
+    return raw.toString();
   }
 
   /// 从「[71.2MB]片头.mp4【说明】」提取展示用文件名与大小标签。
@@ -312,24 +362,29 @@ class NodeCatClient {
     final pic = (rec['vod_pic'] ?? rec['pic'] ?? '').toString();
 
     // R18：优先播放线路；若为空则回退下载/网盘线路字段。
-    var rawFrom = (rec['vod_play_from'] ?? rec['play_from'] ?? '').toString();
-    var rawUrl = (rec['vod_play_url'] ?? rec['play_url'] ?? '').toString();
+    var rawFrom = _fieldText(rec['vod_play_from'] ?? rec['play_from']);
+    var rawUrl = _fieldText(rec['vod_play_url'] ?? rec['play_url']);
     if (rawFrom.isEmpty || rawUrl.isEmpty) {
-      final downFrom = (rec['vod_down_from'] ?? '').toString();
-      final downUrl = (rec['vod_down_url'] ?? '').toString();
+      final downFrom = _fieldText(rec['vod_down_from']);
+      final downUrl = _fieldText(rec['vod_down_url']);
       if (rawFrom.isEmpty) rawFrom = downFrom;
       if (rawUrl.isEmpty) rawUrl = downUrl;
     }
 
     // raw string 中 $ 无需转义，分隔符为字面 "$$$"。
-    final flags = rawFrom
-        .split(r'$$$')
-        .where((s) => s.isNotEmpty)
-        .toList(growable: false);
+    // R42：flags 与 blocks 必须按下标一一配对，绝不能先过滤空 flag
+    // 再配对——空段一删，后面每条线路的 flag 都会错位到下一条的
+    // 集数上，play 回传错 flag 直接解析失败。空块整段跳过，
+    // line 下标保留原始位置。
+    final flags = rawFrom.split(r'$$$');
     final blocks = rawUrl.split(r'$$$');
     final lines = <DetailLine>[];
     final resources = <ResourceCard>[];
-    for (var i = 0; i < blocks.length && i < flags.length; i++) {
+    for (var i = 0; i < blocks.length; i++) {
+      // R42：flag 缺失/为空段不再整线丢弃——集数先展示，flag 留空
+      // 交给蜘蛛默认线路处理；有 flag 的后续线路仍按原下标对齐。
+      final flag = i < flags.length ? flags[i].trim() : '';
+      if (blocks[i].trim().isEmpty) continue;
       final eps = blocks[i]
           .split('#')
           .where((s) => s.isNotEmpty)
@@ -344,7 +399,7 @@ class NodeCatClient {
         episodes.add(DetailEpisode(name: name, token: token, index: j));
         final label = _parseResourceLabel(name);
         resources.add(ResourceCard(
-          flag: flags[i],
+          flag: flag,
           name: name,
           fileName: label['fileName'] ?? name,
           size: label['size'] ?? '',
@@ -356,12 +411,21 @@ class NodeCatClient {
       }
       if (episodes.isEmpty) continue;
       lines.add(DetailLine(
-        flag: flags[i],
+        flag: flag,
         name: episodes.first.name,
         token: episodes.first.token,
         line: i,
         episodes: List<DetailEpisode>.unmodifiable(episodes),
       ));
+    }
+
+    if (lines.isEmpty || flags.length != blocks.length) {
+      AppLogger.instance.warn(
+          '[stage=detail-parse] lines=${lines.length} '
+          'flagSegments=${flags.length} blockSegments=${blocks.length} '
+          'rawFromLength=${rawFrom.length} rawUrlLength=${rawUrl.length}',
+          screen: '蜘蛛',
+          operation: 'detail-parse');
     }
 
     return VideoDetailInfo(
@@ -405,21 +469,9 @@ class NodeCatClient {
     if (site.isPython) return _python.play(site, flag, id);
     final data = await post(site, 'play', {'flag': flag, 'id': id},
         timeout: AppConfig.playTimeout);
-    if (data is! Map) return const [];
-    // 单条：{url,header,...}；多条：{urls:[...]} / {list:[...]}。
-    if (data['url'] != null)
-      return [PlayResult.fromJson(data.cast<String, dynamic>())];
-    for (final key in const ['urls', 'list']) {
-      final list = data[key];
-      if (list is List) {
-        return list
-            .whereType<Map<String, dynamic>>()
-            .map((m) => PlayResult.fromJson(m))
-            .where((r) => r.url.isNotEmpty)
-            .toList();
-      }
-    }
-    return const [];
+    // R42：统一兼容 url/urls/list/顶层 List，url 为空串时继续看
+    // urls/list，并保留 parse/header 的非标准形状。
+    return PlayResult.listFromResponse(data);
   }
 
   void dispose() => _client.close();

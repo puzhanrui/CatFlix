@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/app_toast.dart';
 import '../../data/subscription_manager.dart';
 
 /// 添加订阅页（Y01：三种模式——粘贴 JSON / 单个地址 / 订阅地址）。
@@ -27,9 +28,7 @@ class _SubscriptionPageState extends State<SubscriptionPage> {
   void _submit() {
     final address = _address.text.trim();
     if (address.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请输入地址')),
-      );
+      showAppToast(context, '请输入地址', isError: true);
       return;
     }
     // JSON 模式：解析 {name,url} 数组，逐条添加（首版支持最简单的 list form）。
@@ -45,9 +44,7 @@ class _SubscriptionPageState extends State<SubscriptionPage> {
     );
     if (!mounted) return;
     if (!ok) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('该地址已存在')),
-      );
+      showAppToast(context, '该地址已存在', isError: true);
       return;
     }
     Navigator.of(context).pop(true);

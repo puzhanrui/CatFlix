@@ -4,12 +4,12 @@ import 'dart:ui' show ImageFilter;
 import 'package:flutter/material.dart';
 
 import '../../api/node_cat_client.dart';
+import '../../core/app_toast.dart';
 import '../../core/config/app_config.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/models/play_result.dart';
 import '../../core/models/site.dart';
 import '../../core/models/video_item.dart';
-import '../../core/root_messenger.dart';
 import '../../data/store.dart';
 import '../../data/user_library.dart';
 import '../../engine/runtime.dart';
@@ -29,6 +29,14 @@ class _FirstLine {
   const _FirstLine(this.siteKey, this.line);
   final String siteKey;
   final PlayResult line;
+}
+
+/// R42：成功详情的内存缓存条目。只缓存 detail 解析结果（线路/集数/
+/// 资源卡），不缓存预解析直链——签名直链会过期，点播时现场 play。
+class _CachedDetail {
+  const _CachedDetail(this.info, this.savedAt);
+  final VideoDetailInfo info;
+  final DateTime savedAt;
 }
 
 /// 单次详情探测状态袋（generation + 独立 session 隔离，沿用 R13-QA-01 机制）。
@@ -127,6 +135,17 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   bool _loading = false;
   bool _sourceError = false; // 探测到源不可用（区别于片子本身无线路）
 
+  /// R42：详情失败的明确原因（stage + 尝试次数），空态直接展示，
+  /// 不再只有一句「该源暂时不可用」让用户猜是超时还是 500。
+  String? _detailErrorMessage;
+
+  /// R42：成功详情内存缓存（key = 当前源 id|siteKey|api|条目 id）。
+  /// 同一片重进详情先秒显集数、后台刷新；刷新失败保留缓存，不再
+  /// 一次超时就把上次能看的集数打回空页面。30 分钟过期、上限 20 条。
+  static final Map<String, _CachedDetail> _detailCache =
+      <String, _CachedDetail>{};
+  static const Duration _detailCacheTtl = Duration(minutes: 10);
+
   // R40 F5/F6：选集解析进行中守卫——_playEpisode 入口置 true，
   // finally 置 false；进行中再次点按直接 return（防并发多推播放页），
   // 同时 _buildPlayButton 在此期间显示“正在打开播放器…”+转圈，
@@ -158,10 +177,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
 
   @override
   void dispose() {
-    // R41：收掉本页残留的 SnackBar（视频实证：播放失败的报错条跟随
-    // 页面返回、盖在搜索页底部一直不消失）。本页的 SnackBar 挂在根
+    // R41/R42：收掉本页残留的提示药丸（视频实证：播放失败的报错条
+    // 跟随页面返回、盖在搜索页底部一直不消失）。提示挂在根
     // ScaffoldMessenger 上，页面 pop 后仍按原时长停留。
-    rootMessengerKey.currentState?.hideCurrentSnackBar();
+    hideAppToast();
     final session = _session;
     if (session != null) {
       session.cancelled = true;
@@ -190,7 +209,15 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     session.stop = true;
     session.timer?.cancel();
     session.timer = null;
-    if (mounted) setState(() => _loading = false);
+    if (mounted) {
+      setState(() {
+        _loading = false;
+        if (_info == null) {
+          _sourceError = true;
+          _detailErrorMessage = '已取消详情加载，可点重试重新拉取集数。';
+        }
+      });
+    }
     AppLogger.instance.info('用户取消详情探测 gen=${session.generation}',
         screen: '详情', operation: 'detail-load');
   }
@@ -215,6 +242,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     apply(() {
       _loading = true;
       _sourceError = false;
+      _detailErrorMessage = null;
       _info = null;
       _groups.clear();
       _lineEpisodes.clear();
@@ -229,6 +257,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     final logger = AppLogger.instance;
     final startedAt = DateTime.now();
     final client = session.client;
+    var detailAttempts = 0;
+    var cacheHit = false;
+    var directLines = 0;
 
     // 用户确认「只显示点击的源」：只用被点击的那一个源，绝不混入其他源。
     // target 即搜索结果中该源的条目，自带正确 siteKey + 该源 id，协议原样传。
@@ -241,6 +272,81 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       return null;
     }
 
+    String cacheKeyOf(Site site, VideoItem item) =>
+        '${widget.store.activeSourceId}|${site.key}|${site.api}|${item.id}';
+
+    // R42：detail 一回来（或命中缓存）立刻展示线路/集数/资源卡，
+    // 预解析直链转后台。旧版把 apply 放在逐线路预解析之后，网盘线路
+    // play 慢/失败时集数被整段扣住，再叠加 8s 整页软截止，先闪
+    // 「暂无可用资源」假空态、数秒后集数才出现（视频 40s→42s 实证）。
+    void applyDetail(VideoDetailInfo detailInfo, Site site) {
+      apply(() {
+        _info = detailInfo;
+        _loading = false;
+        _sourceError = false;
+        _detailErrorMessage = null;
+        _lineEpisodes.clear();
+        _lineFlags.clear();
+        for (final line in detailInfo.lines) {
+          final key = _episodeKey(site.key, line.line);
+          _lineEpisodes[key] = line.episodes;
+          _lineFlags[key] = line.flag;
+        }
+        if (_selectedLine >= detailInfo.lines.length) {
+          _selectedLine = 0;
+          _rangePage = 0;
+        }
+        // R18：detail 资源卡片是展示的一等数据源；即使 play 预解析
+        // 为空也展示。刷新时整表替换，避免缓存+新鲜两份卡片叠加。
+        _cards
+          ..clear()
+          ..addAll(detailInfo.resources);
+        final group = MatchGroup(
+          siteKey: site.key,
+          siteName: site.displayName,
+          results: <PlayResult>[],
+        );
+        if (_groups.isEmpty) {
+          _groups.add(group);
+        } else {
+          _groups[0] = group;
+        }
+        session.collectedLines = detailInfo.resources.isNotEmpty
+            ? detailInfo.resources.length
+            : detailInfo.lines.length;
+      });
+    }
+
+    bool retryable(Object e) {
+      if (e is TimeoutException) return true;
+      final msg = e.toString();
+      return msg.contains('HTTP 500') ||
+          msg.contains('HTTP 502') ||
+          msg.contains('HTTP 503') ||
+          msg.contains('HTTP 504') ||
+          msg.contains('SocketException') ||
+          msg.contains('ClientException') ||
+          msg.contains('Connection closed') ||
+          msg.contains('HandshakeException');
+    }
+
+    String failureMessage(Object? error, int attempts) {
+      if (error is TimeoutException) {
+        return '详情请求超时（已尝试 $attempts 次），该源响应太慢，可稍后重试。';
+      }
+      final msg = error?.toString() ?? '';
+      if (msg.contains('HTTP 500') ||
+          msg.contains('HTTP 502') ||
+          msg.contains('HTTP 503') ||
+          msg.contains('HTTP 504')) {
+        return '该源详情接口返回 $msg（已尝试 $attempts 次），属蜘蛛侧故障，可稍后重试或换源。';
+      }
+      if (error == null) {
+        return '该源详情返回为空（已尝试 $attempts 次），暂无线路/集数，可稍后重试。';
+      }
+      return '详情加载失败[stage=detail]：$error（已尝试 $attempts 次），可稍后重试。';
+    }
+
     logger.info(
       '详情探测开始 gen=${session.generation} title=${target.title} '
       '单源探测 site=${target.siteKey}（仅此源 detail→play，不混入其他源）',
@@ -250,7 +356,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
 
     var cursor = 0;
     Future<void> worker() async {
-      while (alive() && !session.stop && cursor < sources.length) {
+      while (alive() && cursor < sources.length) {
         if (!mounted || session.generation != _generation) return;
         final item = sources[cursor++];
         final site = siteOf(item);
@@ -261,123 +367,189 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                 'site=${item.siteKey} id=${item.id.isEmpty ? "空" : "有"}',
                 screen: '详情',
                 operation: 'detail-load');
-          }
-          continue;
-        }
-        List<PlayResult> lines = const <PlayResult>[];
-        VideoDetailInfo? info;
-        try {
-          // 一次 detail 同时拿元信息 + 线路 + 资源卡片（真机实测该请求单独调用 200）。
-          info = await client
-              .fetchDetailInfo(site, item.id)
-              .timeout(AppConfig.detailSiteTimeout);
-          if (!alive()) return;
-
-          // R18 根因修复：detail 是否产出资源卡片决定「该源是否有内容」，
-          // 而非 play() 预解析是否成功。网盘线路（如 duoduo「迅雷原画」）的
-          // token 是 base64 凭证，play 需登录网盘，未登录时返回 500；若仍以
-          // play 成功为前置条件，会把 detail 已给出的资源整源丢弃 → 误显示无线路。
-          final hasDetailContent =
-              info != null && (info.hasLines || info.hasResources);
-          if (!hasDetailContent) continue;
-
-          // 逐线路尽力预解析真实播放 URL（首集），成功则作为一键播放的直链。
-          // 失败（网盘需登录等）不再影响线路展示，点击卡片时再按需 play。
-          final played = <PlayResult>[];
-          for (final line in info.lines.take(AppConfig.matchLinesPerSite)) {
-            if (!alive()) return;
-            try {
-              final urls = await client
-                  .play(site, line.flag, line.token)
-                  .timeout(AppConfig.playTimeout);
-              for (final r in urls) {
-                if (r.url.isEmpty) continue;
-                // 关键：flag 必须是 DetailLine 原始协议 flag，绝不拼展示后缀。
-                // 集数展示后缀只在 UI 渲染时拼（见 _episodeLabel），绝不回传 play/detail。
-                played.add(PlayResult(
-                  url: r.url,
-                  headers: r.headers,
-                  flag: line.flag,
-                  line: line.line,
-                ));
-              }
-            } catch (_) {
-              // 单线路预解析失败（含网盘未登录）不影响该源其它线路展示。
-            }
-          }
-          if (!alive()) return;
-          lines = played;
-        } on TimeoutException {
-          if (alive()) {
-            logger.warn('gen=${session.generation} 源 ${site.key} 详情超时',
-                screen: '详情', operation: 'detail-load');
-            apply(() => _sourceError = true);
-          }
-          continue;
-        } catch (e) {
-          if (alive()) {
-            // 明确区分源不可用（500/403/网络）与片子无线路。
-            logger.warn('gen=${session.generation} 源 ${site.key} 不可用: $e',
-                screen: '详情', operation: 'detail-load');
-            apply(() => _sourceError = true);
+            apply(() {
+              _loading = false;
+              _sourceError = true;
+              _detailErrorMessage = '该条目缺少站点或 id，无法加载详情，请重新搜索后进入。';
+            });
           }
           continue;
         }
 
-        apply(() {
-          // 闭包内不做类型提升：固化非空 detail（走到此处 hasDetailContent 已保证）。
-          final detailInfo = info!;
-          // 元信息取首个成功源的 detail。
-          if (_info == null) _info = detailInfo;
-          // 记录每条线路的剧集 + 原始协议 flag，供点线路选集时回传 play。
-          for (final line in detailInfo.lines) {
-            final key = _episodeKey(site.key, line.line);
-            _lineEpisodes[key] = line.episodes;
-            _lineFlags[key] = line.flag;
-          }
-          // R18：detail 资源卡片是展示的一等数据源；即使 play 预解析为空也加入。
-          _cards.addAll(detailInfo.resources);
-          if (_groups.isEmpty) {
-            // 保留 _groups 供一键播放/选集；无预解析直链时也要建组，
-            // results 允许为空（此时一键播放走卡片点播路径）。
-            _groups.add(MatchGroup(
-              siteKey: site.key,
-              siteName: site.displayName,
-              results: lines,
-            ));
-          }
-          session.collectedLines += detailInfo.resources.isNotEmpty
-              ? detailInfo.resources.length
-              : lines.length;
-          if (session.collectedLines >= AppConfig.detailTargetLines) {
-            session.stop = true;
-          }
-        });
-        if (alive()) {
+        // R42：先秒显缓存集数，再后台刷新。缓存只存 detail 解析结果，
+        // 不存签名直链；刷新成功整表替换，刷新失败保留缓存。
+        final cacheKey = cacheKeyOf(site, item);
+        final cached = _detailCache[cacheKey];
+        var cacheApplied = false;
+        if (cached != null &&
+            DateTime.now().difference(cached.savedAt) < _detailCacheTtl &&
+            (cached.info.hasLines || cached.info.hasResources)) {
+          cacheHit = true;
+          cacheApplied = true;
+          applyDetail(cached.info, site);
           logger.info(
-              'gen=${session.generation} 源 ${site.key} 得到 '
-              '${info?.resources.length ?? 0} 张资源卡片 / ${lines.length} 条直链',
+              'gen=${session.generation} [stage=detail-cache-hit] '
+              'site=${site.key} lines=${cached.info.lines.length} '
+              'cards=${cached.info.resources.length}，后台刷新中',
               screen: '详情',
               operation: 'detail-load');
+        } else if (cached != null) {
+          _detailCache.remove(cacheKey);
         }
+
+        VideoDetailInfo? info;
+        Object? lastError;
+        var emptyResult = false;
+        for (var attempt = 1; attempt <= 2; attempt++) {
+          if (!alive()) return;
+          detailAttempts = attempt;
+          final budget = attempt == 1
+              ? AppConfig.detailSiteTimeout
+              : AppConfig.detailRetryTimeout;
+          final attemptStartedAt = DateTime.now();
+          try {
+            logger.info(
+                'gen=${session.generation} [stage=detail] attempt=$attempt '
+                'site=${site.key} timeout=${budget.inSeconds}s',
+                screen: '详情',
+                operation: 'detail-load');
+            info = await client.fetchDetailInfo(site, item.id, timeout: budget);
+            if (!alive()) return;
+            // R18：detail 是否产出线路/资源卡决定「该源是否有内容」，
+            // 而非 play() 预解析是否成功。网盘线路 play 需登录时返回
+            // 500，也不能把 detail 已给出的集数整源丢弃。
+            if (info != null && (info.hasLines || info.hasResources)) {
+              emptyResult = false;
+              lastError = null;
+              break;
+            }
+            emptyResult = true;
+            lastError = null;
+            logger.warn(
+                'gen=${session.generation} [stage=detail-empty] '
+                'attempt=$attempt site=${site.key} '
+                'elapsed=${DateTime.now().difference(attemptStartedAt).inMilliseconds}ms',
+                screen: '详情',
+                operation: 'detail-load');
+          } catch (e) {
+            if (!alive()) return;
+            lastError = e;
+            emptyResult = false;
+            logger.warn(
+                'gen=${session.generation} [stage=detail] attempt=$attempt '
+                'site=${site.key} 失败: $e '
+                'elapsed=${DateTime.now().difference(attemptStartedAt).inMilliseconds}ms',
+                screen: '详情',
+                operation: 'detail-load');
+            if (!retryable(e)) break;
+          }
+          if (attempt == 1 && alive()) {
+            await Future<void>.delayed(const Duration(milliseconds: 600));
+          }
+        }
+        if (!alive()) return;
+
+        if (info == null || !(info.hasLines || info.hasResources)) {
+          if (cacheApplied) {
+            // 刷新失败但缓存集数还在：保留展示，只记日志，不打回空页。
+            logger.warn(
+                'gen=${session.generation} [stage=detail-refresh-failed] '
+                'site=${site.key} attempts=$detailAttempts '
+                'error=${emptyResult ? "empty" : lastError}，保留缓存集数',
+                screen: '详情',
+                operation: 'detail-load');
+          } else if (alive()) {
+            apply(() {
+              _loading = false;
+              _sourceError = true;
+              _detailErrorMessage =
+                  failureMessage(emptyResult ? null : lastError, detailAttempts);
+            });
+          }
+          continue;
+        }
+
+        final detailInfo = info;
+        // 成功详情入缓存（上限 20 条，淘汰最旧）。
+        _detailCache.remove(cacheKey);
+        _detailCache[cacheKey] = _CachedDetail(detailInfo, DateTime.now());
+        while (_detailCache.length > 20) {
+          _detailCache.remove(_detailCache.keys.first);
+        }
+        applyDetail(detailInfo, site);
+        final episodeCount = detailInfo.lines.fold<int>(
+            0, (sum, line) => sum + line.episodes.length);
+        logger.info(
+            'gen=${session.generation} [stage=detail-ok] site=${site.key} '
+            'attempts=$detailAttempts lines=${detailInfo.lines.length} '
+            'episodes=$episodeCount cards=${detailInfo.resources.length} '
+            'elapsed=${DateTime.now().difference(startedAt).inMilliseconds}ms，'
+            '集数已展示，预解析直链转后台',
+            screen: '详情',
+            operation: 'detail-load');
+
+        // 后台逐线路尽力预解析真实播放 URL（首集），成功则作为一键
+        // 播放直链。失败（网盘需登录/401/500）只记 stage 日志，不影响
+        // 已展示的集数；用户点播时走现场 play(flag, token)。
+        final played = <PlayResult>[];
+        for (final line in detailInfo.lines.take(2)) {
+          if (!alive()) return;
+          try {
+            final urls = await client
+                .play(site, line.flag, line.token)
+                .timeout(AppConfig.detailPreparseTimeout);
+            for (final r in urls) {
+              if (r.url.isEmpty) continue;
+              // flag 必须是 DetailLine 原始协议 flag，绝不拼展示后缀。
+              played.add(PlayResult(
+                url: r.url,
+                headers: r.headers,
+                flag: line.flag,
+                line: line.line,
+                needsWebParse: r.needsWebParse,
+              ));
+            }
+          } catch (e) {
+            if (alive()) {
+              logger.warn(
+                  'gen=${session.generation} [stage=detail-preparse] '
+                  'site=${site.key} flag=${line.flag} 预解析失败: $e',
+                  screen: '详情',
+                  operation: 'detail-load');
+            }
+          }
+        }
+        if (!alive()) return;
+        directLines = played.length;
+        if (played.isNotEmpty) {
+          apply(() {
+            if (_groups.isEmpty) {
+              _groups.add(MatchGroup(
+                siteKey: site.key,
+                siteName: site.displayName,
+                results: played,
+              ));
+            } else {
+              _groups[0] = MatchGroup(
+                siteKey: site.key,
+                siteName: site.displayName,
+                results: played,
+              );
+            }
+          });
+        }
+        logger.info(
+            'gen=${session.generation} [stage=detail-preparse-done] '
+            'site=${site.key} direct=$directLines',
+            screen: '详情',
+            operation: 'detail-load');
       }
     }
-
-    final myTimer = Timer(AppConfig.detailTotalTimeout, () {
-      if (!mounted || !alive()) return;
-      session.stop = true;
-      setState(() => _loading = false);
-    });
-    session.timer = myTimer;
 
     await Future.wait<void>(
       List<Future<void>>.generate(AppConfig.detailConcurrency, (_) => worker()),
     );
 
-    if (identical(session.timer, myTimer)) {
-      myTimer.cancel();
-      session.timer = null;
-    }
     client.dispose();
     if (identical(_session, session)) _session = null;
 
@@ -388,13 +560,15 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     if (_cards.isEmpty && _groups.isEmpty) {
       logger.warn(
           'gen=${session.generation} 详情结束无资源: ${target.title} '
-          '源不可用=$_sourceError elapsed=${elapsed}ms',
+          '源不可用=$_sourceError attempts=$detailAttempts '
+          'cacheHit=$cacheHit elapsed=${elapsed}ms',
           screen: '详情',
           operation: 'detail-load');
     } else {
       logger.info(
           'gen=${session.generation} 详情完成 groups=${_groups.length} '
-          'cards=${_cards.length} resources=${session.collectedLines} elapsed=${elapsed}ms',
+          'cards=${_cards.length} direct=$directLines '
+          'attempts=$detailAttempts cacheHit=$cacheHit elapsed=${elapsed}ms',
           screen: '详情',
           operation: 'detail-load');
     }
@@ -593,9 +767,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                     child: EmptyState(
                       icon: Icons.play_arrow,
                       title: _sourceError ? '该源暂时不可用' : '该源暂无可用资源',
-                      message: _sourceError
-                          ? '仅显示你选择的这个源，本次请求失败或被限流，可稍后重试。'
-                          : '仅显示你选择的这个源，该片在此源暂无可用资源。',
+                      message: _detailErrorMessage ??
+                          (_sourceError
+                              ? '仅显示你选择的这个源，本次请求失败或被限流，可稍后重试。'
+                              : '仅显示你选择的这个源，该片在此源暂无可用资源。'),
                       actionLabel: '重试',
                       onAction: _load,
                     ),
@@ -749,7 +924,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
 
   /// R34：深色胶囊播放按钮（录像款）。文案 = 播放/继续播放 + 片名 +
   /// 当前线路首集名（+大小，如 S01E177 [1.5GB]）+ 有断点时追加 mm:ss。
-  /// 点击行为沿用原有 _firstPlayable / _firstCard 分支，仅换外观与文案。
+  /// R42：点击行为与文案统一到当前选中线路首集；无分集时才回退
+  /// 预解析直链/资源卡。旧版文案是选中线路、动作却播首条预解析
+  /// 线路或第 0 线首卡，切到「瓜子网页」点大按钮仍可能播瓜子APP。
   Widget _buildPlayButton(List<DetailLine> lines) {
     final first = _firstPlayable;
     final firstCard = _firstCard;
@@ -768,7 +945,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       if (eps.isNotEmpty) epLabel = _episodeLabel(lines[_selectedLineClamped(lines)].line, eps.first);
     }
     if (epLabel.isEmpty && firstCard != null) epLabel = _cardLabel(firstCard);
-    final resume = _primaryResumeSeconds();
+    final resume = _primaryResumeSeconds(lines);
     final title = widget.target.title.isNotEmpty
         ? widget.target.title
         : (_info?.title ?? '影片');
@@ -790,23 +967,24 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       child: ElevatedButton.icon(
         onPressed: busy || !canPlay
             ? null
-            : first != null
-                ? () => _playFirst(first.siteKey, first.line)
-                : firstCard != null
-                    ? () => _playCard(firstCard)
-                    : () {
-                        // R41：无预解析直链、无卡片时的第三路——当前线路
-                        // 首集现场 play（与分集行同一链路）。
-                        final lineIndex =
-                            lines[_selectedLineClamped(lines)].line;
-                        final eps = _episodesOfLine(lineIndex);
-                        _playEpisode(
-                          _playResultForLine(lineIndex),
-                          widget.target.siteKey,
-                          eps.first,
-                          totalEpisodes: eps.length,
-                        );
-                      },
+            : hasEpisodes
+                ? () {
+                    // R42：大按钮与选中线路一致，现场 play 首集；
+                    // 预解析直链只在 _playEpisode 解析失败且首集时
+                    // 作回退，不再抢在选中线路前面。
+                    final lineIndex =
+                        lines[_selectedLineClamped(lines)].line;
+                    final eps = _episodesOfLine(lineIndex);
+                    _playEpisode(
+                      _playResultForLine(lineIndex),
+                      widget.target.siteKey,
+                      eps.first,
+                      totalEpisodes: eps.length,
+                    );
+                  }
+                : first != null
+                    ? () => _playFirst(first.siteKey, first.line)
+                    : () => _playCard(firstCard!),
         icon: busy
             ? const SizedBox(
                 width: 20,
@@ -1343,9 +1521,19 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       }
     }
     final info = _info;
-    final flag = (info != null && lineIndex < info.lines.length)
-        ? info.lines[lineIndex].flag
-        : (_lineFlags[_episodeKey(widget.target.siteKey, lineIndex)] ?? '');
+    // R42：按 DetailLine.line 查找，不能把 lineIndex 当数组下标；
+    // 空 flag/空块跳线后两者不一致，旧写法会拿错线路 flag。
+    String? infoFlag;
+    if (info != null) {
+      for (final line in info.lines) {
+        if (line.line == lineIndex) {
+          infoFlag = line.flag;
+          break;
+        }
+      }
+    }
+    final flag = infoFlag ??
+        (_lineFlags[_episodeKey(widget.target.siteKey, lineIndex)] ?? '');
     return PlayResult(url: '', flag: flag, line: lineIndex);
   }
 
@@ -2073,8 +2261,17 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
 
   /// 读取首个可播放资源对应的续播秒数（复用 Store 已写入的进度，不新造机制）。
   /// sessionKey 格式与 _openPlayer 完全一致：$siteKey::id::line::index。
-  double _primaryResumeSeconds() {
+  double _primaryResumeSeconds(List<DetailLine> lines) {
     final target = widget.target;
+    // R42：续播秒数与大按钮实际播放的选中线路首集对齐。
+    if (lines.isNotEmpty) {
+      final lineIndex = lines[_selectedLineClamped(lines)].line;
+      final eps = _episodesOfLine(lineIndex);
+      if (eps.isNotEmpty) {
+        final seconds = _resumeSecondsFor(lineIndex, eps.first);
+        if (seconds > 0) return seconds;
+      }
+    }
     final card = _firstCard;
     if (card != null) {
       final key =
@@ -2119,15 +2316,20 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   /// R18：点击资源卡片——用原始 flag/token 现场 play 拿到真实地址再播。
   /// 网盘线路未登录时 play 会失败，给出明确引导，而不是误报「无线路」。
   Future<void> _playCard(ResourceCard card, {String? siteKey}) async {
+    // R42：与 _playEpisode 共用防重入/忙碌态；旧卡片路连点会并发
+    // 多次 play、可能推多个 PlayerPage，按钮也不转圈。
+    if (_isPlayingEpisode) {
+      AppLogger.instance.info('卡片 play 进行中，忽略重复点按 ${card.name}',
+          screen: '详情', operation: 'card-play');
+      return;
+    }
     final key = siteKey ?? widget.target.siteKey;
     final site = _siteOf(key);
     if (site == null) {
       // R41：与 _playEpisode 同理，静默 return 改为日志 + 可操作提示。
       AppLogger.instance.warn('卡片播放失败：站点已不在当前源 $key',
           screen: '详情', operation: 'episode');
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('该源已切换，请重新搜索后播放')),
-      );
+      showAppToast(context, '该源已切换，请重新搜索后播放', isError: true);
       return;
     }
     AppLogger.instance.info(
@@ -2135,6 +2337,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         screen: '详情',
         operation: 'card-play');
     final client = NodeCatClient(manager: AppRuntime.instance.manager);
+    if (mounted) setState(() => _isPlayingEpisode = true);
     try {
       final urls = await client
           .play(site, card.flag, card.token)
@@ -2154,6 +2357,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           headers: real.headers,
           flag: card.flag,
           line: card.line,
+          needsWebParse: real.needsWebParse,
         ),
         key,
         episodeIndex: card.index,
@@ -2171,14 +2375,13 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           screen: '详情', operation: 'card-play');
     } finally {
       client.dispose();
+      if (mounted) setState(() => _isPlayingEpisode = false);
     }
   }
 
   void _cardHint(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message)),
-    );
+    showAppToast(context, message, isError: true);
   }
 
   String _episodeKey(String siteKey, int line) => '$siteKey#$line';
@@ -2220,9 +2423,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       // 在当前源站点表里；给用户可操作的提示，不再无声。
       AppLogger.instance.warn('选集 play 失败：站点已不在当前源 $siteKey',
           screen: '详情', operation: 'episode');
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('该源已切换，请重新搜索后播放')),
-      );
+      showAppToast(context, '该源已切换，请重新搜索后播放', isError: true);
       return;
     }
     // R14-QA-01：回传 play 的 flag 必须是 DetailLine 原始协议 flag，
@@ -2238,13 +2439,36 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           .play(site, protocolFlag, ep.token)
           .timeout(AppConfig.playTimeout);
       if (!mounted) return;
-      final real = urls.firstWhere((r) => r.url.isNotEmpty, orElse: () => line);
+      // R42：play 返回 200 但无可用 URL（网盘未登录/签名失效常见）
+      // 时旧版 orElse 回退到 line——第三路 line.url 为空会打开一个
+      // 空地址播放器黑屏，非首集还会误播首集直链。现明确报错；
+      // 只有首集且已有预解析直链时才回退。
+      final real = urls.firstWhere((r) => r.url.isNotEmpty,
+          orElse: () => const PlayResult(url: ''));
+      if (real.url.isEmpty) {
+        if (ep.index == 0 && line.url.isNotEmpty) {
+          _openPlayer(line, siteKey,
+              episodeIndex: ep.index,
+              episodeName: ep.name,
+              totalEpisodes: totalEpisodes);
+          return;
+        }
+        AppLogger.instance.warn(
+            '[stage=episode-empty-url] 选集 play 无可用地址 ${ep.name} '
+            'flag=$protocolFlag urls=${urls.length}',
+            screen: '详情',
+            operation: 'episode');
+        showAppToast(context, '该集暂无可用播放地址，请检查网盘登录状态后重试',
+            isError: true);
+        return;
+      }
       _openPlayer(
         PlayResult(
           url: real.url,
           headers: real.headers,
           flag: protocolFlag,
           line: line.line,
+          needsWebParse: real.needsWebParse,
         ),
         siteKey,
         episodeIndex: ep.index,
@@ -2265,9 +2489,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             '选集 play 栈溢出，不回退 ${ep.name}：type=${e.runtimeType} stack=$frames',
             screen: '详情',
             operation: 'episode');
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('该集打开失败（解析栈溢出）：${ep.name}，请把日志发回定位')),
-        );
+        showAppToast(context, '该集打开失败（解析栈溢出）：${ep.name}，请把日志发回定位',
+            isError: true);
         return;
       }
       // R40 F4：回退不得偷换集数——line.url 是探测期预解析的首集直链，
@@ -2290,9 +2513,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           '选集解析失败 ${ep.name}：type=${e.runtimeType} error=$e stack=$frames',
           screen: '详情',
           operation: 'episode');
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('该集解析失败：${ep.name}（$e）')),
-      );
+      showAppToast(context, '该集解析失败：${ep.name}（$e）', isError: true);
     } finally {
       client.dispose();
       if (mounted) setState(() => _isPlayingEpisode = false);
@@ -2306,6 +2527,31 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     String? episodeName,
     int? totalEpisodes,
   }) {
+    // R42：空地址绝不进播放器（黑屏转圈且无错误原因）。
+    if (line.url.isEmpty) {
+      AppLogger.instance.warn(
+          '[stage=open-player-empty-url] site=$siteKey flag=${line.flag}',
+          screen: '详情',
+          operation: 'open-player');
+      if (mounted) {
+        showAppToast(context, '暂无可用播放地址，请检查网盘登录状态后重试',
+            isError: true);
+      }
+      return;
+    }
+    if (line.isWebParseOnly) {
+      AppLogger.instance.warn(
+          '[stage=open-player-web-parse] site=$siteKey flag=${line.flag} '
+          'host=${Uri.tryParse(line.url)?.host ?? '?'} parse=1，'
+          '该线路需网页嗅探，当前内核不能直接播放',
+          screen: '详情',
+          operation: 'open-player');
+      if (mounted) {
+        showAppToast(context, '该线路需要网页嗅探解析，暂不支持直接播放，请换一条线路',
+            isError: true);
+      }
+      return;
+    }
     final sessionKey =
         '$siteKey::${widget.target.id}::${line.line}::$episodeIndex';
     // R34：播放开始即记一条观看历史（我的·历史），断点由 PlayerPage
@@ -2317,8 +2563,14 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       totalEpisodes: totalEpisodes,
       positionSeconds: widget.store.resumePosition(sessionKey),
     ));
+    // R42：签名直链只记 host/形态/header 键名，不记完整 URL。
+    final playUri = Uri.tryParse(line.url);
     AppLogger.instance.info(
-        '打开播放页 site=$siteKey flag=${line.flag} url=${line.url}',
+        '[stage=open-player] site=$siteKey flag=${line.flag} '
+        'host=${playUri?.host ?? '?'} '
+        'hls=${line.url.toLowerCase().contains('.m3u8')} '
+        'decrypt=${line.url.toLowerCase().contains('/decrypt/')} '
+        'headerKeys=${line.headers.keys.join(',')}',
         screen: '详情',
         operation: 'open-player');
     Navigator.of(context).push(MaterialPageRoute<void>(
@@ -2329,7 +2581,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         title: widget.target.title,
         // R41：播放中失败（内核已尽力切换仍失败）由播放页回传，详情页
         // 按「自动换线路」偏好试下一条同源线路（见 _tryNextLine）。
-        onPlaybackFailed: (_) => _tryNextLine(line, siteKey),
+        onPlaybackFailed: (_) =>
+            _tryNextLine(line, siteKey, episodeIndex: episodeIndex),
       ),
     ));
   }
@@ -2339,7 +2592,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   /// 表，DetailLine 无 siteKey，跨站换源不在本轮）；按当前线路的下一
   /// 条顺序试，一条失败后不再自动连试（避免连环弹播放器），失败时
   /// SnackBar 报「已是最后一条线路」，用户可手动再点。
-  void _tryNextLine(PlayResult line, String siteKey) {
+  void _tryNextLine(PlayResult line, String siteKey,
+      {int episodeIndex = 0}) {
     if (!PlaySettings.instance.autoSwitchLine) return;
     final info = _info;
     if (info == null || info.lines.length < 2) return;
@@ -2349,27 +2603,38 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       AppLogger.instance.info('播放失败已是最后一条线路，不再自动换线路',
           screen: '详情', operation: 'line-switch');
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('播放失败，已是最后一条线路')),
-        );
+        showAppToast(context, '播放失败，已是最后一条线路', isError: true);
       }
       return;
     }
     final nextLine = info.lines[nextIndex];
     final eps = _episodesOfLine(nextLine.line);
-    if (eps.isEmpty) return;
+    if (eps.isEmpty) {
+      AppLogger.instance.warn(
+          '[stage=line-switch] 下一条线路 ${nextLine.flag} 无集数，不自动换线路',
+          screen: '详情',
+          operation: 'line-switch');
+      return;
+    }
+    // R42：保留当前集号（按 DetailEpisode.index 对齐，找不到时钳到
+    // 末集），不再无条件从下一条线路第 1 集重播。
+    var targetEp = eps.last;
+    for (final ep in eps) {
+      if (ep.index >= episodeIndex) {
+        targetEp = ep;
+        break;
+      }
+    }
     AppLogger.instance.info(
         '播放失败自动换线路：第 ${nextIndex + 1}/${info.lines.length} 条 ${nextLine.flag}',
         screen: '详情', operation: 'line-switch');
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('播放失败，已自动换到第 ${nextIndex + 1} 条线路')),
-      );
+      showAppToast(context, '播放失败，已自动换到第 ${nextIndex + 1} 条线路');
     }
     _playEpisode(
       _playResultForLine(nextLine.line),
       siteKey,
-      eps.first,
+      targetEp,
       totalEpisodes: eps.length,
     );
   }

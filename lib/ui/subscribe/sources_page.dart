@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../core/app_toast.dart';
 import '../../core/config/app_config.dart';
 import '../../core/models/site.dart';
 import '../../data/match_collector.dart';
@@ -314,9 +315,7 @@ class _SourcesPageState extends State<SourcesPage> {
   /// R31：复制源地址（卡片菜单）。
   void _copyAddress(SubscriptionEntry entry) {
     Clipboard.setData(ClipboardData(text: entry.address));
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('地址已复制')),
-    );
+    showAppToast(context, '地址已复制');
   }
 
   /// R31：删除确认（替代旧版侧滑直接删除，防误删）。
@@ -333,9 +332,7 @@ class _SourcesPageState extends State<SourcesPage> {
               _subscriptions?.deleteEntry(entry.id);
               Navigator.pop(ctx);
               if (mounted) setState(() {});
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('已删除')),
-              );
+              showAppToast(context, '已删除');
             },
             child: const Text('删除'),
           ),

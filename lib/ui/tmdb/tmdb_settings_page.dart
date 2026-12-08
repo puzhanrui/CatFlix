@@ -3,6 +3,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../api/tmdb_config.dart';
 import '../../api/tmdb_service.dart';
+import '../../core/app_toast.dart';
 import '../../data/cache_store.dart';
 import '../../widgets/theme.dart';
 
@@ -72,10 +73,9 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
       ? AppTheme.darkSurface
       : AppTheme.lightSurface;
 
-  void _showSnack(String text) {
+  void _showSnack(String text, {bool isError = false}) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(text)));
+    showAppToast(context, text, isError: isError);
   }
 
   Future<void> _refreshCacheStats() async {
@@ -137,7 +137,7 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
       await service.testConnection();
       _showSnack('连接成功');
     } catch (e) {
-      _showSnack(e.toString());
+      _showSnack(e.toString(), isError: true);
     } finally {
       if (mounted) setState(() => _testing = false);
     }

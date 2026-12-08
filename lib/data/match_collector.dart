@@ -9,7 +9,7 @@ import '../core/models/video_item.dart';
 /// 搜索 fan-out 收集器（PRD S01-S08）。
 ///
 /// 行为（照 v63 MatchCollector）：全源并发、快源先出、单源失败只弃该源；
-/// 软降权全展示（不因片名分数硬删）、fallbackByKey 每源保底 1 条；
+/// 软降权全展示（不因片名分数硬删）；无结果站点保持无结果，绝不拿别站条目冒充；
 /// 404/失效源不刷屏；进度实时回传，两段文案。
 class MatchCollector {
   MatchCollector();
@@ -62,7 +62,6 @@ class MatchCollector {
     final pool = buildSearchPool(sites, cooldownKeys: cooldownKeys);
     final total = pool.length;
     final buckets = <String, List<VideoItem>>{};
-    final fallbackByKey = <String, VideoItem>{};
     var searched = 0;
     var found = 0;
 
@@ -112,10 +111,6 @@ class MatchCollector {
       // 软降权全展示（S03）：源返回即入桶，不按片名打分硬删。
       final bucket = buckets.putIfAbsent(entry.siteKey, () => <VideoItem>[]);
       bucket.addAll(items);
-      for (final it in items) {
-        final prev = fallbackByKey[it.groupKey];
-        if (prev == null) fallbackByKey[it.groupKey] = it;
-      }
       found += items.length;
 
       yield SearchProgress(
@@ -131,19 +126,11 @@ class MatchCollector {
       );
     }
 
-    // fallbackByKey 保底（S03）：搜索池内每源至少 1 条，避免整源消失。
-    for (final site in pool) {
-      if (buckets[site.key]?.isNotEmpty == true) continue;
-      final prefix = _prefixOf(site.key, sites);
-      final candidate = fallbackByKey.values.firstWhere(
-        (it) => it.siteKey != site.key,
-        orElse: () => VideoItem(id: '', title: '', siteKey: site.key),
-      );
-      if (candidate.title.isNotEmpty) {
-        buckets[site.key] = [candidate.copyWith(siteKey: site.key, categoryPrefix: prefix)];
-        found++;
-      }
-    }
+    // R42：删除旧 fallbackByKey「每源保底」注入。旧逻辑会把别站
+    // 条目 copyWith(siteKey: 本站) 塞进无结果/超时/500 的站点桶，
+    // id 仍是别站的；用户点开后 detail 必然空/错片/500，网盘站
+    // 最常搜索失败、也最常被冒充，正是「集数有时空」毒源之一。
+    // 无结果就诚实无结果，不伪造该站命中，found 也不虚增。
 
     yield SearchProgress(
       searched: searched,

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'core/app_toast.dart';
 import 'core/logging/app_logger.dart';
 import 'core/root_messenger.dart';
 import 'data/cache_store.dart';
@@ -99,7 +100,7 @@ class _CatFlixAppState extends State<CatFlixApp> {
     return MaterialApp(
       title: 'CatFlix',
       debugShowCheckedModeBanner: false,
-      // R41：根 messenger key，供页面在 dispose 时收掉残留 SnackBar。
+      // R41：根 messenger key，供页面在 dispose 时收掉残留提示药丸。
       scaffoldMessengerKey: rootMessengerKey,
       theme: AppTheme.dark(),
       darkTheme: AppTheme.dark(),
@@ -226,9 +227,7 @@ class BootErrorPage extends StatelessWidget {
                     ),
                     onPressed: () {
                       Clipboard.setData(ClipboardData(text: text));
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('已复制启动错误全文')),
-                      );
+                      showAppToast(context, '已复制启动错误全文');
                     },
                     icon: const Icon(Icons.copy),
                     label: const Text('复制错误全文'),
