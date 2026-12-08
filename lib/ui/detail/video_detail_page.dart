@@ -125,6 +125,13 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   bool _loading = false;
   bool _sourceError = false; // 探测到源不可用（区别于片子本身无线路）
 
+  // R40 F5/F6：选集解析进行中守卫——_playEpisode 入口置 true，
+  // finally 置 false；进行中再次点按直接 return（防并发多推播放页），
+  // 同时 _buildPlayButton 在此期间显示“正在打开播放器…”+转圈，
+  // 解决视频实证“点 ▶ 播放后 1 秒内无任何反应”。
+
+  bool _isPlayingEpisode = false;
+
   // ---- R34：biecuile 详情页纯 UI 状态，均不参与 generation/session 探测与播放逻辑 ----
   bool _descExpanded = false; // 简介展开/收起
   int _selectedLine = 0; // 当前线路（info.lines 下标）
@@ -495,6 +502,11 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                       displayPic.isNotEmpty
                           ? Image.network(displayPic,
                               fit: BoxFit.cover,
+                              // R40 P3：此前裸加载（Dart 默认 UA + 无 Referer，
+                              // doubanio 图必 418）；与 1598 行小海报同走
+                              // picHeadersFor（只留 Referer；默认 UA 已由
+                              // main() 的 HttpOverrides 换成 iPhone UA）。
+                              headers: picHeadersFor(displayPic),
                               errorBuilder: (_, __, ___) =>
                                   _coverPlaceholder())
                           : _coverPlaceholder(),
@@ -601,6 +613,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           child: Image.network(
             pic,
             fit: BoxFit.cover,
+            // R40 P3：同 496 行——此前裸加载，doubanio 图必 418；
+            // picHeadersFor 只留 Referer，UA 由 HttpOverrides 兜底。
+            headers: picHeadersFor(pic),
             errorBuilder: (_, __, ___) => Container(color: Colors.black),
           ),
         ),
@@ -744,21 +759,34 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     final title = widget.target.title.isNotEmpty
         ? widget.target.title
         : (_info?.title ?? '影片');
-    final label = !canPlay
-        ? (_loading ? '资源加载中…' : '暂无资源')
-        : (resume > 0 ? '继续播放' : '播放') +
-            ' $title${epLabel.isEmpty ? '' : ' $epLabel'}' +
-            (resume > 0 ? ' · ${_formatClock(resume)}' : '');
+    // R40 F6：解析进行中（_isPlayingEpisode）时按钮转圈 + 文案
+    // “正在打开播放器…”、不可再点；解析结束/失败时 _playEpisode 的
+    // finally 撤掉。视频实证：R39 点“▶ 播放”后 1 秒内无任何反应，
+    // 用户只能看到“点了没反应”；MiraPlay 是立刻进播放器黑屏转圈。
+    final busy = _isPlayingEpisode;
+    final label = busy
+        ? '正在打开播放器…'
+        : !canPlay
+            ? (_loading ? '资源加载中…' : '暂无资源')
+            : (resume > 0 ? '继续播放' : '播放') +
+                ' $title${epLabel.isEmpty ? '' : ' $epLabel'}' +
+                (resume > 0 ? ' · ${_formatClock(resume)}' : '');
     return SizedBox(
       width: double.infinity,
       height: 50,
       child: ElevatedButton.icon(
-        onPressed: !canPlay
+        onPressed: busy || !canPlay
             ? null
             : first != null
                 ? () => _playFirst(first.siteKey, first.line)
                 : () => _playCard(firstCard!),
-        icon: const Icon(Icons.play_arrow, size: 22),
+        icon: busy
+            ? const SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(
+                    strokeWidth: 2, color: Colors.white))
+            : const Icon(Icons.play_arrow, size: 22),
         label: Text(
           label,
           maxLines: 1,
@@ -2128,12 +2156,23 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   }
 
   /// 选集：用该集 token 走 play(flag, token) 解析真实地址后播放。
+  ///
+  /// R40（诚实标注）：2026-12-08 日志的 `Stack Overflow` 未定罪到单行——
+  /// 两个候选递归点都真实可达：(a) NodeCatClient.post 里的 jsonDecode
+  ///（深嵌套响应时溢出；F1 已包 try/catch 并带 body 上下文抛错）；
+  /// (b) 日志脱敏 _redactKeyValue 的逐次递归（F2 已改成迭代，且补了
+  /// “已是 ***”守卫——旧版 app_logger 副本连该守卫都没有，值已是 ***
+  /// 后还会再替换再递归）。此处 F0 把 catch 改为 catch (e, s)，日志追加
+  /// runtimeType 与栈顶前 5 行，下次真机复现看栈帧定罪，不要再靠猜。
   Future<void> _playEpisode(
     PlayResult line,
     String siteKey,
     DetailEpisode ep, {
     int? totalEpisodes,
   }) async {
+    // R40 F5：防重入——进行中再次点按直接 return（快速连点曾并发跑
+    // 多个 play、各自记日志、各自推 PlayerPage）。
+    if (_isPlayingEpisode) return;
     final site = _siteOf(siteKey);
     if (site == null) return;
     // R14-QA-01：回传 play 的 flag 必须是 DetailLine 原始协议 flag，
@@ -2141,6 +2180,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     final protocolFlag =
         _lineFlags[_episodeKey(siteKey, line.line)] ?? line.flag;
     final client = NodeCatClient(manager: AppRuntime.instance.manager);
+    // R40 F6：解析期间给可见反馈（置 true 时播放按钮转圈 + 文案
+    // “正在打开播放器…”；finally 里撤掉）。
+    if (mounted) setState(() => _isPlayingEpisode = true);
     try {
       final urls = await client
           .play(site, protocolFlag, ep.token)
@@ -2159,21 +2201,51 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         episodeName: ep.name,
         totalEpisodes: totalEpisodes,
       );
-    } catch (e) {
+    } catch (e, s) {
       if (!mounted) return;
-      if (line.url.isNotEmpty) {
-        AppLogger.instance.warn('选集 play 异常，回退已就绪首集 URL: $e',
-            screen: '详情', operation: 'episode');
-        _openPlayer(line, siteKey);
+      // R40 F0：定罪信息——runtimeType + 栈顶前 5 行（截断）。
+      // 下次真机复现时，日志里出现 jsonDecode 内帧定罪候选 (a)，
+      // 出现 _redactKeyValue 内帧定罪候选 (b)。
+      final frames = s.toString().split('\n').take(5).join(' | ');
+      // R40 F3：StackOverflowError 不回退——栈溢出说明本次解析链本身
+      // 不可信，回退到首集 URL 既播不对集，又把 Dart 侧崩溃伪装成
+      // “播放失败”掩盖根因。直接报错，不 _openPlayer。
+      if (e is StackOverflowError) {
+        AppLogger.instance.warn(
+            '选集 play 栈溢出，不回退 ${ep.name}：type=${e.runtimeType} stack=$frames',
+            screen: '详情',
+            operation: 'episode');
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('该集打开失败（解析栈溢出）：${ep.name}，请把日志发回定位')),
+        );
         return;
       }
-      AppLogger.instance
-          .warn('选集解析失败 ${ep.name}: $e', screen: '详情', operation: 'episode');
+      // R40 F4：回退不得偷换集数——line.url 是探测期预解析的首集直链，
+      // 只有当用户点的正是首集（ep.index == 0）时它才是当前集的 URL，
+      // 此时回退并透传当前集信息（episodeIndex/episodeName/totalEpisodes，
+      // 按 _openPlayer 签名）；点了 E219 之类非首集时直接报错，
+      // 绝不静默播第 1 集、绝不把历史记成第 0 集。
+      if (line.url.isNotEmpty && ep.index == 0) {
+        AppLogger.instance.warn(
+            '选集 play 异常，回退首集 URL ${ep.name}：type=${e.runtimeType} error=$e stack=$frames',
+            screen: '详情',
+            operation: 'episode');
+        _openPlayer(line, siteKey,
+            episodeIndex: ep.index,
+            episodeName: ep.name,
+            totalEpisodes: totalEpisodes);
+        return;
+      }
+      AppLogger.instance.warn(
+          '选集解析失败 ${ep.name}：type=${e.runtimeType} error=$e stack=$frames',
+          screen: '详情',
+          operation: 'episode');
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('该集解析失败：${ep.name}')),
+        SnackBar(content: Text('该集解析失败：${ep.name}（$e）')),
       );
     } finally {
       client.dispose();
+      if (mounted) setState(() => _isPlayingEpisode = false);
     }
   }
 

@@ -1,19 +1,21 @@
 import 'package:flutter/material.dart';
 
-import '../../api/douban_service.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/models/video_item.dart';
 
 /// R27：豆瓣图床防盗链需 Referer，否则轮播大图 403 只剩灰占位（录屏实证）。
 /// 与 home_page.dart 的 picHeadersFor 同规则（两文件互相 import 会成环，
-/// 故各留一份——但 UA 常量共用 DoubanService.userAgent，不再各自抄一串）。
+/// 故各留一份）。
 /// R38 F2：只带 Referer 不够（见 home_page.dart 的 R38 F1 注释），
 /// doubanio 域名同时带 Referer 与 iPhone Safari UA。
+/// R40 P2：R38 的 UA 项已删——NetworkImage 用 headers.add() 追加 UA，
+/// 线上会折叠成含 Dart 的双值 UA 被豆瓣 WAF 拒（见 home_page.dart
+/// picHeadersFor 的 R40 注释）；默认 UA 已由 main() 的 HttpOverrides
+/// 换成 iPhone UA，此处只留 Referer，勿加回 'User-Agent'。
 Map<String, String>? _picHeaders(String pic) {
   if (pic.contains('doubanio.com')) {
     return const {
       'Referer': 'https://movie.douban.com/',
-      'User-Agent': DoubanService.userAgent,
     };
   }
   return null;
@@ -104,9 +106,12 @@ class _HeroCarouselState extends State<HeroCarousel> {
                     progress == null ? child : _fallback(),
                 // R38 F4：失败只记 host + 错误对象（不记完整 URL）；
                 // 可见兜底不变，仍是灰色影片图标。
+                // R40 P4：显式记 statusCode，见 home_page.dart 同款注释。
                 errorBuilder: (_, Object e, __) {
+                  final statusCode =
+                      e is NetworkImageLoadException ? e.statusCode : null;
                   AppLogger.instance.error(
-                    '[douban-poster] Hero 海报加载失败 host=${Uri.tryParse(item.pic)?.host ?? '?'} error=$e',
+                    '[douban-poster] Hero 海报加载失败 host=${Uri.tryParse(item.pic)?.host ?? '?'} statusCode=${statusCode ?? '?'} error=$e',
                     screen: '首页',
                     operation: 'poster',
                   );

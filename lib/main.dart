@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -9,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'app.dart';
 import 'core/channels/cat_bridge.dart';
 import 'core/config/app_config.dart';
+import 'core/http_client.dart';
 import 'core/logging/app_logger.dart';
 import 'core/logging/log_reporter.dart';
 import 'data/store.dart';
@@ -197,6 +199,11 @@ Future<void> _restoreLastActiveSource() async {
 }
 
 Future<void> main() async {
+  // R40 P1：必须在任何图片/网络请求之前，把 HttpClient 默认 UA 换成
+  // iPhone Safari UA（见 core/http_client.dart）。放 main() 第一行，
+  // 早于 WidgetsFlutterBinding 与一切 client 创建。
+  HttpOverrides.global = CatFlixHttpOverrides();
+
   final guard = _BootGuard();
 
   // Flutter binding 必须最先初始化；即便失败也继续尝试 runApp。

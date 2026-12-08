@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../core/config/app_config.dart';
+import '../core/logging/app_logger.dart';
 import '../core/models/play_result.dart';
 import '../core/models/site.dart';
 import '../core/models/video_item.dart';
@@ -203,7 +204,29 @@ class NodeCatClient {
     if (resp.statusCode != 200) {
       throw HttpFailure('HTTP ${resp.statusCode}');
     }
-    final decoded = jsonDecode(resp.body);
+    // R40 F1：jsonDecode 是递归下降解析，蜘蛛 play 响应若嵌套极深会在
+    // 此处抛 StackOverflowError（播放审计候选点 a，未定罪到单行——
+    // 另见 log 递归候选点 b）。包一层 try/catch：解析失败时抛带上下文
+    // 的错（body 长度 + 前 200 字符预览，经 redact 脱敏、截断后敏感键
+    // 出现次数有界，不会再触发 redact 递归），不再让光秃秃的
+    // `Stack Overflow` 一路冒到 _playEpisode 的 catch 里被误当成
+    // “解析失败但已有直链”而回退到首集。
+    late final dynamic decoded;
+    try {
+      decoded = jsonDecode(resp.body);
+    } catch (e) {
+      final preview = resp.body.length > 200
+          ? resp.body.substring(0, 200)
+          : resp.body;
+      AppLogger.instance.warn(
+        'play 响应解析失败 method=$method body=${resp.body.length}字节 '
+        'error=$e preview=${AppLogger.redact(preview)}',
+        screen: '蜘蛛',
+        operation: 'post',
+      );
+      throw HttpFailure(
+          'play 响应解析失败：body=${resp.body.length}字节，嵌套疑似过深');
+    }
     if (decoded is Map &&
         decoded['message'] != null &&
         decoded['list'] == null &&

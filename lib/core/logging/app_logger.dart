@@ -32,9 +32,16 @@ class AppLogger {
   }
 
   /// 将形如 key=value / "key": "value" 的 value 替换为 ***。
+  ///
+  /// R40 F2：原实现每脱敏一处就 `return _redactKeyValue(result, key)`
+  /// 递归一层，递归深度 = 单条日志串里敏感键出现次数（播放审计候选点 b）；
+  /// 且本文件旧版连“已是 ***”的守卫都没有——值已被脱敏成 *** 后，
+  /// 下一次扫描仍会把 *** 当成值再替换一次、再递归，无限递归直至
+  /// StackOverflowError。改为迭代：同一 while 内用 from 游标继续向后
+  /// 扫描；替换后重算 lower（串长变了）；已是 *** 的直接跳过该处。
   static String _redactKeyValue(String input, String key) {
-    final lower = input.toLowerCase();
     var result = input;
+    var lower = result.toLowerCase();
     var from = 0;
     while (true) {
       final idx = lower.indexOf(key, from);
@@ -58,8 +65,17 @@ class AppLogger {
           end++;
         }
         if (end > i) {
+          if (result.substring(i, end) == '***') {
+            // 已是 ***：继续向后找，不替换、不重扫。
+            from = idx + key.length;
+            continue;
+          }
           result = result.substring(0, i) + '***' + result.substring(end);
-          return _redactKeyValue(result, key);
+          lower = result.toLowerCase();
+          // 从该 key 之后继续扫（同一 key 会再次命中，但值已是 ***
+          // 会被上方的守卫跳过；重叠的 key 也不会漏）。
+          from = idx + key.length;
+          continue;
         }
       }
       from = idx + key.length;

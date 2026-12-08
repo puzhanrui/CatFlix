@@ -29,9 +29,16 @@ String redactLog(String input) {
 }
 
 /// 将形如 key=value / "key": "value" 的 value 替换为 ***。
+///
+/// R40 F2：原实现每脱敏一处就 `return _redactKeyValue(replaced, key)`
+/// 递归一层，递归深度 = 单条日志串里敏感键出现次数（播放审计候选点 b，
+/// 与 app_logger.dart 的副本同款）。改为迭代：同一 while 内用 from
+/// 游标继续向后扫描；替换后重算 lower（串长变了）；已是 *** 的直接
+/// 跳过该处（旧版“已是 *** 时继续向后找”的注释意图，现由守卫 + 游标
+/// 实现，不再靠递归）。
 String _redactKeyValue(String input, String key) {
-  final lower = input.toLowerCase();
   var result = input;
+  var lower = result.toLowerCase();
   var from = 0;
   while (true) {
     final idx = lower.indexOf(key, from);
@@ -60,11 +67,17 @@ String _redactKeyValue(String input, String key) {
         end++;
       }
       if (end > i) {
-        final replaced = result.substring(0, i) + '***' + result.substring(end);
-        if (replaced != result) {
-          // 只有确实变短/变化才从头再扫；已是 *** 时继续向后找，避免死递归。
-          return _redactKeyValue(replaced, key);
+        if (result.substring(i, end) == '***') {
+          // 已是 ***：继续向后找，不替换、不重扫。
+          from = idx + key.length;
+          continue;
         }
+        result = result.substring(0, i) + '***' + result.substring(end);
+        lower = result.toLowerCase();
+        // 从该 key 之后继续扫（同一 key 会再次命中，但值已是 ***
+        // 会被上方的守卫跳过；重叠的 key 也不会漏）。
+        from = idx + key.length;
+        continue;
       }
     }
     from = idx + key.length;

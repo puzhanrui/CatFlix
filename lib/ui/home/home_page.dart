@@ -24,20 +24,24 @@ import 'source_switch_sheet.dart';
 /// R38：合并 R34/R35/R36 到用户 R37 树 + 四项修复（搜索安全区、Trakt 行、
 /// 换源提速、首页海报 UA）；换源链见 source_swapper.dart（O1/O2/O6）。
 /// R33：首页无 AppBar，kDiagVersion 不再显示于首页，仍由设置页引用；协调方统一 bump。
-const String kDiagVersion = 'v64-R39';
+const String kDiagVersion = 'v64-R40';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
 /// R38 F1：只带 Referer 不够——Dart HttpClient 默认发
 /// `User-Agent: Dart/<ver>`，图床疑似因此拒/挂图片请求（搜索页
-/// 不带任何 header 反而能出图）。现 doubanio 域名同时带 Referer
-/// 与 iPhone Safari UA（与 DoubanService 抓 feed 用同一串，
-/// DoubanService.userAgent），其余图源不带多余 header。
+/// 不带任何 header 反而能出图）。R38 在这里补了 iPhone Safari UA，
+/// 但 R40 海报审计 + curl 实测证实修错了手段：Flutter NetworkImage
+/// 用 headers.add() 追加 UA，dart:io 已预置的 Dart UA 还在，线上是
+/// 折叠双值 `Dart/3.12 (dart:io),Mozilla/5.0 (iPhone; …)`，豆瓣 WAF
+/// 见 Dart 即拒（img9→418，img3/img2→403，`denied by UA ACL = blacklist`）。
+/// R40 P1：默认 UA 已在 main() 经 HttpOverrides.global 换成同一串
+/// iPhone UA（core/http_client.dart），此处只留 Referer（必要条件：
+/// 无 Referer 时任何 UA 都 418）；'User-Agent' 项已删除，勿加回。
 Map<String, String>? picHeadersFor(String pic) {
   if (pic.contains('doubanio.com')) {
     return const {
       'Referer': 'https://movie.douban.com/',
-      'User-Agent': DoubanService.userAgent,
     };
   }
   return null;
@@ -560,9 +564,15 @@ class _HomePageState extends State<HomePage> {
                                       color: Colors.white24, size: 28)),
                           // R38 F4：失败只记 host + 错误对象（不记完整 URL，
                           // 避免把带参地址写进日志）；可见兜底不变，仍是灰图标。
+                          // R40 P4：显式记 statusCode（NetworkImageLoadException
+                          // 自带），下次失败一行即分得出是 UA/Referer 问题
+                          //（403/418）还是别的码。
                           errorBuilder: (_, Object e, __) {
+                            final statusCode = e is NetworkImageLoadException
+                                ? e.statusCode
+                                : null;
                             AppLogger.instance.error(
-                              '[douban-poster] 首页栏目卡片加载失败 host=${Uri.tryParse(item.pic)?.host ?? '?'} error=$e',
+                              '[douban-poster] 首页栏目卡片加载失败 host=${Uri.tryParse(item.pic)?.host ?? '?'} statusCode=${statusCode ?? '?'} error=$e',
                               screen: '首页',
                               operation: 'poster',
                             );
