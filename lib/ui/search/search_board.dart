@@ -60,7 +60,10 @@ class SearchBoard extends StatelessWidget {
       );
     }
     return GridView.builder(
-      padding: const EdgeInsets.all(10),
+      // R38 问题 1：底部 padding 10 → 16（与 sources_page.dart:689 的
+      // bottom: 16 同口径），最大滚动时末行卡片与 Home Indicator 之间
+      // 留出可见黑隙；SafeArea 已兜底，16pt 是滚动区自身的余量。
+      padding: const EdgeInsets.fromLTRB(10, 10, 10, 16),
       gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: 2,
         // R27：0.72 时海报被标题/附注挤成近正方形（录屏实证），
@@ -82,7 +85,8 @@ class SearchBoard extends StatelessWidget {
 
   Widget _skeletonGrid() {
     return GridView.builder(
-      padding: const EdgeInsets.all(10),
+      // R38 问题 1：同上，骨架屏底部 padding 10 → 16。
+      padding: const EdgeInsets.fromLTRB(10, 10, 10, 16),
       gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: 2,
         childAspectRatio: 0.66,

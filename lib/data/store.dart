@@ -18,6 +18,18 @@ class Store extends ChangeNotifier {
   String _activeSourceId = '';
   String get activeSourceId => _activeSourceId;
 
+  /// R34 §九.1：当前订阅的显示名（如「唐三」），由 main() 的
+  /// _wireActiveSourceName 从 SubscriptionManager 同步；无订阅时为空，
+  /// 首页源胶囊回退显示数据源名（豆瓣首页 / TMDB 首页）。
+  String _activeSourceName = '';
+  String get activeSourceName => _activeSourceName;
+
+  void setActiveSourceName(String name) {
+    if (_activeSourceName == name) return;
+    _activeSourceName = name;
+    notifyListeners();
+  }
+
   void setSites(List<Site> sites) {
     _sites = sites;
     notifyListeners();

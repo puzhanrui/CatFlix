@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
@@ -7,6 +9,7 @@ import '../../core/channels/native_play_channel.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/models/play_result.dart';
 import '../../data/store.dart';
+import '../../data/user_library.dart';
 import '../../player/media_kit_controller.dart';
 import '../../player/native_hls_safety.dart';
 
@@ -38,6 +41,12 @@ class _PlayerPageState extends State<PlayerPage> {
   bool _usingNative = false;
   bool _prepared = false;
   String? _error;
+
+  /// R34：最近一次上报给 UserLibrary 的进度（秒）与时间——
+  /// 进度流每秒都来，写 SharedPreferences 节流到每 10 秒一次，
+  /// 退出页时再补一次最终进度（见 dispose）。
+  double _lastPositionSeconds = 0;
+  DateTime? _lastLibrarySync;
 
   @override
   void initState() {
@@ -77,6 +86,16 @@ class _PlayerPageState extends State<PlayerPage> {
       // 续播记忆（P02）：进度统一写 Store。
       _controller.position.listen((pos) {
         widget.store.updateProgress(widget.sessionKey, pos.inSeconds.toDouble());
+        // R34：同一进度节流回写 UserLibrary（我的·历史的断点），
+        // 每 10 秒一次；无历史条目时 updatePosition 不新建条目。
+        _lastPositionSeconds = pos.inSeconds.toDouble();
+        final now = DateTime.now();
+        if (_lastLibrarySync == null ||
+            now.difference(_lastLibrarySync!).inSeconds >= 10) {
+          _lastLibrarySync = now;
+          unawaited(UserLibrary.instance
+              .updatePosition(_libraryKey, _lastPositionSeconds));
+        }
       });
     } catch (e) {
       if (!mounted) return;
@@ -95,8 +114,21 @@ class _PlayerPageState extends State<PlayerPage> {
     if (ok && mounted) setState(() => _usingNative = true);
   }
 
+  /// R34：sessionKey 前两段即历史条目 key（站点::id）。
+  /// 详情页 sessionKey = 站点::id::线路::集序号；匹配页 = 站点::id。
+  String get _libraryKey {
+    final parts = widget.sessionKey.split('::');
+    return parts.length >= 2 ? '${parts[0]}::${parts[1]}' : widget.sessionKey;
+  }
+
   @override
   void dispose() {
+    // R34：退出播放页时补一次最终进度（节流窗口内没写到的部分），
+    // 播放中途杀进程则以最近一次节流写为准。
+    if (_lastPositionSeconds > 0) {
+      unawaited(UserLibrary.instance
+          .updatePosition(_libraryKey, _lastPositionSeconds));
+    }
     _safety.dispose();
     _controller.dispose();
     super.dispose();

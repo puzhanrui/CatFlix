@@ -57,6 +57,10 @@ class TmdbService {
     final isMovie = m['title'] != null;
     final title = (m['title'] ?? m['name'] ?? '').toString();
     final poster = (m['poster_path'] ?? '').toString();
+    // R34 §九.2：TMDB 其实给了日期与评分，之前被丢弃——现在保留，
+    // 首页轮播下方显示年份、TMDB 评分芯片；缺失时为空/null，不编造。
+    final date = (m['release_date'] ?? m['first_air_date'] ?? '').toString();
+    final year = date.length >= 4 ? date.substring(0, 4) : '';
     return VideoItem(
       id: (m['id'] ?? '').toString(),
       title: title,
@@ -64,6 +68,8 @@ class TmdbService {
       remarks: isMovie ? 'movie' : 'tv',
       siteKey: 'tmdb:$section',
       groupKey: title,
+      year: year,
+      tmdbScore: (m['vote_average'] as num?)?.toDouble(),
     );
   }
 

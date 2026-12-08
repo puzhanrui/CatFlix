@@ -95,7 +95,11 @@ function probeSites(port, timeoutMs) {
 }
 
 // 多端口收集窗口（收齐同批上报的端口）与单端口探测超时。
-const PORT_COLLECT_WINDOW_MS = 1000;
+// R38 O3：收集窗口 1000 → 300ms，每次 /load 省约 0.7s。窗口按新端口
+// 续期（见下 setTimeout），300ms 只约束「相邻两次上报的间隔」；
+// 多端口源第二口上报晚于 300ms 时会漏采、回退首口，Dart 验活再按
+// 原逻辑失败回滚——需真机拿真实多端口源验证一次，见 R38 说明。
+const PORT_COLLECT_WINDOW_MS = 300;
 const PORT_PROBE_TIMEOUT_MS = 2000;
 
 function load(id, dir) {

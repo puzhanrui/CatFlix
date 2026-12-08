@@ -1,0 +1,442 @@
+import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../../data/store.dart';
+import '../../data/subscription_manager.dart';
+import '../../widgets/theme.dart';
+import '../subscribe/source_swapper.dart';
+
+/// 首页源胶囊点开的「切换资源」底部弹层（R35修正）。
+///
+/// 依据：用户 2026-12-07 21:57 发来的 biecuile 截图
+/// （`~/workspace/user/media_library/image/bb3e51cf92400f4e6bd1336709044470.png`）——
+/// R35 初版点胶囊跳「资源」Tab 是错的；biecuile 里点左上源胶囊是
+/// 在首页上打开这个弹层，hero 海报仍露在弹层上方。
+///
+/// 弹层内容（全部取自 SubscriptionManager / Store 的真实数据）：
+/// 拖拽把手 + 「切换资源」标题 + 搜索 + X；类型筛选胶囊
+/// （「全部 N」+ 实际存在的类型各一）；每行 = 圆角胶片图标 +
+/// 源名 + 类型副文案 + 当前源右侧粉色 ✓。点行即换源，走与
+/// 「资源」Tab 完全相同的 [SourceSwapper] 全链（同一 stage 标签、
+/// 同一回滚语义）；成功关弹层，失败留在弹层内并弹出 [stage] 报错。
+///
+/// 诚实映射（与 R31 资源页胶囊同一口径）：
+/// - biecuile 的胶囊是源分组；CatFlix 订阅没有分组字段，胶囊按
+///   地址类型筛选（MD5 / JS / JSON / PY），计数来自真实订阅表。
+/// - biecuile 行副文案是「TVBox 影视源」；CatFlix 的类型文案是
+///   kindLabel（MD5 / JS / JSON / PY），副文案用「MD5 猫源」等
+///   类型文本，不写「TVBox 影视源」。
+/// - biecuile 每源有品牌图标（如红色蝴蝶）；CatFlix 没有任何源
+///   的品牌素材，统一用胶片 glyph，不编造图标。
+/// - biecuile 列表里有直播频道行；CatFlix 没有直播源，不渲染。
+/// - 标题旁的 ⇄ 图标省略：它在 biecuile 里的功能未知；CatFlix
+///   唯一可映射的是「全部测速」，但本弹层行内不显示延迟，测速
+///   没有任何可见效果，放上来就是死按钮。测速仍在「资源」页
+///   工具栏（那里每卡都显示延迟值）。见 R35 说明。
+Future<void> showSourceSwitchSheet(BuildContext context, Store store) async {
+  await showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.black,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+    ),
+    builder: (ctx) => SizedBox(
+      height: MediaQuery.of(ctx).size.height * 0.72,
+      child: _SourceSwitchSheet(store: store),
+    ),
+  );
+}
+
+class _SourceSwitchSheet extends StatefulWidget {
+  const _SourceSwitchSheet({required this.store});
+
+  final Store store;
+
+  @override
+  State<_SourceSwitchSheet> createState() => _SourceSwitchSheetState();
+}
+
+class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
+  SubscriptionManager? _subscriptions;
+  late final SourceSwapper _swapper;
+
+  /// 类型筛选（null=全部）、名称搜索、搜索框展开态、正在换源的行。
+  SubscriptionKind? _typeFilter;
+  String _nameQuery = '';
+  bool _searchOpen = false;
+  final TextEditingController _searchController = TextEditingController();
+
+  /// 换源进行中：行内转圈 + 其它行禁用 + 弹层不可拖走关闭
+  ///（换源成功后标记 active 依赖调用方 context 仍在；中途关弹层
+  /// 会丢标记——与「资源」页中途切走同一语义，这里直接拦住）。
+  bool _swapping = false;
+  String? _swappingId;
+
+  @override
+  void initState() {
+    super.initState();
+    _swapper = SourceSwapper(store: widget.store);
+    SharedPreferences.getInstance().then((prefs) {
+      if (!mounted) return;
+      final manager = SubscriptionManager(prefs);
+      manager.addListener(_onSubscriptionsChanged);
+      setState(() => _subscriptions = manager);
+    });
+  }
+
+  @override
+  void dispose() {
+    _subscriptions?.removeListener(_onSubscriptionsChanged);
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  void _onSubscriptionsChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// 点行换源：与「资源」Tab 的卡片点按同一条链（见 [SourceSwapper]）。
+  /// 成功关弹层（首页胶囊随 Store 通知刷新为新源名）；失败留在弹层
+  /// 内，[stage] 报错已由换源链弹出。点已是当前源的行不做任何事。
+  Future<void> _startSwap(SubscriptionEntry entry) async {
+    final subs = _subscriptions;
+    if (subs == null || _swapping || entry.id == subs.activeId) return;
+    setState(() {
+      _swapping = true;
+      _swappingId = entry.id;
+    });
+    final ok = await _swapper.swap(context, entry, subs);
+    if (!mounted) return;
+    setState(() {
+      _swapping = false;
+      _swappingId = null;
+    });
+    if (ok) Navigator.pop(context);
+  }
+
+  /// 类型筛选胶囊（与 sources_page._buildCapsules 同口径：全部 +
+  /// 实际存在的类型各一，带计数；选中态 App 粉填充白字）。
+  List<SubscriptionEntry> _visibleEntries(SubscriptionManager subs) {
+    return subs.entries.where((e) {
+      if (_typeFilter != null &&
+          SubscriptionDescriptor.classify(e.address).kind != _typeFilter) {
+        return false;
+      }
+      if (_nameQuery.isNotEmpty &&
+          !e.name.toLowerCase().contains(_nameQuery.toLowerCase())) {
+        return false;
+      }
+      return true;
+    }).toList();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final subs = _subscriptions;
+    return PopScope(
+      canPop: !_swapping,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // 拖拽把手（对标截图弹层顶部）。
+          Center(
+            child: Container(
+              margin: const EdgeInsets.only(top: 10, bottom: 6),
+              width: 40,
+              height: 4,
+              decoration: BoxDecoration(
+                color: Colors.white.withOpacity(0.3),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+          ),
+          _buildHeader(),
+          if (_searchOpen) _buildSearchField(),
+          if (subs != null) _buildCapsules(subs),
+          Expanded(
+            child: subs == null
+                ? const Center(child: CircularProgressIndicator())
+                : _buildList(subs),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 标题行：大标题「切换资源」+ 搜索圆钮 + X 圆钮（对标截图；
+  /// ⇄ 图标省略，原因见本文件头注释）。
+  Widget _buildHeader() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 8, 16, 4),
+      child: Row(
+        children: [
+          const Text('切换资源',
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+          const Spacer(),
+          _headerCircleButton(
+            icon: Icons.search,
+            iconColor: AppTheme.pink,
+            tooltip: '按名称搜索',
+            onTap: () {
+              setState(() {
+                _searchOpen = !_searchOpen;
+                if (!_searchOpen) {
+                  _nameQuery = '';
+                  _searchController.clear();
+                }
+              });
+            },
+          ),
+          const SizedBox(width: 10),
+          _headerCircleButton(
+            icon: Icons.close,
+            iconColor: Colors.white,
+            tooltip: '关闭',
+            onTap: () => Navigator.pop(context),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _headerCircleButton({
+    required IconData icon,
+    required Color iconColor,
+    required String tooltip,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        width: 36,
+        height: 36,
+        decoration: BoxDecoration(
+          color: Colors.white.withOpacity(0.1),
+          shape: BoxShape.circle,
+        ),
+        child: Icon(icon, size: 20, color: iconColor),
+      ),
+    );
+  }
+
+  /// 搜索展开的内联名称筛选框（与 sources_page._buildSearchField 同款）。
+  Widget _buildSearchField() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
+      child: TextField(
+        controller: _searchController,
+        autofocus: true,
+        decoration: InputDecoration(
+          hintText: '按名称筛选源',
+          prefixIcon: const Icon(Icons.search, size: 20),
+          isDense: true,
+          filled: true,
+          fillColor: AppTheme.darkChip,
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(20),
+            borderSide: BorderSide.none,
+          ),
+        ),
+        onChanged: (v) => setState(() => _nameQuery = v.trim()),
+      ),
+    );
+  }
+
+  Widget _buildCapsules(SubscriptionManager subs) {
+    final counts = <SubscriptionKind, int>{};
+    for (final e in subs.entries) {
+      final k = SubscriptionDescriptor.classify(e.address).kind;
+      counts[k] = (counts[k] ?? 0) + 1;
+    }
+    return SizedBox(
+      height: 46,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 7),
+        children: [
+          _capsule('全部 ${subs.entries.length}', _typeFilter == null,
+              () => setState(() => _typeFilter = null)),
+          for (final kind in SubscriptionKind.values)
+            if ((counts[kind] ?? 0) > 0)
+              _capsule(
+                '${_kindName(kind)} ${counts[kind]}',
+                _typeFilter == kind,
+                () => setState(
+                    () => _typeFilter = _typeFilter == kind ? null : kind),
+              ),
+        ],
+      ),
+    );
+  }
+
+  Widget _capsule(String label, bool selected, VoidCallback onTap) {
+    return Padding(
+      padding: const EdgeInsets.only(right: 8),
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: selected ? AppTheme.pink : AppTheme.darkChip,
+            borderRadius: BorderRadius.circular(16),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: selected ? FontWeight.bold : FontWeight.normal,
+              color: selected ? Colors.white : null,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _kindName(SubscriptionKind kind) {
+    switch (kind) {
+      case SubscriptionKind.md5:
+        return 'MD5';
+      case SubscriptionKind.js:
+        return 'JS';
+      case SubscriptionKind.json:
+        return 'JSON';
+      case SubscriptionKind.py:
+        return 'PY';
+    }
+  }
+
+  /// 行副文案：类型文本（诚实映射，见本文件头注释；不用「TVBox 影视源」）。
+  String _subLine(SubscriptionEntry entry) {
+    switch (SubscriptionDescriptor.classify(entry.address).kind) {
+      case SubscriptionKind.md5:
+        return 'MD5 猫源';
+      case SubscriptionKind.js:
+        return 'JS 猫源';
+      case SubscriptionKind.json:
+        return 'JSON 配置';
+      case SubscriptionKind.py:
+        return 'PY 源';
+    }
+  }
+
+  Widget _buildList(SubscriptionManager subs) {
+    if (subs.entries.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.movie_outlined, size: 40, color: Colors.grey),
+            const SizedBox(height: 12),
+            const Text('还没有源', style: TextStyle(fontSize: 16)),
+            const SizedBox(height: 6),
+            const Text('去「资源」页点 + 添加订阅',
+                style: TextStyle(color: Colors.grey, fontSize: 13)),
+            const SizedBox(height: 16),
+            TextButton(
+              onPressed: () {
+                Navigator.pop(context);
+                widget.store.setSelectedTab('resource');
+              },
+              child: const Text('去资源页添加'),
+            ),
+          ],
+        ),
+      );
+    }
+    final visible = _visibleEntries(subs);
+    if (visible.isEmpty) {
+      return const Center(child: Text('没有符合条件的源'));
+    }
+    // 内层列表卡（对标截图：胶囊下方一块圆角深色面板装全部行）。
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+      decoration: BoxDecoration(
+        color: AppTheme.darkSurface,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(20),
+        child: ListView.separated(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          itemCount: visible.length,
+          separatorBuilder: (_, __) => Divider(
+            height: 1,
+            thickness: 1,
+            color: Colors.white.withOpacity(0.06),
+            indent: 72,
+            endIndent: 16,
+          ),
+          itemBuilder: (_, i) => _buildRow(visible[i], subs),
+        ),
+      ),
+    );
+  }
+
+  /// 源行（对标截图）：圆角胶片图标 + 源名 + 类型副文案 + 当前源
+  /// 右侧粉色 ✓；换源中的行显示粉色转圈、其它行禁用。
+  Widget _buildRow(SubscriptionEntry entry, SubscriptionManager subs) {
+    final active = entry.id == subs.activeId;
+    final swappingThis = _swappingId == entry.id;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: (_swapping || active) ? null : () => _startSwap(entry),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          child: Row(
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: AppTheme.darkChip,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Icon(Icons.movie,
+                    size: 24, color: Colors.white),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      entry.name,
+                      style: const TextStyle(
+                          fontSize: 16, fontWeight: FontWeight.bold),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      _subLine(entry),
+                      style:
+                          const TextStyle(fontSize: 13, color: Colors.grey),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              if (swappingThis)
+                const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    valueColor:
+                        AlwaysStoppedAnimation<Color>(AppTheme.pink),
+                  ),
+                )
+              else if (active)
+                const Icon(Icons.check, size: 24, color: AppTheme.pink),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

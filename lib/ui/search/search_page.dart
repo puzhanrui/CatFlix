@@ -167,7 +167,13 @@ class _SearchPageState extends State<SearchPage> {
     return Scaffold(
       // R27：对齐 MiraPlay——去掉单独占一整行的大标题 AppBar「搜索」，
       // 搜索框直接顶到页首（胶囊形、深色填充），结果区多出一行高度。
-      body: Column(
+      // R38 问题 1：本页此前无 SafeArea——搜索胶囊顶到状态栏下（白字
+      // 状态栏叠在深色胶囊上）、两列滚动区底部直抵屏幕下缘，最大滚动
+      // 时末行与 Home Indicator 重叠。现包一层 SafeArea（默认上下都
+      // 留），不加 bottomNavigationBar，也不用像 MainShell 那样预留
+      // 92pt（本页是 push 进来的路由，下方没有悬浮胶囊栏）。
+      body: SafeArea(
+        child: Column(
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
@@ -224,6 +230,7 @@ class _SearchPageState extends State<SearchPage> {
           else
             Expanded(child: _historyView(context)),
         ],
+        ),
       ),
     );
   }

@@ -1,12 +1,20 @@
 import 'package:flutter/material.dart';
 
+import '../../api/douban_service.dart';
+import '../../core/logging/app_logger.dart';
 import '../../core/models/video_item.dart';
 
 /// R27：豆瓣图床防盗链需 Referer，否则轮播大图 403 只剩灰占位（录屏实证）。
-/// 与 home_page.dart 的 picHeadersFor 同规则（两文件互相 import 会成环，故各留一份）。
+/// 与 home_page.dart 的 picHeadersFor 同规则（两文件互相 import 会成环，
+/// 故各留一份——但 UA 常量共用 DoubanService.userAgent，不再各自抄一串）。
+/// R38 F2：只带 Referer 不够（见 home_page.dart 的 R38 F1 注释），
+/// doubanio 域名同时带 Referer 与 iPhone Safari UA。
 Map<String, String>? _picHeaders(String pic) {
   if (pic.contains('doubanio.com')) {
-    return const {'Referer': 'https://movie.douban.com/'};
+    return const {
+      'Referer': 'https://movie.douban.com/',
+      'User-Agent': DoubanService.userAgent,
+    };
   }
   return null;
 }
@@ -94,7 +102,16 @@ class _HeroCarouselState extends State<HeroCarousel> {
                 headers: _picHeaders(item.pic),
                 loadingBuilder: (_, child, progress) =>
                     progress == null ? child : _fallback(),
-                errorBuilder: (_, __, ___) => _fallback())
+                // R38 F4：失败只记 host + 错误对象（不记完整 URL）；
+                // 可见兜底不变，仍是灰色影片图标。
+                errorBuilder: (_, Object e, __) {
+                  AppLogger.instance.error(
+                    '[douban-poster] Hero 海报加载失败 host=${Uri.tryParse(item.pic)?.host ?? '?'} error=$e',
+                    screen: '首页',
+                    operation: 'poster',
+                  );
+                  return _fallback();
+                })
           else
             _fallback(),
           // 底部渐隐入黑：与海报下方黑底、评分/dots 行自然衔接（对标截图）。

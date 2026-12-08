@@ -16,6 +16,14 @@ class VideoItem {
   /// 首元素通常是本条目自身；为空时详情页回退为单源探测。
   final List<VideoItem> allSources;
 
+  /// R34 §九.2：年份（TMDB 的 release_date/first_air_date 前 4 位；
+  /// 豆瓣搜索接口不给年份，猫源搜索走 remarks，缺失为空，不编造）。
+  final String year;
+
+  /// R34 §九.2：TMDB 评分（vote_average；豆瓣评分仍在 remarks 里，
+  /// 猫源条目无此字段，为 null 时不渲染 TMDB 芯片）。
+  final double? tmdbScore;
+
   const VideoItem({
     required this.id,
     required this.title,
@@ -25,6 +33,8 @@ class VideoItem {
     this.categoryPrefix = '',
     String? groupKey,
     this.allSources = const <VideoItem>[],
+    this.year = '',
+    this.tmdbScore,
   }) : groupKey = groupKey ?? title;
 
   factory VideoItem.fromJson(Map<String, dynamic> json, {String siteKey = '', String categoryPrefix = ''}) {
@@ -36,6 +46,8 @@ class VideoItem {
       remarks: (json['remarks'] ?? json['note'] ?? json['year'] ?? json['vod_remarks'] ?? '').toString(),
       siteKey: siteKey,
       categoryPrefix: categoryPrefix,
+      year: (json['year'] ?? '').toString(),
+      tmdbScore: (json['tmdbScore'] as num?)?.toDouble(),
     );
   }
 
@@ -44,6 +56,8 @@ class VideoItem {
     String? categoryPrefix,
     String? groupKey,
     List<VideoItem>? allSources,
+    String? year,
+    double? tmdbScore,
   }) => VideoItem(
         id: id,
         title: title,
@@ -53,6 +67,8 @@ class VideoItem {
         categoryPrefix: categoryPrefix ?? this.categoryPrefix,
         groupKey: groupKey ?? this.groupKey,
         allSources: allSources ?? this.allSources,
+        year: year ?? this.year,
+        tmdbScore: tmdbScore ?? this.tmdbScore,
       );
 
   @override

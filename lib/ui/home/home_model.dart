@@ -56,6 +56,10 @@ class HomeModel extends ChangeNotifier {
                 'title': i.title,
                 'pic': i.pic,
                 'remarks': i.remarks,
+                // R34 §九.2：年份/TMDB 评分随缓存持久化（老缓存缺键即空，
+                // VideoItem.fromJson 已做缺省，不影响旧数据读取）。
+                if (i.year.isNotEmpty) 'year': i.year,
+                if (i.tmdbScore != null) 'tmdbScore': i.tmdbScore,
               }).toList(),
         );
       }

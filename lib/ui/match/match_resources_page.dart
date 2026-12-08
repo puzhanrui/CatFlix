@@ -9,6 +9,7 @@ import '../../core/models/play_result.dart';
 import '../../core/models/site.dart';
 import '../../core/models/video_item.dart';
 import '../../data/store.dart';
+import '../../data/user_library.dart';
 import '../../engine/runtime.dart';
 import '../../widgets/empty_state.dart';
 import '../player/player_page.dart';
@@ -363,6 +364,8 @@ class _MatchResourcesPageState extends State<MatchResourcesPage> {
   void _openPlayer(PlayResult line, String siteKey) {
     final target = widget.target;
     final sessionKey = '$siteKey::${target?.id ?? line.url}';
+    // R34：匹配页播放也记一条观看历史（集/进度由 PlayerPage 回写补全）。
+    if (target != null) unawaited(UserLibrary.instance.recordWatch(target));
     AppLogger.instance.info(
       '打开播放页 site=$siteKey flag=${line.flag} url=${line.url}',
       screen: '播放',

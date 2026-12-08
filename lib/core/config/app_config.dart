@@ -30,14 +30,46 @@ class AppConfig {
   static const Duration controlTimeout = Duration(seconds: 5);
 
   /// 源业务端点 /config 探活超时（单次尝试）。
-  static const Duration configProbeTimeout = Duration(seconds: 3);
+  ///
+  /// R35：3s → 10s。/config 首调常要现读本地库/拉远程配置，3s 会把
+  /// 一次本可成功的慢首调截断——每次尝试都在同一位置超时，轮询
+  /// 12s 也等不到一次完整响应。10s 让慢首调有机会在第一次尝试内
+  /// 返回；死服务器仍立即连接被拒，不受此值拖累。
+  /// 注意：detectConfigPath 不复用此值（见 source_probe.dart 内
+  /// 的局部常量），避免换源成功后的配置页路径嗅探被拖慢。
+  static const Duration configProbeTimeout = Duration(seconds: 10);
 
-  /// R30：/config 验活轮询总预算与间隔。v63 Swift 探针即为轮询
+  /// R30：/config 验活轮询基础预算与间隔。v63 Swift 探针即为轮询
   /// （200ms × 10s，见 CatFlix/SourceProbe.swift）；Flutter 初版单次
   /// 3s 判死是真机换源失败的主要成因之一（源 /config 首调常现拉
-  /// 远程配置，普遍慢于 3s）。现总预算 12s、间隔 500ms 轮询重试。
+  /// 远程配置，普遍慢于 3s）。现基础预算 12s、间隔 500ms 轮询重试。
+  ///
+  /// R35：基础预算 12s 不变，新增自适应上限 [configProbeMaxTotalTimeout]。
+  /// 12s 到时若尝试全程无任何回音（连接被拒）即停，不空耗；若持续
+  /// 收到回音（HTTP 响应，或已建立连接后响应超时），说明源服务器
+  /// 活着但尚未就绪，预算自适应延至 30s（与 sourceDownloadTimeout
+  /// 同量级）；形状类硬失败（非 JSON / video.sites 类型错误 /
+  /// 站点全被过滤）立即停，不等预算耗尽。见 SourceProbe.configReady。
   static const Duration configProbeTotalTimeout = Duration(seconds: 12);
+  static const Duration configProbeMaxTotalTimeout = Duration(seconds: 30);
   static const Duration configProbeInterval = Duration(milliseconds: 500);
+
+  /// R35：验活成功后重读站点清单的单次超时。此时服务器已被证实
+  /// 就绪，重读只是取同一份 /config，5s 足够；沿用 10s 会把一次
+  /// 偶发卡顿放大成 4 次 × 10s 的等待。
+  static const Duration configFetchTimeout = Duration(seconds: 5);
+
+  /// R38 O6：伴生 index.config.js 的下载超时。config 只是 start(config)
+  /// 的可选入参、无它也能换源（fail-soft），此前复用 30s 下载超时，
+  /// 一个挂起的 config 地址会把换源拖后最多 30s；6s 足够区分「有
+  /// config」与「无/挂起」。只由 SourceSwapper._tryFetchSourceConfig 用。
+  static const Duration configCompanionTimeout = Duration(seconds: 6);
+
+  /// R38 追加（缓存短路取远程 .md5 的超时）：.md5 文件只有 32 字节，
+  /// 6s 内无响应即认为取不到——.js 订阅退回按地址读缓存，.md5 订阅
+  /// 走完整链；绝不拿 30s 下载超时去等一个 32 字节文件，否则缓存
+  /// 探针本身就把换源拖慢。只由 SourceSwapper._tryCachedSwap 用。
+  static const Duration cacheProbeTimeout = Duration(seconds: 6);
 
   /// R30：源脚本 / 配置 / PY 文件的下载超时。index.js 常达数 MB、
   /// 源站多为慢速 CDN/家用服务器，详情页的 detailTimeout(8s) 预算

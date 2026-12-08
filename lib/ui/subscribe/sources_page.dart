@@ -1,21 +1,16 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../../api/python_spider_client.dart';
 import '../../core/config/app_config.dart';
-import '../../core/logging/app_logger.dart';
 import '../../core/models/site.dart';
 import '../../data/match_collector.dart';
 import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
-import '../../data/subscription_script_cache.dart';
-import '../../engine/python_bridge.dart';
+import 'source_swapper.dart';
 import '../../engine/runtime.dart';
 import '../../widgets/theme.dart';
 import 'subscription_page.dart';
@@ -52,7 +47,7 @@ class SourcesPage extends StatefulWidget {
 
 class _SourcesPageState extends State<SourcesPage> {
   SubscriptionManager? _subscriptions;
-  late final SubscriptionScriptCache _cache;
+  late final SourceSwapper _swapper;
   bool _swapping = false;
 
   /// R31：正在换源的目标条目 id（卡片上转圈用）；_swapping 仍是
@@ -82,8 +77,8 @@ class _SourcesPageState extends State<SourcesPage> {
   @override
   void initState() {
     super.initState();
-    _cache = SubscriptionScriptCache();
     _store = widget.store ?? AppRuntime.instance.store;
+    _swapper = SourceSwapper(store: _store);
     _store?.addListener(_onStoreChanged);
     SharedPreferences.getInstance().then((prefs) {
       if (!mounted) return;
@@ -117,23 +112,28 @@ class _SourcesPageState extends State<SourcesPage> {
     if (changed == true && mounted) setState(() {});
   }
 
-  /// R31：卡片/菜单的换源入口包装——只负责记录「正在换源的卡片」
-  /// 供转圈展示，换源本体仍是 [_swapTo]（含其 _swapping 锁语义）。
+  /// R31：卡片/菜单的换源入口包装——负责本页的换源锁（_swapping，
+  /// 全页转圈遮罩与卡片禁用都看它）与「正在换源的卡片」转圈展示；
+  /// 换源本体是 [SourceSwapper.swap]（含它自己的 _swapping 锁，
+  /// 跨页并发由 SourceManager.isSwapping 兜底）。
+  /// R35修正：旧版 _swapTo 内部置 _swapping，抽链后改由本包装负责，
+  /// 否则本页的锁与遮罩永远置不上。
   Future<void> _startSwap(SubscriptionEntry entry) async {
     if (_swapping) return;
-    setState(() => _swappingId = entry.id);
+    setState(() {
+      _swapping = true;
+      _swappingId = entry.id;
+    });
     try {
       await _swapTo(entry);
     } finally {
-      if (mounted) setState(() => _swappingId = null);
+      if (mounted) {
+        setState(() {
+          _swapping = false;
+          _swappingId = null;
+        });
+      }
     }
-  }
-
-  /// R31：把一份站点清单的计数（总数 / 可搜索数，与站点总览同
-  /// 口径）记回订阅条目并持久化，供卡片在非激活态显示上次已知值。
-  void _recordSiteCounts(String entryId, List<Site> sites) {
-    final pool = MatchCollector().buildSearchPool(sites);
-    _subscriptions?.recordSiteCounts(entryId, sites.length, pool.length);
   }
 
   /// R31：打开页面自动测速只跑一次（条目加载完成后触发）。
@@ -340,312 +340,15 @@ class _SourcesPageState extends State<SourcesPage> {
     );
   }
 
-  /// Y05 换源：下载 md5→校验→部署→SourceManager.swap（含最小回滚）。
-  ///
-  /// R28 重写要点（逐项对应 R28 诊断）：
-  /// 1. classify 已修 query/大小写，.md5/.js 不再误落 JSON 分支；
-  /// 2. 期望 md5 走 SubscriptionScriptCache.extractMd5 归一化（小写），
-  ///    大写 hex 的 .md5 文件不再必然 mismatch；
-  /// 3. 用户直给 .md5 地址时，.md5 文件下载失败 = 校验链断裂，直接中止
-  ///    （旧版静默跳过校验）；.js 地址的伴随 .md5 仍是尽力校验；
-  /// 4. PY 源走独立登记流程（见 [_swapToPython]），失败原因直达提示。
-  ///
-  /// R30 追加（真机 R29 仍失败后的深挖，逐项对应 R30 说明）：
-  /// 5. 下载超时从 detailTimeout(8s) 改为 sourceDownloadTimeout(30s)：
-  ///    index.js 常达数 MB，慢源 8s 必断；
-  /// 6. JSON 配置订阅新增 spider 部署路径（见 [_swapToJsonConfig]）：
-  ///    配置里的 spider 若指向 JS（可带 ;md5; 校验段），提取后走与
-  ///    .js/.md5 完全相同的部署链；无可用 spider 时明确报 config 阶段错误；
-  /// 7. 全程阶段标签 stage（download/md5/cache/engine/deploy/load/
-  ///    verify/config/python）：失败时 SnackBar 与 AppLogger 都带
-  ///    「[stage=…]」，用户回传原文即可定位，不再只有一句笼统失败。
+  /// Y05 换源入口：本页只保留「正在换源的卡片」转圈包装（见 [_startSwap]），
+  /// 换源全链（下载 md5→校验→部署→SourceManager.swap，含 stage 标签
+  /// 与最小回滚）已抽到 [SourceSwapper]（lib/ui/subscribe/source_swapper.dart，
+  /// R35修正）：首页「切换资源」弹层与本页共用同一条链，行为与 R30
+  /// 完全一致；这里只做转发，不再各自复制一份。
   Future<void> _swapTo(SubscriptionEntry entry) async {
-    // B5：换源进行中忽略重复点击，避免并发事务；真正串行由 SourceManager 保证。
-    if (_swapping || AppRuntime.instance.manager.isSwapping) return;
-    setState(() => _swapping = true);
-    var stage = 'classify';
-    try {
-      final descriptor = SubscriptionDescriptor.classify(entry.address);
-
-      if (descriptor.kind == SubscriptionKind.py) {
-        stage = 'python';
-        await _swapToPython(entry, descriptor);
-        return;
-      }
-      if (descriptor.kind == SubscriptionKind.json) {
-        stage = 'config';
-        await _swapToJsonConfig(entry, descriptor, (s) {
-          stage = s;
-        });
-        return;
-      }
-
-      stage = 'download';
-      final jsUrl = descriptor.jsUrl ?? entry.address;
-      final resp = await http.get(Uri.parse(jsUrl)).timeout(AppConfig.sourceDownloadTimeout);
-      if (resp.statusCode != 200) throw 'JS 脚本下载失败 HTTP ${resp.statusCode}';
-      final bytes = Uint8List.fromList(resp.bodyBytes);
-
-      // R36：UZN 源常带配套 index.config.js（start(config) 入参，含 pans 等
-      // 默认配置）。缺它时 smdl 这类源 start() 读 config.pans.list 崩溃为
-      // /load 500。尽力下载伴生 config，失败不阻断主 js 换源流程。
-      final configBytes = await _tryFetchSourceConfig(jsUrl);
-
-      String? expectedMd5;
-      if (descriptor.md5Url != null) {
-        stage = 'md5';
-        final md5Resp = await http.get(Uri.parse(descriptor.md5Url!)).timeout(AppConfig.sourceDownloadTimeout);
-        if (md5Resp.statusCode == 200) {
-          expectedMd5 = SubscriptionScriptCache.extractMd5(
-            String.fromCharCodes(md5Resp.bodyBytes),
-          );
-          if (expectedMd5 == null && descriptor.kind == SubscriptionKind.md5) {
-            throw 'MD5 校验文件内容无效（未找到 32 位 md5），已中止换源';
-          }
-        } else if (descriptor.kind == SubscriptionKind.md5) {
-          // 直给 .md5 地址：校验文件拿不到就不能证明脚本完整，失败关闭。
-          throw 'MD5 校验文件下载失败 HTTP ${md5Resp.statusCode}，已中止换源';
-        }
-      }
-      await _finishSwap(entry, bytes,
-          expectedMd5: expectedMd5, configBytes: configBytes, setStage: (s) {
-        stage = s;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      AppLogger.instance.error('换源失败[stage=$stage]: $e', screen: '订阅', operation: 'swap');
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('换源失败[$stage]，已保持当前源：$e')),
-      );
-    } finally {
-      if (mounted) setState(() => _swapping = false);
-    }
-  }
-
-  /// R30：JSON 配置订阅的 spider 部署路径。
-  ///
-  /// TVBox 形态的配置 JSON 顶层常带 `spider` 字段指向真正的 JS 猫源，
-  /// 形态为 `<url>` 或 `<url>;md5;<hex>`（url 可为相对地址，按配置
-  /// 地址 resolve）。R28 前这类订阅在换源时只有一句「不能直接换源」，
-  /// 但用户手里大量猫源正是这形态。现提取 spider：
-  /// - spider 是 .py → 转 [_swapToPython] 登记（resolved 后的地址）；
-  /// - spider 是 .js / .js.md5 → 下载并按 ;md5; 段或伴随 .md5 校验，
-  ///   之后与直给 .js/.md5 走同一条 [_finishSwap] 部署链；
-  /// - 其余（jar spider、无 spider、顶层不是对象）→ 明确报 config
-  ///   阶段错误并保持当前源，不假装成功。
-  /// 注意：部署的是 spider JS 本身，其 /config 返回的站点为准；
-  /// 配置 JSON 里 sites[] 各自独立 api 的形态不在此路径内（见说明）。
-  Future<void> _swapToJsonConfig(
-    SubscriptionEntry entry,
-    SubscriptionDescriptor descriptor,
-    void Function(String) setStage,
-  ) async {
-    setStage('config');
-    final configUrl = descriptor.jsonUrl ?? entry.address;
-    final resp = await http.get(Uri.parse(configUrl)).timeout(AppConfig.sourceDownloadTimeout);
-    if (resp.statusCode != 200) throw '配置 JSON 下载失败 HTTP ${resp.statusCode}';
-    Object? decoded;
-    try {
-      decoded = jsonDecode(resp.body);
-    } catch (_) {
-      throw '配置内容不是合法 JSON';
-    }
-    if (decoded is! Map<String, dynamic>) {
-      throw '配置 JSON 顶层不是对象（可能是订阅列表地址），无法从中提取 spider';
-    }
-    final spiderRaw = (decoded['spider'] ?? '').toString().trim();
-    if (spiderRaw.isEmpty) {
-      throw '配置 JSON 中没有 spider 字段，无法部署其 JS 源；'
-          '请改用该配置指向的 .js / .md5 地址添加';
-    }
-    final segments = spiderRaw
-        .split(';')
-        .map((s) => s.trim())
-        .where((s) => s.isNotEmpty)
-        .toList();
-    if (segments.isEmpty) throw '配置 spider 字段为空';
-    String? expectedMd5;
-    for (var i = 0; i + 1 < segments.length; i++) {
-      if (segments[i].toLowerCase() == 'md5') {
-        expectedMd5 = SubscriptionScriptCache.extractMd5(segments[i + 1]);
-      }
-    }
-    final resolved = Uri.parse(configUrl).resolve(segments.first).toString();
-    final spiderDesc = SubscriptionDescriptor.classify(resolved);
-    if (spiderDesc.kind == SubscriptionKind.py) {
-      setStage('python');
-      await _swapToPython(entry, spiderDesc);
-      return;
-    }
-    if (spiderDesc.kind != SubscriptionKind.js &&
-        spiderDesc.kind != SubscriptionKind.md5) {
-      throw '配置 spider 不是 JS 地址（$resolved），暂不支持（jar 等形态）';
-    }
-    setStage('download');
-    final jsUrl = spiderDesc.jsUrl ?? resolved;
-    final jsResp = await http.get(Uri.parse(jsUrl)).timeout(AppConfig.sourceDownloadTimeout);
-    if (jsResp.statusCode != 200) throw 'spider JS 下载失败 HTTP ${jsResp.statusCode}';
-    final bytes = Uint8List.fromList(jsResp.bodyBytes);
-    // R36：同样尽力下载 spider JS 的伴生 index.config.js（缺它源 start 崩溃）。
-    final configBytes = await _tryFetchSourceConfig(jsUrl);
-    if (expectedMd5 == null && spiderDesc.md5Url != null) {
-      setStage('md5');
-      if (spiderDesc.kind == SubscriptionKind.md5) {
-        // spider 直给 .md5：与订阅直给 .md5 同规，校验链断裂即中止。
-        final m = await http.get(Uri.parse(spiderDesc.md5Url!)).timeout(AppConfig.sourceDownloadTimeout);
-        if (m.statusCode != 200) {
-          throw 'spider 的 MD5 校验文件下载失败 HTTP ${m.statusCode}，已中止换源';
-        }
-        expectedMd5 = SubscriptionScriptCache.extractMd5(
-          String.fromCharCodes(m.bodyBytes),
-        );
-        if (expectedMd5 == null) {
-          throw 'spider 的 MD5 校验文件内容无效（未找到 32 位 md5），已中止换源';
-        }
-      } else {
-        // .js 的伴随 .md5 是尽力校验，失败不阻断（与订阅主路径一致）。
-        try {
-          final m = await http.get(Uri.parse(spiderDesc.md5Url!)).timeout(AppConfig.sourceDownloadTimeout);
-          if (m.statusCode == 200) {
-            expectedMd5 = SubscriptionScriptCache.extractMd5(
-              String.fromCharCodes(m.bodyBytes),
-            );
-          }
-        } catch (_) {
-          // 尽力而为：无伴随校验文件时靠脚本自证与验活兜底。
-        }
-      }
-    }
-    await _finishSwap(entry, bytes,
-        expectedMd5: expectedMd5, configBytes: configBytes, setStage: setStage);
-  }
-
-  /// R36：尽力下载 UZN 源的伴生 index.config.js。
-  ///
-  /// 写源规范中一个源由 index.js + 可选 index.config.js 组成，cat_host.js
-  /// 把 config 作为 start(config) 入参；smdl 这类源 start() 直接读
-  /// config.pans.list，缺 config 会 /load 500。派生规则：把 jsUrl 结尾的
-  /// `index.js`（或通用 `.js`）换成 `index.config.js`，保留 query/fragment。
-  /// 全程 fail-soft：404/网络错/超时都返回 null，绝不阻断主 js 换源。
-  static Future<Uint8List?> _tryFetchSourceConfig(String jsUrl) async {
-    try {
-      var pathPart = jsUrl;
-      var suffix = '';
-      for (final sep in const ['?', '#']) {
-        final i = pathPart.indexOf(sep);
-        if (i >= 0) {
-          suffix = pathPart.substring(i);
-          pathPart = pathPart.substring(0, i);
-          break;
-        }
-      }
-      final lowered = pathPart.toLowerCase();
-      String configPath;
-      if (lowered.endsWith('index.js')) {
-        configPath = pathPart.substring(0, pathPart.length - 8) + 'index.config.js';
-      } else if (lowered.endsWith('.js')) {
-        configPath = pathPart.substring(0, pathPart.length - 3) + '.config.js';
-      } else {
-        return null;
-      }
-      final resp = await http
-          .get(Uri.parse(configPath + suffix))
-          .timeout(AppConfig.sourceDownloadTimeout);
-      if (resp.statusCode != 200 || resp.bodyBytes.isEmpty) return null;
-      return Uint8List.fromList(resp.bodyBytes);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /// 换源后半段（JS 路径共用）：缓存落盘 → 引擎就绪 → SourceManager.swap。
-  ///
-  /// 成功才标 active（订阅侧与 Store 侧同时），失败一律不标——保证
-  /// 「当前使用」标记永远与实际部署的源一致（R30 一致性要求）。
-  /// SourceManager 返回的 error 已带 deploy/load/verify 阶段前缀，
-  /// 这里原样透出并记日志（旧版此分支不记日志，日志中心查不到）。
-  Future<void> _finishSwap(
-    SubscriptionEntry entry,
-    Uint8List bytes, {
-    String? expectedMd5,
-    Uint8List? configBytes,
-    void Function(String)? setStage,
-  }) async {
-    setStage?.call('cache');
-    // 校验后落盘（Y02：坏数据不落盘）。md5 mismatch 在此抛错，stage=cache。
-    // R36：伴存 index.config.js，冷启动恢复时按同一 md5 读出。
-    await _cache.store(data: bytes, address: entry.address,
-        expectedMd5: expectedMd5, configBytes: configBytes);
-
-    setStage?.call('engine');
-    // 首次换源前启动引擎（H05：仅此刻触碰 Node，非启动期）。
-    final ready = await AppRuntime.instance.bootstrap.ensureReady();
-    if (ready == null) throw '引擎启动失败（Node 宿主未就绪，详情见日志中心 bootstrap 条目）';
-
-    setStage?.call('deploy');
-    final manager = AppRuntime.instance.manager;
-    // R36：把伴生 config 作为 start(config) 入参传给引擎，修 smdl 缺 config 崩溃。
-    final result = await manager.swap(entry.id, bytes, configBytes: configBytes);
-    if (!mounted) return;
-    if (result.ok) {
-      _subscriptions?.setActive(entry.id);
-      AppRuntime.instance.store.setActiveSource(entry.id);
-      // R31：把本次部署成功的站点计数记回条目（manager.sites 在
-      // swap 返回前已同步更新），卡片可显示站点数 / 可搜索数。
-      _recordSiteCounts(entry.id, manager.sites);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('换源成功')),
-      );
-    } else {
-      AppLogger.instance.error(
-        '换源失败[stage=manager]: ${result.error}',
-        screen: '订阅',
-        operation: 'swap',
-      );
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('换源失败，已保持当前源：${result.error}')),
-      );
-    }
-  }
-
-  /// R28：PY 源登记流程（对齐 biecuile 的 PY 源用法：源文件先落地，
-  /// 再由 serious_python 宿主按路径加载）。
-  ///
-  /// Dart 侧能做的都在这里做完：下载 .py 落地缓存 → ping Python 桥确认
-  /// 运行时 → 运行时可用时把该源注册为当前站点清单（单个 PY 站点，
-  /// 搜索/详情/播放经 NodeCatClient 自动派发到 Python 桥）。
-  /// 运行时启动失败时明确失败并保持当前源，绝不假装换源成功——R29 起
-  /// serious_python 已接入（见包内 R29-修改说明.md），失败即解释器未就绪。
-  Future<void> _swapToPython(SubscriptionEntry entry, SubscriptionDescriptor descriptor) async {
-    final pyUrl = descriptor.pyUrl ?? entry.address;
-    final store = PyFileStore();
-    try {
-      await store.localPathForUrl(pyUrl);
-    } finally {
-      store.dispose();
-    }
-    final bridge = PythonBridge.instance;
-    final available = await bridge.probe();
-    if (!available) {
-      throw 'PY 运行时启动失败：.py 源已下载缓存，但 serious_python '
-          '解释器未能就绪，暂时无法启用（排查见 R29 说明）';
-    }
-    final site = Site(
-      key: 'py_${SubscriptionScriptCache.md5Hex(utf8.encode(pyUrl)).substring(0, 12)}',
-      name: entry.name,
-      api: pyUrl,
-      searchable: 1,
-      type: 3,
-    );
-    AppRuntime.instance.store.setSites(<Site>[site]);
-    _subscriptions?.setActive(entry.id);
-    AppRuntime.instance.store.setActiveSource(entry.id);
-    // R31：PY 源同样记站点计数（单站点），与 JS 路径一致。
-    _recordSiteCounts(entry.id, <Site>[site]);
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('PY 源已启用（Python ${bridge.pythonVersion}）')),
-    );
+    final subs = _subscriptions;
+    if (subs == null) return;
+    await _swapper.swap(context, entry, subs);
   }
 
   void _rename(SubscriptionEntry entry) {
@@ -1164,10 +867,10 @@ class _SourcesPageState extends State<SourcesPage> {
     final IconData icon;
     switch (kind) {
       case SubscriptionKind.md5:
-        icon = Icons.fingerprint;
+        icon = Icons.movie;
         break;
       case SubscriptionKind.js:
-        icon = Icons.javascript;
+        icon = Icons.movie;
         break;
       case SubscriptionKind.json:
         icon = Icons.data_object;

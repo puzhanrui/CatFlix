@@ -27,6 +27,10 @@ class SourceCategoryRail extends StatelessWidget {
       // 给右侧海报网格让出宽度（录屏对比实证）。
       width: 116,
       child: ListView.builder(
+        // R38 问题 1：底部 padding 16（与右侧网格同口径），最大滚动时
+        // 末行与 Home Indicator 之间留出可见黑隙；顶部不加（栏顶与网
+        // 格顶对齐）。
+        padding: const EdgeInsets.only(bottom: 16),
         itemCount: sites.length + 1,
         itemBuilder: (context, index) {
           if (index == 0) {

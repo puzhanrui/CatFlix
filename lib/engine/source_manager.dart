@@ -201,23 +201,42 @@ class SourceManager {
     final newPort = loaded.valueOr(0);
 
     // 3) 验活：/config 200 + JSON + 站点 key 非空（R30 起为轮询版，
-    // 总预算见 AppConfig.configProbeTotalTimeout，不再单次 3s 判死）。
-    final ready = await _probe.configReady(newPort);
-    if (!ready) {
+    // 基础预算见 AppConfig.configProbeTotalTimeout；R35 起自适应延期
+    // 至 configProbeMaxTotalTimeout，硬失败快停，见 SourceProbe）。
+    // R35：configReady 返回诊断而非 bool——失败时日志与 error 必须
+    // 带上判据（HTTP 状态/响应预览/原始-解析站点数），否则下一次
+    // 失败仍无法定位。回滚语义不变：unload 新源，保持旧 active。
+    final diagnosis = await _probe.configReady(newPort);
+    if (!diagnosis.ready) {
       // 失败分支：unload 新源，保持旧 active，绝不进 SafeMode。
       await _host.unload(id);
       await _bridge.deleteSourceDir(id, tmpDir: _tmpDir);
-      AppLogger.instance.error('换源失败[verify]: 新源 /config 验活失败，已回滚 diag=[${_probe.lastDiag}]', screen: '源管理', operation: 'swap');
+      AppLogger.instance.error(
+        '换源失败[verify]: 新源 /config 验活失败，已回滚'
+        '（port=$newPort，${diagnosis.logDetail}）',
+        screen: '源管理', operation: 'swap');
       return SwapResult(
         ok: false, oldId: oldId, newId: id,
-        error: 'verify: 新源 /config 验活失败（轮询超时内未返回合法站点清单）diag=[${_probe.lastDiag}]',
+        error: 'verify: ${diagnosis.shortReason}',
       );
     }
 
     // 4) 原子切换真相源 + 拉取新站点清单。
-    final siteMaps = await _probe.fetchSites(newPort);
+    // R38 O5：configReady 验活成功时已经解析过同一份 /config，
+    // 直接复用它带回的站点清单（diagnosis.sites），不再为同一份
+    // /config 再发一次 fetchSites。fetchSites 只作兜底：ready 要求
+    // 至少 1 条 Map 条目，理论上走不到；走到时仍按 R30 规则，空
+    // 清单即 verify 失败回滚。
+    var siteMaps = diagnosis.sites;
+    var sitesRaw = diagnosis.rawSiteCount;
+    var sitesParsed = diagnosis.parsedSiteCount;
+    if (siteMaps.isEmpty) {
+      final fetch = await _probe.fetchSites(newPort);
+      siteMaps = fetch.sites;
+      sitesRaw = fetch.rawCount;
+      sitesParsed = fetch.parsedCount;
+    }
     final newSites = siteMaps
-        .whereType<Map<String, dynamic>>()
         .map(Site.fromJson)
         .toList(growable: false);
     // R30：站点清单为空绝不提交切换。旧版 fetchSites 单次 3s 超时即
@@ -228,10 +247,14 @@ class SourceManager {
     if (newSites.isEmpty) {
       await _host.unload(id);
       await _bridge.deleteSourceDir(id, tmpDir: _tmpDir);
-      AppLogger.instance.error('换源失败[verify]: /config 站点清单为空，已回滚', screen: '源管理', operation: 'swap');
+      AppLogger.instance.error(
+        '换源失败[verify]: /config 站点清单为空，已回滚'
+        '（port=$newPort，原始 $sitesRaw 条，解析后 $sitesParsed 条）',
+        screen: '源管理', operation: 'swap');
       return SwapResult(
         ok: false, oldId: oldId, newId: id,
-        error: 'verify: /config 已就绪但站点清单为空，已保持当前源',
+        error: 'verify: /config 已就绪但站点清单为空'
+            '（原始 $sitesRaw 条，解析后 $sitesParsed 条），已保持当前源',
       );
     }
     _activeId = id;
@@ -245,13 +268,17 @@ class SourceManager {
       await _bridge.deleteSourceDir(oldId, tmpDir: _tmpDir);
     }
 
-    await _probe.detectConfigPath(newPort);
+    // R38 O4：配置页路径嗅探（detectConfigPath）不再在快照前 await——
+    // 它只决定配置页 WebView 打开哪个路径，最多拖 6s（2 路径 × 3s），
+    // 不应挡住换源成功的快照与提示。快照先发，嗅探后台补跑；用户点开
+    // 配置页前一般早已跑完，极端情况下读到旧值也只是回退默认 /website。
     _changed.add(SourceSnapshot(
       activeId: _activeId,
       activePort: _activePort,
       sites: _sites,
       generation: _generation,
     ));
+    unawaited(_probe.detectConfigPath(newPort));
     AppLogger.instance.info(
       '换源成功 $oldId -> $id @ $newPort, sites=${_sites.length}',
       screen: '源管理', operation: 'swap',

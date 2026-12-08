@@ -13,6 +13,9 @@ import '../../widgets/theme.dart';
 ///   逻辑与 v1 设置页上的「脚本缓存」行完全一致，只是从设置页主列
 ///   表移入本页（v1 行的 totalSizeBytes/formattedSize/clearCache
 ///   调用原样保留）。
+///   R38 追加：行副标题显示缓存源数（index.json 项数）+ 总大小；下方
+///   「已缓存的源」组逐条列 host、大小、缓存时间（只显示 host，完整
+///   地址可能带签名参数）；清空缓存后条目随之一并消失。
 /// - 搜索历史：SearchPage 以 SharedPreferences 键 search_history_v1
 ///   存的关键词列表（最多 20 条），显示实时条数 + 一键清除；清除后
 ///   搜索页下次打开重新读键，历史即为空。
@@ -29,6 +32,8 @@ class DataStoragePage extends StatefulWidget {
 class _DataStoragePageState extends State<DataStoragePage> {
   late final SubscriptionScriptCache _cache;
   String _cacheSize = '—';
+  int _cacheCount = 0;
+  List<Map<String, dynamic>> _cacheEntries = const <Map<String, dynamic>>[];
   int _historyCount = 0;
 
   @override
@@ -40,11 +45,14 @@ class _DataStoragePageState extends State<DataStoragePage> {
 
   Future<void> _refresh() async {
     final size = await _cache.totalSizeBytes();
+    final entries = await _cache.entries();
     final prefs = await SharedPreferences.getInstance();
     final history = prefs.getStringList(_historyKey) ?? <String>[];
     if (!mounted) return;
     setState(() {
       _cacheSize = _cache.formattedSize(size);
+      _cacheCount = entries.length;
+      _cacheEntries = entries;
       _historyCount = history.length;
     });
   }
@@ -93,7 +101,8 @@ class _DataStoragePageState extends State<DataStoragePage> {
                   color: const Color(0xFFAF52DE),
                   icon: Icons.storage,
                   title: '脚本缓存',
-                  subtitle: '订阅下发的源脚本字节，当前 $_cacheSize',
+                  subtitle:
+                      '订阅下发的源脚本字节，当前 $_cacheCount 个源 · 共 $_cacheSize',
                   trailing: TextButton(
                     onPressed: _clearCache,
                     child: const Text('清除'),
@@ -113,9 +122,57 @@ class _DataStoragePageState extends State<DataStoragePage> {
               ],
             ),
           ),
+          _buildSectionHeader('已缓存的源'),
+          if (_cacheEntries.isEmpty)
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 2, 16, 0),
+              child: Text(
+                '暂无缓存：换源成功后这里会列出已缓存的源（地址 host、大小、缓存时间）。',
+                style: TextStyle(color: Colors.grey, fontSize: 12),
+              ),
+            )
+          else
+            Container(
+              decoration: BoxDecoration(
+                color: _surfaceColor(),
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: Column(
+                children: [
+                  for (var i = 0; i < _cacheEntries.length; i++) ...[
+                    if (i > 0) const Divider(height: 1, indent: 72, endIndent: 0),
+                    _buildRow(
+                      color: const Color(0xFFAF52DE),
+                      icon: Icons.description,
+                      title: _cacheHost(
+                        _cacheEntries[i]['address']?.toString() ?? '',
+                      ),
+                      subtitle:
+                          '${_cache.formattedSize(_cacheEntries[i]['size'] as int? ?? 0)} · 缓存于 ${_formatCachedAt(_cacheEntries[i]['ts']?.toString() ?? '')}',
+                      trailing: const SizedBox.shrink(),
+                    ),
+                  ],
+                ],
+              ),
+            ),
         ],
       ),
     );
+  }
+
+  /// index.json 的 ts 是 UTC ISO 字符串，转本地时间只取到分钟。
+  /// 解析失败时原样截断前 16 字符，绝不抛错。
+  String _formatCachedAt(String ts) {
+    final dt = DateTime.tryParse(ts)?.toLocal();
+    if (dt == null) return ts.length > 16 ? ts.substring(0, 16) : ts;
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${dt.year}-${two(dt.month)}-${two(dt.day)} ${two(dt.hour)}:${two(dt.minute)}';
+  }
+
+  /// 缓存条目只展示地址的 host：完整地址可能带签名参数，绝不显示。
+  String _cacheHost(String address) {
+    final host = Uri.tryParse(address)?.host ?? '';
+    return host.isEmpty ? '未知地址' : host;
   }
 
   Widget _buildSectionHeader(String text) {

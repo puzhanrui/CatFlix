@@ -1,8 +1,248 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show SocketException;
 
 import 'package:http/http.dart' as http;
 
 import '../core/config/app_config.dart';
+import '../core/logging/app_logger.dart';
+
+/// 单次 /config 尝试的判据（R35 诊断用）。
+///
+/// 「未就绪」与「硬失败」分开：未就绪（timeout / connectionError /
+/// httpError / empty）值得继续轮询；硬失败（badJson / badShape /
+/// allFiltered）是服务端事实，轮询不会改变，直接停。
+enum ConfigProbeOutcome {
+  /// 200 + JSON Map + video.sites 含至少一个 Map 条目。
+  ready,
+
+  /// 单次超时内无响应。回环上超时意味着 TCP 已建立、源服务器已监听，
+  /// 只是 /config 处理器未在预算内返回（慢首调/远端拉取/处理器挂起），
+  /// 故计为「有回音」，可触发自适应延期。
+  timeout,
+
+  /// 连接层失败（连接被拒/连接中断/其它 socket 异常）。
+  /// 其中 ClientException 表示连接曾建立后断开，计为「有回音」；
+  /// SocketException（典型为连接被拒）表示上报端口根本无服务监听，
+  /// 不计回音——延期无意义。
+  connectionError,
+
+  /// 收到 HTTP 响应但状态非 200（404=路由未注册、500=处理器抛错…）。
+  httpError,
+
+  /// 200 但 body 不是合法 JSON 对象。
+  badJson,
+
+  /// 200 + 合法 JSON，但 video.sites 缺失或为空（蜘蛛尚未就绪、
+  /// 或本站点全部落在其它桶、或首跑远端同步未完成）。
+  empty,
+
+  /// video.sites 非空，但条目全不是 Map（解析后 0 条）。
+  allFiltered,
+
+  /// 200 + 合法 JSON，但形状错误且轮询无法修复
+  /// （video 不是对象，或 sites 存在但不是数组）。
+  badShape;
+
+  /// 轮询无法修复的硬失败：命中即停，不等预算耗尽。
+  bool get isDefinitiveInvalid =>
+      this == badJson || this == badShape || this == allFiltered;
+
+  /// 该次尝试是否证明源服务器活着（收到 HTTP 响应 / 已建立连接）。
+  bool get sawSignOfLife =>
+      this == timeout ||
+      this == httpError ||
+      this == badJson ||
+      this == empty ||
+      this == allFiltered ||
+      this == badShape;
+}
+
+/// R35：一次 /config 验活的完整诊断（替代原来的 bool）。
+///
+/// 失败时调用方（SourceManager）把 [logDetail] 记入 AppLogger、
+/// 把 [shortReason] 放进 SwapResult.error，资源页 SnackBar 由此
+/// 透出。不含任何源地址、凭证或完整响应体：[bodyPreview] 只取
+/// 前 300 字符并经脱敏（AppLogger.redact + 屏蔽 URL 内嵌凭证）。
+class ConfigProbeDiagnosis {
+  const ConfigProbeDiagnosis({
+    required this.ready,
+    required this.outcome,
+    required this.attempts,
+    required this.elapsed,
+    required this.extended,
+    this.statusCode,
+    this.bodyBytes = 0,
+    this.bodyPreview = '',
+    this.topLevelKeys = const <String>[],
+    this.rawSiteCount = 0,
+    this.parsedSiteCount = 0,
+    this.sites = const <Map<String, dynamic>>[],
+    this.otherBuckets = const <String, int>{},
+    this.shapeDetail,
+    this.error,
+  });
+
+  final bool ready;
+  final ConfigProbeOutcome outcome;
+  final int attempts;
+  final Duration elapsed;
+
+  /// 是否动用了自适应延期（基础预算 12s 之外继续轮询）。
+  final bool extended;
+
+  /// 最后一次尝试的 HTTP 状态；无连接时为 null。
+  final int? statusCode;
+
+  /// 最后一次响应体字节数；无响应时为 0。
+  final int bodyBytes;
+
+  /// 最后一次响应体脱敏预览（≤300 字符）。
+  final String bodyPreview;
+
+  /// 最后一次 JSON 体的顶层 key（如 [video, read, comic, …]）。
+  final List<String> topLevelKeys;
+
+  /// video.sites 原始条目数。
+  final int rawSiteCount;
+
+  /// 其中 Map 条目数（即能解析为 Site 的条目数）。
+  final int parsedSiteCount;
+
+  /// R38 O5：最后一次尝试解析出的 Map 条目本身（ready 时非空）。
+  /// SourceManager 直接复用它，不再为同一份 /config 再发一次
+  /// fetchSites；未就绪时为空，调用方不得使用。
+  final List<Map<String, dynamic>> sites;
+
+  /// 除 video 外各桶的站点数（如 read/comic/music/pan），
+  /// 用于判断「本站点是否根本不在 video 桶」。
+  final Map<String, int> otherBuckets;
+
+  /// badShape 时的具体形状问题（如 'video.sites 不是数组'）。
+  final String? shapeDetail;
+
+  /// 连接/超时类错误的简短描述（已脱敏，不含地址）。
+  final String? error;
+
+  String get _elapsedSecs =>
+      (elapsed.inMilliseconds / 1000).toStringAsFixed(1);
+
+  /// 供 SnackBar / SwapResult.error 的一句话摘要（不含敏感信息）。
+  String get shortReason {
+    switch (outcome) {
+      case ConfigProbeOutcome.ready:
+        return '/config 已就绪';
+      case ConfigProbeOutcome.timeout:
+        return '/config 响应超时（$attempts 次尝试，${_elapsedSecs}s）';
+      case ConfigProbeOutcome.connectionError:
+        return '/config 连接失败（$attempts 次尝试，${_elapsedSecs}s）：上报端口无服务监听';
+      case ConfigProbeOutcome.httpError:
+        return '/config 返回 HTTP $statusCode（$attempts 次尝试，${_elapsedSecs}s）';
+      case ConfigProbeOutcome.badJson:
+        return '/config 返回非 JSON（$attempts 次尝试，${_elapsedSecs}s）';
+      case ConfigProbeOutcome.empty:
+        return '/config 返回 0 站点（$attempts 次尝试，${_elapsedSecs}s）';
+      case ConfigProbeOutcome.allFiltered:
+        return '/config 返回 0 站点（原始 $rawSiteCount 条，解析后 0 条）';
+      case ConfigProbeOutcome.badShape:
+        return '/config 形状错误：${shapeDetail ?? '未知'}（$attempts 次尝试）';
+    }
+  }
+
+  /// 供 AppLogger 的完整诊断行（只含已实际观测到的字段）。
+  String get logDetail {
+    final parts = <String>[
+      '原因=${outcome.name}',
+      '尝试 $attempts 次',
+      '耗时 ${_elapsedSecs}s',
+    ];
+    if (extended) parts.add('已自适应延期至 30s 上限');
+    if (statusCode != null) {
+      parts.add('HTTP 状态 $statusCode');
+    } else {
+      parts.add('无 HTTP 响应');
+    }
+    if (bodyBytes > 0) parts.add('响应 $bodyBytes B');
+    if (bodyPreview.isNotEmpty) parts.add('预览：$bodyPreview');
+    if (topLevelKeys.isNotEmpty) {
+      parts.add('顶层 keys：${topLevelKeys.join(',')}');
+    }
+    parts.add('原始 $rawSiteCount 条/解析后 $parsedSiteCount 条');
+    if (otherBuckets.isNotEmpty) {
+      parts.add(
+        '其它桶：${otherBuckets.entries.map((e) => '${e.key}=${e.value}').join(',')}',
+      );
+    }
+    if (error != null && error!.isNotEmpty) parts.add('错误：$error');
+    return parts.join('，');
+  }
+}
+
+/// R35：fetchSites 的返回（含原始/解析计数，供验活第二分支诊断）。
+class FetchSitesResult {
+  const FetchSitesResult({
+    required this.sites,
+    required this.rawCount,
+    required this.parsedCount,
+    required this.lastOutcome,
+    required this.attempts,
+  });
+
+  /// 解析出的 Map 条目（调用方再经 Site.fromJson 转换）。
+  final List<Map<String, dynamic>> sites;
+  final int rawCount;
+  final int parsedCount;
+  final ConfigProbeOutcome lastOutcome;
+  final int attempts;
+}
+
+/// 单次尝试的内部记录（不直接对外，只由 configReady/fetchSites 汇总）。
+class _ConfigAttempt {
+  const _ConfigAttempt({
+    required this.outcome,
+    required this.sawSignOfLife,
+    this.statusCode,
+    this.bodyBytes = 0,
+    this.bodyPreview = '',
+    this.topLevelKeys = const <String>[],
+    this.rawSiteCount = 0,
+    this.parsedSiteCount = 0,
+    this.parsedSites = const <Map<String, dynamic>>[],
+    this.otherBuckets = const <String, int>{},
+    this.shapeDetail,
+    this.error,
+  });
+
+  final ConfigProbeOutcome outcome;
+  final bool sawSignOfLife;
+  final int? statusCode;
+  final int bodyBytes;
+  final String bodyPreview;
+  final List<String> topLevelKeys;
+  final int rawSiteCount;
+  final int parsedSiteCount;
+  final List<Map<String, dynamic>> parsedSites;
+  final Map<String, int> otherBuckets;
+  final String? shapeDetail;
+  final String? error;
+}
+
+/// video.sites 的形状提取结果（_hasSites 的 R35 替代品：同时给计数）。
+class _SitesExtraction {
+  const _SitesExtraction({
+    required this.kind,
+    this.shapeDetail,
+    this.raw = 0,
+    this.parsed = const <Map<String, dynamic>>[],
+    this.otherBuckets = const <String, int>{},
+  });
+
+  final ConfigProbeOutcome kind;
+  final String? shapeDetail;
+  final int raw;
+  final List<Map<String, dynamic>> parsed;
+  final Map<String, int> otherBuckets;
+}
 
 /// 源业务端点探针（照 v63 SourceProbe / SourceConfigView 行为）。
 ///
@@ -14,9 +254,11 @@ class SourceProbe {
   final http.Client _client;
   String _configPath = '/website';
 
-  /// R37 诊断：最近一次 configReady 轮询的观测摘要（端口 + 每次 /config 的
-  /// HTTP 状态/异常），供换源失败日志打印，定位「真机 verify 失败但本地正常」
-  /// 这类问题。纯观测、不参与判据；每次 configReady 开始时清空。
+  /// R37 诊断意图的延续：最近一次 configReady 轮询的观测摘要。
+  /// R35 结构化诊断已取代逐次拼接的 _lastDiag 串；为保留「换源失败
+  /// 日志能一眼看到观测」这一意图，这里存最后一次诊断的 logDetail，
+  /// 与 R37 的 `diag=[...]` 用法对应（SourceManager 已改用 diagnosis
+  /// 本身，本字段只作兼容/排障入口）。
   String _lastDiag = '';
   String get lastDiag => _lastDiag;
 
@@ -36,63 +278,285 @@ class SourceProbe {
     }
   }
 
-  /// 单次尝试取 /config 并解析为 JSON 对象；任何失败返回 null（不抛）。
-  Future<Map<String, dynamic>?> _tryFetchConfig(int port) async {
+  /// 响应体预览脱敏：屏蔽 URL 内嵌凭证（user:pass@host），再走
+  /// AppLogger.redact（token/cookie/apikey 等键值），最后单行化并
+  /// 截断到 300 字符。预览只用于诊断日志，绝不含完整响应体。
+  static String _scrubPreview(String body) {
+    var out = body.replaceAllMapped(
+      RegExp(r'://[^/"\s]*:[^/"\s@]*@'),
+      (_) => '://***@',
+    );
+    out = AppLogger.redact(out);
+    out = out.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (out.length > 300) return '${out.substring(0, 300)}…';
+    return out;
+  }
+
+  /// 除 video 外各桶的站点数（read/comic/music/pan）。
+  /// video.sites 为空时，它能区分「蜘蛛未就绪」（各桶全 0）
+  /// 与「本站点根本不在 video 桶」（某桶非 0）。
+  static Map<String, int> _otherBuckets(Map<String, dynamic> body) {
+    final out = <String, int>{};
+    for (final bucket in const ['read', 'comic', 'music', 'pan']) {
+      final v = body[bucket];
+      if (v is Map && v['sites'] is List) {
+        out[bucket] = (v['sites'] as List).length;
+      }
+    }
+    return out;
+  }
+
+  /// video.sites 形状提取（R35：替代 _hasSites 的 bool 判据）。
+  ///
+  /// 唯一合法形状是唐三实测 + v63 解码口共同确认的
+  /// `video.sites[]`（见 NodeCatClient.ConfigResponse）：
+  /// 顶层 `sites`、`data.sites` 等其它嵌套一律不认——两处参考实现
+  /// 都没有这种形状，认了等于把一次「形状错误」误判成「就绪」。
+  /// 若某源确实返回其它形状，诊断日志的顶层 keys 与预览会直接
+  /// 暴露它，再凭证据加分支，而不是现在凭空猜。
+  static _SitesExtraction _extractSites(Map<String, dynamic> body) {
+    final other = _otherBuckets(body);
+    final video = body['video'];
+    if (video == null) {
+      return _SitesExtraction(
+        kind: ConfigProbeOutcome.empty,
+        otherBuckets: other,
+      );
+    }
+    if (video is! Map) {
+      return _SitesExtraction(
+        kind: ConfigProbeOutcome.badShape,
+        shapeDetail: 'video 不是对象',
+        otherBuckets: other,
+      );
+    }
+    final sites = video['sites'];
+    if (sites == null) {
+      return _SitesExtraction(
+        kind: ConfigProbeOutcome.empty,
+        otherBuckets: other,
+      );
+    }
+    if (sites is! List) {
+      return _SitesExtraction(
+        kind: ConfigProbeOutcome.badShape,
+        shapeDetail: 'video.sites 不是数组',
+        otherBuckets: other,
+      );
+    }
+    final raw = sites.length;
+    final parsed = sites.whereType<Map<String, dynamic>>().toList();
+    if (raw == 0) {
+      return _SitesExtraction(
+        kind: ConfigProbeOutcome.empty,
+        otherBuckets: other,
+      );
+    }
+    if (parsed.isEmpty) {
+      return _SitesExtraction(
+        kind: ConfigProbeOutcome.allFiltered,
+        raw: raw,
+        otherBuckets: other,
+      );
+    }
+    return _SitesExtraction(
+      kind: ConfigProbeOutcome.ready,
+      raw: raw,
+      parsed: parsed,
+      otherBuckets: other,
+    );
+  }
+
+  /// 单次尝试取 /config 并分类判据；任何失败都返回一条记录，不抛。
+  ///
+  /// R35：旧版 _tryFetchConfig 把所有失败吞成 null，调用方无法区分
+  /// 「服务器死了」「处理器超时」「500」「空站点」「形状错误」——
+  /// 换源失败的根因全靠猜。现每次尝试都记录：HTTP 状态、响应字节数、
+  /// 脱敏预览、顶层 keys、原始/解析站点数、其它桶计数。
+  Future<_ConfigAttempt> _fetchConfigAttempt(
+    int port, {
+    required Duration timeout,
+  }) async {
     try {
       final resp = await _client
           .get(_uri(port, '/config'))
-          .timeout(AppConfig.configProbeTimeout);
+          .timeout(timeout);
+      final bodyBytes = resp.bodyBytes.length;
+      final preview = _scrubPreview(resp.body);
       if (resp.statusCode != 200) {
-        _lastDiag += ' http=${resp.statusCode}';
-        return null;
+        return _ConfigAttempt(
+          outcome: ConfigProbeOutcome.httpError,
+          sawSignOfLife: true,
+          statusCode: resp.statusCode,
+          bodyBytes: bodyBytes,
+          bodyPreview: preview,
+        );
       }
-      if (!isValidJSON(resp.body)) {
-        _lastDiag += ' http=200:nonjson(${resp.body.length}b)';
-        return null;
+      Map<String, dynamic>? decoded;
+      try {
+        final d = jsonDecode(resp.body);
+        if (d is Map<String, dynamic>) decoded = d;
+      } catch (_) {
+        decoded = null;
       }
-      final decoded = jsonDecode(resp.body);
-      if (decoded is! Map<String, dynamic>) {
-        _lastDiag += ' http=200:notmap';
-        return null;
+      if (decoded == null) {
+        return _ConfigAttempt(
+          outcome: ConfigProbeOutcome.badJson,
+          sawSignOfLife: true,
+          statusCode: resp.statusCode,
+          bodyBytes: bodyBytes,
+          bodyPreview: preview,
+        );
       }
-      // 记录是否含 sites，便于区分「连不上」与「连上但站点为空」。
-      final video = decoded['video'];
-      final sites = video is Map ? video['sites'] : null;
-      _lastDiag += ' http=200:sites=${(sites is List) ? sites.length : 'none'}';
-      return decoded;
+      final shape = _extractSites(decoded);
+      return _ConfigAttempt(
+        outcome: shape.kind,
+        sawSignOfLife: shape.kind.sawSignOfLife,
+        statusCode: resp.statusCode,
+        bodyBytes: bodyBytes,
+        bodyPreview: preview,
+        topLevelKeys: decoded.keys.toList(),
+        rawSiteCount: shape.raw,
+        parsedSiteCount: shape.parsed.length,
+        parsedSites: shape.parsed,
+        otherBuckets: shape.otherBuckets,
+        shapeDetail: shape.shapeDetail,
+      );
+    } on TimeoutException {
+      // 回环上超时 = TCP 已建立、源服务器已监听，只是 /config 处理器
+      // 未在单次预算内返回（慢首调/远端拉取/处理器挂起）。
+      return const _ConfigAttempt(
+        outcome: ConfigProbeOutcome.timeout,
+        sawSignOfLife: true,
+        error: '单次超时内无响应',
+      );
+    } on http.ClientException catch (e) {
+      // 连接曾建立后断开（如处理器崩溃导致连接中断），计为有回音。
+      return _ConfigAttempt(
+        outcome: ConfigProbeOutcome.connectionError,
+        sawSignOfLife: true,
+        error: '连接中断：${e.message}',
+      );
+    } on SocketException catch (e) {
+      // 典型为连接被拒：上报端口无服务监听（Worker 已退出/端口不对）。
+      return _ConfigAttempt(
+        outcome: ConfigProbeOutcome.connectionError,
+        sawSignOfLife: false,
+        error: '连接失败：${e.message}',
+      );
     } catch (e) {
-      _lastDiag += ' err=${e.runtimeType}';
-      return null;
+      return _ConfigAttempt(
+        outcome: ConfigProbeOutcome.connectionError,
+        sawSignOfLife: false,
+        error: '$e',
+      );
     }
   }
 
-  static bool _hasSites(Map<String, dynamic> body) {
-    final video = body['video'];
-    if (video is! Map) return false;
-    final sites = video['sites'];
-    return sites is List && sites.isNotEmpty;
-  }
-
-  /// 换源验活：/config 200 + JSON 合法 + video.sites[] 非空。
+  /// 换源验活：/config 200 + JSON 合法 + video.sites[] 含至少一个 Map 条目。
   /// 站点 key 集合非空才认为新源可用（PRD G1/G2）。
   ///
   /// R30 修复：旧版只做**单次**尝试、单次超时 3s。真实猫源的 /config
   /// 首调常要现拉远程配置/站点数据，冷启动普遍慢于 3s，单次判死是
   /// 「换源失败」在真机上的主要成因之一。v63 Swift 探针本就是轮询
   /// （200ms 间隔 × 10s 总超时，见 CatFlix/SourceProbe.swift），Flutter
-  /// 初版把轮询丢了属回归。现恢复轮询：总预算
+  /// 初版把轮询丢了属回归。现恢复轮询：基础预算
   /// [AppConfig.configProbeTotalTimeout] 内按
   /// [AppConfig.configProbeInterval] 重试，判据本身不变。
-  Future<bool> configReady(int port) async {
-    _lastDiag = 'port=$port';
-    final deadline =
-        DateTime.now().add(AppConfig.configProbeTotalTimeout);
+  ///
+  /// R35：轮询改为自适应预算 + 硬失败快停 + 全程诊断（替代 bool）。
+  /// - 单次超时 3s → 10s（[AppConfig.configProbeTimeout]）：慢首调
+  ///   应在一次尝试内答完，而不是每次都在同一位置被截断。
+  /// - 基础预算 12s 不变；12s 到时若尝试全程无任何回音（连接被拒）
+  ///   即停，不空耗；若持续收到回音（HTTP 响应 / 已建立连接后超时），
+  ///   说明源服务器活着但尚未就绪，预算延至 30s
+  ///   （[AppConfig.configProbeMaxTotalTimeout]，与下载超时同量级）。
+  /// - 硬失败（非 JSON / video.sites 类型错误 / 站点全被过滤）立即停：
+  ///   这些是服务端事实，轮询不会改变。
+  /// - _hasSites 的旧 bool 判据收紧为「至少一个 Map 条目」：旧版只看
+  ///   List 非空，一份全是非 Map 条目的清单会被判「就绪」，随后
+  ///   fetchSites 过滤成空才在第二分支失败——两处判据分叉，诊断
+  ///   失真。现两处用同一提取（[_extractSites]）。
+  Future<ConfigProbeDiagnosis> configReady(int port) async {
+    final startedAt = DateTime.now();
+    final baseDeadline =
+        startedAt.add(AppConfig.configProbeTotalTimeout);
+    final maxDeadline =
+        startedAt.add(AppConfig.configProbeMaxTotalTimeout);
+    var attempts = 0;
+    var sawSignOfLife = false;
+    var extended = false;
+    _ConfigAttempt? last;
     while (true) {
-      final body = await _tryFetchConfig(port);
-      if (body != null && _hasSites(body)) return true;
-      if (DateTime.now().isAfter(deadline)) return false;
+      attempts++;
+      last = await _fetchConfigAttempt(
+        port,
+        timeout: AppConfig.configProbeTimeout,
+      );
+      if (last.outcome == ConfigProbeOutcome.ready) {
+        return _diagnosis(
+          ready: true,
+          last: last,
+          attempts: attempts,
+          startedAt: startedAt,
+          extended: extended,
+        );
+      }
+      if (last.outcome.isDefinitiveInvalid) {
+        return _diagnosis(
+          ready: false,
+          last: last,
+          attempts: attempts,
+          startedAt: startedAt,
+          extended: extended,
+        );
+      }
+      if (last.sawSignOfLife) sawSignOfLife = true;
+      final now = DateTime.now();
+      if (now.isAfter(baseDeadline) && sawSignOfLife) {
+        extended = true;
+      }
+      final deadline = sawSignOfLife ? maxDeadline : baseDeadline;
+      if (now.isAfter(deadline)) {
+        return _diagnosis(
+          ready: false,
+          last: last,
+          attempts: attempts,
+          startedAt: startedAt,
+          extended: extended,
+        );
+      }
       await Future<void>.delayed(AppConfig.configProbeInterval);
     }
+  }
+
+  ConfigProbeDiagnosis _diagnosis({
+    required bool ready,
+    required _ConfigAttempt last,
+    required int attempts,
+    required DateTime startedAt,
+    required bool extended,
+  }) {
+    final d = ConfigProbeDiagnosis(
+      ready: ready,
+      outcome: last.outcome,
+      attempts: attempts,
+      elapsed: DateTime.now().difference(startedAt),
+      extended: extended,
+      statusCode: last.statusCode,
+      bodyBytes: last.bodyBytes,
+      bodyPreview: last.bodyPreview,
+      topLevelKeys: last.topLevelKeys,
+      rawSiteCount: last.rawSiteCount,
+      parsedSiteCount: last.parsedSiteCount,
+      sites: last.parsedSites,
+      otherBuckets: last.otherBuckets,
+      shapeDetail: last.shapeDetail,
+      error: last.error,
+    );
+    // R37 诊断意图：最近一次观测摘要（供 lastDiag 排障入口）。
+    _lastDiag = d.logDetail;
+    return d;
   }
 
   /// 读取 /config 站点清单（换源成功后菜单刷新用）。
@@ -102,33 +566,63 @@ class SourceProbe {
   /// 重试（最多 4 次，间隔 800ms），拿到第一份非空清单即返回；
   /// 全部尝试后仍为空才返回最后一次解析结果（可能为空，调用方
   /// SourceManager 会据此判定 verify 阶段失败并回滚，不再静默）。
-  Future<List<dynamic>> fetchSites(int port) async {
-    List<dynamic> last = const [];
+  ///
+  /// R35：返回 [FetchSitesResult]（含原始/解析计数与最后判据），
+  /// 不再只回一个 List——调用方空清单分支的诊断（原始 N 条，
+  /// 解析后 M 条）就靠它。单次超时改用 [AppConfig.configFetchTimeout]
+  /// （5s）：此时服务器已被 configReady 证实就绪，重读只是取同一份
+  /// /config，不必再给 10s。硬失败（badJson/badShape/allFiltered）
+  /// 提前停，不必等满 4 次。
+  Future<FetchSitesResult> fetchSites(int port) async {
+    var lastRaw = 0;
+    var lastParsed = 0;
+    var lastOutcome = ConfigProbeOutcome.empty;
+    var attempts = 0;
     for (var attempt = 0; attempt < 4; attempt++) {
       if (attempt > 0) {
         await Future<void>.delayed(const Duration(milliseconds: 800));
       }
-      final body = await _tryFetchConfig(port);
-      if (body == null) continue;
-      final video = body['video'];
-      if (video is Map && video['sites'] is List) {
-        last = (video['sites'] as List)
-            .whereType<Map<String, dynamic>>()
-            .toList();
-        if (last.isNotEmpty) return last;
+      attempts++;
+      final a = await _fetchConfigAttempt(
+        port,
+        timeout: AppConfig.configFetchTimeout,
+      );
+      lastOutcome = a.outcome;
+      lastRaw = a.rawSiteCount;
+      lastParsed = a.parsedSiteCount;
+      if (a.outcome == ConfigProbeOutcome.ready) {
+        return FetchSitesResult(
+          sites: a.parsedSites,
+          rawCount: a.rawSiteCount,
+          parsedCount: a.parsedSiteCount,
+          lastOutcome: a.outcome,
+          attempts: attempts,
+        );
       }
+      if (a.outcome.isDefinitiveInvalid) break;
     }
-    return last;
+    return FetchSitesResult(
+      sites: const <Map<String, dynamic>>[],
+      rawCount: lastRaw,
+      parsedCount: lastParsed,
+      lastOutcome: lastOutcome,
+      attempts: attempts,
+    );
   }
 
   /// 依次探测 /website、/，取第一个 200 + text/html + body 含 <html/<!doctype；
   /// 都不命中回退 /website（照 v63 SourceConfigView.detectConfigPath）。
+  ///
+  /// R35：单次超时固定 3s，不复用 [AppConfig.configProbeTimeout]
+  /// （已放宽到 10s）。这里是换源成功后的配置页路径嗅探，任一路径
+  /// 10s 不答会把成功快照拖后最多 20s；3s 足够区分「有页面」与「无页面」。
   Future<String> detectConfigPath(int port) async {
+    const probeTimeout = Duration(seconds: 3);
     for (final path in const ['/website', '/']) {
       try {
         final resp = await _client
             .get(_uri(port, path), headers: {'cache-control': 'no-cache'})
-            .timeout(AppConfig.configProbeTimeout);
+            .timeout(probeTimeout);
         if (resp.statusCode != 200) continue;
         final contentType = resp.headers['content-type'] ?? '';
         if (!contentType.toLowerCase().contains('text/html')) continue;

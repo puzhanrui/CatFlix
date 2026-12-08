@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 
@@ -9,9 +10,15 @@ import '../../core/models/play_result.dart';
 import '../../core/models/site.dart';
 import '../../core/models/video_item.dart';
 import '../../data/store.dart';
+import '../../data/user_library.dart';
 import '../../engine/runtime.dart';
+import '../../services/trakt/trakt_models.dart';
+import '../../services/trakt/trakt_service.dart';
 import '../../widgets/empty_state.dart';
+import '../../widgets/theme.dart';
 import '../player/player_page.dart';
+import '../trakt/trakt_sheet.dart';
+import '../home/home_page.dart' show picHeadersFor;
 import '../match/match_group.dart';
 import '../search/search_page.dart';
 
@@ -76,16 +83,18 @@ class _SkeletonBarState extends State<_SkeletonBar>
   }
 }
 
-/// 影片详情页（R14/R19）：一步进入，封面 + 元信息 + 简介 + 线路/剧集选择。
+/// 影片详情页（R14/R19 结构，R34 按 biecuile 37 秒录像重排版）：
+/// 模糊海报通底 + 大标题 + 豆瓣评分芯片 + 元信息行 + 2 行简介 +
+/// 深色胶囊播放按钮 + 搜索/收藏/日历/… 四圆钮 + 选集（线路胶囊 /
+/// 列表·方块切换 / 正序·倒序 / 20 集一页的范围胶囊 / 剧集行或 4 列方块）
+/// + 演员阵容 + 分类 + 播放线路弹层 + 追更日历弹层。
 ///
-/// R19（UI 对齐）：仅调整观感与信息架构，照抄 MiraPlay 详情页七项布局，
-/// 不触碰 generation/session 竞态隔离、flag/展示串隔离与 R18 播放逻辑。
-/// 探测策略（用户确认「只显示点击的源」+ 真机并发风暴实测驱动）：
-///   - 只对被点击的 target 这一个源 detail→play：target 自带该源正确 siteKey + id，
-///     绝不混入其他源、不再对全源重复 search（那是 R13 真机全 500 的根因）。
-///   - 并发/软截止参数保留（单源下自然只有 1 个），无空转。
-///   - detail 一次同时产出元信息与线路，元信息用首个成功源回填。
-///   - 明确区分「源不可用（500/403/超时）」与「该片无线路（detail 200 但无线路）」。
+/// R34 之前是 MiraPlay 式布局（白底大播放按钮 + 横滑资源卡片 + 线路下拉）；
+/// 探测/播放逻辑（generation/session 隔离、flag/展示串隔离、R18 卡片
+/// 兜底、R30 换源链）一律未动，只换了展示层与新增的选集/弹层状态。
+/// 收藏/追剧不再是本地 State：经 UserLibrary 持久化（SharedPreferences），
+/// 我的页三表即读它。下载、投屏、评论、剧照：CatFlix 无此功能，
+/// 本页不画死按钮（见 R34 说明「诚实映射」）。
 class VideoDetailPage extends StatefulWidget {
   const VideoDetailPage({super.key, required this.store, required this.target});
 
@@ -112,18 +121,19 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   /// 会失败，但 detail 已给出资源，仍应展示卡片供点击时再 play。
   final List<ResourceCard> _cards = <ResourceCard>[];
 
-  /// 当前卡片网格选中的线路名（"全部"用空串表示）。
-  String _selectedCardLine = '';
   VideoDetailInfo? _info;
   bool _loading = false;
   bool _sourceError = false; // 探测到源不可用（区别于片子本身无线路）
 
-  // ---- R19：纯 UI 观感状态，均不参与 generation/session 探测与播放逻辑 ----
+  // ---- R34：biecuile 详情页纯 UI 状态，均不参与 generation/session 探测与播放逻辑 ----
   bool _descExpanded = false; // 简介展开/收起
-  bool _favorite = false; // 本地收藏态（Store 暂无收藏机制，不做持久化）
-  int _activeCardIndex = 0; // 线路区「上一集/下一集」的轻量游标
-  // R20：横滑卡片列表的控制器，仅供「上一集/下一集」滚动联动，不参与任何播放逻辑。
-  final ScrollController _cardScrollController = ScrollController();
+  int _selectedLine = 0; // 当前线路（info.lines 下标）
+  int _rangePage = 0; // 当前范围页（20 集一页）
+  bool _gridView = false; // 方块视图（true）/ 列表视图（false）
+  bool _descending = false; // 倒序（true）/ 正序（false）
+  bool _favorite = false; // R34：UserLibrary 持久化收藏态
+  bool _following = false; // R34：UserLibrary 持久化追剧态
+  final GlobalKey _moreButtonKey = GlobalKey(); // 「…」菜单锚点
 
   int _generation = 0;
   _DetailSession? _session;
@@ -131,6 +141,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   @override
   void initState() {
     super.initState();
+    final key = UserLibrary.keyFor(widget.target);
+    _favorite = UserLibrary.instance.isFavorite(key);
+    _following = UserLibrary.instance.isFollowing(key);
     _load();
   }
 
@@ -145,7 +158,6 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       session.client.dispose();
       _session = null;
     }
-    _cardScrollController.dispose();
     super.dispose();
   }
 
@@ -195,10 +207,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       _lineEpisodes.clear();
       _lineFlags.clear();
       _cards.clear();
-      _selectedCardLine = '';
-      // R19：切片时复位纯 UI 状态，避免残留上一片的展开/游标。
+      // R34：切片时复位纯 UI 状态，避免残留上一片的线路/范围/展开。
       _descExpanded = false;
-      _activeCardIndex = 0;
+      _selectedLine = 0;
+      _rangePage = 0;
     });
 
     final logger = AppLogger.instance;
@@ -268,7 +280,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
               for (final r in urls) {
                 if (r.url.isEmpty) continue;
                 // 关键：flag 必须是 DetailLine 原始协议 flag，绝不拼展示后缀。
-                // 集数展示后缀只在 UI 渲染时拼（见 _displayFlag），绝不回传 play/detail。
+                // 集数展示后缀只在 UI 渲染时拼（见 _episodeLabel），绝不回传 play/detail。
                 played.add(PlayResult(
                   url: r.url,
                   headers: r.headers,
@@ -386,115 +398,239 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         ? widget.target.title
         : (info != null ? info.title : '影片');
     final infoPending = _loading && info == null; // 详情骨架期
-
-    // R19 #4：MiraPlay 元信息行 = 日期 · 类型/地区 · 时长（数据缺失优雅降级）。
-    // 现有 detail 协议无独立「类型/时长」字段，用 year / area / remarks 拼接近格式。
-    final meta = <String>[
-      if (info != null && info.year.isNotEmpty) info.year,
-      if (info != null && info.area.isNotEmpty) info.area,
-      if (widget.target.remarks.isNotEmpty) widget.target.remarks,
-    ];
+    final lines = info?.lines ?? const <DetailLine>[];
     final desc = (info != null && info.content.isNotEmpty)
         ? info.content
         : widget.target.remarks;
 
     return Scaffold(
-      body: CustomScrollView(
-        slivers: [
-          SliverAppBar(
-            // MiraPlay 帧40：半屏通栏封面（约屏高 55%，clamp 到合理区间）。
-            expandedHeight: (MediaQuery.of(context).size.height * 0.55)
-                .clamp(360.0, 440.0)
-                .toDouble(),
-            pinned: true,
-            actions: [
-              if (_loading)
-                IconButton(
-                  icon: const Icon(Icons.close),
-                  tooltip: '取消',
-                  onPressed: _cancelLoad,
+      backgroundColor: Colors.black,
+      body: Stack(
+        children: [
+          // R34：整页通底模糊海报（biecuile 详情页背景就是模糊海报），
+          // 海报失败时退回纯黑，不破图。
+          Positioned.fill(child: _blurredBackground(displayPic)),
+          CustomScrollView(
+            slivers: [
+              SliverAppBar(
+                // biecuile：海报约占屏高 55%，标题压在海报底部。
+                expandedHeight: (MediaQuery.of(context).size.height * 0.55)
+                    .clamp(360.0, 440.0)
+                    .toDouble(),
+                pinned: true,
+                backgroundColor: Colors.transparent,
+                automaticallyImplyLeading: false,
+                leading: Padding(
+                  padding: const EdgeInsets.only(left: 12),
+                  child: _frostedCircleButton(
+                    icon: Icons.arrow_back_ios_new,
+                    iconColor: AppTheme.pink,
+                    tooltip: '返回',
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ),
+                leadingWidth: 56,
+                actions: [
+                  // TMDB 胶囊：biecuile 右上标识，本页只做静态徽标（无点击动作，
+                  // 不是按钮）；TMDB 数据本身在首页，与详情源无关。
+                  Padding(
+                    padding: const EdgeInsets.only(right: 12),
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 7),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withOpacity(0.45),
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(
+                              color: Colors.white.withOpacity(0.35)),
+                        ),
+                        child: const Text('TMDB',
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontWeight: FontWeight.bold)),
+                      ),
+                    ),
+                  ),
+                  if (_loading)
+                    IconButton(
+                      icon: const Icon(Icons.close),
+                      tooltip: '取消',
+                      onPressed: _cancelLoad,
+                    ),
+                ],
+                flexibleSpace: FlexibleSpaceBar(
+                  titlePadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+                  title: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        displayTitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          fontSize: 22,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white,
+                          shadows: <Shadow>[
+                            Shadow(
+                                offset: Offset(0, 1),
+                                blurRadius: 4,
+                                color: Colors.black54),
+                          ],
+                        ),
+                      ),
+                      if (_doubanScore != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: _scoreChips(),
+                        ),
+                    ],
+                  ),
+                  background: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      displayPic.isNotEmpty
+                          ? Image.network(displayPic,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) =>
+                                  _coverPlaceholder())
+                          : _coverPlaceholder(),
+                      // 海报底部向黑渐隐，接住标题与下方内容。
+                      Container(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [
+                              Colors.transparent,
+                              Colors.black.withOpacity(0.35),
+                              Colors.black.withOpacity(0.85),
+                            ],
+                            stops: const [0.45, 0.75, 1.0],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      // 元信息行：共N个盘 · 年份 · 地区 · 分类（有才拼，无则跳过）。
+                      if (infoPending)
+                        const Center(
+                            child: _SkeletonBar(width: 220, height: 11))
+                      else if (_metaParts().isNotEmpty)
+                        Text(
+                          _metaParts().join(' · '),
+                          textAlign: TextAlign.center,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 12, color: Colors.white70),
+                        ),
+                      const SizedBox(height: 10),
+                      // 简介 2 行，点击展开/收起（录像里是 2 行）。
+                      _buildDescription(desc, infoPending),
+                      const SizedBox(height: 14),
+                      // 加载中（骨架期）显示转圈，对齐录像 m001 标题下的 spinner。
+                      if (infoPending) ...[
+                        const Center(child: CircularProgressIndicator()),
+                        const SizedBox(height: 14),
+                      ],
+                      // 深色胶囊播放按钮（录像：▶ 播放 凡人修仙传 S01E177 [1.5GB]）。
+                      _buildPlayButton(lines),
+                      const SizedBox(height: 16),
+                      // R34：搜索 / 收藏 / 日历 / … 四圆钮（录像有 5 个，
+                      // 下载无对应功能故省略，见 R34 说明；绝不画死按钮）。
+                      _buildActionRow(),
+                      if (lines.isNotEmpty) ...[
+                        const SizedBox(height: 20),
+                        _buildEpisodeSection(lines),
+                      ],
+                      if (info != null && _castNames(info).isNotEmpty) ...[
+                        const SizedBox(height: 22),
+                        _buildCast(info),
+                      ],
+                      if (info != null && info.genres.isNotEmpty) ...[
+                        const SizedBox(height: 22),
+                        _buildGenres(info),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              // 无内容且加载完成才显示空态（加载中显示骨架，不闪空态）。
+              if (_cards.isEmpty && _groups.isEmpty && !_loading)
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: EmptyState(
+                      icon: Icons.play_arrow,
+                      title: _sourceError ? '该源暂时不可用' : '该源暂无可用资源',
+                      message: _sourceError
+                          ? '仅显示你选择的这个源，本次请求失败或被限流，可稍后重试。'
+                          : '仅显示你选择的这个源，该片在此源暂无可用资源。',
+                      actionLabel: '重试',
+                      onAction: _load,
+                    ),
+                  ),
                 ),
             ],
-            flexibleSpace: FlexibleSpaceBar(
-              // R19 #4：标题保留叠加在封面底部；元信息移到封面下方单独一行。
-              titlePadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
-              title: Text(
-                displayTitle,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 22,
-                  fontWeight: FontWeight.bold,
-                  color: Colors.white,
-                  shadows: <Shadow>[
-                    Shadow(
-                        offset: Offset(0, 1),
-                        blurRadius: 4,
-                        color: Colors.black54),
-                  ],
-                ),
-              ),
-              background: displayPic.isNotEmpty
-                  ? Image.network(displayPic,
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => _coverPlaceholder())
-                  : _coverPlaceholder(),
-            ),
           ),
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  // R19 #4：封面下方单独一行、居中的白色小字元信息。
-                  if (infoPending)
-                    const Center(child: _SkeletonBar(width: 220, height: 11))
-                  else if (meta.isNotEmpty)
-                    Text(
-                      meta.join(' · '),
-                      textAlign: TextAlign.center,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style:
-                          const TextStyle(fontSize: 12, color: Colors.white70),
-                    ),
-                  const SizedBox(height: 12),
-                  // R19 #1：白底黑字、圆角、全宽醒目主播放按钮。
-                  _buildInstantPlayButton(),
-                  const SizedBox(height: 6),
-                  // R19 #2：按钮正下方一行小字（首资源信息 + 续播位置）。
-                  _buildResumeInfoLine(),
-                  const SizedBox(height: 12),
-                  // R19 #3：搜索 / 收藏 / 更多 三图标行。
-                  _buildActionIconsRow(),
-                  const SizedBox(height: 12),
-                  // R19 #5：简介 3 行折叠，点击展开/收起。
-                  _buildDescription(desc, infoPending),
-                  const SizedBox(height: 16),
-                ],
-              ),
-            ),
-          ),
-          // B. 资源/线路区渐进（R18）：detail 有资源卡片即显示卡片网格（不依赖
-          // play 预解析成功），无内容且加载中显示骨架，加载完成仍无内容才显示空态。
-          if (_cards.isNotEmpty || _groups.isNotEmpty)
-            ..._lineSlivers()
-          else if (_loading)
-            SliverToBoxAdapter(child: _lineSkeleton())
-          else
-            SliverToBoxAdapter(
-              child: EmptyState(
-                icon: Icons.play_arrow,
-                title: _sourceError ? '该源暂时不可用' : '该源暂无可用资源',
-                message: _sourceError
-                    ? '仅显示你选择的这个源，本次请求失败或被限流，可稍后重试。'
-                    : '仅显示你选择的这个源，该片在此源暂无可用资源。',
-                actionLabel: '重试',
-                onAction: _load,
-              ),
-            ),
         ],
+      ),
+    );
+  }
+
+  /// 整页通底模糊海报 + 黑色罩（biecuile 详情页背景）。
+  Widget _blurredBackground(String pic) {
+    if (pic.isEmpty) return Container(color: Colors.black);
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        ImageFiltered(
+          imageFilter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+          child: Image.network(
+            pic,
+            fit: BoxFit.cover,
+            errorBuilder: (_, __, ___) => Container(color: Colors.black),
+          ),
+        ),
+        Container(color: Colors.black.withOpacity(0.55)),
+      ],
+    );
+  }
+
+  /// 毛玻璃小圆按钮（返回箭头用）：深色半透明圆底 + 细白边。
+  Widget _frostedCircleButton({
+    required IconData icon,
+    required Color iconColor,
+    required String tooltip,
+    required VoidCallback onPressed,
+  }) {
+    return Center(
+      child: Container(
+        width: 40,
+        height: 40,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: Colors.black.withOpacity(0.45),
+          border: Border.all(color: Colors.white.withOpacity(0.35)),
+        ),
+        child: IconButton(
+          icon: Icon(icon, size: 18, color: iconColor),
+          tooltip: tooltip,
+          padding: EdgeInsets.zero,
+          onPressed: onPressed,
+        ),
       ),
     );
   }
@@ -513,50 +649,106 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         ),
       );
 
-  /// 线路区骨架（加载中但尚无线路）。
-  Widget _lineSkeleton() => Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: const [
-            _SkeletonBar(width: double.infinity, height: 52, radius: 10),
-            SizedBox(height: 8),
-            _SkeletonBar(width: double.infinity, height: 52, radius: 10),
-            SizedBox(height: 8),
-            _SkeletonBar(width: 200, height: 52, radius: 10),
-          ],
-        ),
-      );
-
-  /// 第一条已预解析出直链的线路（含其站点），供一键播放优先使用。
-  _FirstLine? get _firstPlayable {
-    for (final g in _groups) {
-      if (g.results.isNotEmpty) return _FirstLine(g.siteKey, g.results.first);
-    }
+  /// 豆瓣评分：target.remarks 或 detail remarks 能解析为数字时才有
+  ///（与 R33 首页同款规则）；TMDB 评分只在 target 自带时显示。
+  double? get _doubanScore {
+    final fromTarget = double.tryParse(widget.target.remarks.trim());
+    if (fromTarget != null) return fromTarget;
+    final info = _info;
+    if (info != null) return double.tryParse(info.remarks.trim());
     return null;
   }
 
-  /// 首张资源卡片（网盘线路也可能没有预解析直链，一键播放兜底走它）。
-  ResourceCard? get _firstCard => _cards.isEmpty ? null : _cards.first;
-
-  /// 当前线路筛选下可见的卡片（与 _lineSlivers 共用，供上一集/下一集复用）。
-  List<ResourceCard> get _visibleCards {
-    if (_selectedCardLine.isEmpty) return _cards;
-    return _cards
-        .where((c) => c.flag == _selectedCardLine)
-        .toList(growable: false);
+  /// 标题下评分芯片行：绿色「豆」+ 分数；target 自带 TMDB 分数时
+  /// 再补一个深色 TMDB 芯片。粉色 ✓ 第二评分全工程不存在，不渲染。
+  Widget _scoreChips() {
+    final douban = _doubanScore;
+    final tmdb = widget.target.tmdbScore;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        if (douban != null) ...[
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+            decoration: BoxDecoration(
+              color: const Color(0xFF07C160),
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: const Text('豆',
+                style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold)),
+          ),
+          const SizedBox(width: 6),
+          Text(douban.toStringAsFixed(1),
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold)),
+        ],
+        if (tmdb != null) ...[
+          if (douban != null) const SizedBox(width: 16),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+            decoration: BoxDecoration(
+              color: const Color(0xFF2A2A33),
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: const Text('TMDB',
+                style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold)),
+          ),
+          const SizedBox(width: 6),
+          Text(tmdb.toStringAsFixed(1),
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold)),
+        ],
+      ],
+    );
   }
 
-  /// R19 #1：MiraPlay 式白底黑字圆角大按钮。点击行为完全沿用原有
-  /// _firstPlayable / _firstCard 分支，仅换外观与文案。
-  Widget _buildInstantPlayButton() {
+  /// 元信息行：共N个盘 · 年份 · 地区 · 分类…（有数据的段才拼）。
+  /// 「盘」= detail 线路数（录像「共3个盘」即 3 条线路）。
+  List<String> _metaParts() {
+    final info = _info;
+    if (info == null) return const <String>[];
+    final parts = <String>[];
+    if (info.lines.isNotEmpty) parts.add('共${info.lines.length}个盘');
+    if (info.year.isNotEmpty) parts.add(info.year);
+    if (info.area.isNotEmpty) parts.add(info.area);
+    parts.addAll(info.genres);
+    return parts;
+  }
+
+  /// R34：深色胶囊播放按钮（录像款）。文案 = 播放/继续播放 + 片名 +
+  /// 当前线路首集名（+大小，如 S01E177 [1.5GB]）+ 有断点时追加 mm:ss。
+  /// 点击行为沿用原有 _firstPlayable / _firstCard 分支，仅换外观与文案。
+  Widget _buildPlayButton(List<DetailLine> lines) {
     final first = _firstPlayable;
     final firstCard = _firstCard;
     final canPlay = first != null || firstCard != null;
-    final hasResume = _primaryResumeSeconds() > 0;
-    final label = hasResume
-        ? '继续播放'
-        : (canPlay ? '立即播放' : (_loading ? '资源加载中…' : '暂无资源'));
+    // 首播集名：优先当前线路首集，否则首张卡片名。
+    String epLabel = '';
+    if (lines.isNotEmpty) {
+      final eps = _episodesOfLine(lines[_selectedLineClamped(lines)].line);
+      if (eps.isNotEmpty) epLabel = _episodeLabel(lines[_selectedLineClamped(lines)].line, eps.first);
+    }
+    if (epLabel.isEmpty && firstCard != null) epLabel = _cardLabel(firstCard);
+    final resume = _primaryResumeSeconds();
+    final title = widget.target.title.isNotEmpty
+        ? widget.target.title
+        : (_info?.title ?? '影片');
+    final label = !canPlay
+        ? (_loading ? '资源加载中…' : '暂无资源')
+        : (resume > 0 ? '继续播放' : '播放') +
+            ' $title${epLabel.isEmpty ? '' : ' $epLabel'}' +
+            (resume > 0 ? ' · ${_formatClock(resume)}' : '');
     return SizedBox(
       width: double.infinity,
       height: 50,
@@ -571,22 +763,18 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           label,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
         ),
-        // 显式 ButtonStyle（不用 Flutter 3.7+ 才有的 styleFrom.backgroundColor
-        // 等参数），兼容 Dart 2.17 / Flutter 3.0 分析环境与 Dart 3 真机。
         style: ButtonStyle(
-          backgroundColor: MaterialStateProperty.resolveWith<Color>((states) {
-            if (states.contains(MaterialState.disabled)) return Colors.white24;
-            return Colors.white;
-          }),
+          backgroundColor: MaterialStateProperty.all<Color>(
+              const Color(0xFF26262E)),
           foregroundColor: MaterialStateProperty.resolveWith<Color>((states) {
-            if (states.contains(MaterialState.disabled)) return Colors.white54;
-            return Colors.black87;
+            if (states.contains(MaterialState.disabled)) return Colors.white38;
+            return Colors.white;
           }),
           shape: MaterialStateProperty.all<OutlinedBorder>(
             RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: BorderRadius.circular(25),
             ),
           ),
           minimumSize:
@@ -594,46 +782,1239 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           padding: MaterialStateProperty.all<EdgeInsetsGeometry>(
             const EdgeInsets.symmetric(horizontal: 16),
           ),
-          elevation: MaterialStateProperty.all<double>(2),
+          elevation: MaterialStateProperty.all<double>(0),
         ),
       ),
     );
   }
 
-  /// R19 #2：按钮正下方一行小字 = 首资源原始名（含 [size] 前缀，如 MiraPlay
-  /// `[743.2MB]180x.mp4…`）+ 若有进度则追加 ` · mm:ss`。
-  Widget _buildResumeInfoLine() {
-    final card = _firstCard;
-    if (card == null) {
-      if (_loading && _info == null) {
-        return const _SkeletonBar(width: 180, height: 10);
-      }
-      return const SizedBox.shrink();
-    }
-    final name = card.name.isNotEmpty
-        ? card.name
-        : (card.size.isNotEmpty
-            ? '[${card.size}]${card.fileName}'
-            : card.fileName);
-    final seconds = _primaryResumeSeconds();
+  /// R34：搜索 / 收藏 / 日历 / … 四个圆形操作按钮（录像款，56 圆）。
+  /// 下载无对应功能故省略（见 R34 说明）；每个按钮都有真实动作。
+  Widget _buildActionRow() {
     return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
       children: [
-        Expanded(
-          child: Text(
-            name,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 12, color: Colors.white54),
-          ),
+        _circleAction(
+          icon: Icons.search,
+          tooltip: '搜索',
+          onPressed: _openSearch,
         ),
-        if (seconds > 0)
+        const SizedBox(width: 24),
+        _circleAction(
+          icon: _favorite ? Icons.favorite : Icons.favorite_border,
+          iconColor: _favorite ? AppTheme.pink : Colors.white,
+          tooltip: _favorite ? '已收藏' : '收藏',
+          onPressed: _toggleFavorite,
+        ),
+        const SizedBox(width: 24),
+        _circleAction(
+          icon: Icons.calendar_month_outlined,
+          tooltip: '追更日历',
+          onPressed: _showFollowSheet,
+        ),
+        const SizedBox(width: 24),
+        _circleAction(
+          key: _moreButtonKey,
+          icon: Icons.more_horiz,
+          tooltip: '更多',
+          onPressed: _showMoreMenu,
+        ),
+      ],
+    );
+  }
+
+  Widget _circleAction({
+    Key? key,
+    required IconData icon,
+    Color iconColor = Colors.white,
+    required String tooltip,
+    required VoidCallback onPressed,
+  }) {
+    return Container(
+      key: key,
+      width: 56,
+      height: 56,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: const Color(0xFF26262E).withOpacity(0.85),
+        border: Border.all(color: Colors.white.withOpacity(0.14)),
+      ),
+      child: IconButton(
+        icon: Icon(icon, size: 24, color: iconColor),
+        tooltip: tooltip,
+        padding: EdgeInsets.zero,
+        onPressed: onPressed,
+      ),
+    );
+  }
+
+  /// R34：简介 2 行居中（录像款），超出可点展开/收起。
+  Widget _buildDescription(String desc, bool pending) {
+    if (pending) {
+      return const Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _SkeletonBar(height: 11),
+          SizedBox(height: 6),
+          _SkeletonBar(height: 11),
+        ],
+      );
+    }
+    if (desc.isEmpty) return const SizedBox.shrink();
+    final collapsible = desc.length > 60;
+    return GestureDetector(
+      onTap: collapsible
+          ? () {
+              if (!mounted) return;
+              setState(() => _descExpanded = !_descExpanded);
+            }
+          : null,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
           Text(
-            ' · ${_formatClock(seconds)}',
-            style: const TextStyle(fontSize: 12, color: Colors.white54),
+            desc,
+            textAlign: TextAlign.center,
+            maxLines: _descExpanded ? null : 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              fontSize: 13,
+              color: Colors.white70,
+              height: 1.5,
+            ),
+          ),
+          if (collapsible)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                _descExpanded ? '收起' : '展开全文',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                    fontSize: 12, color: Colors.lightBlueAccent),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  // ================= 选集 =================
+
+  /// 当前线路下标（越界时回退 0，避免 detail 切片后残留旧下标）。
+  int _selectedLineClamped(List<DetailLine> lines) {
+    if (lines.isEmpty) return 0;
+    if (_selectedLine < 0) return 0;
+    if (_selectedLine >= lines.length) return lines.length - 1;
+    return _selectedLine;
+  }
+
+  /// 某线路序号对应的剧集列表（_lineEpisodes 的键是站点#线路序号）。
+  List<DetailEpisode> _episodesOfLine(int lineIndex) {
+    return _lineEpisodes[_episodeKey(widget.target.siteKey, lineIndex)] ??
+        const <DetailEpisode>[];
+  }
+
+  /// 当前线路剧集（倒序时反转；范围胶囊按此顺序分页）。
+  List<DetailEpisode> get _sortedEpisodes {
+    final info = _info;
+    if (info == null || info.lines.isEmpty) return const <DetailEpisode>[];
+    final eps = _episodesOfLine(
+        info.lines[_selectedLineClamped(info.lines)].line);
+    if (!_descending) return eps;
+    return eps.reversed.toList(growable: false);
+  }
+
+  /// 范围页数（20 集一页）与标签（1-20 / 21-40 / 41-44）。
+  List<String> _rangeLabels(int total) {
+    final labels = <String>[];
+    for (var start = 0; start < total; start += 20) {
+      final end = (start + 20 < total) ? start + 20 : total;
+      labels.add('${start + 1}-$end');
+    }
+    return labels;
+  }
+
+  int _rangePageClamped(int total) {
+    final pages = (total + 19) ~/ 20;
+    if (pages <= 0) return 0;
+    if (_rangePage < 0) return 0;
+    if (_rangePage >= pages) return pages - 1;
+    return _rangePage;
+  }
+
+  /// 当前范围页内的剧集（排序后分页）。
+  List<DetailEpisode> get _pageEpisodes {
+    final sorted = _sortedEpisodes;
+    final page = _rangePageClamped(sorted.length);
+    final start = page * 20;
+    final end = (start + 20 < sorted.length) ? start + 20 : sorted.length;
+    if (start >= sorted.length) return const <DetailEpisode>[];
+    return sorted.sublist(start, end);
+  }
+
+  /// 剧集行文案：原始集名 + 大小（网盘文件名自带 [size] 前缀时不重复拼）。
+  String _episodeLabel(int lineIndex, DetailEpisode ep) {
+    final size = _sizeForEpisode(lineIndex, ep.index);
+    if (size.isEmpty || ep.name.contains(size)) return ep.name;
+    return '${ep.name} [$size]';
+  }
+
+  /// 某集对应的资源卡片大小标签（无卡片/无大小时为空）。
+  String _sizeForEpisode(int lineIndex, int episodeIndex) {
+    for (final c in _cards) {
+      if (c.line == lineIndex && c.index == episodeIndex) return c.size;
+    }
+    return '';
+  }
+
+  /// 资源卡片文案：原始名（已含 [size] 前缀，如 [71.2MB]片头.mp4）。
+  String _cardLabel(ResourceCard card) {
+    if (card.name.isNotEmpty) return card.name;
+    if (card.size.isNotEmpty) return '[${card.size}]${card.fileName}';
+    return card.fileName;
+  }
+
+  /// 选集区：标题行（线路胶囊 + 列表/方块切换 + 正序 pill）+
+  /// 范围胶囊 + 剧集列表行 / 4 列方块。
+  Widget _buildEpisodeSection(List<DetailLine> lines) {
+    final selected = _selectedLineClamped(lines);
+    final sorted = _sortedEpisodes;
+    final ranges = _rangeLabels(sorted.length);
+    final page = _rangePageClamped(sorted.length);
+    final pageEps = _pageEpisodes;
+    final lineIndex = lines[selected].line;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 标题行：选集 + 横滑区（线路胶囊 → 视图切换 → 正序 pill）。
+        Row(
+          children: [
+            const Text('选集',
+                style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white)),
+            const SizedBox(width: 12),
+            Expanded(
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (var i = 0; i < lines.length; i++) ...[
+                      _lineCapsule(lines[i], i == selected, () {
+                        if (i == selected) {
+                          _showLinesSheet(lines);
+                        } else {
+                          setState(() {
+                            _selectedLine = i;
+                            _rangePage = 0;
+                          });
+                        }
+                      }),
+                      const SizedBox(width: 8),
+                    ],
+                    _viewPill(
+                      icon: Icons.list_rounded,
+                      selected: !_gridView,
+                      tooltip: '列表视图',
+                      onTap: () {
+                        if (_gridView) setState(() => _gridView = false);
+                      },
+                    ),
+                    const SizedBox(width: 8),
+                    _viewPill(
+                      icon: Icons.grid_view_rounded,
+                      selected: _gridView,
+                      tooltip: '方块视图',
+                      onTap: () {
+                        if (!_gridView) setState(() => _gridView = true);
+                      },
+                    ),
+                    const SizedBox(width: 8),
+                    _sortPill(),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        // 范围胶囊：20 集一页，按真实集数算出（1-20 / 21-40 / 41-44）。
+        if (ranges.length > 1)
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (var i = 0; i < ranges.length; i++) ...[
+                  _rangeCapsule(ranges[i], i == page, () {
+                    if (i != page) setState(() => _rangePage = i);
+                  }),
+                  const SizedBox(width: 8),
+                ],
+              ],
+            ),
+          ),
+        if (ranges.length > 1) const SizedBox(height: 10),
+        // 剧集：列表行（真实集名 + 大小/断点）或 4 列方块（第N集）。
+        if (_gridView)
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            padding: EdgeInsets.zero,
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 4,
+              crossAxisSpacing: 10,
+              mainAxisSpacing: 10,
+              childAspectRatio: 2.1,
+            ),
+            itemCount: pageEps.length,
+            itemBuilder: (_, i) {
+              final ep = pageEps[i];
+              // 方块文案是位置编号（第N集，N = 排序后全局序号），与录像一致；
+              // 真实集名在列表视图里，点方块照样播对应集。
+              final number = page * 20 + i + 1;
+              return _gridEpisodeButton(
+                label: '第$number集',
+                onTap: () => _playEpisode(
+                  _playResultForLine(lineIndex),
+                  widget.target.siteKey,
+                  ep,
+                  totalEpisodes: sorted.length,
+                ),
+              );
+            },
+          )
+        else
+          Column(
+            children: [
+              for (final ep in pageEps)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: _episodeRow(lineIndex, ep, sorted.length),
+                ),
+            ],
           ),
       ],
     );
   }
+
+  /// 线路胶囊：当前线路粉底（点开播放线路弹层），其余深底（点按直切）。
+  Widget _lineCapsule(DetailLine line, bool selected, VoidCallback onTap) {
+    final label = line.flag.isEmpty ? '线路 ${line.line + 1}' : line.flag;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        decoration: BoxDecoration(
+          color: selected ? AppTheme.pink : const Color(0xFF26262E),
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(label,
+                style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.white)),
+            if (!selected) ...[
+              const SizedBox(width: 2),
+              const Icon(Icons.keyboard_arrow_down,
+                  size: 15, color: Colors.white70),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 视图切换小胶囊（列表/方块）：选中态粉色图标。
+  Widget _viewPill({
+    required IconData icon,
+    required bool selected,
+    required String tooltip,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        decoration: BoxDecoration(
+          color: const Color(0xFF26262E),
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Icon(icon,
+            size: 16,
+            color: selected ? AppTheme.pink : Colors.white70),
+      ),
+    );
+  }
+
+  /// 正序/倒序 pill：点按切换排序并回到第一页。
+  Widget _sortPill() {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        setState(() {
+          _descending = !_descending;
+          _rangePage = 0;
+        });
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        decoration: BoxDecoration(
+          color: const Color(0xFF26262E),
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(_descending ? '倒序' : '正序',
+                style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.white)),
+            const SizedBox(width: 2),
+            const Icon(Icons.swap_vert, size: 15, color: Colors.white70),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 范围胶囊（1-20 / 21-40 / 41-44）：选中粉底。
+  Widget _rangeCapsule(String label, bool selected, VoidCallback onTap) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+        decoration: BoxDecoration(
+          color: selected ? AppTheme.pink : const Color(0xFF26262E),
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Text(label,
+            style: TextStyle(
+                fontSize: 13,
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                color: Colors.white)),
+      ),
+    );
+  }
+
+  /// 剧集列表行：深底圆角行，左真实集名，右断点（已看到 mm:ss）或大小。
+  Widget _episodeRow(int lineIndex, DetailEpisode ep, int totalEpisodes) {
+    final resume = _resumeSecondsFor(lineIndex, ep);
+    final size = _sizeForEpisode(lineIndex, ep.index);
+    final trailing = resume > 0
+        ? '已看到 ${_formatClock(resume)}'
+        : (size.isNotEmpty && !ep.name.contains(size) ? size : '');
+    return Container(
+      height: 48,
+      decoration: BoxDecoration(
+        color: const Color(0xFF26262E).withOpacity(0.85),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: () => _playEpisode(
+          _playResultForLine(lineIndex),
+          widget.target.siteKey,
+          ep,
+          totalEpisodes: totalEpisodes,
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  _episodeLabel(lineIndex, ep),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 14, color: Colors.white),
+                ),
+              ),
+              if (trailing.isNotEmpty) ...[
+                const SizedBox(width: 8),
+                Text(trailing,
+                    style:
+                        const TextStyle(fontSize: 12, color: Colors.white54)),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 方块视图按钮（第N集）。
+  Widget _gridEpisodeButton(
+      {required String label, required VoidCallback onTap}) {
+    return Container(
+      decoration: BoxDecoration(
+        color: const Color(0xFF26262E).withOpacity(0.85),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: onTap,
+        child: Center(
+          child: Text(label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 13, color: Colors.white)),
+        ),
+      ),
+    );
+  }
+
+  /// 某集的续播秒数（Store 内存进度，sessionKey 与 _openPlayer 同格式）。
+  double _resumeSecondsFor(int lineIndex, DetailEpisode ep) {
+    final key =
+        '${widget.target.siteKey}::${widget.target.id}::$lineIndex::${ep.index}';
+    return widget.store.resumePosition(key);
+  }
+
+  /// 某线路对应的 PlayResult（预解析直链）；无预解析结果时合成一个
+  /// 空地址 PlayResult，_playEpisode 会现场 play(flag, token) 再播，
+  /// 失败给明确提示（网盘未登录等），不误报无线路。
+  PlayResult _playResultForLine(int lineIndex) {
+    for (final g in _groups) {
+      for (final r in g.results) {
+        if (r.line == lineIndex) return r;
+      }
+    }
+    final info = _info;
+    final flag = (info != null && lineIndex < info.lines.length)
+        ? info.lines[lineIndex].flag
+        : (_lineFlags[_episodeKey(widget.target.siteKey, lineIndex)] ?? '');
+    return PlayResult(url: '', flag: flag, line: lineIndex);
+  }
+
+  // ================= 演员 / 分类 =================
+
+  /// 演员名：detail 的 actor 字段（逗号/顿号分隔的真实人名），取前 8 个。
+  /// 无头像数据，用人物轮廓图标圆圈代替，绝不编造头像或人名。
+  List<String> _castNames(VideoDetailInfo info) {
+    final names = info.actor
+        .split(RegExp(r'[,，、/；;]'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    return names.length > 8 ? names.sublist(0, 8) : names;
+  }
+
+  Widget _buildCast(VideoDetailInfo info) {
+    final names = _castNames(info);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('演员阵容',
+            style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.bold,
+                color: Colors.white)),
+        const SizedBox(height: 10),
+        SizedBox(
+          height: 92,
+          child: ListView.builder(
+            scrollDirection: Axis.horizontal,
+            itemCount: names.length,
+            itemBuilder: (_, i) => Padding(
+              padding: EdgeInsets.only(right: i == names.length - 1 ? 0 : 16),
+              child: SizedBox(
+                width: 64,
+                child: Column(
+                  children: [
+                    Container(
+                      width: 56,
+                      height: 56,
+                      decoration: const BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: Color(0xFF26262E),
+                      ),
+                      child: const Icon(Icons.person_outline,
+                          size: 28, color: Colors.white54),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      names[i],
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style:
+                          const TextStyle(fontSize: 12, color: Colors.white),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 分类 chips：只用 detail 的 vod_class 真实分类，无数据时整个区不渲染。
+  Widget _buildGenres(VideoDetailInfo info) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('分类',
+            style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.bold,
+                color: Colors.white)),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: [
+            for (final g in info.genres)
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF26262E).withOpacity(0.85),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(g,
+                    style:
+                        const TextStyle(fontSize: 13, color: Colors.white)),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  // ================= 弹层 =================
+
+  /// 播放线路弹层（录像 32 秒帧）：标题「播放线路 · 当前线路名」+ X，
+  /// 每行：线路名（N 个视频）+ 当前行粉色对勾。点行切线路并回到第一页。
+  Future<void> _showLinesSheet(List<DetailLine> lines) async {
+    final selected = _selectedLineClamped(lines);
+    final result = await showModalBottomSheet<int>(
+      context: context,
+      backgroundColor: const Color(0xFF1C1C22),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Theme.of(ctx).dividerColor,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '播放线路 · ${_lineDisplayName(lines[selected])}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.white),
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close, color: Colors.white70),
+                      tooltip: '关闭',
+                      onPressed: () => Navigator.of(ctx).pop(),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                for (var i = 0; i < lines.length; i++)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      '${_lineDisplayName(lines[i])}（${_episodesOfLine(lines[i].line).length} 个视频）',
+                      style:
+                          const TextStyle(fontSize: 15, color: Colors.white),
+                    ),
+                    trailing: i == selected
+                        ? const Icon(Icons.check,
+                            color: AppTheme.pink, size: 22)
+                        : null,
+                    onTap: () => Navigator.of(ctx).pop(i),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+    if (result == null || result == selected || !mounted) return;
+    setState(() {
+      _selectedLine = result;
+      _rangePage = 0;
+    });
+  }
+
+  String _lineDisplayName(DetailLine line) =>
+      line.flag.isEmpty ? '线路 ${line.line + 1}' : line.flag;
+
+  /// 追更日历弹层（录像 m003/m004）：海报 + 标题 + 共 N 集 + 简介 +
+  /// 月历（今天红点，可左右切月）+ 绿色「+ 加入追更」/「✓ 追更中」+ X。
+  /// R36 更新日绿圈：已登录 Trakt 时按真实 Trakt 日历圈出本片当月
+  /// 的播出日（绿圈）；未登录时不画圈（绝不编造播出日），月历下方
+  /// 给一行「登录 Trakt 后显示真实追更日期」，点它进 Trakt 登录页。
+  /// 拉取失败时静默回退为无圈，不在弹层内报错。月历与追更开关本身是真实的。
+  Future<void> _showFollowSheet() async {
+    final info = _info;
+    final lines = info?.lines ?? const <DetailLine>[];
+    final totalEpisodes = lines.isEmpty
+        ? null
+        : _episodesOfLine(lines[_selectedLineClamped(lines)].line).length;
+    final displayPic = widget.target.pic.isNotEmpty
+        ? widget.target.pic
+        : (info != null ? info.pic : '');
+    final desc = (info != null && info.content.isNotEmpty)
+        ? info.content
+        : widget.target.remarks;
+    final now = DateTime.now();
+    var shownMonth = DateTime(now.year, now.month);
+    var following = _following;
+
+    // ---- R36：Trakt 追更日历（弹层会话内缓存，按月拉取一次） ----
+    // airDaysByMonth：'年-月' -> 当月本片播出日（day 的集合），只放
+    // Trakt 真实返回的日期，未登录/拉取失败时该月无条目、无圈。
+    // airRequested：已发起过拉取的月份（避免重复请求与重复排队）。
+    final airDaysByMonth = <String, Set<int>>{};
+    final airRequested = <String>{};
+
+    /// 拉取某月 Trakt 日历并筛出本片的播出日。匹配：优先 entry.traktId
+    ///（详情页关注后 stamp 写回的 id），否则标题归一化相等（best-effort）。
+    /// 注意：TmdbService(apiKey='') 为空，无 TMDB 海报/标题反查，
+    /// 这里只用 Trakt 自身的标题与 id 做匹配。失败时静默留空（无圈）。
+    Future<void> loadAirDays(
+        DateTime month, void Function(void Function()) setSheetState) async {
+      final key = '${month.year}-${month.month}';
+      if (airDaysByMonth.containsKey(key) || airRequested.contains(key)) {
+        return;
+      }
+      airRequested.add(key);
+      Set<int> days = <int>{};
+      try {
+        final daysInMonth = DateTime(month.year, month.month + 1, 0).day;
+        final airings = await TraktService.instance.fetchCalendar(
+          DateTime(month.year, month.month, 1),
+          daysInMonth,
+        );
+        final entry =
+            UserLibrary.instance.findByKey(UserLibrary.keyFor(widget.target));
+        final titleNorm = widget.target.title.trim().toLowerCase();
+        for (final airing in airings) {
+          if (airing.firstAired.year != month.year ||
+              airing.firstAired.month != month.month) {
+            continue;
+          }
+          final byId =
+              entry?.traktId != null && airing.traktId == entry!.traktId;
+          final byTitle = titleNorm.isNotEmpty &&
+              airing.title.trim().toLowerCase() == titleNorm;
+          if (byId || byTitle) days.add(airing.firstAired.day);
+        }
+      } catch (_) {
+        // 静默回退：无圈，不在弹层内报错；下次切月/重开再试。
+        days = <int>{};
+      }
+      try {
+        setSheetState(() => airDaysByMonth[key] = days);
+      } catch (_) {
+        // 弹层已关闭，丢弃结果。
+      }
+    }
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF1C1C22),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (sheetCtx, setSheetState) {
+            // R36：已登录 Trakt 时按需拉取当前月的真实播出日（每会话每月一次）；
+            // 未登录时不拉取、不画圈。post-frame 触发，避免 build 中 setState。
+            final traktLoggedIn = TraktService.instance.isLoggedIn;
+            final monthKey = '${shownMonth.year}-${shownMonth.month}';
+            final airDays = airDaysByMonth[monthKey] ?? const <int>{};
+            final airLoading = traktLoggedIn &&
+                !airDaysByMonth.containsKey(monthKey) &&
+                airRequested.contains(monthKey);
+            if (traktLoggedIn && !airDaysByMonth.containsKey(monthKey)) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                unawaited(loadAirDays(shownMonth, setSheetState));
+              });
+            }
+            return SafeArea(
+              child: SingleChildScrollView(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 40,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: Theme.of(sheetCtx).dividerColor,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      // 头：海报 + 标题 + 共 N 集 + 简介。
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(8),
+                            child: Container(
+                              width: 64,
+                              height: 96,
+                              color: const Color(0xFF26262E),
+                              child: displayPic.isNotEmpty
+                                  ? Image.network(displayPic,
+                                      fit: BoxFit.cover,
+                                      headers: picHeadersFor(displayPic),
+                                      errorBuilder: (_, __, ___) =>
+                                          const Center(
+                                              child: Icon(
+                                                  Icons.movie_rounded,
+                                                  color: Colors.white24)))
+                                  : const Center(
+                                      child: Icon(Icons.movie_rounded,
+                                          color: Colors.white24)),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  widget.target.title.isNotEmpty
+                                      ? widget.target.title
+                                      : (info?.title ?? '影片'),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      fontSize: 17,
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.white),
+                                ),
+                                if (totalEpisodes != null) ...[
+                                  const SizedBox(height: 4),
+                                  Text('共 $totalEpisodes 集',
+                                      style: const TextStyle(
+                                          fontSize: 13,
+                                          color: Colors.white70)),
+                                ],
+                                if (desc.isNotEmpty) ...[
+                                  const SizedBox(height: 4),
+                                  Text(desc,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                          fontSize: 12,
+                                          color: Colors.white54,
+                                          height: 1.4)),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      // 月份切换。
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          IconButton(
+                            icon: const Icon(Icons.chevron_left,
+                                color: Colors.white70),
+                            tooltip: '上个月',
+                            onPressed: () => setSheetState(() {
+                              shownMonth = DateTime(
+                                  shownMonth.year, shownMonth.month - 1);
+                            }),
+                          ),
+                          Text(
+                            '${shownMonth.year}年${shownMonth.month}月',
+                            style: const TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.white),
+                          ),
+                          // R36：本月 Trakt 日历拉取中的小转圈。
+                          if (airLoading) ...[
+                            const SizedBox(width: 8),
+                            const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white70,
+                              ),
+                            ),
+                          ],
+                          IconButton(
+                            icon: const Icon(Icons.chevron_right,
+                                color: Colors.white70),
+                            tooltip: '下个月',
+                            onPressed: () => setSheetState(() {
+                              shownMonth = DateTime(
+                                  shownMonth.year, shownMonth.month + 1);
+                            }),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      _monthGrid(shownMonth, now, airDays: airDays),
+                      // R36：未登录 Trakt 时不画更新日圈（绝不编造播出日），
+                      // 只给一行入口；点它关掉本弹层、打开 Trakt 登录页。
+                      if (!traktLoggedIn) ...[
+                        const SizedBox(height: 10),
+                        GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () async {
+                            Navigator.of(sheetCtx).pop();
+                            await showTraktSheet(context);
+                          },
+                          child: const Text(
+                            '登录 Trakt 后显示真实追更日期',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                                fontSize: 13, color: Colors.lightBlueAccent),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 16),
+                      // 加入追更 / 追更中 + X。
+                      Row(
+                        children: [
+                          Expanded(
+                            child: SizedBox(
+                              height: 48,
+                              child: ElevatedButton(
+                                onPressed: () async {
+                                  // R36：先记下切换前的条目（取消追剧时要凭它
+                                  // 的 traktId/tmdbId 把该片移出 Trakt  watchlist）。
+                                  final libKey =
+                                      UserLibrary.keyFor(widget.target);
+                                  final preEntry = UserLibrary.instance
+                                      .findByKey(libKey);
+                                  final nowFollowing = await UserLibrary
+                                      .instance
+                                      .toggleFollowing(widget.target,
+                                          totalEpisodes: totalEpisodes);
+                                  if (!mounted) return;
+                                  setSheetState(
+                                      () => following = nowFollowing);
+                                  setState(
+                                      () => _following = nowFollowing);
+                                  _cardHint(nowFollowing
+                                      ? '已加入追更，可在「我的·追剧」查看'
+                                      : '已取消追更');
+                                  // R36：Trakt 双向推送（后台 fire-and-forget，
+                                  // 仅在日历弹层的追更开关处做；爱心是收藏，不碰）。
+                                  // 本地追剧态已正确，推送失败不弹错、不回滚，
+                                  // 下次进我的页同步时再对账。
+                                  if (TraktService.instance.isLoggedIn) {
+                                    if (nowFollowing) {
+                                      if (preEntry?.traktId != null) {
+                                        // 切换前已有 Trakt id（如历史/收藏里
+                                        // 带过）：不再重复推送，只把 id 写回
+                                        // 新建的追剧条目。
+                                        unawaited(UserLibrary.instance
+                                            .stampTraktIds(
+                                                libKey,
+                                                preEntry!.traktId!,
+                                                preEntry.tmdbId));
+                                      } else {
+                                        unawaited(_pushFollowToTrakt());
+                                      }
+                                    } else if (preEntry?.traktId != null ||
+                                        preEntry?.tmdbId != null) {
+                                      unawaited(_pushUnfollowToTrakt(
+                                          preEntry?.traktId,
+                                          preEntry?.tmdbId));
+                                    }
+                                  }
+                                },
+                                style: ButtonStyle(
+                                  backgroundColor:
+                                      MaterialStateProperty.all<Color>(
+                                          const Color(0xFF07C160)),
+                                  foregroundColor:
+                                      MaterialStateProperty.all<Color>(
+                                          Colors.white),
+                                  shape: MaterialStateProperty.all<
+                                      OutlinedBorder>(
+                                    RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(24),
+                                    ),
+                                  ),
+                                  elevation:
+                                      MaterialStateProperty.all<double>(0),
+                                ),
+                                child: Text(
+                                  following ? '✓ 追更中' : '+ 加入追更',
+                                  style: const TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Container(
+                            width: 48,
+                            height: 48,
+                            decoration: const BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: Color(0xFF26262E),
+                            ),
+                            child: IconButton(
+                              icon: const Icon(Icons.close,
+                                  color: Colors.white70),
+                              tooltip: '关闭',
+                              onPressed: () => Navigator.of(sheetCtx).pop(),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  /// 月历网格：周日开头；今天下方红点；其余日期白字。
+  /// R36：[airDays] 是 Trakt 真实返回的本片当月播出日（day 的集合），
+  /// 有绿圈；未登录或拉取失败时为空集、不画圈（绝不编造播出日）。
+  Widget _monthGrid(DateTime month, DateTime today,
+      {Set<int> airDays = const <int>{}}) {
+    const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    final first = DateTime(month.year, month.month, 1);
+    final daysInMonth = DateTime(month.year, month.month + 1, 0).day;
+    // DateTime.weekday：周一=1 … 周日=7；周日开头故偏移 = weekday % 7。
+    final leading = first.weekday % 7;
+    final cells = <Widget>[];
+    for (var i = 0; i < leading; i++) cells.add(const SizedBox());
+    for (var d = 1; d <= daysInMonth; d++) {
+      final isToday = d == today.day &&
+          month.year == today.year &&
+          month.month == today.month;
+      final isAirDay = airDays.contains(d);
+      cells.add(
+        SizedBox(
+          height: 44,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Container(
+                width: 28,
+                height: 28,
+                alignment: Alignment.center,
+                decoration: isAirDay
+                    ? BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                            color: const Color(0xFF07C160), width: 1.5),
+                      )
+                    : null,
+                child: Text('$d',
+                    style: TextStyle(
+                        fontSize: 15,
+                        color: Colors.white,
+                        fontWeight:
+                            isToday ? FontWeight.bold : FontWeight.normal)),
+              ),
+              const SizedBox(height: 3),
+              Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: isToday ? Colors.redAccent : Colors.transparent,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    return Column(
+      children: [
+        Row(
+          children: [
+            for (final w in weekdays)
+              Expanded(
+                child: Center(
+                  child: Text(w,
+                      style: TextStyle(
+                          fontSize: 11,
+                          color: Colors.white.withOpacity(0.4))),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        GridView.count(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          crossAxisCount: 7,
+          children: cells,
+        ),
+      ],
+    );
+  }
+
+  /// R34：「…」菜单——只有「排序」是真实动作（投屏/评论无对应功能，
+  /// 不画死按钮）。点按切换正序/倒序并回到第一页。
+  Future<void> _showMoreMenu() async {
+    final box = _moreButtonKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null) return;
+    final offset = box.localToGlobal(Offset.zero);
+    final screen = MediaQuery.of(context).size;
+    final result = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromRect(
+        Rect.fromLTWH(
+            offset.dx - 120, offset.dy + box.size.height + 8, 160, 96),
+        Offset.zero & screen,
+      ),
+      color: const Color(0xFF1E1E24),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      items: <PopupMenuEntry<String>>[
+        PopupMenuItem<String>(
+          value: 'sort',
+          child: Row(
+            children: [
+              Text(
+                _descending ? '排序：倒序' : '排序：正序',
+                style: const TextStyle(color: Colors.white, fontSize: 14),
+              ),
+              const Spacer(),
+              const Icon(Icons.check_rounded,
+                  size: 18, color: AppTheme.pink),
+            ],
+          ),
+        ),
+      ],
+    );
+    if (result == 'sort' && mounted) {
+      setState(() {
+        _descending = !_descending;
+        _rangePage = 0;
+      });
+    }
+  }
+
+  /// R19 #3：搜索图标 —— push App 现有 SearchPage（不改搜索页源码），
+  /// 并接上 onTapItem 让搜索结果可继续进入详情页，不留死按钮。
+  void _openSearch() {
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (searchCtx) => SearchPage(
+        store: widget.store,
+        onTapItem: (VideoItem item) {
+          Navigator.of(searchCtx).push(MaterialPageRoute<void>(
+            builder: (_) => VideoDetailPage(store: widget.store, target: item),
+          ));
+        },
+      ),
+    ));
+  }
+
+  /// R36：追剧 Trakt 推送（详情页关注后，后台 fire-and-forget）：
+  /// 本地追剧态是真相源，推送失败不弹错、不改本地，下次进我的页
+  /// 同步（_maybeSyncTrakt）时再对账；失败只记一笔日志。
+  /// 查不到 Trakt 匹配（searchShow 返回 null）时静默跳过，不建假条目。
+  Future<void> _pushFollowToTrakt() async {
+    try {
+      final key = UserLibrary.keyFor(widget.target);
+      final found =
+          await TraktService.instance.searchShow(widget.target.title);
+      if (found == null) return;
+      await TraktService.instance
+          .addToWatchlist(traktId: found.traktId, tmdbId: found.tmdbId);
+      await UserLibrary.instance
+          .stampTraktIds(key, found.traktId, found.tmdbId);
+    } catch (e) {
+      AppLogger.instance.warn('Trakt 追剧推送失败：$e',
+          screen: '详情', operation: 'trakt-push-follow');
+    }
+  }
+
+  /// R36：取消追剧的 Trakt 推送（后台 fire-and-forget，失败处理同上）。
+  Future<void> _pushUnfollowToTrakt(int? traktId, int? tmdbId) async {
+    try {
+      await TraktService.instance
+          .removeFromWatchlist(traktId: traktId, tmdbId: tmdbId);
+    } catch (e) {
+      AppLogger.instance.warn('Trakt 取消追剧推送失败：$e',
+          screen: '详情', operation: 'trakt-push-unfollow');
+    }
+  }
+
+  /// R34：收藏 —— UserLibrary 持久化（替代 R19 的本地 State），
+  /// 我的·收藏即时可见。
+  Future<void> _toggleFavorite() async {
+    if (!mounted) return;
+    final total = _totalEpisodesForSelectedLine();
+    final nowFav = await UserLibrary.instance
+        .toggleFavorite(widget.target, totalEpisodes: total);
+    if (!mounted) return;
+    setState(() => _favorite = nowFav);
+    _cardHint(nowFav ? '已加入收藏' : '已取消收藏');
+  }
+
+  /// 当前线路总集数（收藏/追更记录用；无线路时为 null，不写假数）。
+  int? _totalEpisodesForSelectedLine() {
+    final info = _info;
+    if (info == null || info.lines.isEmpty) return null;
+    return _episodesOfLine(
+            info.lines[_selectedLineClamped(info.lines)].line)
+        .length;
+  }
+
+  /// 第一条已预解析出直链的线路（含其站点），供一键播放优先使用。
+  _FirstLine? get _firstPlayable {
+    for (final g in _groups) {
+      if (g.results.isNotEmpty) return _FirstLine(g.siteKey, g.results.first);
+    }
+    return null;
+  }
+
+  /// 首张资源卡片（网盘线路也可能没有预解析直链，一键播放兜底走它）。
+  ResourceCard? get _firstCard => _cards.isEmpty ? null : _cards.first;
 
   /// 读取首个可播放资源对应的续播秒数（复用 Store 已写入的进度，不新造机制）。
   /// sessionKey 格式与 _openPlayer 完全一致：$siteKey::id::line::index。
@@ -663,174 +2044,18 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     return '${minutes.toString().padLeft(2, '0')}:${secs.toString().padLeft(2, '0')}';
   }
 
-  /// R19 #3：搜索 / 收藏 / 更多 三图标行，水平居中。
-  Widget _buildActionIconsRow() {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        IconButton(
-          icon: const Icon(Icons.search),
-          color: Colors.white70,
-          iconSize: 28,
-          tooltip: '搜索',
-          onPressed: _openSearch,
-        ),
-        const SizedBox(width: 36),
-        IconButton(
-          icon: Icon(
-            _favorite ? Icons.favorite : Icons.favorite_border,
-          ),
-          color: _favorite ? Colors.redAccent : Colors.white70,
-          iconSize: 28,
-          tooltip: '收藏',
-          onPressed: _toggleFavorite,
-        ),
-        const SizedBox(width: 36),
-        IconButton(
-          icon: const Icon(Icons.more_horiz),
-          color: Colors.white70,
-          iconSize: 28,
-          tooltip: '更多',
-          onPressed: _showMoreOptions,
-        ),
-      ],
-    );
-  }
-
-  /// R19 #5：简介最多 3 行，超出省略号，点击展开/收起。
-  Widget _buildDescription(String desc, bool pending) {
-    if (pending) {
-      return const Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _SkeletonBar(height: 11),
-          SizedBox(height: 6),
-          _SkeletonBar(height: 11),
-          SizedBox(height: 6),
-          _SkeletonBar(width: 160, height: 11),
-        ],
-      );
-    }
-    if (desc.isEmpty) return const SizedBox.shrink();
-    final collapsible = desc.length > 60;
-    return GestureDetector(
-      onTap: collapsible
-          ? () {
-              if (!mounted) return;
-              setState(() => _descExpanded = !_descExpanded);
-            }
-          : null,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            desc,
-            maxLines: _descExpanded ? null : 3,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              fontSize: 13,
-              color: Colors.white70,
-              height: 1.5,
-            ),
-          ),
-          if (collapsible)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text(
-                _descExpanded ? '收起' : '展开全文',
-                style: const TextStyle(
-                    fontSize: 12, color: Colors.lightBlueAccent),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  /// R19 #3：搜索图标 —— push App 现有 SearchPage（不改搜索页源码），
-  /// 并接上 onTapItem 让搜索结果可继续进入详情页，不留死按钮。
-  void _openSearch() {
-    Navigator.of(context).push(MaterialPageRoute<void>(
-      builder: (searchCtx) => SearchPage(
-        store: widget.store,
-        onTapItem: (VideoItem item) {
-          Navigator.of(searchCtx).push(MaterialPageRoute<void>(
-            builder: (_) => VideoDetailPage(store: widget.store, target: item),
-          ));
-        },
-      ),
-    ));
-  }
-
-  /// R19 #3：收藏 —— Store 无收藏机制，用本地 State 切换 + SnackBar 反馈。
-  void _toggleFavorite() {
-    if (!mounted) return;
-    setState(() => _favorite = !_favorite);
-    _cardHint(_favorite ? '已加入收藏' : '已取消收藏');
-  }
-
-  /// R22：更多 —— 一步直达选集面板（对齐 MiraPlay，取消剧集列表中间步骤）。
-  void _showMoreOptions() {
-    // 对齐 MiraPlay：点"更多"一步直达选集面板，不再经过剧集列表。
-    // 按线路原始顺序取第一条有多集的线路（即用户看到的第一条线路）。
-    for (final g in _groups) {
-      for (final r in g.results) {
-        final eps = _lineEpisodes[_episodeKey(g.siteKey, r.line)] ??
-            const <DetailEpisode>[];
-        if (eps.length > 1) {
-          _onLineTap(r, g.siteKey);
-          return;
-        }
-      }
-    }
-    // 兜底：没有多集线路（该片为网盘卡片资源或单集）——给明确反馈，不留空白/死按钮。
-    if (_cards.isNotEmpty) {
-      _cardHint('该片为网盘资源，请直接点击卡片播放');
-    } else {
-      _cardHint('该片暂无剧集');
-    }
-  }
-
-  /// R19 #6：上一集/下一集 —— 在当前线路筛选内移动轻量游标并给出反馈，
-  /// 不触碰任何播放/解析逻辑。
-  void _stepCard(int delta) {
-    final cards = _visibleCards;
-    if (cards.isEmpty) {
-      _cardHint('暂无可选资源');
-      return;
-    }
-    var current = _activeCardIndex;
-    if (current < 0) current = 0;
-    if (current >= cards.length) current = cards.length - 1;
-    var next = current + delta;
-    if (next < 0) next = 0;
-    if (next >= cards.length) next = cards.length - 1;
-    if (!mounted) return;
-    setState(() => _activeCardIndex = next);
-    if (next == current) {
-      _cardHint(delta < 0 ? '已经是第一集' : '已经是最后一集');
-      return;
-    }
-    // R20：横滑列表跟随游标滚到目标卡片；控制器未挂载时跳过，原反馈不变。
-    if (_cardScrollController.hasClients) {
-      final itemWidth = (MediaQuery.of(context).size.width - 28) * 0.45 + 10;
-      _cardScrollController.animateTo(
-        itemWidth * next,
-        duration: const Duration(milliseconds: 250),
-        curve: Curves.easeOut,
-      );
-    }
-    _cardHint('已选中：${cards[next].fileName}（${next + 1}/${cards.length}）');
-  }
-
   /// 一键播放：优先直链；多集走选集首集（复用 flag 原始值隔离）。
   void _playFirst(String siteKey, PlayResult line) {
     final episodes = _lineEpisodes[_episodeKey(siteKey, line.line)] ??
         const <DetailEpisode>[];
     if (episodes.length > 1) {
-      _playEpisode(line, siteKey, episodes.first);
+      _playEpisode(line, siteKey, episodes.first,
+          totalEpisodes: episodes.length);
     } else {
-      _openPlayer(line, siteKey, episodeIndex: 0);
+      _openPlayer(line, siteKey,
+          episodeIndex: 0,
+          episodeName: episodes.isEmpty ? null : episodes.first.name,
+          totalEpisodes: episodes.isEmpty ? null : episodes.length);
     }
     AppLogger.instance.info('一键播放 site=$siteKey flag=${line.flag}',
         screen: '详情', operation: 'instant-play');
@@ -858,6 +2083,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         _cardHint('该资源暂无可用播放地址，请检查网盘登录状态后重试。');
         return;
       }
+      // 同线路卡片总数 = 该线路总集数（历史/追剧记录用）。
+      final total = _cards.where((c) => c.flag == card.flag).length;
       _openPlayer(
         PlayResult(
           url: real.url,
@@ -867,6 +2094,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         ),
         key,
         episodeIndex: card.index,
+        episodeName: card.fileName,
+        totalEpisodes: total > 0 ? total : null,
       );
     } catch (e) {
       if (!mounted) return;
@@ -889,225 +2118,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     );
   }
 
-  /// R19 #6/#7：MiraPlay 式常驻线路区（去掉默认折叠 ExpansionTile）。
-  /// 一行：左侧线路下拉（当前线路名）+ 右侧 搜索/上一集/下一集/更多；
-  /// 下方直接显示横向滑动卡片列表（默认展开）；普通线路选集入口（原页面
-  /// 底部那段）已于 R22 改为点「更多」一步直达选集面板。
-  /// 展开态/线路筛选均为纯 UI 状态，不参与 generation/session 探测逻辑。
-  /// 旗标展示串隔离：卡片 flag 直接来自 detail 原始 flag，不经任何展示加工。
-  List<Widget> _lineSlivers() {
-    // 线路名（保持 detail 原始顺序，如「迅雷原画」）。
-    final lineNames = <String>[];
-    for (final c in _cards) {
-      if (!lineNames.contains(c.flag)) lineNames.add(c.flag);
-    }
-    // 选中项失效时回退到「全部」。
-    if (_selectedCardLine.isNotEmpty &&
-        !lineNames.contains(_selectedCardLine)) {
-      _selectedCardLine = '';
-    }
-    final visible = _visibleCards;
-    // R26：对齐 MiraPlay 高清录屏实测——卡片封面是横向宽图（宽高比≈1.77，
-    // 首张描边实测 499×282），旧版 cardHeight=cardWidth*1.15 做成了竖图（0.87:1），
-    // 方向拧了。改为封面宽高比 1.77，下方另留文件名两行高度。
-    // 一屏可见 2 张 + 第 3 张露边角（横滑形态不变）。
-    final cardWidth = (MediaQuery.of(context).size.width - 28) * 0.45;
-    // 封面=宽/1.77；文件名两行约 46；整卡高度=封面+文字。
-    final coverHeight = cardWidth / 1.77;
-    final cardHeight = coverHeight + 46;
-
-    return [
-      SliverToBoxAdapter(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // R19 #6：线路下拉 + 右侧工具图标（常驻，非折叠条）。
-              Row(
-                children: [
-                  if (lineNames.isNotEmpty)
-                    SizedBox(
-                      height: 40,
-                      child: DropdownButton<String>(
-                        value: _selectedCardLine.isEmpty
-                            ? null
-                            : _selectedCardLine,
-                        isDense: true,
-                        hint: Text(
-                          lineNames.length == 1 ? lineNames.first : '全部线路',
-                          style: const TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.bold,
-                            color: Colors.white,
-                          ),
-                        ),
-                        style:
-                            const TextStyle(color: Colors.white, fontSize: 15),
-                        dropdownColor: const Color(0xFF242424),
-                        items: [
-                          const DropdownMenuItem<String>(
-                              value: '', child: Text('全部线路')),
-                          for (final name in lineNames)
-                            DropdownMenuItem<String>(
-                                value: name, child: Text(name)),
-                        ],
-                        onChanged: (v) {
-                          if (!mounted) return;
-                          setState(() => _selectedCardLine = v ?? '');
-                        },
-                      ),
-                    )
-                  else
-                    const Text(
-                      '播放资源',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.white,
-                      ),
-                    ),
-                  const Spacer(),
-                  IconButton(
-                    icon: const Icon(Icons.search, size: 20),
-                    color: Colors.white70,
-                    tooltip: '搜索',
-                    onPressed: _openSearch,
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.skip_previous, size: 20),
-                    color: Colors.white70,
-                    tooltip: '上一集',
-                    onPressed: () => _stepCard(-1),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.skip_next, size: 20),
-                    color: Colors.white70,
-                    tooltip: '下一集',
-                    onPressed: () => _stepCard(1),
-                  ),
-                  TextButton(
-                    onPressed: _showMoreOptions,
-                    child: const Text('更多',
-                        style: TextStyle(color: Colors.white70)),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              // R20：MiraPlay 式横向滑动卡片列表（往左滑看后面，非两列网格）。
-              if (visible.isNotEmpty)
-                SizedBox(
-                  height: cardHeight,
-                  child: ListView.builder(
-                    controller: _cardScrollController,
-                    scrollDirection: Axis.horizontal,
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    padding: const EdgeInsets.only(right: 14),
-                    itemCount: visible.length,
-                    itemBuilder: (context, i) => Row(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        SizedBox(
-                          width: cardWidth,
-                          height: cardHeight,
-                          child: _resourceCardTile(visible[i],
-                              selected: i == _activeCardIndex),
-                        ),
-                        const SizedBox(width: 10),
-                      ],
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
-      ),
-    ];
-  }
-
-  /// R26：对齐 MiraPlay 高清录屏——资源卡片 = 横向宽图封面（≈1.77:1）
-  /// + 下方两行白色文件名；选中态白色描边（Mira 首张卡片高亮）。
-  /// 播放逻辑 _playCard 零改动，仅外观。
-  Widget _resourceCardTile(ResourceCard card, {bool selected = false}) {
-    final label = card.name.isNotEmpty
-        ? card.name
-        : (card.size.isNotEmpty
-            ? '[${card.size}]${card.fileName}'
-            : card.fileName);
-    return Card(
-      clipBehavior: Clip.antiAlias,
-      color: Colors.transparent,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(10),
-        // Mira 选中卡片白色描边高亮
-        side: selected
-            ? const BorderSide(color: Colors.white, width: 2.5)
-            : BorderSide.none,
-      ),
-      elevation: 0,
-      child: InkWell(
-        onTap: () => _playCard(card),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Expanded(
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: card.cover.isNotEmpty
-                    ? Image.network(
-                        card.cover,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => _cardArtPlaceholder(card),
-                      )
-                    : _cardArtPlaceholder(card),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
-              child: Text(
-                label,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                // Mira：文件名白字、略大
-                style: const TextStyle(fontSize: 13, color: Colors.white),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// 卡片封面失败兜底：用线路首字做渐变占位（真机证书校验失败不破图）。
-  Widget _cardArtPlaceholder(ResourceCard card) => Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: [Colors.grey.shade700, Colors.grey.shade900],
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-          ),
-        ),
-        child: Center(
-          child: Text(
-            card.flag.isNotEmpty ? card.flag.substring(0, 1) : '▶',
-            style: const TextStyle(fontSize: 30, color: Colors.white54),
-          ),
-        ),
-      );
-
   String _episodeKey(String siteKey, int line) => '$siteKey#$line';
-
-  /// 仅用于 UI 展示：线路名 + 集数后缀。绝不作为 play/detail 的 flag 回传。
-  String _displayFlag(String siteKey, PlayResult line) {
-    final base = line.flag.isEmpty ? '' : line.flag;
-    final eps = _lineEpisodes[_episodeKey(siteKey, line.line)];
-    final label =
-        (eps != null && eps.length > 1) ? '$base（${eps.length}集）' : base;
-    return label.isEmpty
-        ? '线路 ${line.line + 1}'
-        : '线路 ${line.line + 1} · $label';
-  }
 
   Site? _siteOf(String siteKey) {
     for (final s in widget.store.sites) {
@@ -1116,103 +2127,13 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     return null;
   }
 
-  /// 点线路：有多集先弹选集，单集直接进播放页。
-  void _onLineTap(PlayResult line, String siteKey) {
-    final episodes = _lineEpisodes[_episodeKey(siteKey, line.line)] ??
-        const <DetailEpisode>[];
-    if (episodes.length <= 1) {
-      _openPlayer(line, siteKey, episodeIndex: 0);
-      return;
-    }
-    // R25：对齐 MiraPlay——选集面板半屏（约 60% 屏高），上半屏保留详情页；
-    // 点面板外部遮罩退出、下拉也能关闭。R24 之前铺满全屏导致详情页全被盖住、
-    // 没有"外部区域"可点。剧集名仍一行一集原样完整显示，播放逻辑零改动。
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      isDismissible: true, // 点外部遮罩退出
-      enableDrag: true, // 下拉关闭
-      builder: (ctx) => SizedBox(
-        height: MediaQuery.of(ctx).size.height * 0.60, // 半屏，不铺满
-        child: SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // 顶部拖拽条（Mira 式）
-              Container(
-                margin: const EdgeInsets.only(top: 8, bottom: 4),
-                width: 40,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: Theme.of(ctx).dividerColor,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                child: SizedBox(
-                  width: double.infinity,
-                  child: Text(
-                    '${line.flag} · 选集（${episodes.length}集）',
-                    textAlign: TextAlign.center,
-                    style: Theme.of(ctx).textTheme.titleMedium,
-                  ),
-                ),
-              ),
-              // R24：一行一集，剧集名原样完整显示——检索到什么名字就显示什么，
-              // 不改写文本、不截断。长名字自动换行，在半屏面板内滚动查看。
-              // 仅改展示布局；_playEpisode 播放逻辑、下方卡片区一律零改动。
-              Flexible(
-                child: ListView.builder(
-                  padding: const EdgeInsets.all(10),
-                  itemCount: episodes.length,
-                  itemBuilder: (_, i) => Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: SizedBox(
-                      width: double.infinity,
-                      child: OutlinedButton(
-                        onPressed: () {
-                          Navigator.of(ctx).pop();
-                          _playEpisode(line, siteKey, episodes[i]);
-                        },
-                        style: OutlinedButton.styleFrom(
-                          // R27：对齐 MiraPlay 剧集列表——深灰实心填充行 +
-                          // 白字（旧版粉色描边空心按钮与 Mira 观感差最远，
-                          // 录屏对比实证）；播放逻辑 _playEpisode 零改动。
-                          backgroundColor: const Color(0xFF2A2A33),
-                          foregroundColor: Colors.white,
-                          side: BorderSide.none,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 10),
-                        ),
-                        // 名字原样完整显示：不设 maxLines/overflow，
-                        // 检索到什么就显示什么，长名字自动换行不截断。
-                        // R27：行内文字改为左对齐（Mira 剧集列表为左对齐）。
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            episodes[i].name,
-                            textAlign: TextAlign.left,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
   /// 选集：用该集 token 走 play(flag, token) 解析真实地址后播放。
   Future<void> _playEpisode(
-      PlayResult line, String siteKey, DetailEpisode ep) async {
+    PlayResult line,
+    String siteKey,
+    DetailEpisode ep, {
+    int? totalEpisodes,
+  }) async {
     final site = _siteOf(siteKey);
     if (site == null) return;
     // R14-QA-01：回传 play 的 flag 必须是 DetailLine 原始协议 flag，
@@ -1235,6 +2156,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         ),
         siteKey,
         episodeIndex: ep.index,
+        episodeName: ep.name,
+        totalEpisodes: totalEpisodes,
       );
     } catch (e) {
       if (!mounted) return;
@@ -1254,9 +2177,24 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     }
   }
 
-  void _openPlayer(PlayResult line, String siteKey, {int episodeIndex = 0}) {
+  void _openPlayer(
+    PlayResult line,
+    String siteKey, {
+    int episodeIndex = 0,
+    String? episodeName,
+    int? totalEpisodes,
+  }) {
     final sessionKey =
         '$siteKey::${widget.target.id}::${line.line}::$episodeIndex';
+    // R34：播放开始即记一条观看历史（我的·历史），断点由 PlayerPage
+    // 进度流节流回写；positionSeconds 取当前续播位置（0 表示从头看）。
+    unawaited(UserLibrary.instance.recordWatch(
+      widget.target,
+      episodeIndex: episodeIndex,
+      episodeName: episodeName,
+      totalEpisodes: totalEpisodes,
+      positionSeconds: widget.store.resumePosition(sessionKey),
+    ));
     AppLogger.instance.info(
         '打开播放页 site=$siteKey flag=${line.flag} url=${line.url}',
         screen: '详情',

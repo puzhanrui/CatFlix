@@ -14,8 +14,10 @@ import 'core/logging/log_reporter.dart';
 import 'data/store.dart';
 import 'data/subscription_manager.dart';
 import 'data/subscription_script_cache.dart';
+import 'data/user_library.dart';
 import 'engine/runtime.dart';
 import 'engine/source_manager.dart';
+import 'services/trakt/trakt_service.dart';
 
 /// 单个启动阶段允许的最长等待时间。
 ///
@@ -78,6 +80,26 @@ class _BootGuard {
       );
 }
 
+/// R34 §九.1：把当前订阅的显示名（如「唐三」）同步进 Store，供首页
+/// 源胶囊显示。每次换源快照后都重读一次 SharedPreferences（新建
+/// SubscriptionManager 实例，不用长驻实例，避免读到旧内存表）。
+/// 全程 try/catch：拿不到名字时胶囊回退显示数据源名，绝不影响启动与换源。
+Future<void> _wireActiveSourceName(Store? store, SourceManager? manager) async {
+  if (store == null || manager == null) return;
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    Future<void> syncName() async {
+      try {
+        final name = SubscriptionManager(prefs).active?.name ?? '';
+        store.setActiveSourceName(name);
+      } catch (_) {}
+    }
+
+    await syncName();
+    manager.onSourceChanged.listen((_) => unawaited(syncName()));
+  } catch (_) {}
+}
+
 /// 冷启动恢复上次激活的源（v64-R9）。
 ///
 /// 全程 fire-and-forget：只读 SharedPreferences + 本地脚本缓存，绝不联网；
@@ -108,9 +130,10 @@ Future<void> _restoreLastActiveSource() async {
       );
       return;
     }
-    // R36：读出换源时伴存的 index.config.js（按主 js 的 md5 命名），
-    // 一并传给 loadFirst 作 start(config) 入参——修 smdl 缺 config 崩溃。
-    // 无伴存（如豆儿源）时返回 null，行为与旧版完全一致。
+    // R38 合并（用户 R36/R37 修复，供应侧）：读出换源时伴存的 index.config.js
+    //（按主 js 的 md5 命名），一并传给 loadFirst 作 start(config) 入参——
+    // 修 smdl 缺 config 崩溃。无伴存（如豆儿源）时返回 null，行为与旧版
+    // 完全一致。R36 抽链时丢了这一路，R38 在 source_swapper 与此处一并补回。
     final configBytes = await cache.readConfig(SubscriptionScriptCache.md5Hex(bytes));
 
     final manager = AppRuntime.instance.manager;
@@ -225,6 +248,14 @@ Future<void> main() async {
     MediaKit.ensureInitialized();
   });
 
+  // R34：我的页持久化存储（SharedPreferences）在首帧前加载完成，
+  // load() 内部已 try/catch，读不到只留空内存表，绝不阻塞启动。
+  await guard.run('UserLibrary.load', () => UserLibrary.instance.load());
+
+  // R36：Trakt 登录态（SharedPreferences）在首帧前加载完成，
+  // load() 内部已 try/catch，读不到只留空态，绝不阻塞启动。
+  await guard.run('TraktService.load', () => TraktService.instance.load());
+
   // 关键：无论上面发生什么，runApp 一定执行，把启动报告交给 UI 显示。
   runApp(CatFlixApp(
     store: store,
@@ -232,6 +263,10 @@ Future<void> main() async {
     controlPort: AppConfig.controlPort,
     bootReport: guard.report,
   ));
+  // R34 §九.1：当前订阅名同步进 Store（首页源胶囊显示「唐三」用），
+  // fire-and-forget；每次换源快照后重读一次（新建 SubscriptionManager
+  // 实例读 prefs，不用长驻实例，避免重命名/新增后读到旧内存表）。
+  unawaited(_wireActiveSourceName(store, manager));
   // 远程日志上报：runApp 之后 fire-and-forget，绝不阻塞首帧与触控。
   unawaited(LogReporter.instance.start());
   // 冷启动恢复上次 active 源（v64-R9）：runApp 之后 fire-and-forget，

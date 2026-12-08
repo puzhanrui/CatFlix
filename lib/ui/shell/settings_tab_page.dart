@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 
 import '../../data/store.dart';
+import '../../services/trakt/trakt_service.dart';
 import '../../widgets/theme.dart';
 import '../config/config_page.dart';
 import '../home/home_page.dart' show kDiagVersion;
+import '../trakt/trakt_settings_page.dart';
 import 'data_storage_page.dart';
 import 'user_agreement_page.dart';
 
@@ -50,10 +52,15 @@ import 'user_agreement_page.dart';
 /// - 仍省略：组件、AI 大模型、AI 写/改源、TV友好功能、推送识别——
 ///   CatFlix 完全没有对应功能；账号管理也省略：TmdbService 的 apiKey
 ///   恒为空串（home_page.dart 直接 TmdbService()），没有任何设置入口
-///   或偏好键能读到/写入它，Trakt/Bangumi/服务代理同样不存在——做一
-///   个 key 输入页将是没人读的死设置。
+///   或偏好键能读到/写入它；Bangumi/服务代理同样不存在。Trakt 在
+///   R36 接入（见本注释末尾 R36 注），不再属此列。
 /// - 右上角粉色搜索图标是真实的：点按展开搜索框，按标题/副标题过滤
 ///   本页各行，空结果显示「没有匹配的设置」；过滤后空组整组隐藏。
+/// R36：账号与服务组新增「Trakt 账号」行（副标题与右侧状态文案均由
+/// TraktService.instance 在 build 时计算；监听 TraktService 变化
+/// 刷新，无需重进设置页；点按进 lib/ui/trakt/trakt_settings_page.dart）。
+/// R33 修订版注释里「Trakt 不存在」的前提至此失效，账号管理仍只
+/// 有 Trakt 这一项真实服务，TMDB 密钥恒空故仍无行。
 /// 其余 5 个原入口的导航与行为与 v1 完全一致，只改呈现与分组位置。
 class SettingsTabPage extends StatefulWidget {
   const SettingsTabPage({super.key, required this.store});
@@ -70,9 +77,21 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
   String _query = '';
 
   @override
+  void initState() {
+    super.initState();
+    TraktService.instance.load();
+    TraktService.instance.addListener(_onTraktChanged);
+  }
+
+  @override
   void dispose() {
+    TraktService.instance.removeListener(_onTraktChanged);
     _searchController.dispose();
     super.dispose();
+  }
+
+  void _onTraktChanged() {
+    if (mounted) setState(() {});
   }
 
   Color _surfaceColor() => Theme.of(context).brightness == Brightness.dark
@@ -98,6 +117,13 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
 
   @override
   Widget build(BuildContext context) {
+    // Trakt 行的副标题/状态文案由服务在 build 时计算，_matches 与
+    // _buildRow 用同一份字符串，搜索「Trakt」「追剧同步」「未登录」
+    // 等词才能命中本行。
+    final trakt = TraktService.instance;
+    final traktSubtitle = trakt.isLoggedIn
+        ? '已登录：${trakt.username ?? '已登录'}，追剧与 Trakt 同步'
+        : '登录后追剧与 Trakt watchlist 同步';
     // 每组先按查询过滤行，空组整组不渲染（_buildCard 会跳过 null 行，
     // 这里再以 any 决定组标题是否出现）。
     final accountRows = <Widget?>[
@@ -119,6 +145,34 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
                     builder: (_) => const ConfigPage()),
+              ),
+            )
+          : null,
+      _matches('Trakt 账号', traktSubtitle)
+          ? _buildRow(
+              color: AppTheme.pink,
+              icon: Icons.sync,
+              title: 'Trakt 账号',
+              subtitle: traktSubtitle,
+              // _buildRow 的 trailing 会替代默认箭头，所以状态文案
+              // 与箭头一起包进 trailing，行尾两者并存。
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    trakt.isLoggedIn
+                        ? (trakt.username ?? '已登录')
+                        : '未登录',
+                    style:
+                        const TextStyle(fontSize: 13, color: Colors.grey),
+                  ),
+                  const SizedBox(width: 2),
+                  const Icon(Icons.chevron_right, color: Colors.grey),
+                ],
+              ),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                    builder: (_) => const TraktSettingsPage()),
               ),
             )
           : null,

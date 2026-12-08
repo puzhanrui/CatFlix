@@ -106,6 +106,7 @@ class VideoDetailInfo {
     this.director = '',
     this.content = '',
     this.remarks = '',
+    this.genres = const <String>[],
     this.lines = const <DetailLine>[],
     this.resources = const <ResourceCard>[],
   });
@@ -118,6 +119,11 @@ class VideoDetailInfo {
   final String director;
   final String content;
   final String remarks;
+
+  /// R34：分类（vod_class，如「动画,奇幻,武侠」；源不给时为空，
+  /// 详情页不渲染「分类」区，绝不编造）。
+  final List<String> genres;
+
   final List<DetailLine> lines;
 
   /// 从线路条目展开的资源卡片（R18 详情页卡片网格数据源）。
@@ -344,9 +350,24 @@ class NodeCatClient {
       director: (rec['vod_director'] ?? rec['director'] ?? '').toString(),
       content: (rec['vod_content'] ?? rec['content'] ?? '').toString(),
       remarks: (rec['vod_remarks'] ?? rec['remarks'] ?? '').toString(),
+      // R34：分类取源给的 vod_class（逗号/斜杠/顿号分隔）；只认 vod_class/class，
+      // 不认 type（TVBox 里 type 常是数字分类 id，会把「1」印成分类）。
+      genres: _parseGenres(
+          (rec['vod_class'] ?? rec['class'] ?? '').toString()),
       lines: List<DetailLine>.unmodifiable(lines),
       resources: List<ResourceCard>.unmodifiable(resources),
     );
+  }
+
+  /// R34：vod_class 字符串 -> 分类列表（去空、去重、保序）。
+  static List<String> _parseGenres(String raw) {
+    final seen = <String>{};
+    final out = <String>[];
+    for (final part in raw.split(RegExp(r'[,/，、]'))) {
+      final g = part.trim();
+      if (g.isNotEmpty && seen.add(g)) out.add(g);
+    }
+    return out;
   }
 
   /// 兼容旧调用：仅取线路（内部走一次 detail）。

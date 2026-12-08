@@ -2,6 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../../core/models/video_item.dart';
 import '../../data/store.dart';
+import '../../data/user_library.dart';
+import '../../services/trakt/trakt_models.dart';
+import '../../services/trakt/trakt_service.dart';
 import '../detail/video_detail_page.dart';
 import '../home/home_page.dart' show picHeadersFor;
 
@@ -9,14 +12,11 @@ import '../home/home_page.dart' show picHeadersFor;
 /// 工具条 + 「全部 n / 当前 Tab n」筛选胶囊 + 两列海报网格；空态沿用
 /// biecuile 式居中空态）。
 ///
-/// 诚实映射：Store 里只有内存 Map<String, double> _progress（key 是
-/// sessionID=片名+站点+id，只有已播秒数，无标题、无海报、不持久化；
-/// cache_store.dart 也无历史/收藏记录；video_detail_page.dart:123
-/// 「本地收藏态（Store 暂无收藏机制，不做持久化）」），所以三个子 Tab
-/// 的列表在 R33 都是空的，只能显示 biecuile 式空态，绝不造假数据。
-/// 网格、筛选、搜索、排序的全部状态逻辑都已真实实现（见 _visibleEntries），
-/// 等 R34 给 Store 加上带标题/海报的持久化历史与收藏记录后，只需在
-/// _loadLists() 一处接线，网格即刻有内容。
+/// R34：三表已接 UserLibrary 持久化存储（SharedPreferences）——
+/// 历史由播放开始/进度回写，收藏由详情页爱心切换，追剧由详情页
+/// 追更日历切换；本页监听 UserLibrary 变化即时刷新。列表仍为空时
+/// 显示真实空态，绝不造假数据。
+/// 网格、筛选、搜索、排序的全部状态逻辑都是真实的（见 _visibleEntries）。
 /// 本页不放任何「即将推出」按钮：工具条每个图标都有真实功能，漏斗
 /// 图标因与筛选胶囊功能重复而省略（见 _toolbar 注释）。
 class MyPage extends StatefulWidget {
@@ -57,6 +57,7 @@ class _MyEntry {
     this.totalEpisodes,
     this.resumeSeconds,
     DateTime? addedAt,
+    this.fromTrakt = false,
   }) : addedAt = addedAt ?? DateTime.fromMillisecondsSinceEpoch(0);
 
   final VideoItem item;
@@ -69,6 +70,10 @@ class _MyEntry {
 
   /// 加入/观看时间，「最近」排序的键；无时间时为 epoch，排在最后。
   final DateTime addedAt;
+
+  /// R36：是否来自 Trakt 同步（siteKey == 'trakt' 或带 traktId），
+  /// 副标题后缀「· Trakt」用（见 _subtitleFor）。
+  final bool fromTrakt;
 }
 
 enum _MySort { recent, name }
@@ -102,10 +107,10 @@ class _MyPageState extends State<MyPage> {
 
   late String _tab;
 
-  // ---- R33：三列表状态（全部为空，见 _loadLists 的 TODO） ----
-  late final List<_MyEntry> _history;
-  late final List<_MyEntry> _favorites;
-  late final List<_MyEntry> _following;
+  // ---- R34：三列表状态（来自 UserLibrary 持久化存储，见 _loadLists） ----
+  late List<_MyEntry> _history;
+  late List<_MyEntry> _favorites;
+  late List<_MyEntry> _following;
 
   /// 筛选范围：true = 「全部」（三表并集），false = 仅当前子 Tab。
   bool _scopeAll = true;
@@ -117,6 +122,11 @@ class _MyPageState extends State<MyPage> {
   final TextEditingController _searchController = TextEditingController();
   final GlobalKey _sortButtonKey = GlobalKey();
 
+  // ---- R36：Trakt 追剧同步（10 分钟节流 + 防重叠；失败不丢本地数据） ----
+  DateTime? _lastTraktSync;
+  bool _traktSyncing = false;
+  bool _wasTraktLoggedIn = false;
+
   @override
   void initState() {
     super.initState();
@@ -125,27 +135,112 @@ class _MyPageState extends State<MyPage> {
     _history = lists.history;
     _favorites = lists.favorites;
     _following = lists.following;
+    // R34：详情页收藏/追更、播放页进度回写都会改 UserLibrary，
+    // 本页监听后即时刷新（从详情页返回时不用等切 Tab 重建）。
+    UserLibrary.instance.addListener(_onLibraryChanged);
+    // R36：Trakt 登录态变化时（刚登录成功）后台静默同步一次追剧；
+    // 失败不弹错、不改本地（见 _maybeSyncTrakt）。
+    _wasTraktLoggedIn = TraktService.instance.isLoggedIn;
+    TraktService.instance.addListener(_onTraktChanged);
+    // R36：进页后后台静默同步一次（失败不提示，本地追剧未变）。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _maybeSyncTrakt(silent: true);
+    });
   }
 
   @override
   void dispose() {
+    TraktService.instance.removeListener(_onTraktChanged);
+    UserLibrary.instance.removeListener(_onLibraryChanged);
     _searchController.dispose();
     super.dispose();
   }
 
-  /// TODO(R34): plug persisted history/favorites/following store here.
-  /// R33 唯一接线点：Store 目前无持久化历史/收藏/追剧记录（只有内存
-  /// _progress 秒数，video_detail_page.dart:123），所以三表返回空列表，
-  /// 页面显示真实空态。R34 在此把持久化记录映射成 _MyEntry
-  ///（item: VideoItem，totalEpisodes: 总集数，resumeSeconds: 断点秒数，
-  /// addedAt: 加入/观看时间），其余代码（胶囊计数/筛选/搜索/排序/网格）
-  /// 不用改动。
+  /// R36：Trakt 登录态变化——只在「未登录 → 已登录」的跃迁时触发一次
+  /// 后台静默同步；登出不触发（本地追剧保留，不清空）。
+  void _onTraktChanged() {
+    final loggedIn = TraktService.instance.isLoggedIn;
+    final becameLoggedIn = loggedIn && !_wasTraktLoggedIn;
+    _wasTraktLoggedIn = loggedIn;
+    if (becameLoggedIn && mounted) _maybeSyncTrakt(silent: true);
+  }
+
+  /// R36：按需同步 Trakt 追剧（pull + push 在 TraktService.syncFollowing
+  /// 内完成；拉取失败时它先抛错，本地数据绝不会被清空或覆盖）。
+  /// 节流：距上次成功不足 10 分钟、或正在同步中，直接返回。
+  /// 成功后无需 setState——UserLibrary 监听已刷新网格。
+  /// [silent] 为 true 时失败不提示（进页后台同步 / 登录事件触发）；
+  /// 为 false 时（用户切进追剧页）失败提示一次。
+  Future<void> _maybeSyncTrakt({bool silent = false}) async {
+    final trakt = TraktService.instance;
+    if (!trakt.isLoggedIn || _traktSyncing) return;
+    final last = _lastTraktSync;
+    if (last != null &&
+        DateTime.now().difference(last) < const Duration(minutes: 10)) {
+      return;
+    }
+    _traktSyncing = true;
+    try {
+      await trakt.syncFollowing();
+      _lastTraktSync = DateTime.now();
+    } on TraktException catch (e) {
+      if (!silent && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Trakt 同步失败：${e.message}，本地追剧未变')),
+        );
+      }
+    } catch (_) {
+      // 非 TraktException 的异常同样静默：本地追剧是真相源，不受影响。
+    } finally {
+      _traktSyncing = false;
+    }
+  }
+
+  void _onLibraryChanged() {
+    if (!mounted) return;
+    final lists = _loadLists();
+    setState(() {
+      _history = lists.history;
+      _favorites = lists.favorites;
+      _following = lists.following;
+    });
+  }
+
+  /// R34：唯一接线点——UserLibrary 的持久化记录映射成 _MyEntry
+  ///（item: 由记录恢复的 VideoItem，带原始 siteKey/id，点卡可直接进详情；
+  /// totalEpisodes: 总集数，resumeSeconds: 历史断点秒数，
+  /// addedAt: 加入/观看时间）。其余代码（胶囊计数/筛选/搜索/排序/网格）
+  /// 不用改动；三表为空时页面显示真实空态。
   ({List<_MyEntry> history, List<_MyEntry> favorites, List<_MyEntry> following})
       _loadLists() {
+    final lib = UserLibrary.instance;
     return (
-      history: <_MyEntry>[],
-      favorites: <_MyEntry>[],
-      following: <_MyEntry>[],
+      history: lib.history
+          .map((e) => _MyEntry(
+                item: e.toVideoItem(),
+                totalEpisodes: e.totalEpisodes,
+                resumeSeconds:
+                    e.positionSeconds > 0 ? e.positionSeconds : null,
+                addedAt: e.updatedAt,
+                fromTrakt: e.siteKey == 'trakt' || e.traktId != null,
+              ))
+          .toList(),
+      favorites: lib.favorites
+          .map((e) => _MyEntry(
+                item: e.toVideoItem(),
+                totalEpisodes: e.totalEpisodes,
+                addedAt: e.updatedAt,
+                fromTrakt: e.siteKey == 'trakt' || e.traktId != null,
+              ))
+          .toList(),
+      following: lib.following
+          .map((e) => _MyEntry(
+                item: e.toVideoItem(),
+                totalEpisodes: e.totalEpisodes,
+                addedAt: e.updatedAt,
+                fromTrakt: e.siteKey == 'trakt' || e.traktId != null,
+              ))
+          .toList(),
     );
   }
 
@@ -166,7 +261,7 @@ class _MyPageState extends State<MyPage> {
   int get _totalCount => _history.length + _favorites.length + _following.length;
 
   /// 当前可见条目：范围筛选（全部/当前 Tab）→ 标题子串搜索 → 排序。
-  /// 逻辑是真实的：R33 三表为空所以结果为空态，R34 填入数据后即生效。
+  /// 逻辑是真实的：R34 起三表为持久化记录，填入数据后即生效。
   List<_MyEntry> _visibleEntries() {
     final List<_MyEntry> base =
         _scopeAll ? <_MyEntry>[..._history, ..._favorites, ..._following] : _currentList;
@@ -214,7 +309,7 @@ class _MyPageState extends State<MyPage> {
             ),
           ),
           // (b) 筛选胶囊行：「全部 {总数}」+「{当前子 Tab} {本表数}」，
-          // 计数由三表真实派生（R33 均为 0，不造假）。
+          // 计数由三表真实派生（R34 起为持久化记录数；为空时为 0，不造假）。
           Padding(
             padding: const EdgeInsets.fromLTRB(24, 16, 24, 0),
             child: Row(
@@ -462,14 +557,21 @@ class _MyPageState extends State<MyPage> {
 
   /// 副标题：有总集数 →「共 n 集」；无集数但有断点 →「已看到 m:ss」；
   /// 两者皆无 → 不渲染该行（绝不印「共 0 集」）。
+  /// R36：Trakt 同步条目后缀「· Trakt」（有副标题时）；两者皆无时
+  /// 只显示「Trakt 同步」。只在副标题行加，不另画徽章。
   String? _subtitleFor(_MyEntry entry) {
-    if (entry.totalEpisodes != null) return '共 ${entry.totalEpisodes} 集';
-    final double? resume = entry.resumeSeconds;
-    if (resume != null && resume > 0) {
-      final int s = resume.round();
-      return '已看到 ${s ~/ 60}:${(s % 60).toString().padLeft(2, '0')}';
+    String? base;
+    if (entry.totalEpisodes != null) {
+      base = '共 ${entry.totalEpisodes} 集';
+    } else {
+      final double? resume = entry.resumeSeconds;
+      if (resume != null && resume > 0) {
+        final int s = resume.round();
+        base = '已看到 ${s ~/ 60}:${(s % 60).toString().padLeft(2, '0')}';
+      }
     }
-    return null;
+    if (entry.fromTrakt) return base == null ? 'Trakt 同步' : '$base · Trakt';
+    return base;
   }
 
   /// 居中空态：大灰图标 + 粗体标题 + 灰色副标题（R33 初版文案，未改动）。
@@ -515,7 +617,11 @@ class _MyPageState extends State<MyPage> {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: () {
-        if (_tab != tab.key) setState(() => _tab = tab.key);
+        if (_tab != tab.key) {
+          setState(() => _tab = tab.key);
+          // R36：切进追剧页时按需同步一次 Trakt（10 分钟节流；失败提示一次）。
+          if (tab.key == 'follow') _maybeSyncTrakt();
+        }
       },
       child: Text(
         tab.label,

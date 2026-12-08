@@ -1,3 +1,5 @@
+import 'dart:ui';
+
 import 'package:flutter/material.dart';
 
 import '../../data/store.dart';
@@ -13,7 +15,8 @@ import 'settings_tab_page.dart';
 /// R33：4 Tab 悬浮胶囊（照 biecuile 截图）+ 右下角独立圆形搜索按钮。
 ///
 /// Tab：媒体 / 我的 / 资源 / 设置。选中 = 粉色图标 + 粉色文字（无渐变
-/// 方块，选中图标外套一圈深色圆底，与 biecuile 一致）；未选中白色。
+/// 方块，选中是 58pt 深色圆底包住整列图标 + 文字，与 biecuile 实测
+/// 一致）；未选中白色。胶囊 62pt 高、真毛玻璃（BackdropFilter）。
 /// 搜索不再是 Tab，改为胶囊外右下角的独立圆形按钮，点按 push SearchPage。
 /// 旧 6 Tab（video/favorite/history/search/resource/settings）已移除，
 /// 收藏/历史改为「我的」页内的子 Tab（见 my_page.dart）。
@@ -99,7 +102,7 @@ class _MainShellState extends State<MainShell> {
             child: Stack(
               children: [
                 Positioned.fill(
-                  bottom: 92,
+                  bottom: 78,
                   child: _pageFor(_currentIndex),
                 ),
                 Align(
@@ -172,78 +175,103 @@ class _MainShellState extends State<MainShell> {
     );
   }
 
+  /// R35：实测 biecuile 底栏 62.3pt 高、334.7pt 宽，选中是 ~58pt 圆
+  /// （整列图标 + 文字包在圆内，圆基本顶满栏高），真毛玻璃
+  /// （ClipRRect + BackdropFilter，sigma 14；不是 iOS 26 液态玻璃，
+  /// biecuile 是 Flutter、最低 iOS 15，用不了系统液态玻璃材质）。
   /// 深色毛玻璃悬浮胶囊（N02 保留，4 项）。
   Widget _capsule() {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 9),
       decoration: BoxDecoration(
-        color: Colors.black.withOpacity(0.55),
-        borderRadius: BorderRadius.circular(26),
-        border: Border.all(color: Colors.white.withOpacity(0.16), width: 0.8),
+        borderRadius: BorderRadius.circular(31),
         boxShadow: [
           BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 18, offset: const Offset(0, 6)),
         ],
       ),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceAround,
-        children: [
-          for (var i = 0; i < _tabs.length; i++) _tabButton(_tabs[i], i),
-        ],
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(31),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            decoration: BoxDecoration(
+              color: Colors.black.withOpacity(0.55),
+              borderRadius: BorderRadius.circular(31),
+              border: Border.all(color: Colors.white.withOpacity(0.16), width: 0.8),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                for (var i = 0; i < _tabs.length; i++) _tabButton(_tabs[i], i),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
 
-  /// biecuile 选中态：粉色图标 + 粉色文字，图标外套深色圆底；
-  /// 未选中：白色图标 + 白色文字，无圆底、无渐变方块。
+  /// R35：选中态 = 58pt 圆底包住整列（图标 24 + 间距 2 + 文字 10），
+  /// 圆底实测色 (34,34,36)；未选中无圆底。点按涟漪：InkWell 白色
+  /// 10% splash / 6% highlight，圆形裁剪；选中圆底是静止态。
   Widget _tabButton(_TabDef tab, int index) {
     final selected = index == _currentIndex;
     return Expanded(
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => widget.store.setSelectedTab(tab.key),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 46,
-              height: 46,
-              decoration: selected
-                  ? BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: Colors.white.withOpacity(0.08),
-                    )
-                  : null,
-              child: Icon(
-                tab.icon,
-                size: 24,
-                color: selected ? AppTheme.pink : Colors.white.withOpacity(0.9),
+      child: Center(
+        child: Material(
+          color: Colors.transparent,
+          child: Ink(
+            width: 58,
+            height: 58,
+            decoration: selected
+                ? const BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: Color(0xFF222224),
+                  )
+                : null,
+            child: InkWell(
+              customBorder: const CircleBorder(),
+              splashColor: Colors.white.withOpacity(0.10),
+              highlightColor: Colors.white.withOpacity(0.06),
+              onTap: () => widget.store.setSelectedTab(tab.key),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(
+                    tab.icon,
+                    size: 24,
+                    color: selected ? AppTheme.pink : Colors.white.withOpacity(0.9),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    tab.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                      color: selected ? AppTheme.pink : Colors.white.withOpacity(0.9),
+                    ),
+                  ),
+                ],
               ),
             ),
-            const SizedBox(height: 3),
-            Text(
-              tab.label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 10,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                color: selected ? AppTheme.pink : Colors.white.withOpacity(0.9),
-              ),
-            ),
-          ],
+          ),
         ),
       ),
     );
   }
 
   /// biecuile 式独立圆形搜索按钮：胶囊外右下角，深色圆底 + 白色放大镜。
+  /// R35：实测 61pt 圆、图标 18pt → 取 60pt 圆、20pt 图标。
   Widget _searchButton() {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: _openSearch,
       child: Container(
-        width: 56,
-        height: 56,
+        width: 60,
+        height: 60,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
           color: Colors.black.withOpacity(0.55),
@@ -254,7 +282,7 @@ class _MainShellState extends State<MainShell> {
         ),
         child: const Icon(
           Icons.search_rounded,
-          size: 26,
+          size: 20,
           color: Colors.white,
         ),
       ),

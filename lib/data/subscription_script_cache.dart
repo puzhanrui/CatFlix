@@ -180,6 +180,29 @@ class SubscriptionScriptCache {
     return total;
   }
 
+  /// R38 追加：缓存条目清单（设置页「数据与存储」展示用）。
+  ///
+  /// 直接取自 index.json（不读脚本字节）：每项含 md5 / address /
+  /// size / ts，按缓存时间由新到旧。同一地址换过多个版本时会有多项，
+  /// 条目数即 index.json 的项数。调用方展示时只取 address 的 host，
+  /// 绝不展示完整地址（地址里可能带签名参数）。
+  Future<List<Map<String, dynamic>>> entries() async {
+    await _ensureDir();
+    final out = <Map<String, dynamic>>[];
+    for (final e in _index.entries) {
+      final v = e.value;
+      if (v is! Map) continue;
+      out.add(<String, dynamic>{
+        'md5': e.key,
+        'address': v['address']?.toString() ?? '',
+        'size': v['size'] is int ? v['size'] as int : 0,
+        'ts': v['ts']?.toString() ?? '',
+      });
+    }
+    out.sort((a, b) => (b['ts'] as String).compareTo(a['ts'] as String));
+    return out;
+  }
+
   String formattedSize(int bytes) {
     if (bytes < 1024) return '$bytes B';
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
