@@ -10,9 +10,11 @@ import 'carousel.dart';
 import 'home_model.dart';
 
 /// 诊断版标识：让真机用户从首页标题一眼读出所装包名（v64-R2 = 回退到 416378d 可用基线）。
-/// R34：换源验活修复——引擎收集全部上报端口并探测业务口，Dart 零改动。
+/// R35：修复 cat_host.js 升级不覆盖——R34 的多端口探测引擎真机从未生效，
+/// 原因是 engine_bootstrap 用 if(!exists) 落盘，旧版升级时 tmpDir 残留旧引擎不覆盖。
+/// R34：换源验活修复——引擎收集全部上报端口并探测业务口。
 /// R33：首页无 AppBar，kDiagVersion 不再显示于首页，仍由设置页引用；协调方统一 bump。
-const String kDiagVersion = 'v64-R34';
+const String kDiagVersion = 'v64-R35';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。

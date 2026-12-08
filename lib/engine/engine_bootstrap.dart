@@ -68,11 +68,13 @@ class EngineBootstrap {
       await Directory(tmpDir).create(recursive: true);
 
       // cat_host.js 从 Flutter assets 落到文件系统（rootBundle 读取，字节不变）。
+      // v64-R35：由 "if (!exists)" 改为 _refreshAssetIfChanged（sha256 比对覆盖）。
+      // 根因：R9 只给 engine-boot.js / cat-compat.js 加了 hash 刷新，却漏了
+      // cat_host.js 本身。用户从旧版升级安装时 tmpDir 已有旧 cat_host.js，
+      // "if (!exists)" 判定为 false 不覆盖，真机一直跑旧引擎——R34 的
+      // probeSites 多端口修复因此从未在真机生效，豆儿换源仍 verify 失败。
       final hostFile = File('$tmpDir/cat_host.js');
-      if (!await hostFile.exists()) {
-        final data = await rootBundle.load('assets/engine/cat_host.js');
-        await hostFile.writeAsBytes(data.buffer.asUint8List(), flush: true);
-      }
+      await _refreshAssetIfChanged('assets/engine/cat_host.js', hostFile);
       // v64-R9：垫片按字节 hash 比对刷新。旧版升级时 tmpDir 里残留的旧垫片
       // 会因 "if (!exists)" 永不更新，导致 R8 新 cat-compat.js 从未在真机生效。
       // 现每次 ensureReady 比对 sha256，不同则覆盖；相同则零写入。
