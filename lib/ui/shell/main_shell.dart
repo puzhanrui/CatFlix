@@ -214,10 +214,22 @@ class _MainShellState extends State<MainShell> {
   /// R35：选中态 = 58pt 圆底包住整列（图标 24 + 间距 2 + 文字 10），
   /// 圆底实测色 (34,34,36)；未选中无圆底。点按涟漪：InkWell 白色
   /// 10% splash / 6% highlight，圆形裁剪；选中圆底是静止态。
+  ///
+  /// R39：这里的 Center 必须带 heightFactor: 1.0。Center（Align）
+  /// 不带 factor 时按传入约束的最大值撑满：SafeArea 下的 Stack →
+  /// Align(bottomCenter) → Padding → 外层 Row → Expanded(胶囊) →
+  /// ClipRRect → BackdropFilter → 内层 Row → Expanded → Center，
+  /// 高度约束一路都是松的（0..约 760pt），Center 会撑到约 760pt
+  /// 高，带着整个胶囊一起撑满屏，毛玻璃 + 黑 0.55 + 31 圆角就画
+  /// 成一块巨型黑板（R38 用户实报：资源 Tab 一点进去就是黑板，
+  /// 底栏浮在屏中央，只有搜索按钮位置正常——因为它是同一 Row 里
+  /// crossAxisAlignment.end 的兄弟，钉在 Row 底部）。heightFactor
+  /// 1.0 让 Center 的高度收成子项高度（58pt），宽度仍撑满格子。
   Widget _tabButton(_TabDef tab, int index) {
     final selected = index == _currentIndex;
     return Expanded(
       child: Center(
+        heightFactor: 1.0,
         child: Material(
           color: Colors.transparent,
           child: Ink(
