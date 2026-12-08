@@ -97,7 +97,8 @@ Future<void> _restoreLastActiveSource() async {
       return;
     }
 
-    final Uint8List? bytes = await SubscriptionScriptCache().read(entry.address);
+    final cache = SubscriptionScriptCache();
+    final Uint8List? bytes = await cache.read(entry.address);
     if (bytes == null || bytes.isEmpty) {
       // 缓存缺失就跳过：启动期不联网下载，避免拖慢首屏/耗流量。
       AppLogger.instance.info(
@@ -107,6 +108,10 @@ Future<void> _restoreLastActiveSource() async {
       );
       return;
     }
+    // R36：读出换源时伴存的 index.config.js（按主 js 的 md5 命名），
+    // 一并传给 loadFirst 作 start(config) 入参——修 smdl 缺 config 崩溃。
+    // 无伴存（如豆儿源）时返回 null，行为与旧版完全一致。
+    final configBytes = await cache.readConfig(SubscriptionScriptCache.md5Hex(bytes));
 
     final manager = AppRuntime.instance.manager;
     // 用户可能在恢复完成前手动换源；已有 active 时不覆盖用户的选择。
@@ -139,7 +144,8 @@ Future<void> _restoreLastActiveSource() async {
       return;
     }
 
-    final SwapResult result = await manager.loadFirst(entry.id, bytes);
+    final SwapResult result = await manager.loadFirst(entry.id, bytes,
+        configBytes: configBytes);
     if (!result.ok) {
       AppLogger.instance.error(
         '冷启动恢复失败：${entry.id} ${result.error}',

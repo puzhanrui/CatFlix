@@ -69,10 +69,18 @@ class SubscriptionScriptCache {
   }
 
   /// 校验通过后落盘：写入 {md5}.js；同一 md5 只存一份。
+  ///
+  /// R36：UZN 写源规范里一个源由 `index.js` + 可选 `index.config.js`
+  /// 组成，cat_host.js 会把 config 内容作为 start(config) 入参。部分源
+  /// （如 smdl）的 start() 直接读 config.pans.list，缺 config 时崩溃为
+  /// `/load 500 Cannot read properties of undefined (reading 'list')`。
+  /// 故下载 index.js 时尽力一并下载 index.config.js，伴存为 {md5}.config.js；
+  /// 无 config 的源（如豆儿）不受影响，冷启动用同一 md5 读出即可。
   Future<String> store({
     required Uint8List data,
     required String address,
     String? expectedMd5,
+    Uint8List? configBytes,
   }) async {
     final dir = await _ensureDir();
     final actual = md5Hex(data);
@@ -82,6 +90,15 @@ class SubscriptionScriptCache {
     }
     final file = File('$dir/$actual.js');
     if (!await file.exists()) await file.writeAsBytes(data, flush: true);
+    // 伴存 config（坏 config 不影响主 js：单独 try，失败只不写伴文件）。
+    if (configBytes != null && configBytes.isNotEmpty) {
+      try {
+        final cfgFile = File('$dir/$actual.config.js');
+        if (!await cfgFile.exists()) {
+          await cfgFile.writeAsBytes(configBytes, flush: true);
+        }
+      } catch (_) {}
+    }
     _index[actual] = <String, dynamic>{
       'address': address,
       'ts': DateTime.now().toUtc().toIso8601String(),
@@ -90,6 +107,20 @@ class SubscriptionScriptCache {
     await _saveIndex();
     await _evictIfNeeded();
     return file.path;
+  }
+
+  /// R36：读出与 {md5}.js 伴存的 index.config.js 字节；无伴存返回 null。
+  /// 不校验 config 自身 md5（主 js 已自证，config 只作 start 入参）。
+  Future<Uint8List?> readConfig(String md5) async {
+    final dir = await _ensureDir();
+    final key = normalizeMd5(md5) ?? md5;
+    final file = File('$dir/$key.config.js');
+    if (!await file.exists()) return null;
+    try {
+      return await file.readAsBytes();
+    } catch (_) {
+      return null;
+    }
   }
 
   /// 按地址查已知 md5（.md5 下载失败时兜底，见 v63 SubscriptionManager）。
@@ -173,6 +204,9 @@ class SubscriptionScriptCache {
         total -= await file.length();
         await file.delete();
       }
+      // R36：同步清理伴存的 config。
+      final cfgFile = File('$dir/${entry.key}.config.js');
+      if (await cfgFile.exists()) await cfgFile.delete();
       _index.remove(entry.key);
     }
     await _saveIndex();
@@ -184,6 +218,9 @@ class SubscriptionScriptCache {
     for (final key in _index.keys.toList()) {
       final file = File('$dir/$key.js');
       if (await file.exists()) await file.delete();
+      // R36：同步清理伴存的 config。
+      final cfgFile = File('$dir/$key.config.js');
+      if (await cfgFile.exists()) await cfgFile.delete();
     }
     _index = <String, dynamic>{};
     await _saveIndex();

@@ -386,6 +386,11 @@ class _SourcesPageState extends State<SourcesPage> {
       if (resp.statusCode != 200) throw 'JS 脚本下载失败 HTTP ${resp.statusCode}';
       final bytes = Uint8List.fromList(resp.bodyBytes);
 
+      // R36：UZN 源常带配套 index.config.js（start(config) 入参，含 pans 等
+      // 默认配置）。缺它时 smdl 这类源 start() 读 config.pans.list 崩溃为
+      // /load 500。尽力下载伴生 config，失败不阻断主 js 换源流程。
+      final configBytes = await _tryFetchSourceConfig(jsUrl);
+
       String? expectedMd5;
       if (descriptor.md5Url != null) {
         stage = 'md5';
@@ -402,7 +407,8 @@ class _SourcesPageState extends State<SourcesPage> {
           throw 'MD5 校验文件下载失败 HTTP ${md5Resp.statusCode}，已中止换源';
         }
       }
-      await _finishSwap(entry, bytes, expectedMd5: expectedMd5, setStage: (s) {
+      await _finishSwap(entry, bytes,
+          expectedMd5: expectedMd5, configBytes: configBytes, setStage: (s) {
         stage = s;
       });
     } catch (e) {
@@ -480,6 +486,8 @@ class _SourcesPageState extends State<SourcesPage> {
     final jsResp = await http.get(Uri.parse(jsUrl)).timeout(AppConfig.sourceDownloadTimeout);
     if (jsResp.statusCode != 200) throw 'spider JS 下载失败 HTTP ${jsResp.statusCode}';
     final bytes = Uint8List.fromList(jsResp.bodyBytes);
+    // R36：同样尽力下载 spider JS 的伴生 index.config.js（缺它源 start 崩溃）。
+    final configBytes = await _tryFetchSourceConfig(jsUrl);
     if (expectedMd5 == null && spiderDesc.md5Url != null) {
       setStage('md5');
       if (spiderDesc.kind == SubscriptionKind.md5) {
@@ -508,7 +516,46 @@ class _SourcesPageState extends State<SourcesPage> {
         }
       }
     }
-    await _finishSwap(entry, bytes, expectedMd5: expectedMd5, setStage: setStage);
+    await _finishSwap(entry, bytes,
+        expectedMd5: expectedMd5, configBytes: configBytes, setStage: setStage);
+  }
+
+  /// R36：尽力下载 UZN 源的伴生 index.config.js。
+  ///
+  /// 写源规范中一个源由 index.js + 可选 index.config.js 组成，cat_host.js
+  /// 把 config 作为 start(config) 入参；smdl 这类源 start() 直接读
+  /// config.pans.list，缺 config 会 /load 500。派生规则：把 jsUrl 结尾的
+  /// `index.js`（或通用 `.js`）换成 `index.config.js`，保留 query/fragment。
+  /// 全程 fail-soft：404/网络错/超时都返回 null，绝不阻断主 js 换源。
+  static Future<Uint8List?> _tryFetchSourceConfig(String jsUrl) async {
+    try {
+      var pathPart = jsUrl;
+      var suffix = '';
+      for (final sep in const ['?', '#']) {
+        final i = pathPart.indexOf(sep);
+        if (i >= 0) {
+          suffix = pathPart.substring(i);
+          pathPart = pathPart.substring(0, i);
+          break;
+        }
+      }
+      final lowered = pathPart.toLowerCase();
+      String configPath;
+      if (lowered.endsWith('index.js')) {
+        configPath = pathPart.substring(0, pathPart.length - 8) + 'index.config.js';
+      } else if (lowered.endsWith('.js')) {
+        configPath = pathPart.substring(0, pathPart.length - 3) + '.config.js';
+      } else {
+        return null;
+      }
+      final resp = await http
+          .get(Uri.parse(configPath + suffix))
+          .timeout(AppConfig.sourceDownloadTimeout);
+      if (resp.statusCode != 200 || resp.bodyBytes.isEmpty) return null;
+      return Uint8List.fromList(resp.bodyBytes);
+    } catch (_) {
+      return null;
+    }
   }
 
   /// 换源后半段（JS 路径共用）：缓存落盘 → 引擎就绪 → SourceManager.swap。
@@ -521,11 +568,14 @@ class _SourcesPageState extends State<SourcesPage> {
     SubscriptionEntry entry,
     Uint8List bytes, {
     String? expectedMd5,
+    Uint8List? configBytes,
     void Function(String)? setStage,
   }) async {
     setStage?.call('cache');
     // 校验后落盘（Y02：坏数据不落盘）。md5 mismatch 在此抛错，stage=cache。
-    await _cache.store(data: bytes, address: entry.address, expectedMd5: expectedMd5);
+    // R36：伴存 index.config.js，冷启动恢复时按同一 md5 读出。
+    await _cache.store(data: bytes, address: entry.address,
+        expectedMd5: expectedMd5, configBytes: configBytes);
 
     setStage?.call('engine');
     // 首次换源前启动引擎（H05：仅此刻触碰 Node，非启动期）。
@@ -534,7 +584,8 @@ class _SourcesPageState extends State<SourcesPage> {
 
     setStage?.call('deploy');
     final manager = AppRuntime.instance.manager;
-    final result = await manager.swap(entry.id, bytes);
+    // R36：把伴生 config 作为 start(config) 入参传给引擎，修 smdl 缺 config 崩溃。
+    final result = await manager.swap(entry.id, bytes, configBytes: configBytes);
     if (!mounted) return;
     if (result.ok) {
       _subscriptions?.setActive(entry.id);
