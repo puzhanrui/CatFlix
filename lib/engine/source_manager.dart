@@ -207,10 +207,10 @@ class SourceManager {
       // 失败分支：unload 新源，保持旧 active，绝不进 SafeMode。
       await _host.unload(id);
       await _bridge.deleteSourceDir(id, tmpDir: _tmpDir);
-      AppLogger.instance.error('换源失败[verify]: 新源 /config 验活失败，已回滚', screen: '源管理', operation: 'swap');
+      AppLogger.instance.error('换源失败[verify]: 新源 /config 验活失败，已回滚 diag=[${_probe.lastDiag}]', screen: '源管理', operation: 'swap');
       return SwapResult(
         ok: false, oldId: oldId, newId: id,
-        error: 'verify: 新源 /config 验活失败（轮询超时内未返回合法站点清单）',
+        error: 'verify: 新源 /config 验活失败（轮询超时内未返回合法站点清单）diag=[${_probe.lastDiag}]',
       );
     }
 

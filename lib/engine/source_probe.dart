@@ -14,6 +14,12 @@ class SourceProbe {
   final http.Client _client;
   String _configPath = '/website';
 
+  /// R37 诊断：最近一次 configReady 轮询的观测摘要（端口 + 每次 /config 的
+  /// HTTP 状态/异常），供换源失败日志打印，定位「真机 verify 失败但本地正常」
+  /// 这类问题。纯观测、不参与判据；每次 configReady 开始时清空。
+  String _lastDiag = '';
+  String get lastDiag => _lastDiag;
+
   String get configPath => _configPath;
   set configPath(String value) => _configPath = value;
 
@@ -36,10 +42,26 @@ class SourceProbe {
       final resp = await _client
           .get(_uri(port, '/config'))
           .timeout(AppConfig.configProbeTimeout);
-      if (resp.statusCode != 200 || !isValidJSON(resp.body)) return null;
+      if (resp.statusCode != 200) {
+        _lastDiag += ' http=${resp.statusCode}';
+        return null;
+      }
+      if (!isValidJSON(resp.body)) {
+        _lastDiag += ' http=200:nonjson(${resp.body.length}b)';
+        return null;
+      }
       final decoded = jsonDecode(resp.body);
-      return decoded is Map<String, dynamic> ? decoded : null;
-    } catch (_) {
+      if (decoded is! Map<String, dynamic>) {
+        _lastDiag += ' http=200:notmap';
+        return null;
+      }
+      // 记录是否含 sites，便于区分「连不上」与「连上但站点为空」。
+      final video = decoded['video'];
+      final sites = video is Map ? video['sites'] : null;
+      _lastDiag += ' http=200:sites=${(sites is List) ? sites.length : 'none'}';
+      return decoded;
+    } catch (e) {
+      _lastDiag += ' err=${e.runtimeType}';
       return null;
     }
   }
@@ -62,6 +84,7 @@ class SourceProbe {
   /// [AppConfig.configProbeTotalTimeout] 内按
   /// [AppConfig.configProbeInterval] 重试，判据本身不变。
   Future<bool> configReady(int port) async {
+    _lastDiag = 'port=$port';
     final deadline =
         DateTime.now().add(AppConfig.configProbeTotalTimeout);
     while (true) {

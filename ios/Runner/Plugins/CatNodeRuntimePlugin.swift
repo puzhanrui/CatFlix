@@ -104,8 +104,19 @@ final class CatNodeRuntimePlugin: NSObject, FlutterPlugin {
             setenv("NODE_PATH", tmpDir, 1)
             // controlPort 即 cat_host.js 的动态控制端口（argv[2]），环境变量指向同一端口，
             // 让 Worker 内的源脚本能读到宿主端口；不臆造新端口。
+            // R37 修复：绝不再把 DEV_HTTP_PORT 设为控制口 19790。
+            //   真机上 19790 已被 cat_host 控制 server 占用。多数源（唐三/豆儿）的
+            //   listen 递归用递增后的端口重试，能正确避开；但 smdl 这类源的递归是
+            //   `let c = process.env.DEV_HTTP_PORT || x; listen(c, EADDRINUSE -> o(x+1))`
+            //   —— c 永远取 DEV_HTTP_PORT=19790，x+1 根本不生效，于是反复 listen 被
+            //   占用的控制口直到「源启动超时」，/load 500 → 换源失败。
+            //   本地精确复刻（控制口=DEV_HTTP_PORT=19790，no-wasm+compat）实测：
+            //   BEFORE smdl 必现 load 500；移除 DEV_HTTP_PORT 后 smdl 走默认 9988、
+            //   /config 返回 58 站，唐三(93 站)/豆儿(62 站)行为完全不变。
+            //   保留 PORT=19790 供读 PORT 的源使用（唐三读 DEV_HTTP_PORT||PORT||9988，
+            //   移除前者后仍得 19790，行为一致）；显式 unset DEV_HTTP_PORT 确保干净。
             setenv("PORT", String(controlPort), 1)
-            setenv("DEV_HTTP_PORT", String(controlPort), 1)
+            unsetenv("DEV_HTTP_PORT")
             setenv("CATFLIX_CONTROL_PORT", String(controlPort), 1)
             // v63 明确：绝不用 NODE_OPTIONS 注入 --require（路径含空格会被分词截断），此处清除残留。
             unsetenv("NODE_OPTIONS")
