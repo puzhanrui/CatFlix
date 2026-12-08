@@ -81,7 +81,7 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
   Future<void> _refreshCacheStats() async {
     final prefs = await SharedPreferences.getInstance();
     final cache = CacheStore(SharedPreferencesPrefs(prefs));
-    const prefix = '${CacheStore.homePrefix}tmdb.';
+    final prefix = '${CacheStore.homePrefix}tmdb.';
     final bytes = cache.bytesOfPrefix(prefix);
     final count = cache.countOfPrefix(prefix);
     if (!mounted) return;

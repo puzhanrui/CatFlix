@@ -275,7 +275,7 @@ Future<void> main() async {
   // R41：首页磁盘快照缓存——SharedPreferences 适配器在启动期构造一次，
   // 经 CatFlixApp → MainShell → HomePage 注入。之前 HomePage 用
   // MemoryPrefs 占位，冷启动/回 tab 每次都重新拉栏目。
-  final CacheStore homeCacheStore;
+  late final CacheStore homeCacheStore;
   try {
     homeCacheStore = CacheStore(
         SharedPreferencesPrefs(await SharedPreferences.getInstance()));

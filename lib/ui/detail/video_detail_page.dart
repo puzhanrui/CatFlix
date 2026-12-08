@@ -2329,7 +2329,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         title: widget.target.title,
         // R41：播放中失败（内核已尽力切换仍失败）由播放页回传，详情页
         // 按「自动换线路」偏好试下一条同源线路（见 _tryNextLine）。
-        onPlaybackFailed: () => _tryNextLine(line, siteKey),
+        onPlaybackFailed: (_) => _tryNextLine(line, siteKey),
       ),
     ));
   }
