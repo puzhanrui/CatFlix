@@ -14,19 +14,31 @@ import 'subscription_script_cache.dart';
 /// R47：本地导入结果。added 为新注册条目；notes 为逐条的
 /// 跳过/报错说明（人话，UI 直接 toast）；cancelled 表示用户在
 /// 系统文件选择器里取消（UI 不提示）。
+/// R50：pendingConfigEntry 非 null = 本次单选导入的是无伴生
+/// config 的 JS 主文件，UI 弹二选一（再选 config / 跳过）；
+/// companionAttached = 第二轮单选已把 config 配到条目目录。
 class LocalImportResult {
   const LocalImportResult({
     required this.added,
     required this.notes,
     required this.cancelled,
+    this.pendingConfigEntry,
+    this.companionAttached = false,
   });
 
   final List<SubscriptionEntry> added;
   final List<String> notes;
   final bool cancelled;
+  final SubscriptionEntry? pendingConfigEntry;
+  final bool companionAttached;
 }
 
-/// R47：本地导入（资源页添加 sheet「从本地导入」两行真功能）。
+/// R47：本地导入（资源页添加 sheet「从本地导入」真功能）。
+/// R50：入口合并为一行「导入文件」单选点选即导入（.js/.py/
+/// .json/.zip 按扩展名分流，ZIP 走解包）；删多选成套与 ZIP
+/// 独立行——R49 真机日志实证用户点了多选行（allowMultiple=true），
+/// 点文件只是勾选、还要点「打开」，于是取消。成套 config 改
+/// 导入后二选一提示 + 第二轮单选配对（attachCompanionConfig）。
 ///
 /// 流程：原生 CatDocumentPickerPlugin 弹 iOS 系统文件选择器，
 /// 把用户选中的文件复制到暂存目录（走路径、不走 channel 传
@@ -47,88 +59,45 @@ class LocalSourceImporter {
   static const int _maxZipEntries = 2000;
   static const int _maxZipTotalBytes = 256 * 1024 * 1024;
 
-  /// [zipMode] true = 「从 ZIP 本地包导入」（只收 .zip）；
-  /// false = 「导入文件」（.js/.py/.json/.md5/.zip）。
-  /// [allowMultiple] R49：默认 false 单选——点文件即回调导入
-  /// （与 biecuile 一致；R47/R48 多选模式点文件只是勾选、还
-  /// 要点右上角「打开」，用户反复点表现为点不动，逐帧证据见
-  /// CatDocumentPickerPlugin 文件头）。true 仅「多选成套导入」
-  /// （index.js + config + .md5 一起勾选）。
-  /// 原生选择器类型全放行，类型过滤在这里按扩展名做，
-  /// 不支持的逐条进 notes 由 UI toast。选择器/复制层失败抛
+  /// R50：唯一入口「导入文件」单选点选即导入（与 biecuile
+  /// 一致；多选模式点文件只是勾选、还要点右上角「打开」，
+  /// R49 真机日志实证用户点了多选行后取消）。[entryLabel] 是
+  /// 入口行名，记进日志，下次日志能直接定位点的是哪一行。
+  /// 原生选择器类型全放行，类型过滤在这里按扩展名做
+  /// （.js/.py/.json/.zip 分流，.zip 解包找入口），不支持的
+  /// 逐条进 notes 由 UI toast。选择器/复制层失败抛
   /// PlatformException，UI 如实 toast。每步记 AppLogger
   /// [stage=import-*]，用户回传日志即可定位卡在哪一段。
   static Future<LocalImportResult> importPicked({
     required SubscriptionManager manager,
-    required bool zipMode,
-    bool allowMultiple = false,
+    String entryLabel = '导入文件',
   }) async {
     final root = await LocalSourceStore.rootDir();
     final staging =
         Directory('${root.path}/.staging-${const Uuid().v4()}');
     await staging.create(recursive: true);
     try {
-      AppLogger.instance.info(
-        '本地导入打开选择器[stage=import-picker] zipMode=$zipMode '
-        'allowMultiple=$allowMultiple',
-        screen: '订阅',
-        operation: 'localImport',
-      );
-      final raw = await _channel.invokeMethod<dynamic>('pickFiles', {
-        'destDir': staging.path,
-        'allowMultiple': allowMultiple,
-      });
-      final picked = <({String name, String path})>[];
-      if (raw is List) {
-        for (final item in raw) {
-          if (item is Map) {
-            final name = (item['name'] ?? '').toString();
-            final path = (item['path'] ?? '').toString();
-            if (name.isNotEmpty && path.isNotEmpty) {
-              picked.add((name: name, path: path));
-            }
-          }
-        }
-      }
-      if (picked.isEmpty) {
-        // 空数组 = 用户取消（原生约定）；非空但解析不出条目是
-        // 选择器返回形态异常，必须报错说明，不能冒充取消静默。
-        final rawCount = raw is List ? raw.length : -1;
-        if (rawCount == 0) {
-          AppLogger.instance.info(
-            '本地导入用户取消[stage=import-cancelled]',
-            screen: '订阅',
-            operation: 'localImport',
-          );
-          return const LocalImportResult(
-              added: <SubscriptionEntry>[],
-              notes: <String>[],
-              cancelled: true);
-        }
-        AppLogger.instance.error(
-          '本地导入选择器返回无法识别[stage=import-picker-result] '
-          'rawType=${raw.runtimeType} rawCount=$rawCount',
-          screen: '订阅',
-          operation: 'localImport',
-        );
+      final pick = await _pickSingle(staging, entryLabel);
+      if (pick.cancelled) {
         return const LocalImportResult(
-          added: <SubscriptionEntry>[],
-          notes: <String>['导入失败[stage=import-picker-result]：'
-              '文件选择器返回了无法识别的结果，请重试'],
+            added: <SubscriptionEntry>[],
+            notes: <String>[],
+            cancelled: true);
+      }
+      if (pick.error != null) {
+        return LocalImportResult(
+          added: const <SubscriptionEntry>[],
+          notes: <String>[pick.error!],
           cancelled: false,
         );
       }
-      AppLogger.instance.info(
-        '本地导入已选文件[stage=import-picked] '
-        '${picked.map((f) => f.name).join('、')}',
-        screen: '订阅',
-        operation: 'localImport',
-      );
+      final picked = pick.picked;
       final added = <SubscriptionEntry>[];
       final notes = <String>[];
       // 本批内已注册的内容 md5，与既有条目一起判重。
       final batchMd5 = <String>{};
-      for (final candidate in _groupCandidates(picked, notes, zipMode: zipMode)) {
+      SubscriptionEntry? pendingConfigEntry;
+      for (final candidate in _groupCandidates(picked, notes)) {
         final entry = await _registerCandidate(
           manager: manager,
           candidate: candidate,
@@ -143,6 +112,16 @@ class LocalSourceImporter {
             screen: '订阅',
             operation: 'localImport',
           );
+          // R50：单选 JS 主文件无伴生 config 时交 UI 弹二选一
+          // （再选 config / 跳过）。文件本身无法判定 config 是
+          // 否必需（伴生 config 在部署链里本就是 fail-soft
+          // 可选），故 JS 主文件都问一次，跳过即单文件源；
+          // PY/JSON/ZIP 不问（ZIP 包内 config 随包保结构）。
+          if (candidate.kind == 'js' &&
+              !candidate.companions.any(
+                  (c) => c.name.toLowerCase().endsWith('.config.js'))) {
+            pendingConfigEntry = entry;
+          }
         }
       }
       if (notes.isNotEmpty) {
@@ -152,7 +131,12 @@ class LocalSourceImporter {
           operation: 'localImport',
         );
       }
-      return LocalImportResult(added: added, notes: notes, cancelled: false);
+      return LocalImportResult(
+        added: added,
+        notes: notes,
+        cancelled: false,
+        pendingConfigEntry: pendingConfigEntry,
+      );
     } finally {
       try {
         if (await staging.exists()) await staging.delete(recursive: true);
@@ -160,14 +144,165 @@ class LocalSourceImporter {
     }
   }
 
+  /// R50：第二轮单选配对 config。用户在二选一提示里选了
+  /// 「再选 config 文件」后调用：单选选择器点选即回，选中的
+  /// *.config.js 复制进条目主副本目录并统一命名
+  /// index.config.js（换源时 SourceSwapper._readSiblingConfig
+  /// 优先读它，与成套归并落盘形态一致）。选错类型/空文件/
+  /// 条目目录丢失都进 notes 带 stage 明示，不静默。
+  static Future<LocalImportResult> attachCompanionConfig({
+    required SubscriptionEntry entry,
+  }) async {
+    final root = await LocalSourceStore.rootDir();
+    final staging =
+        Directory('${root.path}/.staging-${const Uuid().v4()}');
+    await staging.create(recursive: true);
+    try {
+      final pick = await _pickSingle(staging, '再选 config 文件');
+      if (pick.cancelled) {
+        return const LocalImportResult(
+            added: <SubscriptionEntry>[],
+            notes: <String>[],
+            cancelled: true);
+      }
+      if (pick.error != null) {
+        return LocalImportResult(
+          added: const <SubscriptionEntry>[],
+          notes: <String>[pick.error!],
+          cancelled: false,
+        );
+      }
+      final file = pick.picked.first;
+      if (!file.name.trim().toLowerCase().endsWith('.config.js')) {
+        AppLogger.instance.warn(
+          '本地导入 config 类型不对[stage=import-config-type] '
+          'name=${file.name}',
+          screen: '订阅',
+          operation: 'localImport',
+        );
+        return LocalImportResult(
+          added: const <SubscriptionEntry>[],
+          notes: <String>[
+            '「${file.name}」不是 config 文件[stage=import-config-type]，'
+                '未配对（需 index.config.js 或同名 .config.js）'
+          ],
+          cancelled: false,
+        );
+      }
+      final entryDir = Directory(await LocalSourceStore.entryDirAbs(entry));
+      if (!await entryDir.exists()) {
+        return const LocalImportResult(
+          added: <SubscriptionEntry>[],
+          notes: <String>[
+            '本地源目录不存在[stage=import-config-dir]，config 未配对，'
+                '请删除该源后重新导入'
+          ],
+          cancelled: false,
+        );
+      }
+      final bytes = await File(file.path).readAsBytes();
+      if (bytes.isEmpty) {
+        return LocalImportResult(
+          added: const <SubscriptionEntry>[],
+          notes: <String>['「${file.name}」是空文件[stage=import-config-empty]，未配对'],
+          cancelled: false,
+        );
+      }
+      await File('${entryDir.path}/index.config.js')
+          .writeAsBytes(bytes, flush: true);
+      AppLogger.instance.info(
+        '本地导入 config 配对成功[stage=import-config-attached] '
+        'entry=${entry.name} config=${file.name}',
+        screen: '订阅',
+        operation: 'localImport',
+      );
+      return LocalImportResult(
+        added: const <SubscriptionEntry>[],
+        notes: <String>['已为「${entry.name}」配上 config「${file.name}」，点卡片即可换源'],
+        cancelled: false,
+        companionAttached: true,
+      );
+    } finally {
+      try {
+        if (await staging.exists()) await staging.delete(recursive: true);
+      } catch (_) {}
+    }
+  }
+
+  /// 单选选择器一轮：日志带入口行名 + allowMultiple=false
+  /// （R50，下次日志直接定位）。空数组 = 用户取消（原生约定）；
+  /// 非空但解析不出条目是返回形态异常，error 明示不冒充取消。
+  static Future<
+      ({
+        List<({String name, String path})> picked,
+        bool cancelled,
+        String? error
+      })> _pickSingle(Directory staging, String entryLabel) async {
+    AppLogger.instance.info(
+      '本地导入打开选择器[stage=import-picker] 入口=$entryLabel '
+      'allowMultiple=false',
+      screen: '订阅',
+      operation: 'localImport',
+    );
+    final raw = await _channel.invokeMethod<dynamic>('pickFiles', {
+      'destDir': staging.path,
+      'allowMultiple': false,
+    });
+    final picked = <({String name, String path})>[];
+    if (raw is List) {
+      for (final item in raw) {
+        if (item is Map) {
+          final name = (item['name'] ?? '').toString();
+          final path = (item['path'] ?? '').toString();
+          if (name.isNotEmpty && path.isNotEmpty) {
+            picked.add((name: name, path: path));
+          }
+        }
+      }
+    }
+    if (picked.isEmpty) {
+      final rawCount = raw is List ? raw.length : -1;
+      if (rawCount == 0) {
+        AppLogger.instance.info(
+          '本地导入用户取消[stage=import-cancelled] 入口=$entryLabel',
+          screen: '订阅',
+          operation: 'localImport',
+        );
+        return (
+          picked: const <({String name, String path})>[],
+          cancelled: true,
+          error: null
+        );
+      }
+      AppLogger.instance.error(
+        '本地导入选择器返回无法识别[stage=import-picker-result] '
+        '入口=$entryLabel rawType=${raw.runtimeType} rawCount=$rawCount',
+        screen: '订阅',
+        operation: 'localImport',
+      );
+      return (
+        picked: const <({String name, String path})>[],
+        cancelled: false,
+        error: '导入失败[stage=import-picker-result]：'
+            '文件选择器返回了无法识别的结果，请重试'
+      );
+    }
+    AppLogger.instance.info(
+      '本地导入已选文件[stage=import-picked] 入口=$entryLabel '
+      '${picked.map((f) => f.name).join('、')}',
+      screen: '订阅',
+      operation: 'localImport',
+    );
+    return (picked: picked, cancelled: false, error: null);
+  }
+
   /// 把选中的文件归并成候选条目：JS 主文件吸走同批的伴生
   /// config 与 .md5 校验文件；.py/.json/.zip 各自一条；
   /// 落单的 .md5/config 与不支持类型进 notes 明确报错。
   static List<_Candidate> _groupCandidates(
     List<({String name, String path})> picked,
-    List<String> notes, {
-    required bool zipMode,
-  }) {
+    List<String> notes,
+  ) {
     final jsMains = <({String name, String path})>[];
     final configs = <({String name, String path})>[];
     final md5Files = <({String name, String path})>[];
@@ -176,12 +311,6 @@ class LocalSourceImporter {
       // 文件名首尾空白（下载工具常见）不影响扩展名判定；
       // 大小写不敏感（.PY/.Py 同样认）。
       final lower = file.name.trim().toLowerCase();
-      // R48：选择器全放行后 ZIP 模式在这里过滤——非 .zip 明确
-      // 说明并指回「导入文件」，不静默当普通文件注册。
-      if (zipMode && !lower.endsWith('.zip')) {
-        notes.add('「${file.name}」不是 ZIP 包，已跳过（单个 .py/.js/.json 请用「导入文件」）');
-        continue;
-      }
       if (lower == 'index.config.js' || lower.endsWith('.config.js')) {
         configs.add(file);
       } else if (lower.endsWith('.md5')) {
@@ -251,12 +380,12 @@ class LocalSourceImporter {
     }
     for (final config in configs) {
       if (!usedConfigs.contains(config.path)) {
-        notes.add('「${config.name}」是伴生配置，需与 index.js 一起选中，已跳过');
+        notes.add('「${config.name}」是伴生配置，请先导入 index.js，再按提示选它配对，已跳过');
       }
     }
     for (final md5File in md5Files) {
       if (!usedMd5.contains(md5File.path)) {
-        notes.add('「${md5File.name}」只是校验文件，需与 index.js 成套选中，已跳过');
+        notes.add('「${md5File.name}」只是校验文件，不用单独导入，已跳过');
       }
     }
     return candidates;

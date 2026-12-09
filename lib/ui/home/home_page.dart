@@ -27,7 +27,7 @@ import 'source_switch_sheet.dart';
 /// R38：合并 R34/R35/R36 到用户 R37 树 + 四项修复（搜索安全区、Trakt 行、
 /// 换源提速、首页海报 UA）；换源链见 source_swapper.dart（O1/O2/O6）。
 /// R33：首页无 AppBar，kDiagVersion 不再显示于首页，仍由设置页引用；协调方统一 bump。
-const String kDiagVersion = 'v64-R49';
+const String kDiagVersion = 'v64-R50';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。

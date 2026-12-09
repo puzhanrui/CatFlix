@@ -278,8 +278,11 @@ class _SourcesPageState extends State<SourcesPage> {
   /// R46：添加资源方式列表（对齐 biecuile 资源添加视频 0:05 的
   /// sheet：抓手 +「添加资源」标题 + 圆形 ×，分组标题下整块圆角
   /// 卡，行 = 40pt 彩色圆形图标 + 粗体标题 + 灰色副标题 +
-  /// chevron）。R47 起第二组「从本地导入」两行真功能（导入文件 /
-  /// 从 ZIP 本地包导入，系统文件选择器）。视频里的
+  /// chevron）。R47 起第二组「从本地导入」真功能；R50 合并为
+  /// 一行「导入文件」单选点选即导入（JS/PY/配置/ZIP 按扩展名
+  /// 分流）——多选成套行与 ZIP 独立行已删（R49 真机日志实证
+  /// 用户点了多选行，点文件只是勾选还要点「打开」，于是取消）。
+  /// 成套 config 改导入后二选一提示。视频里的
   /// Emby/Jellyfin/Kazumi/网络挂载/直播/HTML/导入直播列表/
   /// 导入文件夹 CatFlix 无对应引擎，诚实省略、不放死行。
   Future<void> _showAddSheet() async {
@@ -357,59 +360,19 @@ class _SourcesPageState extends State<SourcesPage> {
                 ),
                 child: Column(
                   children: [
-                    // R49：单选点选即导入（对齐 biecuile；多选模式
-                    // 点文件只是勾选、还要点右上角「打开」，是
-                    // R47/R48「PY 点不动」的真因）。成套 JS 走
-                    // 下一行多选或 ZIP 包。
+                    // R50：只留一行单选点选即导入（对齐 biecuile；
+                    // 多选模式点文件只是勾选、还要点右上角「打开」，
+                    // 是「PY 点不动」的真因，R49 日志实证用户正是
+                    // 点了多选行后取消）。ZIP 并进来按扩展名分流；
+                    // 成套 config 导入后弹二选一再单选配对。
                     _buildAddRow(
                       icon: Icons.folder_open,
                       color: const Color(0xFFFF9F0A),
                       title: '导入文件',
-                      subtitle: '点选即导入：JS 猫源 / PY 源 / TVBox 配置',
+                      subtitle: '点选即导入：JS 猫源 / PY 源 / TVBox 配置 / ZIP 本地包',
                       onTap: () {
                         Navigator.pop(ctx);
-                        unawaited(_openLocalImport(zipMode: false));
-                      },
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.only(left: 68),
-                      child: Divider(
-                        height: 0.5,
-                        thickness: 0.5,
-                        color: dark
-                            ? Colors.white.withValues(alpha: 0.08)
-                            : Colors.black.withValues(alpha: 0.06),
-                      ),
-                    ),
-                    _buildAddRow(
-                      icon: Icons.library_add_outlined,
-                      color: const Color(0xFF30D158),
-                      title: '多选成套导入',
-                      subtitle: 'index.js + config + .md5 一起勾选，点右上角「打开」',
-                      onTap: () {
-                        Navigator.pop(ctx);
-                        unawaited(_openLocalImport(
-                            zipMode: false, allowMultiple: true));
-                      },
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.only(left: 68),
-                      child: Divider(
-                        height: 0.5,
-                        thickness: 0.5,
-                        color: dark
-                            ? Colors.white.withValues(alpha: 0.08)
-                            : Colors.black.withValues(alpha: 0.06),
-                      ),
-                    ),
-                    _buildAddRow(
-                      icon: Icons.archive_outlined,
-                      color: const Color(0xFFBF5AF2),
-                      title: '从 ZIP 本地包导入',
-                      subtitle: '点选即导入：包内含 index.js / 配置 JSON / .py 源',
-                      onTap: () {
-                        Navigator.pop(ctx);
-                        unawaited(_openLocalImport(zipMode: true));
+                        unawaited(_openLocalImport());
                       },
                     ),
                   ],
@@ -425,13 +388,11 @@ class _SourcesPageState extends State<SourcesPage> {
   /// R47：本地导入（系统文件选择器 → 归并注册，见
   /// LocalSourceImporter）。取消不提示；成功清筛选让新卡可见；
   /// 跳过/报错逐条拼进 toast 说明，不静默。本地条目不测速。
-  /// R49：默认单选点选即导入，[allowMultiple] 仅多选成套行；
-  /// 每步带 stage 的 toast/日志（import-picker/import-register
-  /// 等），失败不再只有一句笼统「导入失败」或干脆没反应。
-  Future<void> _openLocalImport({
-    required bool zipMode,
-    bool allowMultiple = false,
-  }) async {
+  /// R50：唯一入口单选点选即导入；JS 无伴生 config 时弹二选一
+  /// （再选 config 文件 / 跳过），第二轮单选配对。每步带 stage
+  /// 的 toast/日志，入口行名 + allowMultiple=false 记日志，
+  /// 下次日志能直接定位点的是哪一行。
+  Future<void> _openLocalImport() async {
     final manager = _subscriptions;
     if (manager == null) {
       AppLogger.instance.error(
@@ -461,10 +422,14 @@ class _SourcesPageState extends State<SourcesPage> {
       if (!mounted) return;
       LocalImportResult result;
       try {
+        AppLogger.instance.info(
+          '本地导入入口[stage=import-entry] 入口=导入文件 allowMultiple=false',
+          screen: '订阅',
+          operation: 'localImport',
+        );
         result = await LocalSourceImporter.importPicked(
           manager: manager,
-          zipMode: zipMode,
-          allowMultiple: allowMultiple,
+          entryLabel: '导入文件',
         );
       } on PlatformException catch (e) {
         AppLogger.instance.error(
@@ -504,6 +469,56 @@ class _SourcesPageState extends State<SourcesPage> {
           '已导入 ${result.added.length} 条本地源，点卡片即可换源',
         ...result.notes,
       ];
+      // R50：JS 主文件无伴生 config → 二选一提示。选「再选
+      // config 文件」走第二轮单选配对；跳过/点外关闭即按单
+      // 文件源用。配对结果并进同一条 toast，不叠弹。
+      final pending = result.pendingConfigEntry;
+      if (pending != null) {
+        final wantConfig = await _askCompanionConfig(pending);
+        if (!mounted) return;
+        if (wantConfig) {
+          // 等弹窗关闭动画走完再 present 系统选择器，避免原生
+          // present 撞上转场被吞（与添加 sheet 同口径 350ms）。
+          await Future<void>.delayed(const Duration(milliseconds: 350));
+          if (!mounted) return;
+          try {
+            final attach = await LocalSourceImporter.attachCompanionConfig(
+              entry: pending,
+            );
+            if (!mounted) return;
+            if (attach.cancelled) {
+              parts.add('未选 config，已按单文件导入');
+            } else {
+              parts.addAll(attach.notes);
+            }
+          } on PlatformException catch (e) {
+            AppLogger.instance.error(
+              '本地导入 config 选择器失败[stage=import-config-picker-${e.code}] '
+              '${e.message}',
+              screen: '订阅',
+              operation: 'localImport',
+            );
+            if (!mounted) return;
+            parts.add('config 配对失败[stage=import-config-picker-${e.code}]：'
+                '${e.message ?? e.code}');
+          } catch (e) {
+            AppLogger.instance.error(
+              '本地导入 config 配对失败[stage=import-config] $e',
+              screen: '订阅',
+              operation: 'localImport',
+            );
+            if (!mounted) return;
+            parts.add('config 配对失败[stage=import-config]：$e');
+          }
+        } else {
+          AppLogger.instance.info(
+            '本地导入跳过 config 配对[stage=import-config-skipped] '
+            'entry=${pending.name}',
+            screen: '订阅',
+            operation: 'localImport',
+          );
+        }
+      }
       if (parts.isEmpty) {
         // 理论上到不了（取消已在上面返回）；真到这里也明确
         // 报错，不许静默没反应。
@@ -516,6 +531,41 @@ class _SourcesPageState extends State<SourcesPage> {
     } finally {
       _importing = false;
     }
+  }
+
+  /// R50：JS 导入后配套 config 二选一。返回 true = 再选
+  /// config 文件（第二轮单选配对）；false = 跳过（点外关闭
+  /// 同跳过）。样式与删除/重命名弹窗一致（暗色半透明黑 +
+  /// 细亮边近似玻璃）。
+  Future<bool> _askCompanionConfig(SubscriptionEntry entry) async {
+    final picked = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+            ? Colors.black.withValues(alpha: 0.85)
+            : null,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(
+              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+        ),
+        title: const Text('配套 config 文件'),
+        content: Text('「${entry.name}」已导入。如果这个源还有配套的 '
+            'index.config.js（或同名 .config.js），现在选上配对；'
+            '没有就跳过，直接点卡片换源。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('跳过'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('再选 config 文件'),
+          ),
+        ],
+      ),
+    );
+    return picked ?? false;
   }
 
   /// R46：添加方式行（固定高 68pt 防拉伸，414pt 宽下副标题单行

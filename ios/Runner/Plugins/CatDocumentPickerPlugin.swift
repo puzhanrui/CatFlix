@@ -12,11 +12,24 @@ import Flutter
 ///
 /// 实现与边界：
 /// - UIDocumentPickerViewController（iOS 14+ 的 UTType 初始化器，
-///   部署目标 15.0 可用），asCopy: false 拿到 security-scoped
-///   URL，逐个 startAccessingSecurityScopedResource 后经
-///   NSFileCoordinator 复制到 Dart 传入的 destDir（应用容器内
-///   暂存目录），再 stopAccessing。只走路径、不走 channel 传
-///   字节（源文件可达数 MB）。
+///   部署目标 15.0 可用），R50 起 asCopy: true（import 模式）：
+///   系统先把选中文件复制进 App 沙盒临时目录再回调 delegate，
+///   iCloud/第三方文件提供方的文件由系统物化，不依赖
+///   security-scoped 访问是否成功；回调后经 NSFileCoordinator
+///   复制到 Dart 传入的 destDir（应用容器内暂存目录）。只走
+///   路径、不走 channel 传字节（源文件可达数 MB）。
+/// - R50 类型表审计（用户澄清：选择器里点 PY/JS 文件本身
+///   没反应，不能只归因于点错多选行）：四类系统 UTType 逐项
+///   核对——.py = public.python-script（.pythonScript，iOS 14+）、
+///   .js = com.netscape.javascript-source（.javaScript，iOS 14+）、
+///   .json = public.json（.json）、.zip = com.pkware.zip-archive
+///   （无 iOS 15 可用的 .zip 常量，iOS 17+ 才有，故用
+///   identifier 字符串 + filenameExtension 构造，禁用 .zip）。
+///   选择器按「文件类型 conforms to 表中任一类型」放行（并集），
+///   表里含物理层级根 .item（public.item）+ .data（public.data）
+///   即最宽放行：四类文件（含提供方给的 dyn.* 动态类型）都在
+///   其下，理论上全亮；再叠四类系统类型与扩展名类型做双保险。
+///   过滤仍在 Dart 导入期按扩展名做，不支持的逐条 toast。
 /// - 只读用户在系统选择器里亲手选中的文件，不申请任何相册/
 ///   文件权限。
 /// - R49 真因修正（逐帧复核 py-upload-compare-73s.mp4）：R47
@@ -27,9 +40,10 @@ import Flutter
 ///   allowsMultipleSelection=true：多选模式下点文件只是勾选、
 ///   还要点右上角「打开」才回调 delegate，用户按 biecuile 的
 ///   单选习惯反复点（勾上又取消），表现为「点着没反应」。
-///   R49 起默认单选（点选即回调、立即导入，与 biecuile 一致），
-///   只有 Dart 明确传 allowMultiple=true 的「多选成套导入」才
-///   开多选。类型表同时做宽：.item（物理层级根，动态类型
+///   R49 起默认单选（点选即回调、立即导入，与 biecuile 一致）；
+///   R50 Dart 侧已删多选入口（真机日志实证用户点了多选行后
+///   取消），allowMultiple 参数保留但 UI 不再传 true，恒单选。
+///   类型表同时做宽：.item（物理层级根，动态类型
 ///   dyn.* 也在其下）+ .data + .content + .pythonScript/.json/
 ///   .plainText + js/py/json/md5/zip 的 filenameExtension 类型
 ///   （含 conformingTo .item 的动态兜底），过滤仍在 Dart 导入
@@ -98,10 +112,11 @@ final class CatDocumentPickerPlugin: NSObject, FlutterPlugin, UIDocumentPickerDe
         }
         self.destDir = destDir
         pendingResult = result
+        // R50：asCopy: true（import 模式，见文件头审计说明）。
         let picker = UIDocumentPickerViewController(
-            forOpeningContentTypes: types, asCopy: false)
+            forOpeningContentTypes: types, asCopy: true)
         picker.delegate = self
-        // R49：默认单选点选即导入；多选仅「多选成套导入」行。
+        // R49/R50：恒单选点选即导入（Dart 不再传 allowMultiple=true）。
         picker.allowsMultipleSelection = allowMultiple
         // 始终显示扩展名，用户能确认点的是 .py/.js 本体。
         picker.shouldShowFileExtensions = true
@@ -112,16 +127,27 @@ final class CatDocumentPickerPlugin: NSObject, FlutterPlugin, UIDocumentPickerDe
         presenter.present(picker, animated: true, completion: nil)
     }
 
-    /// R49 放行类型表：.item 是物理层级根（public.item），
-    /// 所有文件类型（含文件提供方给的动态类型 dyn.*）都在其
-    /// 下；.data/.content 覆盖字节流与文档内容两棵层级；
-    /// .pythonScript（public.python-script，.py 的系统类型）/
-    /// .json/.plainText 明示目标类型；再补 js/py/json/md5/zip
-    /// 的 filenameExtension 类型，md5 这类无系统类型的扩展名
-    /// 得到动态类型也一并放行。按 identifier 去重。
+    /// R50 放行类型表（审计结论见文件头）：.item 是物理层级根
+    /// （public.item），所有文件类型（含文件提供方给的动态类型
+    /// dyn.*）都在其下；.data/.content 覆盖字节流与文档内容
+    /// 两棵层级；四类目标系统类型明示——.pythonScript
+    /// （public.python-script）/.javaScript
+    /// （com.netscape.javascript-source）/.json（public.json）/
+    /// .plainText，.zip 无 iOS 15 常量（.zip 是 iOS 17+，禁用），
+    /// 用 identifier com.pkware.zip-archive 构造；再补
+    /// js/py/json/md5/zip 的 filenameExtension 类型，md5 这类
+    /// 无系统类型的扩展名得到动态类型也一并放行。并集放行，
+    /// 多列类型只会更宽、不会把文件灰掉。按 identifier 去重。
     private static func allowedTypes() -> [UTType] {
         var types: [UTType] = [.item, .data, .content,
-                               .pythonScript, .json, .plainText]
+                               .pythonScript, .javaScript,
+                               .json, .plainText]
+        for identifier in ["public.python-script",
+                           "com.netscape.javascript-source",
+                           "public.json",
+                           "com.pkware.zip-archive"] {
+            if let t = UTType(identifier) { types.append(t) }
+        }
         for ext in ["js", "py", "json", "md5", "zip"] {
             if let t = UTType(filenameExtension: ext) { types.append(t) }
             if let t = UTType(filenameExtension: ext, conformingTo: .item) {
@@ -148,8 +174,10 @@ final class CatDocumentPickerPlugin: NSObject, FlutterPlugin, UIDocumentPickerDe
                 if scoped { url.stopAccessingSecurityScopedResource() }
             }
             let name = url.lastPathComponent
-            // .item 放行后文件夹理论上也可能被选中（多选勾选）：
-            // 明确报错指回点进文件夹选文件，不把目录当文件复制。
+            // .item 放行后文件夹理论上也可能被选中：明确报错
+            // 指回点进文件夹选文件，不把目录当文件复制。单选
+            // 模式下点文件夹是导航进入，不会误触导入；此守卫
+            // 兜底文件提供方把目录当文件回调的形态。
             let isDirectory = (try? url.resourceValues(
                 forKeys: [.isDirectoryKey]))?.isDirectory ?? false
             if isDirectory {
