@@ -46,9 +46,12 @@ class LocalSourceImporter {
   static const int _maxZipEntries = 2000;
   static const int _maxZipTotalBytes = 256 * 1024 * 1024;
 
-  /// [zipMode] true = 「从 ZIP 本地包导入」（只选 .zip）；
-  /// false = 「导入文件」（.js/.py/.json/.md5，可多选成套）。
-  /// 选择器/复制层失败抛 PlatformException，UI 如实 toast。
+  /// [zipMode] true = 「从 ZIP 本地包导入」（只收 .zip）；
+  /// false = 「导入文件」（.js/.py/.json/.md5/.zip，可多选成套）。
+  /// R48：原生选择器 UTType.data 全放行（.py/.js 无系统 UTType，
+  /// 按类型过滤会被灰掉点不动），类型过滤在这里按扩展名做，
+  /// 不支持的逐条进 notes 由 UI toast。选择器/复制层失败抛
+  /// PlatformException，UI 如实 toast。
   static Future<LocalImportResult> importPicked({
     required SubscriptionManager manager,
     required bool zipMode,
@@ -60,9 +63,6 @@ class LocalSourceImporter {
     try {
       final raw = await _channel.invokeMethod<dynamic>('pickFiles', {
         'destDir': staging.path,
-        'extensions': zipMode
-            ? const <String>['zip']
-            : const <String>['js', 'py', 'json', 'md5'],
       });
       final picked = <({String name, String path})>[];
       if (raw is List) {
@@ -84,7 +84,7 @@ class LocalSourceImporter {
       final notes = <String>[];
       // 本批内已注册的内容 md5，与既有条目一起判重。
       final batchMd5 = <String>{};
-      for (final candidate in _groupCandidates(picked, notes)) {
+      for (final candidate in _groupCandidates(picked, notes, zipMode: zipMode)) {
         final entry = await _registerCandidate(
           manager: manager,
           candidate: candidate,
@@ -106,14 +106,21 @@ class LocalSourceImporter {
   /// 落单的 .md5/config 与不支持类型进 notes 明确报错。
   static List<_Candidate> _groupCandidates(
     List<({String name, String path})> picked,
-    List<String> notes,
-  ) {
+    List<String> notes, {
+    required bool zipMode,
+  }) {
     final jsMains = <({String name, String path})>[];
     final configs = <({String name, String path})>[];
     final md5Files = <({String name, String path})>[];
     final candidates = <_Candidate>[];
     for (final file in picked) {
       final lower = file.name.toLowerCase();
+      // R48：选择器全放行后 ZIP 模式在这里过滤——非 .zip 明确
+      // 说明并指回「导入文件」，不静默当普通文件注册。
+      if (zipMode && !lower.endsWith('.zip')) {
+        notes.add('「${file.name}」不是 ZIP 包，已跳过（单个 .py/.js/.json 请用「导入文件」）');
+        continue;
+      }
       if (lower == 'index.config.js' || lower.endsWith('.config.js')) {
         configs.add(file);
       } else if (lower.endsWith('.md5')) {
@@ -308,7 +315,8 @@ class LocalSourceImporter {
   /// 解压 ZIP 到条目目录（保相对结构）并找入口：优先最浅的
   /// index.js（同目录 index.config.js 自然成伴生），其次配置
   /// JSON（优先 config.json/index.json，其次带 spider 的，
-  /// 再次任意 JSON 对象）。路径穿越（../、绝对路径）整包拒绝；
+  /// 再次任意 JSON 对象），R48 起最后兜底最浅的 .py（包内单
+  /// PY 源，kind='py'）。路径穿越（../、绝对路径）整包拒绝；
   /// __MACOSX/.DS_Store 垃圾条目跳过。找不到入口明确报错。
   static Future<({String kind, String entryRel, String contentMd5})?>
       _extractZip(
@@ -385,7 +393,11 @@ class LocalSourceImporter {
           }
         }
       }
-      if (entryFile == null) {
+      // 任意 JSON 对象兜底只在包内没有 .py 时用：带 .py 的包
+      // 里随手放的 .json 多半是蜘蛛的附属数据，误认成配置入口
+      // 换源必报无 spider；.py 入口在下方兜底认领。
+      if (entryFile == null &&
+          !files.any((f) => base(f.rel).endsWith('.py'))) {
         for (final f in jsonFiles) {
           if (_jsonConfigProblem(f.bytes) == null) {
             entryFile = f;
@@ -396,7 +408,21 @@ class LocalSourceImporter {
       kind = 'json';
     }
     if (entryFile == null) {
-      notes.add('「${candidate.mainFile.name}」包内未找到 index.js 或配置 JSON 入口，已跳过');
+      // R48：包内没有 JS/JSON 入口时认最浅的 .py 作单 PY 源
+      // 入口（同目录依赖文件随包保结构，runner 按路径加载时
+      // 会把所在目录加进 sys.path）。多个 .py 取最浅一个，
+      // 其余作依赖文件保留，不逐个注册成源。
+      final pyEntries =
+          files.where((f) => base(f.rel).endsWith('.py')).toList()
+            ..sort((a, b) => depth(a.rel).compareTo(depth(b.rel)));
+      if (pyEntries.isNotEmpty) {
+        entryFile = pyEntries.first;
+        kind = 'py';
+      }
+    }
+    if (entryFile == null) {
+      notes.add(
+          '「${candidate.mainFile.name}」包内未找到 index.js、配置 JSON 或 .py 入口，已跳过');
       return null;
     }
     if (entryFile.bytes.isEmpty) {
@@ -432,7 +458,7 @@ class _Candidate {
     this.companions = const <({String name, String path})>[],
   });
 
-  /// 'js' / 'py' / 'json' / 'zip'（zip 注册时归一到 js/json）。
+  /// 'js' / 'py' / 'json' / 'zip'（zip 注册时归一到 js/json/py）。
   final String kind;
   final String displayName;
   final ({String name, String path}) mainFile;

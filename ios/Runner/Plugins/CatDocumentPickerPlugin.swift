@@ -6,7 +6,7 @@ import Flutter
 /// R47：本地导入文件选择器插件。
 ///
 /// MethodChannel `com.catflix.catflix/document_picker`：
-///   pickFiles {destDir: String, extensions: [String]}
+///   pickFiles {destDir: String}
 ///     -> [{name: String, path: String}]
 ///   用户取消 -> []（空数组，Dart 侧据此不提示）
 ///
@@ -18,9 +18,12 @@ import Flutter
 ///   destDir（应用容器内暂存目录），再 stopAccessing。只走路径、
 ///   不走 channel 传字节（源文件可达数 MB）。
 /// - 只读用户在系统选择器里亲手选中的文件，不申请任何相册/
-///   文件权限；extensions 经 UTType(filenameExtension:) 转类型
-///   过滤（.js/.py/.md5 无系统 UTType 时得到动态类型，选择器
-///   仍按扩展名放行——需真机验证，见 R47 回报）。
+///   文件权限。
+/// - R48：选择器一律 UTType.data（public.data）全放行。R47 按
+///   UTType(filenameExtension:) 过滤，.py/.js/.md5 无系统
+///   UTType、只得到动态类型，真机上文件可见但灰掉点不动
+///   （用户视频 58-72s 反复点泥视频.py 无反应）。类型过滤改到
+///   Dart 导入期按扩展名做，不支持的逐条 toast 说明。
 /// - 同名文件复制时加 -1/-2 后缀防覆盖；任一文件复制失败整批
 ///   返回 FlutterError（Dart 侧清理暂存目录并 toast 真实原因），
 ///   不静默丢文件假装成功。
@@ -42,16 +45,15 @@ final class CatDocumentPickerPlugin: NSObject, FlutterPlugin, UIDocumentPickerDe
         case "pickFiles":
             let args = call.arguments as? [String: Any]
             let dest = args?["destDir"] as? String ?? ""
-            let extensions = args?["extensions"] as? [String] ?? []
             DispatchQueue.main.async { [weak self] in
-                self?.presentPicker(destDir: dest, extensions: extensions, result: result)
+                self?.presentPicker(destDir: dest, result: result)
             }
         default:
             result(FlutterMethodNotImplemented)
         }
     }
 
-    private func presentPicker(destDir: String, extensions: [String], result: @escaping FlutterResult) {
+    private func presentPicker(destDir: String, result: @escaping FlutterResult) {
         guard pendingResult == nil else {
             result(FlutterError(code: "busy", message: "文件选择器已打开", details: nil))
             return
@@ -64,15 +66,8 @@ final class CatDocumentPickerPlugin: NSObject, FlutterPlugin, UIDocumentPickerDe
             result(FlutterError(code: "no_presenter", message: "找不到可呈现选择器的页面", details: nil))
             return
         }
-        var types: [UTType] = []
-        for ext in extensions {
-            if let type = UTType(filenameExtension: ext) {
-                types.append(type)
-            }
-        }
-        if types.isEmpty {
-            types = [.data]
-        }
+        // R48：全放行（见文件头注释），过滤在 Dart 导入期。
+        let types: [UTType] = [.data]
         do {
             try FileManager.default.createDirectory(
                 atPath: destDir, withIntermediateDirectories: true, attributes: nil)

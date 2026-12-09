@@ -151,6 +151,28 @@ class SubscriptionDescriptor {
   /// 后缀比较不区分大小写；派生 URL 保留原始 query。
   static SubscriptionDescriptor classify(String raw) {
     final trimmed = raw.trim();
+    // R48：本地导入源的合成 address `local://<id>/<文件名>` 里
+    // 文件名是用户原名，可能带 #/?/空格（如「a#b.py」）——不能
+    // 按远程 URL 剥 query/fragment，否则后缀被截断、PY 角标/
+    // 分类胶囊误判成 JSON。本地地址直接按完整后缀判（换源分发
+    // 本就以 localKind 为准，这里只保证角标/筛选正确）。
+    if (trimmed.toLowerCase().startsWith('local://')) {
+      final lower = trimmed.toLowerCase();
+      if (lower.endsWith('.py')) {
+        return SubscriptionDescriptor(kind: SubscriptionKind.py, pyUrl: trimmed);
+      }
+      if (lower.endsWith('.md5')) {
+        return SubscriptionDescriptor(
+          kind: SubscriptionKind.md5,
+          md5Url: trimmed,
+          jsUrl: trimmed.substring(0, trimmed.length - 4),
+        );
+      }
+      if (lower.endsWith('.js')) {
+        return SubscriptionDescriptor(kind: SubscriptionKind.js, jsUrl: trimmed);
+      }
+      return SubscriptionDescriptor(kind: SubscriptionKind.json, jsonUrl: trimmed);
+    }
     var pathEnd = trimmed.length;
     for (final sep in const ['?', '#']) {
       final i = trimmed.indexOf(sep);

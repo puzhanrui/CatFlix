@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -17,10 +18,12 @@ import 'core/logging/app_logger.dart';
 import 'core/logging/log_reporter.dart';
 import 'data/cache_store.dart';
 import 'data/download_manager.dart';
+import 'data/local_source_store.dart';
 import 'data/store.dart';
 import 'data/subscription_manager.dart';
 import 'data/subscription_script_cache.dart';
 import 'data/user_library.dart';
+import 'engine/python_source_activation.dart';
 import 'engine/runtime.dart';
 import 'engine/source_manager.dart';
 import 'player/media_badge.dart';
@@ -128,6 +131,13 @@ Future<void> _restoreLastActiveSource() async {
       return;
     }
 
+    // R48：PY 源冷启动恢复（本地 .py 主副本 / 本地配置的 .py
+    // spider / 已缓存的远程 .py），不走下面的 JS 脚本缓存链——
+    // 那条链对 .py 地址永远 cache miss，R47 前本地 PY 源杀
+    // 进程后不恢复。PY 条目无论恢复成败都到此为止，不落回
+    // JS 链误报。本地 JS/JSON 仍走原链，行为不变。
+    if (await _restorePythonSourceIfNeeded(entry)) return;
+
     final cache = SubscriptionScriptCache();
     final Uint8List? bytes = await cache.read(entry.address);
     if (bytes == null || bytes.isEmpty) {
@@ -202,6 +212,118 @@ Future<void> _restoreLastActiveSource() async {
     } catch (_) {
       // 日志系统自身不可用时静默。
     }
+  }
+}
+
+/// R48：冷启动恢复 PY 源。返回 true = 该条目是 PY 源、已由
+/// 本函数处理（成功或已记失败日志）；false = 不是 PY 源，
+/// 调用方继续走 JS 脚本缓存恢复链。
+///
+/// 判定与 pyRef 解析：
+/// - 本地源 localKind='py'：主副本入口文件绝对路径；
+/// - 本地源 localKind='json' 且配置 spider 指向同目录 .py
+///   兄弟文件：该兄弟文件绝对路径（路径穿越拒绝）；
+/// - 远程 .py 地址：原 URL，但激活时 requireCachedFile，
+///   只用之前换源已下载的 pysources 缓存，冷启动绝不联网。
+/// 激活走 [activatePythonSource]（probe + init 验活 + 单站点
+/// 写 Store，与资源页换源同一条链）；用户已手动换源则跳过，
+/// 不覆盖。失败只记 stage 日志，不影响首帧，用户点卡片可
+/// 重新换源并看到真实 toast。
+Future<bool> _restorePythonSourceIfNeeded(SubscriptionEntry entry) async {
+  String? pyRef;
+  if (entry.isLocal) {
+    if (entry.localKind == 'py') {
+      pyRef = await LocalSourceStore.entryFileAbs(entry);
+      if (pyRef == null) {
+        AppLogger.instance.error(
+          '冷启动恢复失败[stage=python-file]：本地 PY 入口路径损坏（${entry.address}）',
+          screen: '启动',
+          operation: 'restoreSource',
+        );
+        return true;
+      }
+    } else if (entry.localKind == 'json') {
+      pyRef = await _localJsonPySpiderRef(entry);
+      if (pyRef == null) return false; // 非 PY spider，走 JS 链。
+    } else {
+      return false;
+    }
+  } else if (SubscriptionDescriptor.classify(entry.address).kind ==
+      SubscriptionKind.py) {
+    pyRef = entry.address;
+  } else {
+    return false;
+  }
+
+  final ref = pyRef;
+  if (ref == null) return true;
+  final manager = AppRuntime.instance.manager;
+  bool userAlreadySwapped() =>
+      manager.hasActive ||
+      manager.isSwapping ||
+      AppRuntime.instance.store.activeSourceId.isNotEmpty;
+  if (userAlreadySwapped()) {
+    AppLogger.instance.info(
+      '冷启动恢复跳过：用户已操作源 ${AppRuntime.instance.store.activeSourceId}',
+      screen: '启动',
+      operation: 'restoreSource',
+    );
+    return true;
+  }
+  try {
+    final site = await activatePythonSource(
+      entry: entry,
+      pyRef: ref,
+      requireCachedFile: !entry.isLocal,
+      shouldAbort: userAlreadySwapped,
+    );
+    AppLogger.instance.info(
+      '冷启动恢复成功[stage=python]：${entry.id} 站点 ${site.key}（${site.name}）',
+      screen: '启动',
+      operation: 'restoreSource',
+    );
+  } on PythonSourceActivationException catch (e) {
+    AppLogger.instance.error(
+      '冷启动恢复失败[stage=${e.stage}]：${entry.id} ${e.message}',
+      screen: '启动',
+      operation: 'restoreSource',
+    );
+  } catch (e) {
+    AppLogger.instance.error(
+      '冷启动恢复失败[stage=python]：${entry.id} $e',
+      screen: '启动',
+      operation: 'restoreSource',
+    );
+  }
+  return true;
+}
+
+/// R48：本地 JSON 配置的 spider 若指向 .py 兄弟文件，返回其
+/// 绝对路径；否则（无 spider / JS spider / 远程 spider / 配置
+/// 损坏）返回 null，调用方走既有 JS 恢复链或等用户点卡片。
+Future<String?> _localJsonPySpiderRef(SubscriptionEntry entry) async {
+  try {
+    final configAbs = await LocalSourceStore.entryFileAbs(entry);
+    if (configAbs == null) return null;
+    final decoded = jsonDecode(await File(configAbs).readAsString());
+    if (decoded is! Map<String, dynamic>) return null;
+    final spiderRaw = (decoded['spider'] ?? '').toString().trim();
+    if (spiderRaw.isEmpty) return null;
+    var rel = spiderRaw.split(';').first.trim().replaceAll('\\', '/');
+    if (rel.startsWith('http://') || rel.startsWith('https://')) return null;
+    while (rel.startsWith('./')) {
+      rel = rel.substring(2);
+    }
+    if (rel.isEmpty ||
+        rel.startsWith('/') ||
+        !rel.toLowerCase().endsWith('.py') ||
+        rel.split('/').any((seg) => seg == '..' || seg == '.' || seg.isEmpty)) {
+      return null;
+    }
+    final absPath = '${File(configAbs).parent.path}/$rel';
+    return await File(absPath).exists() ? absPath : null;
+  } catch (_) {
+    return null;
   }
 }
 

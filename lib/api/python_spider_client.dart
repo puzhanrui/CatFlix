@@ -53,6 +53,21 @@ class PyFileStore {
     return file.path;
   }
 
+  /// R48：只查已落盘的缓存路径，绝不联网下载（冷启动恢复用：
+  /// 远程 PY 源只有之前换源下载过才恢复，没缓存就跳过等用户
+  /// 点卡片）。本地绝对路径存在即返回自身；http(s) 按与
+  /// [localPathForUrl] 相同的 md5 命名查 pysources 目录。
+  Future<String?> cachedLocalPathForUrl(String api) async {
+    final trimmed = api.trim();
+    if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+      return await File(trimmed).exists() ? trimmed : null;
+    }
+    final support = await getApplicationSupportDirectory();
+    final name = SubscriptionScriptCache.md5Hex(utf8.encode(trimmed));
+    final file = File('${support.path}/pysources/$name.py');
+    return await file.exists() ? file.path : null;
+  }
+
   void dispose() => _client.close();
 }
 

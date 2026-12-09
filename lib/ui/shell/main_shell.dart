@@ -1,6 +1,7 @@
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../data/cache_store.dart';
 import '../../data/store.dart';
@@ -101,20 +102,30 @@ class _MainShellState extends State<MainShell> {
     return AnimatedBuilder(
       animation: widget.store,
       builder: (context, _) {
-        return Scaffold(
-          body: SafeArea(
-            bottom: false,
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  bottom: 78,
-                  child: _pageFor(_currentIndex),
-                ),
-                Align(
-                  alignment: Alignment.bottomCenter,
-                  child: _bottomBar(context),
-                ),
-              ],
+        // R48 顶部黑边：Scaffold 背景显式取主题 scaffoldBackgroundColor
+        // （深色已统一纯黑，见 theme.dart），SafeArea 上方状态栏条带与
+        // 各页本体同色；AnnotatedRegion 按明暗定状态栏图标色，避免
+        // 深色页白字/浅色页黑字错位。子页（媒体 hero/详情）自带
+        // AnnotatedRegion 时以更近者为准，不受影响。
+        final bool dark = Theme.of(context).brightness == Brightness.dark;
+        return AnnotatedRegion<SystemUiOverlayStyle>(
+          value: dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark,
+          child: Scaffold(
+            backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+            body: SafeArea(
+              bottom: false,
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    bottom: 78,
+                    child: _pageFor(_currentIndex),
+                  ),
+                  Align(
+                    alignment: Alignment.bottomCenter,
+                    child: _bottomBar(context),
+                  ),
+                ],
+              ),
             ),
           ),
         );

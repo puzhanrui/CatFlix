@@ -1595,6 +1595,7 @@ class _PlayerPageState extends State<PlayerPage>
                     child: _circleButton(
                       icon: Icons.lock_open,
                       tooltip: '解锁',
+                      size: 44,
                       onPressed: () {
                         setState(() {
                           _locked = false;
@@ -1677,34 +1678,67 @@ class _PlayerPageState extends State<PlayerPage>
     required VoidCallback onPressed,
     VoidCallback? onLongPress,
     bool enabled = true,
-    bool selected = false,
+    bool showDot = false,
     double size = 48,
   }) {
-    // R46：圆钮改真毛玻璃（原黑 alpha 0.30 无模糊黑底）；
-    // selected（重力旋转开）粉罩 + 粉图标，一眼可辨开关状态。
-    final button = GlassSurface(
-      borderRadius: BorderRadius.all(Radius.circular(size / 2)),
-      tintOpacity: selected ? 0.28 : 0.30,
-      tintColor: selected ? AppTheme.pink : Colors.black,
-      child: IconButton(
-      icon: Icon(
-        icon,
-        color: !enabled
-            ? Colors.white24
-            : selected
-                ? AppTheme.pink
-                : Colors.white,
-      ),
-      tooltip: tooltip,
-      onPressed: enabled ? onPressed : null,
-      style: IconButton.styleFrom(
-        minimumSize: Size.square(size),
-        padding: EdgeInsets.all(size >= 48 ? 12 : 8),
-        backgroundColor: Colors.transparent,
-        shape: const CircleBorder(),
-      ),
+    // R46：圆钮改真毛玻璃（原黑 alpha 0.30 无模糊黑底）。
+    // R48：旋转钮去红——旧 selected 粉罩 + 粉图标与其它深色
+    // 毛玻璃白图标不一致、显得突兀（IMG_3781）；状态改由
+    // 图标差异（自动感应/锁定旋转）+ 右下小粉点指示，按钮
+    // 本体与锁/拍照完全一致。尺寸写死 SizedBox + shrinkWrap：
+    // 旧实现只给 minimumSize，IconButton 默认 tapTarget 填充
+    // 会把 44/40 钮实际撑回约 48，缩小不生效；图标随钮同比
+    // 缩放（48->24、44->22、40->20）。
+    final iconSize = size >= 48 ? 24.0 : size / 2;
+    Widget button = SizedBox.square(
+      dimension: size,
+      child: GlassSurface(
+        borderRadius: BorderRadius.all(Radius.circular(size / 2)),
+        tintOpacity: 0.30,
+        tintColor: Colors.black,
+        child: IconButton(
+          icon: Icon(
+            icon,
+            size: iconSize,
+            color: enabled ? Colors.white : Colors.white24,
+          ),
+          tooltip: tooltip,
+          onPressed: enabled ? onPressed : null,
+          style: IconButton.styleFrom(
+            minimumSize: Size.square(size),
+            padding: EdgeInsets.all((size - iconSize) / 2),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            backgroundColor: Colors.transparent,
+            shape: const CircleBorder(),
+          ),
+        ),
       ),
     );
+    if (showDot) {
+      button = Stack(
+        clipBehavior: Clip.none,
+        children: [
+          button,
+          // 状态小圆点压在钮右下边缘，IgnorePointer 不挡点按。
+          const Positioned(
+            right: 3,
+            bottom: 3,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: AppTheme.pink,
+                  shape: BoxShape.circle,
+                  border: Border.fromBorderSide(
+                    BorderSide(color: Colors.white, width: 1.5),
+                  ),
+                ),
+                child: SizedBox.square(dimension: 8),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
     if (onLongPress == null || !enabled) return button;
     // IconButton 无长按回调，外包 GestureDetector 只抢长按，
     // 短按仍落到 IconButton（手势竞技场自动裁决）。
@@ -1723,7 +1757,9 @@ class _PlayerPageState extends State<PlayerPage>
       onTap: onPressed,
       onLongPress: onLongPress,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        // R48：vertical 6 -> 5，底文字行 36 -> 约 32，
+        // 帮进度条下移；顶行文字钮同步略收紧无碍。
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
         child: Text(
           label,
           style: TextStyle(
@@ -1806,6 +1842,8 @@ class _PlayerPageState extends State<PlayerPage>
     // 带贴屏顶/底/左右出血；内容 padding 叠加 safe 内缩，
     // 按钮/文字/进度条位置与旧版逐像素一致。
     final safe = MediaQuery.paddingOf(context);
+    final screenSize = MediaQuery.sizeOf(context);
+    final landscape = screenSize.width > screenSize.height;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -1922,6 +1960,9 @@ class _PlayerPageState extends State<PlayerPage>
               child: _circleButton(
                 icon: Icons.lock_outline,
                 tooltip: '锁屏',
+                // R48：侧钮 48 -> 44（用户反馈右边按钮偏大），
+                // 左右同步，图标 24 -> 22。
+                size: 44,
                 onPressed: () {
                   setState(() => _locked = true);
                   // 锁屏暂停重力处理（方向冻结），解锁恢复。
@@ -1940,18 +1981,25 @@ class _PlayerPageState extends State<PlayerPage>
                 mainAxisSize: MainAxisSize.min,
                   children: [
                     _circleButton(
-                      icon: Icons.screen_rotation,
+                      // R48 去红：自动感应开 = 旋转图标 + 小粉点，
+                      // 锁定 = 锁定旋转图标、无点；钮面与锁/拍照
+                      // 一致的深色毛玻璃 + 白图标。
+                      icon: settings.gravityRotation
+                          ? Icons.screen_rotation
+                          : Icons.screen_lock_rotation,
                       tooltip: settings.gravityRotation
                           ? '播放旋转：自动感应（点按打开菜单，长按手动旋转）'
                           : '播放旋转：已锁定（点按打开菜单，长按手动旋转）',
-                      selected: settings.gravityRotation,
+                      showDot: settings.gravityRotation,
+                      size: 44,
                       onPressed: () => unawaited(_showRotationSheet()),
                       onLongPress: () => unawaited(_manualRotate()),
                     ),
-                    const SizedBox(height: 14),
+                    const SizedBox(height: 12),
                     _circleButton(
                       icon: Icons.photo_camera_outlined,
                       tooltip: '截图',
+                      size: 44,
                       onPressed: () => unawaited(_screenshot()),
                     ),
                   ],
@@ -1970,21 +2018,41 @@ class _PlayerPageState extends State<PlayerPage>
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                   children: [
-                    Row(
+                    // R48 进度条下移 + 收细 + 横向避让（IMG_3781：
+                    // 旧条横线正穿过拍照钮、总时长被钮遮住，条
+                    // 位置偏高）。三处合力把条心下移约 26pt：
+                    // 本行高 48 -> 28（overlay 半径 24 -> 14，
+                    // 触摸热区仍 28 高）、下方传输行 68 -> 56、
+                    // 文字行 36 -> 32；视觉 track 3 -> 2.5、
+                    // thumb 半径 7 -> 6。横屏再左右各内缩 52
+                    // （侧钮 44 + 8 间隙）：时长文字右端距屏边
+                    // 12+safe+52，拍照钮左缘距屏边 12+safe+44，
+                    // 恒留 8pt 间隙，条与时长都不进侧钮列；
+                    // 竖屏侧钮在屏中部、不与底部条相交，不内缩
+                    // 保条长。375pt 高横屏验算：拍照钮底缘约
+                    // y227，条心约 y248、thumb 顶约 y242，不重叠。
+                    Padding(
+                      padding: EdgeInsets.symmetric(
+                          horizontal: landscape ? 52 : 0),
+                      child: Row(
                       children: [
                         Text(_fmtClock(_session.position),
                             style: const TextStyle(
                                 color: Colors.white, fontSize: 12)),
                         Expanded(
-                          child: SliderTheme(
+                          child: SizedBox(
+                            height: 28,
+                            child: SliderTheme(
                             data: SliderTheme.of(context).copyWith(
                               activeTrackColor: AppTheme.pink,
                               inactiveTrackColor: Colors.white24,
                               secondaryActiveTrackColor: Colors.white54,
                               thumbColor: AppTheme.pink,
-                              trackHeight: 3,
+                              trackHeight: 2.5,
                               thumbShape: const RoundSliderThumbShape(
-                                  enabledThumbRadius: 7),
+                                  enabledThumbRadius: 6),
+                              overlayShape: const RoundSliderOverlayShape(
+                                  overlayRadius: 14),
                             ),
                             child: Slider(
                               value: durationMs > 0 ? positionMs : 0,
@@ -2003,13 +2071,15 @@ class _PlayerPageState extends State<PlayerPage>
                                     .seek(Duration(milliseconds: v.round())));
                               },
                             ),
+                            ),
                           ),
                         ),
                         Text(_fmtClock(_session.duration),
                             style: const TextStyle(
                                 color: Colors.white, fontSize: 12)),
                       ],
-                  ),
+                      ),
+                    ),
                   Row(
                     children: [
                       // R44 竖屏紧凑：两侧 64 -> 52、圆钮 48 -> 40、
@@ -2058,6 +2128,21 @@ class _PlayerPageState extends State<PlayerPage>
                                   MediaQuery.sizeOf(context).width < 500
                                       ? 44
                                       : 52,
+                              // R48：默认 padding 8 使本行高
+                              // 52+16=68，顶高进度条；padding 2
+                              // 后行高 56（竖屏 48），播放圆视觉
+                              // 不变，热区仍 >=48。
+                              padding: const EdgeInsets.all(2),
+                              constraints: BoxConstraints(
+                                minWidth:
+                                    MediaQuery.sizeOf(context).width < 500
+                                        ? 48
+                                        : 56,
+                                minHeight:
+                                    MediaQuery.sizeOf(context).width < 500
+                                        ? 48
+                                        : 56,
+                              ),
                               icon: Icon(
                                 _session.isPlaying
                                     ? Icons.pause_circle_filled
@@ -2163,9 +2248,11 @@ class _PlayerPageState extends State<PlayerPage>
                                 size: 22),
                             tooltip: '小窗播放',
                             padding: const EdgeInsets.symmetric(
-                                horizontal: 8, vertical: 6),
+                                horizontal: 8, vertical: 5),
+                            // R48：36 -> 32，与文字钮同步收紧，
+                            // 帮进度条下移（见进度行注释）。
                             constraints: const BoxConstraints(
-                                minWidth: 40, minHeight: 36),
+                                minWidth: 40, minHeight: 32),
                             onPressed: _dockAndPop,
                           ),
                         ],

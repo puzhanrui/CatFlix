@@ -376,7 +376,7 @@ class _SourcesPageState extends State<SourcesPage> {
                       icon: Icons.archive_outlined,
                       color: const Color(0xFFBF5AF2),
                       title: '从 ZIP 本地包导入',
-                      subtitle: '包内含 index.js 或配置 JSON',
+                      subtitle: '包内含 index.js / 配置 JSON / .py 源',
                       onTap: () {
                         Navigator.pop(ctx);
                         unawaited(_openLocalImport(zipMode: true));

@@ -6,7 +6,6 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
-import '../../api/python_spider_client.dart';
 import '../../core/app_toast.dart';
 import '../../core/config/app_config.dart';
 import '../../core/logging/app_logger.dart';
@@ -17,6 +16,7 @@ import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
 import '../../data/subscription_script_cache.dart';
 import '../../engine/python_bridge.dart';
+import '../../engine/python_source_activation.dart';
 import '../../engine/runtime.dart';
 
 /// 切源成功提示（对标 biecuile 资源页底部的黑药丸「已切换到 唐三」）。
@@ -698,56 +698,34 @@ class SourceSwapper {
   }
 
   /// R28：PY 源登记流程（对齐 biecuile 的 PY 源用法：源文件先落地，
-  /// 再由 serious_python 宿主按路径加载）。
-  ///
-  /// Dart 侧能做的都在这里做完：下载 .py 落地缓存 → ping Python 桥确认
-  /// 运行时 → 运行时可用时把该源注册为当前站点清单（单个 PY 站点，
-  /// 搜索/详情/播放经 NodeCatClient 自动派发到 Python 桥）。
-  /// 运行时启动失败时明确失败并保持当前源，绝不假装换源成功——R29 起
-  /// serious_python 已接入（见包内 R29-修改说明.md），失败即解释器未就绪。
+  /// 再由 serious_python 宿主按路径加载）。R48 起本体抽到
+  /// [activatePythonSource] 与冷启动恢复共用：落地 → 文件校验 →
+  /// 运行时 probe → init 验活 → 单站点清单写 Store；任一步失败
+  /// 抛带 stage 的 [PythonSourceActivationException]，由 [swap]
+  /// 的 catch 统一 toast「换源失败[python]…」并保持当前源，
+  /// 不再只 ping 就报已切换（坏 .py 要到搜索才暴露）。
+  /// 本地导入的 .py 传的是主副本绝对路径（见 [_swapLocal]），
+  /// 远程 .py 传 URL、激活层负责下载落地。
   Future<bool> _swapToPython(
     BuildContext context,
     SubscriptionEntry entry,
     SubscriptionDescriptor descriptor,
     SubscriptionManager subscriptions,
   ) async {
-    final pyUrl = descriptor.pyUrl ?? entry.address;
-    final store = PyFileStore();
-    try {
-      await store.localPathForUrl(pyUrl);
-    } finally {
-      store.dispose();
-    }
-    final bridge = PythonBridge.instance;
-    final available = await bridge.probe();
-    if (!available) {
-      throw 'PY 运行时启动失败：serious_python 解释器未能就绪，'
-          '暂时无法启用（排查见 R29 说明）';
-    }
-    final site = Site(
-      key: 'py_${SubscriptionScriptCache.md5Hex(utf8.encode(pyUrl)).substring(0, 12)}',
-      name: entry.name,
-      api: pyUrl,
-      searchable: 1,
-      type: 3,
-    );
-    AppRuntime.instance.store.setSites(<Site>[site]);
+    final pyRef = descriptor.pyUrl ?? entry.address;
+    final site = await activatePythonSource(entry: entry, pyRef: pyRef);
     subscriptions.setActive(entry.id);
-    AppRuntime.instance.store.setActiveSource(entry.id);
-    // R41：PY 路径原来完全不走 SourceManager.swap，不发 _changed，
-    // _wireActiveSourceName 一次都不会触发，药丸必定卡住；这里与
-    // _finishSwap 一样直接同步名字。
-    AppRuntime.instance.store.setActiveSourceName(entry.name);
     // R31：PY 源同样记站点计数（单站点），与 JS 路径一致。
     _recordSiteCounts(subscriptions, entry.id, <Site>[site]);
-    if (!context.mounted) return false;
     // R41：Python 版本只留日志，不进 UI 文案；成功提示走黑药丸。
     AppLogger.instance.info(
-      'PY 源已启用 Python ${bridge.pythonVersion}',
+      'PY 源已启用 Python ${PythonBridge.instance.pythonVersion}',
       screen: '订阅',
       operation: 'swap',
     );
-    showSourceSwitchedToast(context, entry.name);
+    // 换源已经成功，页面中途被关只跳过提示，不再像旧版那样
+    // 站点已切换却返回 false 让调用方以为失败。
+    if (context.mounted) showSourceSwitchedToast(context, entry.name);
     return true;
   }
 
