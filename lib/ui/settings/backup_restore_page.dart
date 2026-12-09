@@ -114,7 +114,8 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
               child: Text(
                 '点一类可以展开，看里面每一项占多大，单独去掉不需要的。'
                 '备份文件是明文 JSON，资源地址可能带签名参数，请不要把它发给别人。'
-                'Trakt/TMDB 密钥、网盘凭据和下载直链不会进入备份。',
+                'Trakt/TMDB 密钥、网盘凭据和下载直链不会进入备份。'
+                '本地导入的源文件在本机，也不进备份。',
                 style: TextStyle(color: Colors.grey, fontSize: 14, height: 1.5),
               ),
             ),

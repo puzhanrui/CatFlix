@@ -8,6 +8,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/app_toast.dart';
 import '../../core/config/app_config.dart';
 import '../../core/models/site.dart';
+import '../../data/local_source_importer.dart';
+import '../../data/local_source_store.dart';
 import '../../data/match_collector.dart';
 import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
@@ -198,8 +200,10 @@ class _SourcesPageState extends State<SourcesPage> {
   void _probeAll() {
     final subs = _subscriptions;
     if (subs == null) return;
-    final targets =
-        subs.entries.where((e) => !_probing.contains(e.id)).toList();
+    // R47：本地源不测速（无网络地址，卡片显示「本地」）。
+    final targets = subs.entries
+        .where((e) => !e.isLocal && !_probing.contains(e.id))
+        .toList();
     if (targets.isEmpty) return;
     setState(() {
       _probeTotal = targets.length;
@@ -232,6 +236,8 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 持久化，重启后仍显示；全程 mounted/disposed 守卫。
   Future<void> _probeLatency(SubscriptionEntry entry,
       {bool countProgress = false}) async {
+    // R47：本地源跳过测速（合成 address 不是网络地址）。
+    if (entry.isLocal) return;
     if (_probing.contains(entry.id)) return;
     _probing.add(entry.id);
     if (mounted) setState(() {});
@@ -267,10 +273,10 @@ class _SourcesPageState extends State<SourcesPage> {
   /// R46：添加资源方式列表（对齐 biecuile 资源添加视频 0:05 的
   /// sheet：抓手 +「添加资源」标题 + 圆形 ×，分组标题下整块圆角
   /// 卡，行 = 40pt 彩色圆形图标 + 粗体标题 + 灰色副标题 +
-  /// chevron）。只列 CatFlix 真实存在的两条路径：TVBox 影视源
-  /// （地址添加，含 .md5/.js/.py/TVBox 配置）与粘贴站点/配置文本。
-  /// 视频里的 Emby/Jellyfin/Kazumi/网络挂载/直播/HTML/本地文件·
-  /// ZIP 导入 CatFlix 无对应引擎或插件，诚实省略、不放死行。
+  /// chevron）。R47 起第二组「从本地导入」两行真功能（导入文件 /
+  /// 从 ZIP 本地包导入，系统文件选择器）。视频里的
+  /// Emby/Jellyfin/Kazumi/网络挂载/直播/HTML/导入直播列表/
+  /// 导入文件夹 CatFlix 无对应引擎，诚实省略、不放死行。
   Future<void> _showAddSheet() async {
     final dark = Theme.of(context).brightness == Brightness.dark;
     await showModalBottomSheet<void>(
@@ -331,11 +337,98 @@ class _SourcesPageState extends State<SourcesPage> {
                   ],
                 ),
               ),
+              const SizedBox(height: 20),
+              const Padding(
+                padding: EdgeInsets.only(left: 4, bottom: 8),
+                child: Text('从本地导入',
+                    style: TextStyle(fontSize: 13, color: Colors.grey)),
+              ),
+              Container(
+                decoration: BoxDecoration(
+                  color: dark
+                      ? Colors.white.withValues(alpha: 0.07)
+                      : const Color(0xFFF0F0F5),
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: Column(
+                  children: [
+                    _buildAddRow(
+                      icon: Icons.folder_open,
+                      color: const Color(0xFFFF9F0A),
+                      title: '导入文件',
+                      subtitle: 'JS 猫源 / PY 源 / TVBox 配置，可多选成套',
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        unawaited(_openLocalImport(zipMode: false));
+                      },
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 68),
+                      child: Divider(
+                        height: 0.5,
+                        thickness: 0.5,
+                        color: dark
+                            ? Colors.white.withValues(alpha: 0.08)
+                            : Colors.black.withValues(alpha: 0.06),
+                      ),
+                    ),
+                    _buildAddRow(
+                      icon: Icons.archive_outlined,
+                      color: const Color(0xFFBF5AF2),
+                      title: '从 ZIP 本地包导入',
+                      subtitle: '包内含 index.js 或配置 JSON',
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        unawaited(_openLocalImport(zipMode: true));
+                      },
+                    ),
+                  ],
+                ),
+              ),
             ],
           ),
         ),
       ),
     );
+  }
+
+  /// R47：本地导入（系统文件选择器 → 归并注册，见
+  /// LocalSourceImporter）。取消不提示；成功清筛选让新卡可见；
+  /// 跳过/报错逐条拼进 toast 说明，不静默。本地条目不测速。
+  Future<void> _openLocalImport({required bool zipMode}) async {
+    final manager = _subscriptions;
+    if (manager == null) return;
+    LocalImportResult result;
+    try {
+      result = await LocalSourceImporter.importPicked(
+          manager: manager, zipMode: zipMode);
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      showAppToast(context, '导入失败：${e.message ?? e.code}', isError: true);
+      return;
+    } catch (e) {
+      if (!mounted) return;
+      showAppToast(context, '导入失败：$e', isError: true);
+      return;
+    }
+    if (!mounted || result.cancelled) return;
+    if (result.added.isNotEmpty) {
+      setState(() {
+        _typeFilter = null;
+        _nameQuery = '';
+        _searchController.clear();
+      });
+    }
+    final parts = <String>[
+      if (result.added.length == 1)
+        '已导入「${result.added.first.name}」，点卡片即可换源'
+      else if (result.added.isNotEmpty)
+        '已导入 ${result.added.length} 条本地源',
+      ...result.notes,
+    ];
+    if (parts.isEmpty) return;
+    showAppToast(context, parts.join('；'),
+        isError: result.added.isEmpty);
   }
 
   /// R46：添加方式行（固定高 68pt 防拉伸，414pt 宽下副标题单行
@@ -409,12 +502,16 @@ class _SourcesPageState extends State<SourcesPage> {
             color: Colors.white.withValues(alpha: 0.18), width: 0.8),
       ),
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx, pos.dy),
-      items: const [
-        PopupMenuItem(value: 'use', child: Text('使用 / 换源')),
-        PopupMenuItem(value: 'probe', child: Text('测速')),
-        PopupMenuItem(value: 'rename', child: Text('重命名')),
-        PopupMenuItem(value: 'copy', child: Text('复制地址')),
-        PopupMenuItem(value: 'delete', child: Text('删除')),
+      items: [
+        const PopupMenuItem(value: 'use', child: Text('使用 / 换源')),
+        // R47：本地源无测速；复制的是本地文件路径而非合成地址。
+        if (!entry.isLocal)
+          const PopupMenuItem(value: 'probe', child: Text('测速')),
+        const PopupMenuItem(value: 'rename', child: Text('重命名')),
+        PopupMenuItem(
+            value: 'copy',
+            child: Text(entry.isLocal ? '复制本地路径' : '复制地址')),
+        const PopupMenuItem(value: 'delete', child: Text('删除')),
       ],
     );
     if (value == null || !mounted) return;
@@ -429,7 +526,7 @@ class _SourcesPageState extends State<SourcesPage> {
         _rename(entry);
         break;
       case 'copy':
-        _copyAddress(entry);
+        unawaited(_copyAddress(entry));
         break;
       case 'delete':
         _confirmDelete(entry);
@@ -437,8 +534,21 @@ class _SourcesPageState extends State<SourcesPage> {
     }
   }
 
-  /// R31：复制源地址（卡片菜单）。
-  void _copyAddress(SubscriptionEntry entry) {
+  /// R31：复制源地址（卡片菜单）。R47：本地源复制入口文件
+  /// 的本地绝对路径（合成 address 对用户无意义）。
+  Future<void> _copyAddress(SubscriptionEntry entry) async {
+    if (entry.isLocal) {
+      final path = await LocalSourceStore.entryFileAbs(entry);
+      if (!mounted) return;
+      if (path == null) {
+        showAppToast(context, '本地路径解析失败', isError: true);
+        return;
+      }
+      await Clipboard.setData(ClipboardData(text: path));
+      if (!mounted) return;
+      showAppToast(context, '本地路径已复制');
+      return;
+    }
     Clipboard.setData(ClipboardData(text: entry.address));
     showAppToast(context, '地址已复制');
   }
@@ -460,12 +570,16 @@ class _SourcesPageState extends State<SourcesPage> {
               color: Colors.white.withValues(alpha: 0.18), width: 0.8),
         ),
         title: const Text('删除源'),
-        content: Text('确定删除「${entry.name}」？'),
+        content: Text(entry.isLocal
+            ? '确定删除「${entry.name}」？本地导入的文件也会一并删除。'
+            : '确定删除「${entry.name}」？'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
           TextButton(
             onPressed: () {
               _subscriptions?.deleteEntry(entry.id);
+              // R47：本地源连带删主副本目录，不留孤儿文件。
+              unawaited(LocalSourceStore.deleteEntryFiles(entry));
               Navigator.pop(ctx);
               if (mounted) setState(() {});
               showAppToast(context, '已删除');
@@ -1334,6 +1448,8 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 副文案：类型 · host（如「MD5 · 9280.kstore.space」），对齐
   /// biecuile 卡片的「TVBox · 潇洒」二级信息位。
   String _subLine(SubscriptionEntry entry, SubscriptionDescriptor d) {
+    // R47：本地源副文案显示本地导入 + 类型（合成 address 无 host）。
+    if (entry.isLocal) return '${d.kindLabel} · 本地导入';
     var host = '';
     try {
       host = Uri.parse(entry.address).host;
@@ -1347,6 +1463,12 @@ class _SourcesPageState extends State<SourcesPage> {
   /// >2s 红；测速中灰色「检测中…」；失败红色「超时」；
   /// 从未测速灰色「未检测」。<1s 显示 ms，≥1s 显示一位小数 s。
   Widget _latencyLabel(SubscriptionEntry entry) {
+    // R47：本地源不测速，延迟位显示「本地」。
+    if (entry.isLocal) {
+      return const Text('本地',
+          style: TextStyle(
+              fontSize: 12, fontWeight: FontWeight.bold, color: Colors.blue));
+    }
     if (_probing.contains(entry.id)) {
       return const Text('检测中…',
           style: TextStyle(fontSize: 12, color: Colors.grey));

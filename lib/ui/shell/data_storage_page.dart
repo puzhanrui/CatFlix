@@ -9,6 +9,7 @@ import '../../core/app_toast.dart';
 import '../../core/logging/app_logger.dart';
 import '../../data/cache_store.dart';
 import '../../data/download_manager.dart';
+import '../../data/local_source_store.dart';
 import '../../data/store.dart';
 import '../../data/subscription_script_cache.dart';
 import '../../data/user_library.dart';
@@ -55,6 +56,8 @@ class _DataStoragePageState extends State<DataStoragePage> {
   // 不计入总览），加载完成前由 _loaded 区分占位文案。
   int? _scriptBytes;
   int? _scriptCount;
+  int? _localSourceBytes;
+  int? _localSourceCount;
   List<Map<String, dynamic>> _cacheEntries = const <Map<String, dynamic>>[];
   int? _homeBytes;
   int? _homeCount;
@@ -90,6 +93,14 @@ class _DataStoragePageState extends State<DataStoragePage> {
       scriptBytes = await _cache.totalSizeBytes();
       entries = await _cache.entries();
       scriptCount = entries.length;
+    } catch (_) {}
+
+    int? localSourceBytes;
+    int? localSourceCount;
+    try {
+      final stats = await LocalSourceStore.stats();
+      localSourceCount = stats.count;
+      localSourceBytes = stats.bytes;
     } catch (_) {}
 
     int? homeBytes;
@@ -154,6 +165,8 @@ class _DataStoragePageState extends State<DataStoragePage> {
       _loaded = true;
       _scriptBytes = scriptBytes;
       _scriptCount = scriptCount;
+      _localSourceBytes = localSourceBytes;
+      _localSourceCount = localSourceCount;
       _cacheEntries = entries;
       _homeBytes = homeBytes;
       _homeCount = homeCount;
@@ -505,6 +518,13 @@ trailing: _trailingValue(_countOnly(_libHistoryCount, '条')),
                           successToast: '脚本缓存已清理',
                         ),
                       ),
+                    ),
+                    _buildRow(
+                      icon: Icons.folder_open,
+                      color: const Color(0xFFFF9F0A),
+                      title: '本地源',
+                      subtitle: '本地导入源文件，${_countSize(_localSourceCount, _localSourceBytes, '个')}；在资源页删除条目连带删除',
+                      trailing: const SizedBox.shrink(),
                     ),
                     _buildRow(
                       icon: Icons.home,

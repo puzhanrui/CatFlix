@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import '../../core/app_toast.dart';
 import '../../core/config/app_config.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/models/site.dart';
+import '../../data/local_source_store.dart';
 import '../../data/match_collector.dart';
 import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
@@ -85,6 +87,14 @@ class SourceSwapper {
     _swapping = true;
     var stage = 'classify';
     try {
+      // R47：本地导入源走本地分支（读主副本字节部署，不联网
+      // 下载、不走缓存短路的远程 md5 探针）。
+      if (entry.isLocal) {
+        stage = 'local';
+        return await _swapLocal(context, entry, subscriptions, (s) {
+          stage = s;
+        });
+      }
       final descriptor = SubscriptionDescriptor.classify(entry.address);
 
       if (descriptor.kind == SubscriptionKind.py) {
@@ -210,6 +220,25 @@ class SourceSwapper {
       throw '配置 JSON 中没有 spider 字段，无法部署其 JS 源；'
           '请改用该配置指向的 .js / .md5 地址添加';
     }
+    return await _deploySpider(context, entry, subscriptions, setStage,
+        spiderRaw: spiderRaw, configUrl: configUrl);
+  }
+
+  /// R47：spider 部署段（远程 JSON 配置与本地 JSON 配置共用，
+  /// 从 _swapToJsonConfig 原样抽出，远程行为一字不变）。
+  /// [configUrl] 非空 = 远程配置，spider 相对地址按它 resolve
+  /// 后下载；[localBaseDir] 非空 = 本地配置，spider 相对路径
+  /// resolve 到配置所在目录的兄弟文件直接读字节，spider 是
+  /// http(s) 地址时仍走远程下载。
+  Future<bool> _deploySpider(
+    BuildContext context,
+    SubscriptionEntry entry,
+    SubscriptionManager subscriptions,
+    void Function(String) setStage, {
+    required String spiderRaw,
+    String? configUrl,
+    String? localBaseDir,
+  }) async {
     final segments = spiderRaw
         .split(';')
         .map((s) => s.trim())
@@ -222,7 +251,18 @@ class SourceSwapper {
         expectedMd5 = SubscriptionScriptCache.extractMd5(segments[i + 1]);
       }
     }
-    final resolved = Uri.parse(configUrl).resolve(segments.first).toString();
+    final first = segments.first;
+    final isRemoteRef =
+        first.startsWith('http://') || first.startsWith('https://');
+    if (localBaseDir != null && !isRemoteRef) {
+      return await _deployLocalSpider(context, entry, subscriptions, setStage,
+          spiderRef: first,
+          localBaseDir: localBaseDir,
+          expectedMd5: expectedMd5);
+    }
+    final resolved = configUrl != null
+        ? Uri.parse(configUrl).resolve(first).toString()
+        : first;
     final spiderDesc = SubscriptionDescriptor.classify(resolved);
     if (spiderDesc.kind == SubscriptionKind.py) {
       setStage('python');
@@ -267,6 +307,178 @@ class SourceSwapper {
     final configBytes = await configFuture;
     return await _finishSwap(context, entry, bytes, subscriptions,
         expectedMd5: expectedMd5, configBytes: configBytes, setStage: setStage);
+  }
+
+  /// R47：本地导入源换源。读主副本（localsources/<id>/）部署，
+  /// 不联网下载 JS 本体：
+  /// - js：读入口字节 + 同目录伴生 config + .md5 校验文件，
+  ///   走 [_finishSwap]（scriptcache 以合成 address 落盘，
+  ///   冷启动恢复靠它，与远程 JS 同路径）；
+  /// - json：读本地配置，spider 相对路径 resolve 到兄弟文件、
+  ///   远程 spider 走既有下载（见 [_deploySpider]）；
+  /// - py：本地绝对路径走既有 PY 路（Site.api 为本地路径，
+  ///   PyFileStore 对非 http 字符串原样当路径）。
+  /// 文件丢失/损坏抛带 stage=local 的真实错误，保持当前源。
+  Future<bool> _swapLocal(
+    BuildContext context,
+    SubscriptionEntry entry,
+    SubscriptionManager subscriptions,
+    void Function(String) setStage,
+  ) async {
+    setStage('local');
+    final rel = LocalSourceStore.entryRelPath(entry);
+    if (rel == null) {
+      throw '本地源入口路径损坏（${entry.address}），请删除后重新导入';
+    }
+    final dirAbs = await LocalSourceStore.entryDirAbs(entry);
+    final file = File('$dirAbs/$rel');
+    if (!await file.exists()) {
+      throw '本地源文件不存在（可能已被清理），请删除后重新导入';
+    }
+    switch (entry.localKind) {
+      case 'js':
+        final bytes = await file.readAsBytes();
+        if (bytes.isEmpty) throw '本地 JS 文件是空的，请删除后重新导入';
+        final expectedMd5 = await _readLocalMd5(file.path);
+        final configBytes = await _readSiblingConfig(file.path);
+        return await _finishSwap(context, entry, bytes, subscriptions,
+            expectedMd5: expectedMd5,
+            configBytes: configBytes,
+            setStage: setStage);
+      case 'py':
+        setStage('python');
+        return await _swapToPython(
+          context,
+          entry,
+          SubscriptionDescriptor(
+              kind: SubscriptionKind.py, pyUrl: file.path),
+          subscriptions,
+        );
+      case 'json':
+        setStage('config');
+        Object? decoded;
+        try {
+          decoded = jsonDecode(await file.readAsString());
+        } catch (_) {
+          throw '本地配置内容不是合法 JSON';
+        }
+        if (decoded is! Map<String, dynamic>) {
+          throw '本地配置 JSON 顶层不是对象，无法从中提取 spider';
+        }
+        final spiderRaw = (decoded['spider'] ?? '').toString().trim();
+        if (spiderRaw.isEmpty) {
+          throw '本地配置 JSON 中没有 spider 字段，无法部署其 JS 源';
+        }
+        return await _deploySpider(context, entry, subscriptions, setStage,
+            spiderRaw: spiderRaw, localBaseDir: file.parent.path);
+      default:
+        throw '本地源类型未知（${entry.localKind}），请删除后重新导入';
+    }
+  }
+
+  /// R47：本地配置的 spider 兄弟文件部署（相对路径已在
+  /// [_deploySpider] 分流到这里）。路径穿越拒绝；.py 转 PY 路，
+  /// .js/.md5 读字节 + 伴生 config 走 [_finishSwap]。
+  Future<bool> _deployLocalSpider(
+    BuildContext context,
+    SubscriptionEntry entry,
+    SubscriptionManager subscriptions,
+    void Function(String) setStage, {
+    required String spiderRef,
+    required String localBaseDir,
+    String? expectedMd5,
+  }) async {
+    setStage('local');
+    var rel = spiderRef.replaceAll('\\', '/');
+    while (rel.startsWith('./')) {
+      rel = rel.substring(2);
+    }
+    if (rel.isEmpty ||
+        rel.startsWith('/') ||
+        rel.split('/').any((seg) => seg == '..' || seg == '.' || seg.isEmpty)) {
+      throw '本地配置 spider 路径不安全：$spiderRef';
+    }
+    final absPath = '$localBaseDir/$rel';
+    final descriptor = SubscriptionDescriptor.classify(absPath);
+    if (descriptor.kind == SubscriptionKind.py) {
+      if (!await File(absPath).exists()) {
+        throw '本地配置 spider 文件不存在：$rel（导入时未带上该文件）';
+      }
+      setStage('python');
+      return await _swapToPython(
+        context,
+        entry,
+        SubscriptionDescriptor(kind: SubscriptionKind.py, pyUrl: absPath),
+        subscriptions,
+      );
+    }
+    if (descriptor.kind != SubscriptionKind.js &&
+        descriptor.kind != SubscriptionKind.md5) {
+      throw '本地配置 spider 不是 JS 文件（$rel），暂不支持（jar 等形态）';
+    }
+    final jsPath = descriptor.kind == SubscriptionKind.md5
+        ? absPath.substring(0, absPath.length - 4)
+        : absPath;
+    final jsFile = File(jsPath);
+    if (!await jsFile.exists()) {
+      throw '本地配置 spider 文件不存在：$rel（导入时未带上该文件）';
+    }
+    final bytes = await jsFile.readAsBytes();
+    if (bytes.isEmpty) throw '本地配置 spider 文件是空的：$rel';
+    expectedMd5 ??= await _readLocalMd5(jsPath,
+        md5Required: descriptor.kind == SubscriptionKind.md5);
+    final configBytes = await _readSiblingConfig(jsPath);
+    return await _finishSwap(context, entry, bytes, subscriptions,
+        expectedMd5: expectedMd5,
+        configBytes: configBytes,
+        setStage: setStage);
+  }
+
+  /// R47：读本地 JS 的 .md5 校验文件（<js>.md5，或 index.js 的
+  /// index.md5）。无文件返回 null（尽力校验，与远程 .js 一致）；
+  /// [md5Required] 时文件缺失/内容无效直接抛错（spider 直给
+  /// .md5 时校验链断裂，与远程同规）。
+  Future<String?> _readLocalMd5(String jsPath,
+      {bool md5Required = false}) async {
+    final candidates = <String>['$jsPath.md5'];
+    if (jsPath.toLowerCase().endsWith('/index.js')) {
+      candidates.add('${jsPath.substring(0, jsPath.length - 3)}.md5');
+    }
+    for (final path in candidates) {
+      final file = File(path);
+      if (!await file.exists()) continue;
+      final md5 = SubscriptionScriptCache.extractMd5(
+          await file.readAsString());
+      if (md5 == null && md5Required) {
+        throw '本地 MD5 校验文件内容无效（未找到 32 位 md5），已中止换源';
+      }
+      return md5;
+    }
+    if (md5Required) {
+      throw '本地 MD5 校验文件不存在，已中止换源';
+    }
+    return null;
+  }
+
+  /// R47：读本地 JS 同目录伴生 config（index.config.js 优先，
+  /// 其次 <名>.config.js）。无伴生返回 null，fail-soft 与远程
+  /// [_tryFetchSourceConfig] 一致。
+  Future<Uint8List?> _readSiblingConfig(String jsPath) async {
+    final dir = File(jsPath).parent.path;
+    final candidates = <String>['$dir/index.config.js'];
+    if (jsPath.toLowerCase().endsWith('.js')) {
+      candidates
+          .add('${jsPath.substring(0, jsPath.length - 3)}.config.js');
+    }
+    for (final path in candidates) {
+      try {
+        final file = File(path);
+        if (!await file.exists()) continue;
+        final bytes = await file.readAsBytes();
+        if (bytes.isNotEmpty) return bytes;
+      } catch (_) {}
+    }
+    return null;
   }
 
   /// 换源后半段（JS 路径共用）：缓存落盘 → 引擎就绪 → SourceManager.swap。
@@ -509,8 +721,8 @@ class SourceSwapper {
     final bridge = PythonBridge.instance;
     final available = await bridge.probe();
     if (!available) {
-      throw 'PY 运行时启动失败：.py 源已下载缓存，但 serious_python '
-          '解释器未能就绪，暂时无法启用（排查见 R29 说明）';
+      throw 'PY 运行时启动失败：serious_python 解释器未能就绪，'
+          '暂时无法启用（排查见 R29 说明）';
     }
     final site = Site(
       key: 'py_${SubscriptionScriptCache.md5Hex(utf8.encode(pyUrl)).substring(0, 12)}',

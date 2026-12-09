@@ -20,6 +20,7 @@
 		1B000000000000000000000C /* CatConfigWebViewPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A000000000000000000000C /* CatConfigWebViewPlugin.swift */; };
 		1B000000000000000000000F /* CatOrientationPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A000000000000000000000E /* CatOrientationPlugin.swift */; };
 		1B0000000000000000000010 /* CatAirPlayPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000010 /* CatAirPlayPlugin.swift */; };
+		1B0000000000000000000011 /* CatDocumentPickerPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000011 /* CatDocumentPickerPlugin.swift */; };
 		1B000000000000000000000D /* NodeMobile.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1A000000000000000000000D /* NodeMobile.framework */; };
 		1B000000000000000000000E /* NodeMobile.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 1A000000000000000000000D /* NodeMobile.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
@@ -53,6 +54,7 @@
 		1A000000000000000000000C /* CatConfigWebViewPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatConfigWebViewPlugin.swift; sourceTree = "<group>"; };
 		1A000000000000000000000E /* CatOrientationPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatOrientationPlugin.swift; sourceTree = "<group>"; };
 		1A0000000000000000000010 /* CatAirPlayPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatAirPlayPlugin.swift; sourceTree = "<group>"; };
+		1A0000000000000000000011 /* CatDocumentPickerPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatDocumentPickerPlugin.swift; sourceTree = "<group>"; };
 		1A000000000000000000000D /* NodeMobile.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = NodeMobile.framework; path = "../Vendor/NodeMobile.xcframework/ios-arm64/NodeMobile.framework"; sourceTree = "<group>"; };
 		1A000000000000000000000F /* Runner.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Runner.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		1A0000000000000000000012 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
@@ -125,6 +127,7 @@
 				1A000000000000000000000C /* CatConfigWebViewPlugin.swift */,
 				1A000000000000000000000E /* CatOrientationPlugin.swift */,
 				1A0000000000000000000010 /* CatAirPlayPlugin.swift */,
+				1A0000000000000000000011 /* CatDocumentPickerPlugin.swift */,
 			);
 			path = Runner/Plugins;
 			sourceTree = "<group>";
@@ -252,6 +255,7 @@
 				1B000000000000000000000C /* CatConfigWebViewPlugin.swift in Sources */,
 				1B000000000000000000000F /* CatOrientationPlugin.swift in Sources */,
 				1B0000000000000000000010 /* CatAirPlayPlugin.swift in Sources */,
+				1B0000000000000000000011 /* CatDocumentPickerPlugin.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

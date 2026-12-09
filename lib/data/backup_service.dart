@@ -20,6 +20,11 @@ import 'user_library.dart';
 /// 导出文件写到应用文档目录 backups/（「文件」App 可见），恢复时
 /// 列出该目录的备份 JSON 供选择；用户也可把备份文件拷进该目录。
 /// 恢复只新增本机没有的内容，不删除/覆盖已有资源、收藏与设置。
+///
+/// R47：本地导入源不进备份——其文件在本机 localsources/ 下，
+/// 备份只带条目会恢复出指向不存在文件的悬空条目。导出/读备份/
+/// 恢复三处都按 localDir/local:// 合成地址排除（旧备份或手改
+/// 备份混入本地条目也不会恢复）。
 class BackupItem {
   const BackupItem({
     required this.id,
@@ -100,6 +105,14 @@ class BackupService {
   static int _bytesOf(dynamic value) =>
       utf8.encode(jsonEncode(value)).length;
 
+  /// R47：本地导入源判定（与 SubscriptionEntry.isLocal 同口径，
+  /// 备份层只看原始 JSON map）。
+  static bool _isLocalResource(Map<String, dynamic> map) {
+    final localDir = (map['localDir'] ?? '').toString();
+    final address = (map['address'] ?? '').toString();
+    return localDir.isNotEmpty || address.startsWith('local://');
+  }
+
   static List<dynamic> _decodeList(String? raw) {
     if (raw == null || raw.isEmpty) return const <dynamic>[];
     try {
@@ -137,6 +150,7 @@ class BackupService {
       final map = raw.cast<String, dynamic>();
       final address = (map['address'] ?? '').toString();
       if (address.isEmpty) continue;
+      if (_isLocalResource(map)) continue;
       final name = (map['name'] ?? '').toString();
       resources.add(BackupItem(
         id: address,
@@ -293,6 +307,7 @@ class BackupService {
         final item = raw.cast<String, dynamic>();
         final address = (item['address'] ?? '').toString();
         if (address.isEmpty) return null;
+        if (_isLocalResource(item)) return null;
         final name = (item['name'] ?? '').toString();
         return BackupItem(
           id: address,
@@ -395,6 +410,7 @@ class BackupService {
         final item = raw.cast<String, dynamic>();
         final address = (item['address'] ?? '').toString();
         if (address.isEmpty || addresses.contains(address)) continue;
+        if (_isLocalResource(item)) continue;
         existing.add(item);
         addresses.add(address);
         added++;

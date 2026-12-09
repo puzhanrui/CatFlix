@@ -28,6 +28,25 @@ class SubscriptionEntry {
   int? lastSiteCount;
   int? lastSearchableCount;
 
+  /// R47：本地导入源的主副本目录（相对 ApplicationSupport 的路径，
+  /// 形如 `localsources/<entryId>`）。非 null 即本地源：address 是
+  /// 合成标识 `local://<entryId>/<入口文件相对路径>`（后缀保证
+  /// classify/类型角标正确，入口相对路径由此解析，不另存字段），
+  /// 运行时拼 ApplicationSupport 绝对路径读文件。主副本不放
+  /// scriptcache——那会被 120MB 淘汰/清除缓存删掉，只当部署缓存。
+  String? localDir;
+
+  /// R47：本地源入口类型（'js' / 'py' / 'json'；ZIP 包按包内
+  /// 入口归一到这三类之一）。与 address 后缀一致，换源本地分支
+  /// 以它分发，不靠 classify 猜。
+  String? localKind;
+
+  /// R47：本地源入口文件内容的 md5（导入时计算）。重复导入按它
+  /// 判重：内容相同跳过并提示，同名不同内容并存。
+  String? localMd5;
+
+  bool get isLocal => localDir != null && localDir!.isNotEmpty;
+
   SubscriptionEntry({
     String? id,
     required this.name,
@@ -37,6 +56,9 @@ class SubscriptionEntry {
     this.latencyFailed = false,
     this.lastSiteCount,
     this.lastSearchableCount,
+    this.localDir,
+    this.localKind,
+    this.localMd5,
   }) : id = id ?? const Uuid().v4();
 
   /// 从地址派生可读名称（照 v63：优先路径末段去 .md5/.js，否则 host）。
@@ -65,6 +87,10 @@ class SubscriptionEntry {
         if (latencyFailed) 'latencyFailed': true,
         if (lastSiteCount != null) 'lastSiteCount': lastSiteCount,
         if (lastSearchableCount != null) 'lastSearchableCount': lastSearchableCount,
+        // R47：本地源字段同走可选写入模式（见上方兼容说明）。
+        if (localDir != null) 'localDir': localDir,
+        if (localKind != null) 'localKind': localKind,
+        if (localMd5 != null) 'localMd5': localMd5,
       };
 
   factory SubscriptionEntry.fromJson(Map<String, dynamic> json) => SubscriptionEntry(
@@ -76,6 +102,9 @@ class SubscriptionEntry {
         latencyFailed: json['latencyFailed'] == true,
         lastSiteCount: (json['lastSiteCount'] as num?)?.toInt(),
         lastSearchableCount: (json['lastSearchableCount'] as num?)?.toInt(),
+        localDir: json['localDir']?.toString(),
+        localKind: json['localKind']?.toString(),
+        localMd5: json['localMd5']?.toString(),
       );
 }
 
@@ -217,6 +246,43 @@ class SubscriptionManager extends ChangeNotifier {
     _persist();
     notifyListeners();
     return true;
+  }
+
+  /// R47：注册一条本地导入源。id 由导入器预先生成（主副本目录
+  /// `localsources/<id>` 要先于条目落盘），address 为合成标识
+  /// `local://<id>/<入口相对路径>`。判重不在这里：导入器先按
+  /// [findLocalByMd5] 做内容判重；这里只防 id/address 撞车。
+  /// 返回新条目，撞车返回 null。
+  SubscriptionEntry? addLocalEntry({
+    required String id,
+    required String name,
+    required String address,
+    required String localDir,
+    required String localKind,
+    required String localMd5,
+  }) {
+    if (_entries.any((e) => e.id == id || e.address == address)) return null;
+    final entry = SubscriptionEntry(
+      id: id,
+      name: name.trim().isEmpty ? '本地源' : name.trim(),
+      address: address,
+      addedAt: DateTime.now().millisecondsSinceEpoch,
+      localDir: localDir,
+      localKind: localKind,
+      localMd5: localMd5,
+    );
+    _entries.add(entry);
+    _persist();
+    notifyListeners();
+    return entry;
+  }
+
+  /// R47：按入口内容 md5 找已导入的本地源（重复导入判重）。
+  SubscriptionEntry? findLocalByMd5(String md5) {
+    for (final e in _entries) {
+      if (e.isLocal && e.localMd5 == md5) return e;
+    }
+    return null;
   }
 
   /// 重命名（Y04）。

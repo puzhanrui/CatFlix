@@ -332,15 +332,17 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
 
   /// 行副文案：类型文本（诚实映射，见本文件头注释；不用「TVBox 影视源」）。
   String _subLine(SubscriptionEntry entry) {
+    // R47：本地导入源标明来源（合成 address 无 host 可显示）。
+    final prefix = entry.isLocal ? '本地 · ' : '';
     switch (SubscriptionDescriptor.classify(entry.address).kind) {
       case SubscriptionKind.md5:
-        return 'MD5 猫源';
+        return '${prefix}MD5 猫源';
       case SubscriptionKind.js:
-        return 'JS 猫源';
+        return '${prefix}JS 猫源';
       case SubscriptionKind.json:
-        return 'JSON 配置';
+        return '${prefix}JSON 配置';
       case SubscriptionKind.py:
-        return 'PY 源';
+        return '${prefix}PY 源';
     }
   }
 
