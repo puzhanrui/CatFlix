@@ -755,7 +755,7 @@ Future<void> _showEpisodeSheet(BuildContext context, PlayerSession session) asyn
         tintOpacity: 0.55,
         child: SafeArea(
         child: StatefulBuilder(
-          builder: (ctx, setSheetState) => SizedBox(
+          builder: (innerCtx, setSheetState) => SizedBox(
             height: MediaQuery.sizeOf(sheetCtx).height * 0.55,
             child: Column(
               children: [

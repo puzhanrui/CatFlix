@@ -70,12 +70,10 @@ class AddSheetShell extends StatelessWidget {
         padding: EdgeInsets.only(
             bottom: MediaQuery.viewInsetsOf(context).bottom),
         // shrinkWrap：否则 viewport 撑满整屏，sheet 变全高。
-        child: SingleChildScrollView(
+        // （SingleChildScrollView 无 shrinkWrap 参数，用 ListView。）
+        child: ListView(
           shrinkWrap: true,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
+          children: [
               const SizedBox(height: 8),
               Center(
                 child: Container(
@@ -128,8 +126,7 @@ class AddSheetShell extends StatelessWidget {
                 ),
               ),
               child,
-            ],
-          ),
+          ],
         ),
       ),
     );
@@ -271,7 +268,7 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
       if (_addressKey(e.address) == _addressKey(url)) existing = e;
     }
     if (existing != null) {
-      setState(() => _error = '该地址已存在（「${existing.name}」），不用重复添加');
+      setState(() => _error = '该地址已存在（「${existing!.name}」），不用重复添加');
       return;
     }
     // 已警告过一次且地址未改：这次点按即「仍然添加」，跳过检测。
