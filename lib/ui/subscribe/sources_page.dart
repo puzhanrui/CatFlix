@@ -911,7 +911,7 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 不写盘。details.offset 是浮起卡左上角的全局坐标，加回抓取
   /// 偏移即指针全局坐标，走与拖动中同一套中心换算。
   void _onDragEnd(
-      DragEndDetails details, SubscriptionManager subs, double cardWidth) {
+      DraggableDetails details, SubscriptionManager subs, double cardWidth) {
     final order = _dragOrder;
     final original = _dragOriginalOrder;
     final local =
