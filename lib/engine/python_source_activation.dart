@@ -95,9 +95,9 @@ Future<Site> activatePythonSource({
 
   final bridge = PythonBridge.instance;
   if (!await bridge.probe()) {
-    throw const PythonSourceActivationException(
+    throw PythonSourceActivationException(
       'python-runtime',
-      'PY 运行时启动失败：serious_python 解释器未能就绪，暂时无法启用',
+      'PY 运行时启动失败：${bridge.lastProbeDetail}',
     );
   }
 

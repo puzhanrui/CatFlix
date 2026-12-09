@@ -21,10 +21,15 @@ _startup_status('加载 Python 标准库')
 import json
 import sys
 import threading
+import traceback
 
-import dart_bridge
+try:
+    import dart_bridge
+except BaseException:  # noqa: B902
+    _startup_status('dart_bridge 导入失败:\n' + traceback.format_exc())
+    raise
 
-_startup_status('注册 Dart bridge')
+_startup_status('dart_bridge 已导入，注册中')
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -88,7 +93,11 @@ def _handle(request):
     raise ValueError('unknown op %s' % op)
 
 
-_bridge_port = int(os.environ['BCL_PY_BRIDGE_PORT'])
+try:
+    _bridge_port = int(os.environ['BCL_PY_BRIDGE_PORT'])
+except BaseException:  # noqa: B902 环境变量未注入时把原因写进状态文件
+    _startup_status('BCL_PY_BRIDGE_PORT 读取失败:\n' + traceback.format_exc())
+    raise
 
 
 def _reply(message):
@@ -117,8 +126,13 @@ def _receive(payload):
 
 def main():
     dart_bridge.set_enqueue_handler_func(_bridge_port, _receive)
-    _startup_status('Dart bridge 已注册')
+    _startup_status('Dart bridge 已注册 port=%d python=%s'
+                    % (_bridge_port, sys.version.split()[0]))
     threading.Event().wait()
 
 
-main()
+try:
+    main()
+except BaseException:  # noqa: B902 注册失败把 traceback 写进状态文件供 Dart 读回
+    _startup_status('main 启动失败:\n' + traceback.format_exc())
+    raise

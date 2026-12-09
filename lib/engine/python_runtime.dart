@@ -32,6 +32,8 @@ class PythonRuntime {
   sp.PythonBridge? _bridge;
   bool _started = false;
   Future<bool>? _starting;
+  String? _statusPath;
+  String _lastStartError = '';
 
   /// bridge 懒建：ReceivePort 在首次访问时才打开，构造本身不启动解释器。
   sp.PythonBridge get bridge => _bridge ??= sp.PythonBridge();
@@ -48,6 +50,25 @@ class PythonRuntime {
 
   bool get started => _started;
 
+  /// 最近一次启动失败的原始原因（run 抛错或回错误串），供上层拼进提示。
+  String get lastStartError => _lastStartError;
+
+  /// 读 main.py 写的状态文件（BCL_PY_STATUS）。R50 前只写不读，probe
+  /// 超时时完全看不出解释器卡在哪一步；R51 起失败诊断必带它。
+  /// 文件不存在返回 null（main.py 未启动或环境变量未送达）。
+  Future<String?> readStatus() async {
+    final path = _statusPath;
+    if (path == null) return null;
+    try {
+      final file = File(path);
+      if (!await file.exists()) return null;
+      final text = (await file.readAsString()).trim();
+      return text.isEmpty ? null : text;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 确保解释器已启动；并发调用共享同一次启动。失败返回 false 并记日志，
   /// 由 [PythonBridge] 统一转成 PythonRuntimeUnavailable 给业务层。
   Future<bool> ensureStarted() {
@@ -62,24 +83,54 @@ class PythonRuntime {
       // 这里先建好并给出绝对路径；BCL_PY_STATUS 是它写启动进度的文件路径。
       final home = Directory('${support.path}/python_home');
       if (!await home.exists()) await home.create(recursive: true);
-      SeriousPython.run(
+      _statusPath = '${support.path}/python_status.txt';
+      // 删旧状态：本次启动的进度从零记录，避免读到上次进程的残留误判阶段。
+      try {
+        final stale = File(_statusPath!);
+        if (await stale.exists()) await stale.delete();
+      } catch (_) {}
+      // R51：必须 await。run() 内部先 prepareApp（把 python.bundle 的
+      // app/site-packages 落地到 ApplicationSupport，首次可能耗时数秒），
+      // 再 spawn 解释器线程；失败形态有两种——prepareApp/getResourcePath
+      // 抛错，或 Future 以 'Python exited with code N' 错误串完成（不抛）。
+      // R50 未 await 且丢弃返回值，两种失败都被吞，表面只剩 probe 轮询
+      // send 恒 false 20 秒。await 后 probe 的 20 秒只覆盖 handler 注册，
+      // 不再被首次落地耗时吃掉。
+      final sw = Stopwatch()..start();
+      final runError = await SeriousPython.run(
         appFileName: 'main.py',
         environmentVariables: <String, String>{
           'BCL_PY_BRIDGE_PORT': '${bridge.port}',
           'BCL_PY_HOME': home.path,
-          'BCL_PY_STATUS': '${support.path}/python_status.txt',
+          'BCL_PY_STATUS': _statusPath!,
         },
       );
+      if (runError != null && runError.isNotEmpty) {
+        _lastStartError = runError;
+        AppLogger.instance.error(
+          'Python 运行时启动失败[stage=python-run] '
+          'elapsed=${sw.elapsedMilliseconds}ms error=$runError '
+          'status=${await readStatus() ?? '（状态文件不存在）'}',
+          screen: '源管理',
+          operation: 'pythonRuntime',
+        );
+        return false;
+      }
       _started = true;
+      _lastStartError = '';
       AppLogger.instance.info(
-        'Python 运行时已启动（bridge port=${bridge.port}）',
+        'Python 解释器已 spawn（bridge port=${bridge.port}，'
+        'run 耗时 ${sw.elapsedMilliseconds}ms，'
+        'status=${await readStatus() ?? '（状态文件尚不存在）'}）',
         screen: '源管理',
         operation: 'pythonRuntime',
       );
       return true;
     } catch (e) {
+      _lastStartError = '$e';
       AppLogger.instance.error(
-        'Python 运行时启动失败: $e',
+        'Python 运行时启动失败[stage=python-run] error=$e '
+        'status=${await readStatus() ?? '（状态文件不存在）'}',
         screen: '源管理',
         operation: 'pythonRuntime',
       );

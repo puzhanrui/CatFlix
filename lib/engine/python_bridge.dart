@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import '../core/logging/app_logger.dart';
 import 'python_runtime.dart';
 
 /// PY 运行时不可用（解释器启动失败/桥始终未就绪时的明确错误，绝不静默吞掉）。
@@ -67,6 +68,37 @@ class PythonBridge {
   bool? _available;
   String _version = '';
   int _seq = 0;
+  String _lastProbeDetail = '';
+
+  /// 最近一次 probe 失败的分阶段详情（send 恒 false / 发出无回帧 /
+  /// 状态文件内容），供激活层拼进用户可见错误，R51 起不再丢弃。
+  String get lastProbeDetail => _lastProbeDetail;
+
+  /// R51：messages 改单次长驻订阅 + 按 id 分发。官方文档未声明该流
+  /// 是否 broadcast，旧版每次调用 listen+cancel 在单订阅流上第二次
+  /// listen 会抛 StateError；长驻订阅两种流都安全。
+  final Map<String, Completer<String>> _pending =
+      <String, Completer<String>>{};
+  bool _listening = false;
+
+  void _ensureListening() {
+    if (_listening) return;
+    _listening = true;
+    PythonRuntime.instance.messages.listen((data) {
+      try {
+        final text = utf8.decode(data);
+        final decoded = jsonDecode(text);
+        if (decoded is Map) {
+          final completer = _pending.remove((decoded['id'] ?? '').toString());
+          if (completer != null && !completer.isCompleted) {
+            completer.complete(text);
+          }
+        }
+      } catch (_) {
+        // 非 JSON 帧忽略：本桥只承载 main.py 的 JSON 协议帧。
+      }
+    });
+  }
 
   /// 运行时是否可用：以最近一次 [probe]/调用的真实结果为准（未知时 false）。
   bool get enabled => _available == true;
@@ -125,8 +157,15 @@ class PythonBridge {
       }
       _version = result.toString();
       _available = true;
-    } catch (_) {
+      _lastProbeDetail = '';
+      AppLogger.instance.info(
+        'PY probe 成功[stage=python-probe] version=$_version',
+        screen: '源管理',
+        operation: 'pythonBridge',
+      );
+    } catch (e) {
       _available = false;
+      if (_lastProbeDetail.isEmpty) _lastProbeDetail = '$e';
     }
     return enabled;
   }
@@ -223,7 +262,11 @@ class PythonBridge {
   ///    与 R28 的超时语义保持一致。
   Future<String?> _invoke(String payload, {Duration? timeout}) async {
     final runtime = PythonRuntime.instance;
-    if (!await runtime.ensureStarted()) return null;
+    if (!await runtime.ensureStarted()) {
+      _lastProbeDetail = '解释器启动失败：${runtime.lastStartError}；'
+          '状态文件=${await runtime.readStatus() ?? '不存在（main.py 未启动）'}';
+      return null;
+    }
     var id = '';
     try {
       final decoded = jsonDecode(payload);
@@ -231,40 +274,71 @@ class PythonBridge {
     } catch (_) {
       // payload 由本类 encode* 生成，解析失败只会来自外部直调 call() 的畸形输入。
     }
+    _ensureListening();
     final completer = Completer<String>();
-    final subscription = runtime.messages.listen((data) {
-      try {
-        final text = utf8.decode(data);
-        final decoded = jsonDecode(text);
-        if (decoded is Map &&
-            (decoded['id'] ?? '').toString() == id &&
-            !completer.isCompleted) {
-          completer.complete(text);
-        }
-      } catch (_) {
-        // 非 JSON 帧忽略：本桥只承载 main.py 的 JSON 协议帧。
-      }
-    });
+    _pending[id] = completer;
     try {
       final bytes = utf8.encode(payload);
-      final deadline = DateTime.now().add(timeout ?? callTimeout);
+      final budget = timeout ?? callTimeout;
+      final deadline = DateTime.now().add(budget);
+      final sw = Stopwatch()..start();
       var sent = false;
+      var attempts = 0;
+      var lastStatusLogMs = 0;
       while (!sent && DateTime.now().isBefore(deadline)) {
+        attempts++;
         sent = runtime.send(bytes);
         if (!sent) {
+          // R51：等待 handler 注册期间每 5 秒记一次状态文件进度，
+          // 下次日志能直接看出 main.py 卡在哪一步。
+          if (sw.elapsedMilliseconds - lastStatusLogMs >= 5000) {
+            lastStatusLogMs = sw.elapsedMilliseconds;
+            AppLogger.instance.info(
+              'PY 等待 handler 注册[stage=python-probe] '
+              'elapsed=${sw.elapsedMilliseconds}ms attempts=$attempts '
+              'status=${await runtime.readStatus() ?? '不存在（main.py 未启动）'}',
+              screen: '源管理',
+              operation: 'pythonBridge',
+            );
+          }
           await Future<void>.delayed(const Duration(milliseconds: 150));
         }
       }
-      if (!sent) return null;
+      if (!sent) {
+        _lastProbeDetail = 'send 恒 false（handler 未注册）'
+            'attempts=$attempts elapsed=${sw.elapsedMilliseconds}ms；'
+            '状态文件=${await runtime.readStatus() ?? '不存在（main.py 未启动）'}';
+        AppLogger.instance.error(
+          'PY 桥发送失败[stage=python-probe] $_lastProbeDetail',
+          screen: '源管理',
+          operation: 'pythonBridge',
+        );
+        return null;
+      }
+      AppLogger.instance.info(
+        'PY 桥已发送[stage=python-probe] id=$id attempts=$attempts '
+        'elapsed=${sw.elapsedMilliseconds}ms',
+        screen: '源管理',
+        operation: 'pythonBridge',
+      );
       final remaining = deadline.difference(DateTime.now());
       if (remaining.isNegative) {
+        _lastProbeDetail = '已发送但预算耗尽未回帧；'
+            '状态文件=${await runtime.readStatus() ?? '不存在'}';
         throw PythonCallException('python bridge timeout');
       }
       return await completer.future.timeout(remaining);
     } on TimeoutException {
+      _lastProbeDetail = '已发送但无回帧（handler 已注册、响应未达）；'
+          '状态文件=${await runtime.readStatus() ?? '不存在'}';
+      AppLogger.instance.error(
+        'PY 桥响应超时[stage=python-probe] $_lastProbeDetail',
+        screen: '源管理',
+        operation: 'pythonBridge',
+      );
       throw PythonCallException('python bridge timeout');
     } finally {
-      await subscription.cancel();
+      _pending.remove(id);
     }
   }
 }
