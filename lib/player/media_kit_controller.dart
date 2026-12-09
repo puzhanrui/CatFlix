@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:media_kit/media_kit.dart';
 
 import '../api/douban_service.dart';
+import '../core/config/app_config.dart';
 import '../core/channels/cat_bridge.dart';
 import '../core/logging/app_logger.dart';
 import 'mpv_props.dart';
@@ -53,6 +54,10 @@ class MediaKitController {
   bool _buffering = false;
   bool get buffering => _buffering;
 
+  /// R44：open 代次。stop/dispose/新 open 作废旧代，迟到的
+  /// _player.open 返回后按代次丢弃并停掉，不再冒充新尝试出声。
+  int _openGeneration = 0;
+
   // ---- R43：播放页控件层要读的真实流状态（全部来自 mpv 本身，
   // 取不到就是 0/null，UI 据此不显示，绝不编造） ----
 
@@ -79,6 +84,21 @@ class MediaKitController {
   Stream<Tracks> get tracksStream => _player.stream.tracks;
   Stream<Track> get trackStream => _player.stream.track;
 
+  /// R44：URL 脱敏（保留 Failed to open 等诊断词，只遮地址本身）。
+  static String _sanitize(String text) {
+    var out = text.replaceAllMapped(
+      RegExp(r'https?://[^\s\]\)]+'),
+      (match) {
+        final uri = Uri.tryParse(match.group(0)!);
+        return (uri == null || uri.host.isEmpty)
+            ? '[url]'
+            : '[url ${uri.host}]';
+      },
+    );
+    if (out.length > 220) out = '${out.substring(0, 217)}…';
+    return out;
+  }
+
   Future<void> setRate(double rate) => _player.setRate(rate);
   Future<void> setVolume(double volume) => _player.setVolume(volume);
   Future<void> setAudioTrack(AudioTrack track) =>
@@ -100,25 +120,39 @@ class MediaKitController {
   /// 打开 PreparedPlay：url 是本地代理 http（proxied）或真实地址，headers 原样透传。
   Future<void> open(PreparedPlay prepared,
       {Duration startAt = Duration.zero}) async {
+    final generation = ++_openGeneration;
+    bool current() => generation == _openGeneration;
     // R43：新一集/刷新重开时清掉上一集的时长，否则首帧日志的
     // first 判据与看门狗快照会拿旧时长冒充本集已回清单。
     _lastDuration = Duration.zero;
     _buffering = false;
+    _lastPosition = startAt;
     // R43：打开前下发持久化的硬解与画面调节（mpv 属性）。
     // 失败只记日志（MpvProps 内部已吞异常），不阻断播放。
     final settings = PlaySettings.instance;
-    await MpvProps.set(_player, 'hwdec', settings.hwdec ? 'auto' : 'no');
+    // R44：属性下发有上限，挂起不阻塞 open（失败只影响画质/硬解，
+    // MpvProps 内部已吞异常，这里再防 await 本身不返回）。
+    Future<void> setBounded(String name, String value) async {
+      try {
+        await MpvProps.set(_player, name, value)
+            .timeout(const Duration(seconds: 1));
+      } on TimeoutException {
+        AppLogger.instance.warn('[stage=mpv-prop-set-timeout] $name',
+            screen: '播放', operation: 'mpv');
+      }
+    }
+
+    await setBounded('hwdec', settings.hwdec ? 'auto' : 'no');
     if (settings.brightness != 0) {
-      await MpvProps.set(
-          _player, 'brightness', settings.brightness.toString());
+      await setBounded('brightness', settings.brightness.toString());
     }
     if (settings.contrast != 0) {
-      await MpvProps.set(_player, 'contrast', settings.contrast.toString());
+      await setBounded('contrast', settings.contrast.toString());
     }
     if (settings.saturation != 0) {
-      await MpvProps.set(
-          _player, 'saturation', settings.saturation.toString());
+      await setBounded('saturation', settings.saturation.toString());
     }
+    if (!current()) return;
     // 先订阅再 open：清单/缓冲事件可能在 open 返回前就到达，
     // 后订阅会漏掉首帧前的关键活动信号。
     _posSub?.cancel();
@@ -129,14 +163,17 @@ class MediaKitController {
       },
       onError: (Object e) {
         if (!_errors.isClosed) _errors.add(e.toString());
-        AppLogger.instance.warn('[stage=mpv-position-error] $e',
+        AppLogger.instance.warn('[stage=mpv-position-error] ${_sanitize(e.toString())}',
             screen: '播放', operation: 'mpv');
       },
     );
     _errorSub?.cancel();
     _errorSub = _player.stream.error.listen((msg) {
-      if (!_errors.isClosed) _errors.add(msg);
-      AppLogger.instance.warn('[stage=mpv-error] $msg',
+      // R44：mpv 错误常带完整签名代理 URL（Failed to open <url>），
+      // 日志与上抛原因一律脱敏为 host，绝不铺满错误层/日志。
+      final clean = _sanitize(msg);
+      if (!_errors.isClosed) _errors.add(clean);
+      AppLogger.instance.warn('[stage=mpv-error] $clean',
           screen: '播放', operation: 'mpv');
     });
     _durationSub?.cancel();
@@ -180,7 +217,29 @@ class MediaKitController {
       httpHeaders: headers,
     );
     await _player.open(media, play: true);
-    if (startAt > Duration.zero) await _player.seek(startAt);
+    if (!current()) {
+      // R44：本代已被 stop/新尝试取代，迟到 open 不得出声。
+      AppLogger.instance.info(
+          '[stage=mpv-open-stale] 忽略迟到 open 结果并停播',
+          screen: '播放',
+          operation: 'mpv');
+      try {
+        await _player.stop().timeout(AppConfig.playKernelStopTimeout);
+      } catch (_) {}
+      return;
+    }
+    if (startAt > Duration.zero) {
+      try {
+        await _player.seek(startAt).timeout(AppConfig.playSeekTimeout);
+      } on TimeoutException {
+        AppLogger.instance.warn(
+            '[stage=mpv-seek-timeout] 续播定位 '
+            '${AppConfig.playSeekTimeout.inSeconds}s 未完成',
+            screen: '播放',
+            operation: 'mpv');
+      }
+    }
+    if (!current()) return;
     AppLogger.instance.info(
         '[stage=mpv-open-ok] proxied=${prepared.proxied} '
         'headerKeys=${prepared.headers.keys.join(',')}，等待首帧',
@@ -189,19 +248,59 @@ class MediaKitController {
   }
 
   Future<void> seek(Duration position) async {
-    await _player.seek(position);
-    _lastPosition = position;
+    try {
+      await _player.seek(position).timeout(AppConfig.playSeekTimeout);
+      _lastPosition = position;
+    } on TimeoutException {
+      AppLogger.instance.warn(
+          '[stage=mpv-seek-timeout] seek '
+          '${AppConfig.playSeekTimeout.inSeconds}s 未返回',
+          screen: '播放',
+          operation: 'mpv');
+    }
   }
 
-  Future<void> pause() async => _player.pause();
-  Future<void> play() async => _player.play();
+  Future<void> pause() async {
+    try {
+      await _player.pause().timeout(AppConfig.playKernelStopTimeout);
+    } catch (e) {
+      AppLogger.instance.warn('[stage=mpv-pause-failed] $e',
+          screen: '播放', operation: 'mpv');
+    }
+  }
+
+  Future<void> play() async {
+    try {
+      await _player.play().timeout(AppConfig.playKernelStopTimeout);
+    } catch (e) {
+      AppLogger.instance.warn('[stage=mpv-play-failed] $e',
+          screen: '播放', operation: 'mpv');
+    }
+  }
 
   Future<void> stop() async {
+    // R44：作废进行中的 open；清活动快照，看门狗补查不拿旧集信号
+    // 冒充本集活动。stop 本身有上限，挂起不阻塞恢复/切集。
+    _openGeneration++;
     _isPlaying = false;
-    await _player.stop();
+    _buffering = false;
+    _lastDuration = Duration.zero;
+    try {
+      await _player.stop().timeout(AppConfig.playKernelStopTimeout);
+    } on TimeoutException {
+      AppLogger.instance.warn(
+          '[stage=mpv-stop-timeout] stop '
+          '${AppConfig.playKernelStopTimeout.inSeconds}s 未返回，继续不阻塞',
+          screen: '播放',
+          operation: 'mpv');
+    } catch (e) {
+      AppLogger.instance.warn('[stage=mpv-stop-failed] $e',
+          screen: '播放', operation: 'mpv');
+    }
   }
 
   void dispose() {
+    _openGeneration++;
     _posSub?.cancel();
     _errorSub?.cancel();
     _durationSub?.cancel();
@@ -210,6 +309,19 @@ class MediaKitController {
     _position.close();
     _errors.close();
     _activity.close();
-    _player.dispose();
+    unawaited(() async {
+      try {
+        await _player.dispose().timeout(AppConfig.playKernelStopTimeout);
+      } on TimeoutException {
+        AppLogger.instance.warn(
+            '[stage=mpv-dispose-timeout] dispose '
+            '${AppConfig.playKernelStopTimeout.inSeconds}s 未返回，继续不阻塞',
+            screen: '播放',
+            operation: 'mpv');
+      } catch (e) {
+        AppLogger.instance.warn('[stage=mpv-dispose-failed] $e',
+            screen: '播放', operation: 'mpv');
+      }
+    }());
   }
 }

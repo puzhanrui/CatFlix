@@ -101,6 +101,39 @@ class AppConfig {
   /// R42 放宽到 12s，并给 AVPlayer initialize 同等上限，避免无限转圈。
   static const Duration playFirstFrameTimeout = Duration(seconds: 12);
 
+  /// R44：首帧看门狗活动延长。基础预算 [playFirstFrameTimeout] 内只要
+  /// 有活动信号（duration/buffering/playing），总截止延长到基础+本值
+  /// （12+8=20s）；MPV 与 AVPlayer 统一此预算，截止点以 kernel-open
+  /// 时刻为基准（不是 open/initialize 返回之后）。
+  static const Duration playFirstFrameActivityExtension =
+      Duration(seconds: 8);
+
+  /// R44：停内核/释放控制器的等待上限。stop/dispose 挂起绝不阻塞
+  /// 恢复梯子与切集：超时记 stage 日志后继续，迟到结果按 generation
+  /// 丢弃。
+  static const Duration playKernelStopTimeout = Duration(seconds: 2);
+
+  /// R44：seek 等待上限（拖动/片头跳过/续播定位）。超时记日志后
+  /// 继续，不把控件操作挂死在内核上。
+  static const Duration playSeekTimeout = Duration(seconds: 5);
+
+  /// R44：自动恢复梯子边界——每集（同一恢复窗口）自动尝试上限、
+  /// 窗口总时长上限。手动 refresh/切内核/换集重置窗口；首帧后真实
+  /// 推进超过 5s 清空预算。退避：首个自动尝试前 0.8s，其后 2s。
+  static const int playRecoveryMaxAttempts = 4;
+  static const Duration playRecoveryTotalTimeout = Duration(seconds: 90);
+  static const Duration playRecoveryFirstBackoff =
+      Duration(milliseconds: 800);
+  static const Duration playRecoveryBackoff = Duration(seconds: 2);
+
+  /// R44：中途停滞判定——首帧后 playing 且 buffering、位置连续
+  /// 本时长不推进，触发自动恢复（暂停/拖动/loading/错误不触发）。
+  static const Duration playStallTimeout = Duration(seconds: 20);
+
+  /// R44：早期 EOF 判定余量——completed 时位置距结尾超过本值视为
+  /// 流被截断（签名过期/代理断流），走自动恢复续播，不切下一集。
+  static const Duration playEarlyCompletedMargin = Duration(seconds: 15);
+
   /// 匹配页（点影片→选线路）探测策略。
   /// 修前：93 源 × 8s 串行 = 最坏 744s 干转圈（真机 14s 无线路）。
   /// 修后：并发 8、每源硬上限 12s、整页 10s 软截止先给已收线路、

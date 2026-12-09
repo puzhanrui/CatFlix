@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart';
 
 import '../config/app_config.dart';
@@ -11,7 +12,20 @@ class PreparedPlay {
   final Map<String, String> headers;
   final bool proxied;
 
-  const PreparedPlay({required this.url, this.headers = const {}, this.proxied = false});
+  /// R44：实际传输方式 'proxy' / 'direct'（旧原生不返回时按 proxied 推导）。
+  final String transport;
+
+  /// R44：降级/直连原因，如 ok / forceDirect / invalidURL /
+  /// unsupportedScheme / proxyNotReady / platformError；空串 = 未知。
+  final String reason;
+
+  const PreparedPlay({
+    required this.url,
+    this.headers = const {},
+    this.proxied = false,
+    this.transport = 'direct',
+    this.reason = '',
+  });
 }
 
 /// Dart ↔ 原生 MethodChannel/EventChannel 单例封装（架构 §5.2）。
@@ -29,8 +43,23 @@ class CatBridge {
       const MethodChannel('${AppConfig.channelPrefix}/log');
   final EventChannel _engineEvents =
       const EventChannel('${AppConfig.channelPrefix}/engineEvents');
+  final EventChannel _playEvents =
+      const EventChannel('${AppConfig.channelPrefix}/playEvents');
+
+  /// R44 代理日志行回调（原生 playEvents 已脱敏：只有 host/状态/字节，
+  /// 无 query/cookie/签名串）。
+  ///
+  /// 不能在本文件直接 import AppLogger：app_logger.dart 已 import
+  /// 本文件（转发原生 log），反向 import 成环。故用回调注入，由
+  /// main 在 initEventStream 前接线一行：
+  /// `CatBridge.instance.onPlayLog = (line) =>
+  ///    AppLogger.instance.info(line, screen: '播放', operation: 'proxy');`
+  /// 未接线时降级为原生 log 通道落盘（与 AppLogger 同一导出源）+
+  /// debugPrint，日志不丢、只是不进 Dart 内存环形缓冲。
+  void Function(String line)? onPlayLog;
 
   StreamSubscription<dynamic>? _eventSub;
+  StreamSubscription<dynamic>? _playEventSub;
   final StreamController<Map<dynamic, dynamic>> _events =
       StreamController<Map<dynamic, dynamic>>.broadcast();
 
@@ -38,19 +67,39 @@ class CatBridge {
   Stream<Map<dynamic, dynamic>> get engineEvents => _events.stream;
 
   void initEventStream() {
-    if (_eventSub != null) return;
-    _eventSub = _engineEvents
-        .receiveBroadcastStream()
-        .listen((event) {
-          if (event is Map) _events.add(event);
-        }, onError: (Object e) {
-          // 原生侧未实现 EventChannel 时静默降级，不影响主流程。
-        });
+    if (_eventSub == null) {
+      _eventSub = _engineEvents
+          .receiveBroadcastStream()
+          .listen((event) {
+            if (event is Map) _events.add(event);
+          }, onError: (Object e) {
+            // 原生侧未实现 EventChannel 时静默降级，不影响主流程。
+          });
+    }
+    if (_playEventSub == null) {
+      _playEventSub = _playEvents
+          .receiveBroadcastStream()
+          .listen((event) {
+            if (event is! String || event.isEmpty) return;
+            final sink = onPlayLog;
+            if (sink != null) {
+              sink(event);
+            } else {
+              // 未注入 AppLogger 回调：走原生 log 通道（fire-and-forget）。
+              debugPrint('[play] $event');
+              log('info', event, screen: '播放', operation: 'proxy');
+            }
+          }, onError: (Object e) {
+            // 旧原生无 playEvents 时静默降级，不影响播放。
+          });
+    }
   }
 
   void dispose() {
     _eventSub?.cancel();
     _eventSub = null;
+    _playEventSub?.cancel();
+    _playEventSub = null;
     _events.close();
   }
 
@@ -116,23 +165,49 @@ class CatBridge {
   }
 
   /// play/prepare：Swift 安全链改写 m3u8/分片/KEY 为 127.0.0.1 本地 http。
-  Future<PreparedPlay> prepare(String url, Map<String, String> headers) async {
+  ///
+  /// [forceDirect] 为 true 时原生不代理，原 URL + headers 返回
+  /// proxied=false / transport='direct' / reason='forceDirect'
+  /// （直连对照/代理故障绕行用）。任何降级都带 reason，不静默。
+  Future<PreparedPlay> prepare(
+    String url,
+    Map<String, String> headers, {
+    bool forceDirect = false,
+  }) async {
     try {
       final r = await _play.invokeMethod<Map<dynamic, dynamic>>('prepare', <String, dynamic>{
         'url': url,
         'headers': headers,
+        'forceDirect': forceDirect,
       });
-      if (r == null) return PreparedPlay(url: url, headers: headers, proxied: false);
+      if (r == null) {
+        return PreparedPlay(
+          url: url,
+          headers: headers,
+          proxied: false,
+          transport: 'direct',
+          reason: forceDirect ? 'forceDirect' : 'emptyResult',
+        );
+      }
       final outHeaders = <String, String>{};
       (r['headers'] as Map?)?.forEach((k, v) => outHeaders[k.toString()] = v.toString());
+      final proxied = r['proxied'] == true;
       return PreparedPlay(
         url: (r['url'] ?? url).toString(),
         headers: outHeaders.isEmpty ? headers : outHeaders,
-        proxied: r['proxied'] == true,
+        proxied: proxied,
+        transport: (r['transport'] ?? (proxied ? 'proxy' : 'direct')).toString(),
+        reason: (r['reason'] ?? '').toString(),
       );
     } on PlatformException catch (_) {
       // 原生安全链不可用：降级为真实地址直连，由 MPV httpHeaders 兜底。
-      return PreparedPlay(url: url, headers: headers, proxied: false);
+      return PreparedPlay(
+        url: url,
+        headers: headers,
+        proxied: false,
+        transport: 'direct',
+        reason: forceDirect ? 'forceDirect' : 'platformError',
+      );
     }
   }
 

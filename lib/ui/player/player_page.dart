@@ -7,9 +7,11 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:video_player/video_player.dart';
 
 import '../../core/app_toast.dart';
+import '../../core/logging/app_logger.dart';
 import '../../core/models/play_result.dart';
 import '../../data/store.dart';
 import '../../player/media_badge.dart';
+import '../../player/orientation_sensor.dart';
 import '../../player/play_settings.dart';
 import '../../player/player_session.dart';
 import '../../widgets/theme.dart';
@@ -28,6 +30,12 @@ import '../../widgets/theme.dart';
 /// 省略（无后端/无插件，不画死按钮）：评论、投屏、弹幕
 /// （danmuSearchUrl 字段现代码未保留、协议不明）、参考图左侧
 /// 音符/闪光与右侧电话锁三个语义不明图标。
+///
+/// R44：控件黑框修复（表面保活/子 widget 缓存、渐变减负+
+/// IgnorePointer、sheet shrink-wrap+轻 barrier、手势按下即
+/// 显示）+ 重力旋转（CoreMotion 传感器分类状态机，旋转按钮
+/// 点按开关重力、长按手动翻转；竖屏不强制横屏，控件贴屏
+/// 顶底、中间画面不被黑带框住）。详见各处 R44 注释。
 ///
 /// 片头/片尾语义（参考视频未演示点按，本轮自定）：点「片头」把
 /// 当前进度记为本剧片头结束点并持久化，之后每集自动跳过；点
@@ -63,57 +71,201 @@ BoxFit _fitOf(String mode) => switch (mode) {
       _ => BoxFit.contain,
     };
 
+/// R44 黑框修复：控件顶/底渐变带。
+/// - 减负：black54 -> black38 且 stops 提前到 65% 即全透明，
+///   中间画面不再被上下黑带框住（竖屏控件贴屏顶底也一样）；
+/// - 渐变层 IgnorePointer：旧 Container(decoration:) 整带
+///   吞点击，点顶/底空白无法显隐控件；现空白点击穿透到
+///   手势层，只有真实按钮/滑杆吃事件。
+Widget _gradientBand({
+  required bool top,
+  required EdgeInsets padding,
+  required Widget child,
+}) {
+  return Stack(
+    children: [
+      Positioned.fill(
+        child: IgnorePointer(
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: top ? Alignment.topCenter : Alignment.bottomCenter,
+                end: top ? Alignment.bottomCenter : Alignment.topCenter,
+                colors: const <Color>[Colors.black38, Colors.transparent],
+                stops: const <double>[0.0, 0.65],
+              ),
+            ),
+          ),
+        ),
+      ),
+      Padding(padding: padding, child: child),
+    ],
+  );
+}
+
 /// 视频表面：全屏与停靠共用。同一 GlobalKey + 同一控制器，
 /// 视图切换时元素保活（停靠窗在全屏卸载后才挂载，见
 /// PlayerSession.fullscreenMounted 的防 duplicate key 说明）。
-class PlayerSurface extends StatelessWidget {
+///
+/// R44 黑框修复（表面保活 + 子 widget 缓存）：
+/// - 旧实现 `!active || !prepared` 整块换黑 ColoredBox：刷新/
+///   换集/切内核时 prepared 被置 false，Video/VideoPlayer 被
+///   卸载，旧帧瞬间消失只剩黑框，控件渐变叠上去就是用户看到
+///   的「点控件出黑框」。现改为：active 且 controller 存在就
+///   挂载表面，不看 prepared——同内核刷新/换集旧帧保留到新
+///   首帧；切内核时先继续显示旧内核表面（不卸载），等新内核
+///   prepared 后才一次性换表面（单表面切换而非双表面叠放：
+///   两表面共用 session.surfaceKey 无法同时挂载，且旧内核
+///   已被 session 停掉，双挂也保不住帧；取舍见 R44 说明）。
+/// - session 每 250ms 节流 notify（进度/缓冲），旧实现每次都
+///   重建 Video/VideoPlayer widget。现缓存子 widget 实例，
+///   仅 kernel/controller identity/fit/surfaceKey/active（及
+///   AVPlayer 画面尺寸）变化时才重建；其余 notify 返回同一
+///   实例，框架 identical 短路，表面子树零重建。
+class PlayerSurface extends StatefulWidget {
   const PlayerSurface({super.key, required this.session});
 
   final PlayerSession session;
 
   @override
+  State<PlayerSurface> createState() => _PlayerSurfaceState();
+}
+
+class _PlayerSurfaceState extends State<PlayerSurface> {
+  /// 当前实际显示的内核/控制器（切内核未 prepared 前停留在旧内核）。
+  PlayKernel? _shownKernel;
+  Object? _shownController;
+
+  /// shown 表面所属会话的 surfaceKey；start() 换新 key 即新会话，
+  /// 旧会话表面绝不保活到新会话。
+  GlobalKey? _shownSurfaceKey;
+
+  /// AVPlayer 显示尺寸（切内核保活期间 session 尺寸可能已被清，
+  /// 用上次的尺寸维持 FittedBox 比例，不跳变）。
+  double _shownWidth = 16;
+  double _shownHeight = 9;
+
+  /// 子 widget 缓存及其失效键。
+  Widget? _cached;
+  PlayKernel? _cachedKernel;
+  Object? _cachedController;
+  BoxFit? _cachedFit;
+  GlobalKey? _cachedSurfaceKey;
+  double _cachedWidth = 0;
+  double _cachedHeight = 0;
+
+  PlayerSession get _session => widget.session;
+
+  Object? _controllerOf(PlayKernel kernel) => kernel == PlayKernel.mpv
+      ? _session.videoController
+      : _session.avController?.controller;
+
+  @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: Listenable.merge(<Listenable>[
-        session,
+        _session,
         PlaySettings.instance,
       ]),
       builder: (context, _) {
-        if (!session.active || !session.prepared) {
+        if (!_session.active) {
+          _shownKernel = null;
+          _shownController = null;
+          _shownSurfaceKey = null;
+          _cached = null;
           return const ColoredBox(color: Colors.black);
         }
+        if (!identical(_shownSurfaceKey, _session.surfaceKey)) {
+          _shownSurfaceKey = _session.surfaceKey;
+          _shownKernel = null;
+          _shownController = null;
+          _shownWidth = 16;
+          _shownHeight = 9;
+          _cached = null;
+        }
+        final currentKernel = _session.kernel;
+        final currentController = _controllerOf(currentKernel);
+        // 采用当前内核表面的时机：首次挂载 / 同内核（刷新换集，
+        // controller 可能已换新，如 AVPlayer 每 open 新建）/
+        // 新内核已 prepared / 已进错误态（错误层覆盖，不再保活
+        // 旧表面）。其余情况（切内核打开中）继续显示旧表面。
+        final adopt = _shownKernel == null ||
+            _shownKernel == currentKernel ||
+            _session.prepared ||
+            _session.error != null;
+        if (adopt && currentController != null) {
+          _shownKernel = currentKernel;
+          _shownController = currentController;
+        } else if (_shownController == null && currentController != null) {
+          _shownKernel = currentKernel;
+          _shownController = currentController;
+        }
+        final shownKernel = _shownKernel;
+        final shownController = _shownController;
+        if (shownKernel == null || shownController == null) {
+          // 会话刚 start、controller 尚未建好（极短窗口）：黑底
+          // + 外层加载指示，不算黑框。
+          _cached = null;
+          return const ColoredBox(color: Colors.black);
+        }
+        // 显示当前内核时同步真实尺寸；保活旧表面时维持旧尺寸。
+        if (shownKernel == currentKernel) {
+          final w = _session.videoWidth?.toDouble();
+          final h = _session.videoHeight?.toDouble();
+          if (w != null && h != null && w > 0 && h > 0) {
+            _shownWidth = w;
+            _shownHeight = h;
+          }
+        }
         final fit = _fitOf(PlaySettings.instance.fitMode);
-        if (session.kernel == PlayKernel.mpv) {
-          final controller = session.videoController;
-          if (controller == null) return const ColoredBox(color: Colors.black);
-          return ColoredBox(
+        if (_cached != null &&
+            _cachedKernel == shownKernel &&
+            identical(_cachedController, shownController) &&
+            _cachedFit == fit &&
+            identical(_cachedSurfaceKey, _session.surfaceKey) &&
+            (shownKernel == PlayKernel.mpv ||
+                (_cachedWidth == _shownWidth &&
+                    _cachedHeight == _shownHeight))) {
+          return _cached!;
+        }
+        final Widget surface;
+        if (shownKernel == PlayKernel.mpv) {
+          surface = ColoredBox(
             color: Colors.black,
             child: Video(
-              key: session.surfaceKey,
-              controller: controller,
+              key: _session.surfaceKey,
+              controller: shownController as VideoController,
               fit: fit,
               // 自有控件层在外层，关掉 media_kit_video 默认控件。
               controls: NoVideoControls,
             ),
           );
-        }
-        final av = session.avController?.controller;
-        if (av == null) return const ColoredBox(color: Colors.black);
-        final w = session.videoWidth?.toDouble() ?? 16;
-        final h = session.videoHeight?.toDouble() ?? 9;
-        return ColoredBox(
-          color: Colors.black,
-          child: ClipRect(
-            child: FittedBox(
-              fit: fit,
-              child: SizedBox(
-                width: w,
-                height: h,
-                child: VideoPlayer(key: session.surfaceKey, av),
+        } else {
+          surface = ColoredBox(
+            color: Colors.black,
+            child: ClipRect(
+              child: FittedBox(
+                fit: fit,
+                child: SizedBox(
+                  width: _shownWidth,
+                  height: _shownHeight,
+                  child: VideoPlayer(
+                    key: _session.surfaceKey,
+                    shownController as VideoPlayerController,
+                  ),
+                ),
               ),
             ),
-          ),
-        );
+          );
+        }
+        _cached = surface;
+        _cachedKernel = shownKernel;
+        _cachedController = shownController;
+        _cachedFit = fit;
+        _cachedSurfaceKey = _session.surfaceKey;
+        _cachedWidth = _shownWidth;
+        _cachedHeight = _shownHeight;
+        return surface;
       },
     );
   }
@@ -162,6 +314,12 @@ bool _showLoading(PlayerSession session) =>
 
 // ================= 弹层面板（全屏与停靠共用） =================
 
+/// R44 黑框修复：sheet shrink-wrap。旧实现 Flexible 撑高 +
+/// 默认深色 barrier，短列表（内核/倍速/比例）也撑成大半屏
+/// 黑板，叠在画面上就是黑框。现改为内容多高 sheet 多高，
+/// 上限屏高 60% 内部滚动，barrier 降为 black38 让画面透出。
+/// 打开前取消控件隐藏定时器、关闭后 _poke 由调用方
+/// _openSheet 统一处理（本函数只负责形态）。
 Future<T?> _showPlayerSheet<T>(
   BuildContext context, {
   required String title,
@@ -170,32 +328,40 @@ Future<T?> _showPlayerSheet<T>(
   return showModalBottomSheet<T>(
     context: context,
     backgroundColor: const Color(0xFF1C1C22),
+    barrierColor: Colors.black38,
+    isScrollControlled: true,
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
     ),
     builder: (ctx) => SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const SizedBox(height: 8),
-          Container(
-            width: 36,
-            height: 4,
-            decoration: BoxDecoration(
-              color: Colors.grey.shade600,
-              borderRadius: BorderRadius.circular(2),
-            ),
+      child: ConstrainedBox(
+        constraints:
+            BoxConstraints(maxHeight: MediaQuery.sizeOf(ctx).height * 0.6),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(height: 8),
+              Container(
+                width: 36,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: Colors.grey.shade600,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(title,
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold)),
+              const SizedBox(height: 8),
+              child,
+              const SizedBox(height: 12),
+            ],
           ),
-          const SizedBox(height: 10),
-          Text(title,
-              style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 16,
-                  fontWeight: FontWeight.bold)),
-          const SizedBox(height: 8),
-          Flexible(child: child),
-          const SizedBox(height: 12),
-        ],
+        ),
       ),
     ),
   );
@@ -557,6 +723,9 @@ Future<void> _showEpisodeSheet(BuildContext context, PlayerSession session) asyn
   final picked = await showModalBottomSheet<int>(
     context: context,
     backgroundColor: const Color(0xFF1C1C22),
+    // R44：选集面板保留约 55% 高（集数多需要网格空间），
+    // 但 barrier 与其它 sheet 一样降轻，不再整屏压黑。
+    barrierColor: Colors.black38,
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
     ),
@@ -671,12 +840,11 @@ class PlayerPage extends StatefulWidget {
   State<PlayerPage> createState() => _PlayerPageState();
 }
 
-class _PlayerPageState extends State<PlayerPage> {
+class _PlayerPageState extends State<PlayerPage>
+    with WidgetsBindingObserver {
   late final PlayerSession _session;
   bool _controlsVisible = true;
   bool _locked = false;
-  bool _landscape = false;
-  bool _orientationInit = false;
   Timer? _hideTimer;
   double? _dragValue;
   Offset? _doubleTapPos;
@@ -684,6 +852,44 @@ class _PlayerPageState extends State<PlayerPage> {
   bool _seekFlashLeft = true;
   Timer? _seekFlashTimer;
   double _pullDownDy = 0;
+
+  /// 单击按下时控件是否可见（onTapDown 即时显示 / onTap 隐藏
+  /// 的判定依据，见手势层注释）。
+  bool _tapDownWasVisible = true;
+
+  /// sheet 打开期间不自动隐藏控件（关闭后 _poke 恢复计时）。
+  bool _sheetOpen = false;
+
+  // ---- R44 重力旋转状态机 ----
+  static const OrientationSensor _sensor = OrientationSensor();
+  final OrientationClassifier _classifier = OrientationClassifier();
+  StreamSubscription<GravitySample>? _gravitySub;
+
+  /// 传感器启动流程进行中/已运行（防重复 start）。
+  bool _gravityActive = false;
+
+  /// 传感器不可用已降级系统自动旋转（本页内不再重试，
+  /// 重新点开重力开关或重进播放页才再试）。
+  bool _sensorFailed = false;
+
+  /// App 在前台（paused 时停传感器，resumed 恢复）。
+  bool _appResumed = true;
+
+  /// 代次：每次 start/stop/dispose 自增，迟到的异步结果作废。
+  int _orientationGen = 0;
+
+  /// 已下发的单一方向（null = 尚未下发/系统自动/手动双横屏）。
+  DeviceOrientation? _appliedOrientation;
+
+  /// 待确认候选与连续样本数（连续 3 帧才下发）。
+  DeviceOrientation? _candidate;
+  int _candidateCount = 0;
+
+  /// 上次下发时刻（两次下发间隔 ≥500ms）。
+  DateTime? _lastOrientationSentAt;
+
+  /// 进入页面时重力关闭的初始冻结只做一次。
+  bool _initialFreezeDone = false;
 
   @override
   void initState() {
@@ -707,16 +913,48 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     _session.beginFullscreen();
     _session.addListener(_onSessionChanged);
+    WidgetsBinding.instance.addObserver(this);
+    PlaySettings.instance.addListener(_onPlaySettingsChanged);
     _armHideTimer();
+    // 重力旋转：默认开则立即跟随传感器；关则在
+    // didChangeDependencies 里冻结进入时的方向。
+    _syncGravity();
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!_orientationInit) {
-      _orientationInit = true;
-      _landscape =
+    if (_initialFreezeDone) return;
+    _initialFreezeDone = true;
+    if (!PlaySettings.instance.gravityRotation) {
+      // 重力关：冻结进入时的方向。竖屏进就锁 portraitUp；
+      // 横屏进无法从 MediaQuery 分辨左右，给双横屏让系统
+      // 停在当前一侧（长按旋转按钮可手动翻转）。
+      final landscape =
           MediaQuery.orientationOf(context) == Orientation.landscape;
+      unawaited(SystemChrome.setPreferredOrientations(landscape
+          ? const <DeviceOrientation>[
+              DeviceOrientation.landscapeLeft,
+              DeviceOrientation.landscapeRight,
+            ]
+          : const <DeviceOrientation>[DeviceOrientation.portraitUp]));
+      _appliedOrientation =
+          landscape ? null : DeviceOrientation.portraitUp;
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _appResumed = false;
+      _syncGravity();
+    } else if (state == AppLifecycleState.resumed) {
+      _appResumed = true;
+      // 回前台重新确认方向（后台期间手机可能已转过）。
+      _classifier.reset();
+      _resetCandidate();
+      _syncGravity();
     }
   }
 
@@ -725,12 +963,18 @@ class _PlayerPageState extends State<PlayerPage> {
     _hideTimer?.cancel();
     _seekFlashTimer?.cancel();
     _session.removeListener(_onSessionChanged);
-    // 退出全屏恢复竖屏（main() 的默认方向集）。
+    WidgetsBinding.instance.removeObserver(this);
+    PlaySettings.instance.removeListener(_onPlaySettingsChanged);
+    // 先停传感器（代次作废迟到结果 + 取消订阅 + 原生 stop），
+    // 再恢复竖屏，避免迟到帧把方向又下发成横屏。
+    _orientationGen++;
+    unawaited(_gravitySub?.cancel() ?? Future<void>.value());
+    _gravitySub = null;
+    unawaited(_sensor.stop());
+    // 退出全屏恢复竖屏正向（main() 的默认方向集，R44 起
+    // 不再含 portraitDown）。
     unawaited(SystemChrome.setPreferredOrientations(
-        const <DeviceOrientation>[
-          DeviceOrientation.portraitUp,
-          DeviceOrientation.portraitDown,
-        ]));
+        const <DeviceOrientation>[DeviceOrientation.portraitUp]));
     // 停靠/收起状态下会话继续；否则（返回手势/关闭）真停止。
     _session.fullscreenClosed();
     super.dispose();
@@ -739,12 +983,19 @@ class _PlayerPageState extends State<PlayerPage> {
   void _onSessionChanged() {
     if (!mounted) return;
     if (!_session.isPlaying) {
+      // 暂停/加载/错误：控件常显，不自动隐藏。
       _hideTimer?.cancel();
       _hideTimer = null;
       if (!_controlsVisible && !_locked) {
         setState(() => _controlsVisible = true);
         return;
       }
+    } else if (_controlsVisible &&
+        !_locked &&
+        !_sheetOpen &&
+        !(_hideTimer?.isActive ?? false)) {
+      // 恢复播放后重新计时（暂停期间定时器已被取消）。
+      _armHideTimer();
     }
     setState(() {});
   }
@@ -752,7 +1003,7 @@ class _PlayerPageState extends State<PlayerPage> {
   void _armHideTimer() {
     _hideTimer?.cancel();
     _hideTimer = Timer(const Duration(seconds: 4), () {
-      if (mounted && _session.isPlaying && !_locked) {
+      if (mounted && _session.isPlaying && !_locked && !_sheetOpen) {
         setState(() => _controlsVisible = false);
       }
     });
@@ -763,9 +1014,18 @@ class _PlayerPageState extends State<PlayerPage> {
     _armHideTimer();
   }
 
-  void _toggleControls() {
-    setState(() => _controlsVisible = !_controlsVisible);
-    if (_controlsVisible) _armHideTimer();
+  /// 打开 sheet 的统一入口：打开前取消隐藏定时器（控件在
+  /// sheet 后面不许自己消失），关闭后 _poke 恢复显示+计时。
+  Future<void> _openSheet(Future<void> Function() open) async {
+    _hideTimer?.cancel();
+    _hideTimer = null;
+    _sheetOpen = true;
+    try {
+      await open();
+    } finally {
+      _sheetOpen = false;
+      if (mounted) _poke();
+    }
   }
 
   void _flashSeek(bool left, String text) {
@@ -790,18 +1050,178 @@ class _PlayerPageState extends State<PlayerPage> {
     Navigator.of(context).pop();
   }
 
-  Future<void> _toggleOrientation() async {
-    _landscape = !_landscape;
-    await SystemChrome.setPreferredOrientations(_landscape
-        ? const <DeviceOrientation>[
+  // ---- 重力旋转 ----
+
+  void _onPlaySettingsChanged() {
+    if (mounted) _syncGravity();
+  }
+
+  void _resetCandidate() {
+    _candidate = null;
+    _candidateCount = 0;
+  }
+
+  /// 按当前条件（设置开关/锁屏/前台/传感器可用）启停传感器。
+  /// 锁屏与切后台都走这里停，解锁/回前台走这里恢复并
+  /// 重新确认（调用方负责 reset 分类器）。
+  void _syncGravity() {
+    final shouldRun = PlaySettings.instance.gravityRotation &&
+        !_locked &&
+        _appResumed &&
+        !_sensorFailed;
+    if (shouldRun && !_gravityActive) {
+      _gravityActive = true;
+      unawaited(_startGravity(++_orientationGen));
+    } else if (!shouldRun && _gravityActive) {
+      _stopGravity();
+    }
+  }
+
+  Future<void> _startGravity(int gen) async {
+    bool stale() => gen != _orientationGen || !mounted;
+    final available = await _sensor.isAvailable();
+    if (stale()) return;
+    if (!available) {
+      _degradeToSystemRotation('传感器不可用');
+      return;
+    }
+    _gravitySub = _sensor.samples.listen(
+      _onGravitySample,
+      onError: (Object error) {
+        if (!stale()) _degradeToSystemRotation('传感器流错误: $error');
+      },
+    );
+    final started = await _sensor.start();
+    if (stale()) return;
+    if (!started) {
+      _degradeToSystemRotation('传感器启动失败');
+    }
+  }
+
+  void _stopGravity() {
+    _orientationGen++;
+    _gravityActive = false;
+    unawaited(_gravitySub?.cancel() ?? Future<void>.value());
+    _gravitySub = null;
+    unawaited(_sensor.stop());
+    _resetCandidate();
+    // 关重力时冻结当前方向：已下发的单一方向保持不变；若
+    // 此前是系统自动/手动双横屏（_appliedOrientation 为
+    // null），按当前屏向收紧（横屏分不清左右，保留双横屏
+    // 停当前侧）。锁屏/切后台只停传感器不收紧——解锁/回
+    // 前台会重新确认下发，降级系统自动时也不被锁死。
+    if (!PlaySettings.instance.gravityRotation &&
+        _appliedOrientation == null &&
+        mounted) {
+      final landscape =
+          MediaQuery.orientationOf(context) == Orientation.landscape;
+      unawaited(SystemChrome.setPreferredOrientations(landscape
+          ? const <DeviceOrientation>[
+              DeviceOrientation.landscapeLeft,
+              DeviceOrientation.landscapeRight,
+            ]
+          : const <DeviceOrientation>[DeviceOrientation.portraitUp]));
+      if (!landscape) _appliedOrientation = DeviceOrientation.portraitUp;
+    }
+  }
+
+  /// 传感器不可用降级：放开三方向交给系统自动旋转
+  /// （受 iOS 旋转锁影响，如实日志+toast，不假装重力生效）。
+  void _degradeToSystemRotation(String reason) {
+    _orientationGen++;
+    _gravityActive = false;
+    _sensorFailed = true;
+    unawaited(_gravitySub?.cancel() ?? Future<void>.value());
+    _gravitySub = null;
+    unawaited(_sensor.stop());
+    _resetCandidate();
+    _appliedOrientation = null;
+    AppLogger.instance.warn(
+        '[orientation] $reason，降级为系统自动旋转 '
+        '[portraitUp, landscapeLeft, landscapeRight]',
+        screen: '播放',
+        operation: 'gravity-rotation');
+    unawaited(SystemChrome.setPreferredOrientations(
+        const <DeviceOrientation>[
+          DeviceOrientation.portraitUp,
+          DeviceOrientation.landscapeLeft,
+          DeviceOrientation.landscapeRight,
+        ]));
+    if (mounted) {
+      showAppToast(context, '重力传感器不可用，已改用系统自动旋转');
+    }
+  }
+
+  void _onGravitySample(GravitySample sample) {
+    if (!_gravityActive || _locked || !_appResumed) return;
+    final candidate = _classifier.classify(sample);
+    if (candidate == null || candidate == _appliedOrientation) {
+      // 死区/倒置/平放无候选，或已是当前方向：不下发。
+      _resetCandidate();
+      return;
+    }
+    if (candidate == _candidate) {
+      _candidateCount++;
+    } else {
+      _candidate = candidate;
+      _candidateCount = 1;
+    }
+    if (_candidateCount < 3) return; // 连续 3 样本确认
+    final now = DateTime.now();
+    final last = _lastOrientationSentAt;
+    if (last != null && now.difference(last).inMilliseconds < 500) {
+      return; // 节流：保留候选，下一帧再试
+    }
+    _lastOrientationSentAt = now;
+    _appliedOrientation = candidate;
+    _resetCandidate();
+    AppLogger.instance.info('[orientation] 重力旋转 -> ${candidate.name}',
+        screen: '播放', operation: 'gravity-rotation');
+    unawaited(
+        SystemChrome.setPreferredOrientations(<DeviceOrientation>[candidate]));
+  }
+
+  /// 旋转按钮点按：开/关重力旋转（持久化，与设置页同源）。
+  /// 关时冻结当前方向；开时重新确认（清降级标记重试传感器）。
+  Future<void> _toggleGravity() async {
+    _poke();
+    final target = !PlaySettings.instance.gravityRotation;
+    if (target) {
+      _sensorFailed = false;
+      _classifier.reset();
+      _resetCandidate();
+    }
+    // notify -> _onPlaySettingsChanged -> _syncGravity 启停。
+    await PlaySettings.instance.setGravityRotation(target);
+    if (!mounted) return;
+    showAppToast(
+      context,
+      target ? '重力旋转已开启，画面跟随手机方向' : '重力旋转已关闭，方向已锁定',
+    );
+  }
+
+  /// 旋转按钮长按：手动横竖翻转并关重力（保留旧习惯）。
+  /// 横屏给双方向让系统停在手持一侧，不强扭 180°。
+  Future<void> _manualRotate() async {
+    _poke();
+    final landscape =
+        MediaQuery.orientationOf(context) == Orientation.landscape;
+    if (PlaySettings.instance.gravityRotation) {
+      await PlaySettings.instance.setGravityRotation(false);
+    }
+    _appliedOrientation = landscape ? DeviceOrientation.portraitUp : null;
+    _lastOrientationSentAt = DateTime.now();
+    await SystemChrome.setPreferredOrientations(landscape
+        ? const <DeviceOrientation>[DeviceOrientation.portraitUp]
+        : const <DeviceOrientation>[
             DeviceOrientation.landscapeLeft,
             DeviceOrientation.landscapeRight,
-          ]
-        : const <DeviceOrientation>[
-            DeviceOrientation.portraitUp,
-            DeviceOrientation.portraitDown,
           ]);
-    _poke();
+    if (!mounted) return;
+    showAppToast(
+      context,
+      landscape ? '已手动切换为竖屏，重力旋转已关闭' : '已手动切换为横屏，重力旋转已关闭',
+    );
   }
 
   Future<void> _screenshot() async {
@@ -910,9 +1330,30 @@ class _PlayerPageState extends State<PlayerPage> {
           children: [
             PlayerSurface(session: _session),
             // 手势层：单击显隐、双击左右半屏 ±10s、下拉进小窗。
+            // R44：控件渐变层已 IgnorePointer（见 _controlsOverlay），
+            // 点顶/底带空白也能落到这里显隐，不再被渐变黑带吞掉。
+            // 显示不等双击判定：onTapDown 时若隐藏立即显示；
+            // onTap 只处理「按下时可见 -> 隐藏」；双击时 onTap
+            // 不触发（手势竞技场落败），seek 不误隐藏控件。
             GestureDetector(
               behavior: HitTestBehavior.opaque,
-              onTap: _locked ? null : _toggleControls,
+              onTapDown: _locked
+                  ? null
+                  : (_) {
+                      _tapDownWasVisible = _controlsVisible;
+                      if (!_controlsVisible) _poke();
+                    },
+              onTap: _locked
+                  ? null
+                  : () {
+                      if (_tapDownWasVisible && _controlsVisible) {
+                        _hideTimer?.cancel();
+                        _hideTimer = null;
+                        setState(() => _controlsVisible = false);
+                      } else {
+                        _poke();
+                      }
+                    },
               onDoubleTapDown:
                   _locked ? null : (d) => _doubleTapPos = d.localPosition,
               onDoubleTap: _locked
@@ -923,6 +1364,7 @@ class _PlayerPageState extends State<PlayerPage> {
                       unawaited(_session.seekBy(
                           Duration(seconds: left ? -10 : 10)));
                       _flashSeek(left, left ? '-10s' : '+10s');
+                      _poke();
                     },
               onVerticalDragUpdate: (_locked || !_session.canDock)
                   ? null
@@ -975,6 +1417,11 @@ class _PlayerPageState extends State<PlayerPage> {
                           _controlsVisible = true;
                         });
                         _armHideTimer();
+                        // 解锁恢复重力并重新确认方向（锁屏期间
+                        // 手机可能已转过，不沿用旧候选）。
+                        _classifier.reset();
+                        _resetCandidate();
+                        _syncGravity();
                       },
                     ),
                   ),
@@ -997,8 +1444,10 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Widget _errorOverlay() {
     final autoSwitchLine = PlaySettings.instance.autoSwitchLine;
+    // R44：black87 -> black54，错误层下旧帧仍可辨认，
+    // 不再是一整块黑板（表面保活后底下有画面）。
     return Container(
-      color: Colors.black87,
+      color: Colors.black54,
       child: Center(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 32),
@@ -1042,17 +1491,36 @@ class _PlayerPageState extends State<PlayerPage> {
     required IconData icon,
     required String tooltip,
     required VoidCallback onPressed,
+    VoidCallback? onLongPress,
     bool enabled = true,
+    bool selected = false,
+    double size = 48,
   }) {
-    return IconButton(
-      icon: Icon(icon, color: enabled ? Colors.white : Colors.white24),
+    // R44：圆钮底 black45 -> black30 减负；selected（重力
+    // 旋转开）粉色图标 + 粉色半透明底，一眼可辨开关状态。
+    final button = IconButton(
+      icon: Icon(
+        icon,
+        color: !enabled
+            ? Colors.white24
+            : selected
+                ? AppTheme.pink
+                : Colors.white,
+      ),
       tooltip: tooltip,
       onPressed: enabled ? onPressed : null,
       style: IconButton.styleFrom(
-        backgroundColor: Colors.black45,
+        minimumSize: Size.square(size),
+        padding: EdgeInsets.all(size >= 48 ? 12 : 8),
+        backgroundColor:
+            selected ? AppTheme.pink.withValues(alpha: 0.28) : Colors.black30,
         shape: const CircleBorder(),
       ),
     );
+    if (onLongPress == null || !enabled) return button;
+    // IconButton 无长按回调，外包 GestureDetector 只抢长按，
+    // 短按仍落到 IconButton（手势竞技场自动裁决）。
+    return GestureDetector(onLongPress: onLongPress, child: button);
   }
 
   Widget _textButton(
@@ -1150,15 +1618,9 @@ class _PlayerPageState extends State<PlayerPage> {
             top: 0,
             left: 0,
             right: 0,
-            child: Container(
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: <Color>[Colors.black54, Colors.transparent],
-                ),
-              ),
-              padding: const EdgeInsets.fromLTRB(4, 4, 8, 18),
+            child: _gradientBand(
+              top: true,
+              padding: const EdgeInsets.fromLTRB(4, 2, 8, 10),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -1215,41 +1677,46 @@ class _PlayerPageState extends State<PlayerPage> {
                         ),
                     ],
                   ),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    reverse: true,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _textButton('刷新', onPressed: () {
-                          _poke();
-                          unawaited(_session.refresh());
-                          showAppToast(context, '正在刷新当前集…');
-                        }),
-                        _textButton(_session.kernel.label, onPressed: () {
-                          _poke();
-                          unawaited(_showKernelSheet(context, _session));
-                        }),
-                        _textButton('硬解',
-                            selected: settings.hwdec &&
-                                _session.kernel == PlayKernel.mpv,
-                            dimmed: _session.kernel != PlayKernel.mpv,
-                            onPressed: () => unawaited(_toggleHwdec())),
-                        _textButton('片头',
-                            selected:
-                                settings.introEndFor(_session.ownerKey) !=
-                                    null,
-                            onPressed: () => unawaited(_markIntro()),
-                            onLongPress: () => unawaited(_clearIntro())),
-                        _textButton('跳过',
-                            onPressed: () => unawaited(_skipIntro())),
-                        _textButton('片尾',
-                            selected:
-                                settings.outroStartFor(_session.ownerKey) !=
-                                    null,
-                            onPressed: () => unawaited(_markOutro()),
-                            onLongPress: () => unawaited(_clearOutro())),
-                      ],
+                  // 视口只占内容宽（右对齐）：左侧空白点击穿透
+                  // 到手势层显隐，不被滚动视口吞掉。
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      reverse: true,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _textButton('刷新', onPressed: () {
+                            _poke();
+                            unawaited(_session.refresh());
+                            showAppToast(context, '正在刷新当前集…');
+                          }),
+                          _textButton(_session.kernel.label, onPressed: () {
+                            unawaited(_openSheet(
+                                () => _showKernelSheet(context, _session)));
+                          }),
+                          _textButton('硬解',
+                              selected: settings.hwdec &&
+                                  _session.kernel == PlayKernel.mpv,
+                              dimmed: _session.kernel != PlayKernel.mpv,
+                              onPressed: () => unawaited(_toggleHwdec())),
+                          _textButton('片头',
+                              selected:
+                                  settings.introEndFor(_session.ownerKey) !=
+                                      null,
+                              onPressed: () => unawaited(_markIntro()),
+                              onLongPress: () => unawaited(_clearIntro())),
+                          _textButton('跳过',
+                              onPressed: () => unawaited(_skipIntro())),
+                          _textButton('片尾',
+                              selected:
+                                  settings.outroStartFor(_session.ownerKey) !=
+                                      null,
+                              onPressed: () => unawaited(_markOutro()),
+                              onLongPress: () => unawaited(_clearOutro())),
+                          ],
+                      ),
                     ),
                   ),
                 ],
@@ -1265,7 +1732,11 @@ class _PlayerPageState extends State<PlayerPage> {
               child: _circleButton(
                 icon: Icons.lock_outline,
                 tooltip: '锁屏',
-                onPressed: () => setState(() => _locked = true),
+                onPressed: () {
+                  setState(() => _locked = true);
+                  // 锁屏暂停重力处理（方向冻结），解锁恢复。
+                  _syncGravity();
+                },
               ),
             ),
           ),
@@ -1277,19 +1748,23 @@ class _PlayerPageState extends State<PlayerPage> {
             child: Center(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
-                children: [
-                  _circleButton(
-                    icon: Icons.screen_rotation,
-                    tooltip: '旋转屏幕',
-                    onPressed: () => unawaited(_toggleOrientation()),
-                  ),
-                  const SizedBox(height: 14),
-                  _circleButton(
-                    icon: Icons.photo_camera_outlined,
-                    tooltip: '截图',
-                    onPressed: () => unawaited(_screenshot()),
-                  ),
-                ],
+                  children: [
+                    _circleButton(
+                      icon: Icons.screen_rotation,
+                      tooltip: settings.gravityRotation
+                          ? '重力旋转：开（点按关闭，长按手动旋转）'
+                          : '重力旋转：关（点按开启，长按手动旋转）',
+                      selected: settings.gravityRotation,
+                      onPressed: () => unawaited(_toggleGravity()),
+                      onLongPress: () => unawaited(_manualRotate()),
+                    ),
+                    const SizedBox(height: 14),
+                    _circleButton(
+                      icon: Icons.photo_camera_outlined,
+                      tooltip: '截图',
+                      onPressed: () => unawaited(_screenshot()),
+                    ),
+                  ],
               ),
             ),
           ),
@@ -1298,61 +1773,61 @@ class _PlayerPageState extends State<PlayerPage> {
             left: 0,
             right: 0,
             bottom: 0,
-            child: Container(
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.bottomCenter,
-                  end: Alignment.topCenter,
-                  colors: <Color>[Colors.black54, Colors.transparent],
-                ),
-              ),
-              padding: const EdgeInsets.fromLTRB(12, 18, 12, 6),
+            child: _gradientBand(
+              top: false,
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
-                children: [
-                  Row(
-                    children: [
-                      Text(_fmtClock(_session.position),
-                          style: const TextStyle(
-                              color: Colors.white, fontSize: 12)),
-                      Expanded(
-                        child: SliderTheme(
-                          data: SliderTheme.of(context).copyWith(
-                            activeTrackColor: AppTheme.pink,
-                            inactiveTrackColor: Colors.white24,
-                            secondaryActiveTrackColor: Colors.white54,
-                            thumbColor: AppTheme.pink,
-                            trackHeight: 3,
-                            thumbShape: const RoundSliderThumbShape(
-                                enabledThumbRadius: 7),
-                          ),
-                          child: Slider(
-                            value: durationMs > 0 ? positionMs : 0,
-                            max: durationMs > 0 ? durationMs : 1,
-                            secondaryTrackValue:
-                                durationMs > 0 ? bufferedMs : null,
-                            onChanged: durationMs > 0
-                                ? (v) {
-                                    _poke();
-                                    setState(() => _dragValue = v);
-                                  }
-                                : null,
-                            onChangeEnd: (v) {
-                              setState(() => _dragValue = null);
-                              unawaited(_session
-                                  .seek(Duration(milliseconds: v.round())));
-                            },
+                  children: [
+                    Row(
+                      children: [
+                        Text(_fmtClock(_session.position),
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 12)),
+                        Expanded(
+                          child: SliderTheme(
+                            data: SliderTheme.of(context).copyWith(
+                              activeTrackColor: AppTheme.pink,
+                              inactiveTrackColor: Colors.white24,
+                              secondaryActiveTrackColor: Colors.white54,
+                              thumbColor: AppTheme.pink,
+                              trackHeight: 3,
+                              thumbShape: const RoundSliderThumbShape(
+                                  enabledThumbRadius: 7),
+                            ),
+                            child: Slider(
+                              value: durationMs > 0 ? positionMs : 0,
+                              max: durationMs > 0 ? durationMs : 1,
+                              secondaryTrackValue:
+                                  durationMs > 0 ? bufferedMs : null,
+                              onChanged: durationMs > 0
+                                  ? (v) {
+                                      _poke();
+                                      setState(() => _dragValue = v);
+                                    }
+                                  : null,
+                              onChangeEnd: (v) {
+                                setState(() => _dragValue = null);
+                                unawaited(_session
+                                    .seek(Duration(milliseconds: v.round())));
+                              },
+                            ),
                           ),
                         ),
-                      ),
-                      Text(_fmtClock(_session.duration),
-                          style: const TextStyle(
-                              color: Colors.white, fontSize: 12)),
-                    ],
+                        Text(_fmtClock(_session.duration),
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 12)),
+                      ],
                   ),
                   Row(
                     children: [
-                      const SizedBox(width: 64),
+                      // R44 竖屏紧凑：两侧 64 -> 52、圆钮 48 -> 40、
+                      // 播放钮 52 -> 44，下一集不再被挤出/与选集重叠
+                      // （IMG_3765 竖屏证据）。
+                      SizedBox(
+                          width: MediaQuery.sizeOf(context).width < 500
+                              ? 52
+                              : 64),
                       Expanded(
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.center,
@@ -1361,6 +1836,9 @@ class _PlayerPageState extends State<PlayerPage> {
                               _circleButton(
                                 icon: Icons.skip_previous,
                                 tooltip: '上一集',
+                                size: MediaQuery.sizeOf(context).width < 500
+                                    ? 40
+                                    : 48,
                                 enabled: _session.hasPrev,
                                 onPressed: () {
                                   _poke();
@@ -1371,15 +1849,24 @@ class _PlayerPageState extends State<PlayerPage> {
                             _circleButton(
                               icon: Icons.replay_10,
                               tooltip: '后退 10 秒',
+                              size: MediaQuery.sizeOf(context).width < 500
+                                    ? 40
+                                    : 48,
                               onPressed: () {
                                 _poke();
                                 unawaited(_session
                                     .seekBy(const Duration(seconds: -10)));
                               },
                             ),
-                            const SizedBox(width: 6),
+                            SizedBox(
+                                width: MediaQuery.sizeOf(context).width < 500
+                                    ? 2
+                                    : 6),
                             IconButton(
-                              iconSize: 52,
+                              iconSize:
+                                  MediaQuery.sizeOf(context).width < 500
+                                      ? 44
+                                      : 52,
                               icon: Icon(
                                 _session.isPlaying
                                     ? Icons.pause_circle_filled
@@ -1392,10 +1879,16 @@ class _PlayerPageState extends State<PlayerPage> {
                                 unawaited(_session.togglePlay());
                               },
                             ),
-                            const SizedBox(width: 6),
+                            SizedBox(
+                                width: MediaQuery.sizeOf(context).width < 500
+                                    ? 2
+                                    : 6),
                             _circleButton(
                               icon: Icons.forward_10,
                               tooltip: '前进 10 秒',
+                              size: MediaQuery.sizeOf(context).width < 500
+                                    ? 40
+                                    : 48,
                               onPressed: () {
                                 _poke();
                                 unawaited(_session
@@ -1406,6 +1899,9 @@ class _PlayerPageState extends State<PlayerPage> {
                               _circleButton(
                                 icon: Icons.skip_next,
                                 tooltip: '下一集',
+                                size: MediaQuery.sizeOf(context).width < 500
+                                    ? 40
+                                    : 48,
                                 enabled: _session.hasNext,
                                 onPressed: () {
                                   _poke();
@@ -1417,21 +1913,24 @@ class _PlayerPageState extends State<PlayerPage> {
                         ),
                       ),
                       SizedBox(
-                        width: 64,
+                        width: MediaQuery.sizeOf(context).width < 500
+                            ? 52
+                            : 64,
                         child: _session.hasEpisodes
                             ? _textButton('选集', onPressed: () {
-                                _poke();
-                                unawaited(
-                                    _showEpisodeSheet(context, _session));
+                                unawaited(_openSheet(() =>
+                                    _showEpisodeSheet(context, _session)));
                               })
                             : null,
                       ),
                     ],
                   ),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
+                  Center(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         _textButton(
                           _session.rate == 1.0
@@ -1439,27 +1938,28 @@ class _PlayerPageState extends State<PlayerPage> {
                               : '倍速 ${_fmtRate(_session.rate)}x',
                           selected: _session.rate != 1.0,
                           onPressed: () {
-                            _poke();
-                            unawaited(_showRateSheet(context, _session));
+                            unawaited(_openSheet(
+                                () => _showRateSheet(context, _session)));
                           },
                         ),
                         _textButton('字幕', onPressed: () {
-                          _poke();
-                          unawaited(_showTracksSheet(context, _session));
+                          unawaited(
+                              _openSheet(() => _showTracksSheet(context, _session)));
                         }),
                         _textButton('比例', onPressed: () {
-                          _poke();
-                          unawaited(_showFitSheet(context, _session));
+                          unawaited(
+                              _openSheet(() => _showFitSheet(context, _session)));
                         }),
                         _textButton('画面', onPressed: () {
-                          _poke();
-                          unawaited(_showPictureSheet(context, _session));
+                          unawaited(
+                              _openSheet(() => _showPictureSheet(context, _session)));
                         }),
                         _textButton('信息', onPressed: () {
-                          _poke();
-                          unawaited(_showInfoSheet(context, _session));
+                          unawaited(
+                              _openSheet(() => _showInfoSheet(context, _session)));
                         }),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ],
@@ -1499,6 +1999,8 @@ class _DockedPlayerViewState extends State<DockedPlayerView> {
   Timer? _hideTimer;
   double? _dragValue;
   double _swipeUpDy = 0;
+  bool _tapDownWasVisible = true;
+  bool _sheetOpen = false;
 
   PlayerSession get _session => widget.session;
 
@@ -1525,6 +2027,10 @@ class _DockedPlayerViewState extends State<DockedPlayerView> {
         setState(() => _controlsVisible = true);
         return;
       }
+    } else if (_controlsVisible &&
+        !_sheetOpen &&
+        !(_hideTimer?.isActive ?? false)) {
+      _armHideTimer();
     }
     setState(() {});
   }
@@ -1532,7 +2038,7 @@ class _DockedPlayerViewState extends State<DockedPlayerView> {
   void _armHideTimer() {
     _hideTimer?.cancel();
     _hideTimer = Timer(const Duration(seconds: 4), () {
-      if (mounted && _session.isPlaying) {
+      if (mounted && _session.isPlaying && !_sheetOpen) {
         setState(() => _controlsVisible = false);
       }
     });
@@ -1541,6 +2047,19 @@ class _DockedPlayerViewState extends State<DockedPlayerView> {
   void _poke() {
     if (!_controlsVisible) setState(() => _controlsVisible = true);
     _armHideTimer();
+  }
+
+  /// 与全屏一致：sheet 打开前取消隐藏定时器，关闭后 _poke。
+  Future<void> _openSheet(Future<void> Function() open) async {
+    _hideTimer?.cancel();
+    _hideTimer = null;
+    _sheetOpen = true;
+    try {
+      await open();
+    } finally {
+      _sheetOpen = false;
+      if (mounted) _poke();
+    }
   }
 
   Widget _compactText(String label, VoidCallback onPressed) {
@@ -1584,9 +2103,20 @@ class _DockedPlayerViewState extends State<DockedPlayerView> {
             PlayerSurface(session: _session),
             GestureDetector(
               behavior: HitTestBehavior.opaque,
+              // 与全屏一致：按下即显示（渐变带已 IgnorePointer，
+              // 点顶/底空白同样生效），onTap 只处理隐藏。
+              onTapDown: (_) {
+                _tapDownWasVisible = _controlsVisible;
+                if (!_controlsVisible) _poke();
+              },
               onTap: () {
-                setState(() => _controlsVisible = !_controlsVisible);
-                if (_controlsVisible) _armHideTimer();
+                if (_tapDownWasVisible && _controlsVisible) {
+                  _hideTimer?.cancel();
+                  _hideTimer = null;
+                  setState(() => _controlsVisible = false);
+                } else {
+                  _poke();
+                }
               },
               onVerticalDragUpdate: (d) => _swipeUpDy += d.delta.dy,
               onVerticalDragEnd: (_) {
@@ -1600,38 +2130,39 @@ class _DockedPlayerViewState extends State<DockedPlayerView> {
               IgnorePointer(child: _LoadingOverlay(session: _session)),
             if (_session.error != null)
               Container(
-                color: Colors.black87,
+                // R44：与全屏一致 black87 -> black54。
+                color: Colors.black54,
                 child: Center(
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.error_outline,
-                          size: 36, color: Colors.orange),
-                      const SizedBox(height: 8),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 24),
-                        child: Text(_session.error ?? '播放失败',
-                            textAlign: TextAlign.center,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                color: Colors.white70, fontSize: 13)),
-                      ),
-                      const SizedBox(height: 10),
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          FilledButton(
-                            onPressed: () => unawaited(_session.refresh()),
-                            child: const Text('重试'),
-                          ),
-                          const SizedBox(width: 10),
-                          OutlinedButton(
-                            onPressed: _session.stop,
-                            child: const Text('关闭',
-                                style: TextStyle(color: Colors.white)),
-                          ),
-                        ],
+                      children: [
+                        const Icon(Icons.error_outline,
+                            size: 36, color: Colors.orange),
+                        const SizedBox(height: 8),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 24),
+                          child: Text(_session.error ?? '播放失败',
+                              textAlign: TextAlign.center,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  color: Colors.white70, fontSize: 13)),
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                            children: [
+                              FilledButton(
+                                onPressed: () => unawaited(_session.refresh()),
+                                child: const Text('重试'),
+                              ),
+                              const SizedBox(width: 10),
+                              OutlinedButton(
+                                onPressed: _session.stop,
+                                child: const Text('关闭',
+                                    style: TextStyle(color: Colors.white)),
+                              ),
+                            ],
                       ),
                     ],
                   ),
@@ -1651,36 +2182,30 @@ class _DockedPlayerViewState extends State<DockedPlayerView> {
                         top: 0,
                         left: 0,
                         right: 0,
-                        child: Container(
-                          decoration: const BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.topCenter,
-                              end: Alignment.bottomCenter,
-                              colors: <Color>[
-                                Colors.black54,
-                                Colors.transparent
-                              ],
-                            ),
-                          ),
-                          padding: const EdgeInsets.fromLTRB(8, 2, 2, 14),
+                        child: _gradientBand(
+                          top: true,
+                          padding: const EdgeInsets.fromLTRB(8, 0, 2, 8),
                           child: Row(
                             children: [
-                              _compactText('字幕',
-                                  () => unawaited(
-                                      _showTracksSheet(context, _session))),
-                              _compactText('音轨',
-                                  () => unawaited(
-                                      _showTracksSheet(context, _session))),
+                              _compactText(
+                                  '字幕',
+                                  () => unawaited(_openSheet(() =>
+                                      _showTracksSheet(context, _session)))),
+                              _compactText(
+                                  '音轨',
+                                  () => unawaited(_openSheet(() =>
+                                      _showTracksSheet(context, _session)))),
                               _compactText(
                                 _session.rate == 1.0
                                     ? '倍速'
                                     : '倍速 ${_fmtRate(_session.rate)}x',
-                                () => unawaited(
-                                    _showRateSheet(context, _session)),
+                                () => unawaited(_openSheet(() =>
+                                    _showRateSheet(context, _session))),
                               ),
-                              _compactText('比例',
-                                  () => unawaited(
-                                      _showFitSheet(context, _session))),
+                              _compactText(
+                                  '比例',
+                                  () => unawaited(_openSheet(() =>
+                                      _showFitSheet(context, _session)))),
                               const Spacer(),
                               IconButton(
                                 icon: const Icon(Icons.expand_less,
@@ -1720,68 +2245,59 @@ class _DockedPlayerViewState extends State<DockedPlayerView> {
                         left: 0,
                         right: 0,
                         bottom: 0,
-                        child: Container(
-                          decoration: const BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.bottomCenter,
-                              end: Alignment.topCenter,
-                              colors: <Color>[
-                                Colors.black54,
-                                Colors.transparent
-                              ],
-                            ),
-                          ),
-                          padding: const EdgeInsets.fromLTRB(12, 14, 4, 2),
+                        child: _gradientBand(
+                          top: false,
+                          padding: const EdgeInsets.fromLTRB(12, 8, 4, 0),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Text('上滑收起',
-                                  style: TextStyle(
-                                      color: Colors.white54, fontSize: 11)),
-                              Row(
-                                children: [
-                                  Text(_fmtClock(_session.position),
-                                      style: const TextStyle(
-                                          color: Colors.white, fontSize: 11)),
-                                  Expanded(
-                                    child: SliderTheme(
-                                      data: SliderTheme.of(context).copyWith(
-                                        activeTrackColor: AppTheme.pink,
-                                        inactiveTrackColor: Colors.white24,
-                                        thumbColor: AppTheme.pink,
-                                        trackHeight: 3,
-                                        thumbShape:
-                                            const RoundSliderThumbShape(
-                                                enabledThumbRadius: 6),
-                                      ),
-                                      child: Slider(
-                                        value: durationMs > 0 ? positionMs : 0,
-                                        max: durationMs > 0 ? durationMs : 1,
-                                        onChanged: durationMs > 0
-                                            ? (v) {
-                                                _poke();
-                                                setState(
-                                                    () => _dragValue = v);
-                                              }
-                                            : null,
-                                        onChangeEnd: (v) {
-                                          setState(() => _dragValue = null);
-                                          unawaited(_session.seek(Duration(
-                                              milliseconds: v.round())));
-                                        },
+                              children: [
+                                const Text('上滑收起',
+                                    style: TextStyle(
+                                        color: Colors.white54, fontSize: 11)),
+                                Row(
+                                  children: [
+                                    Text(_fmtClock(_session.position),
+                                        style: const TextStyle(
+                                            color: Colors.white, fontSize: 11)),
+                                    Expanded(
+                                      child: SliderTheme(
+                                        data: SliderTheme.of(context).copyWith(
+                                          activeTrackColor: AppTheme.pink,
+                                          inactiveTrackColor: Colors.white24,
+                                          thumbColor: AppTheme.pink,
+                                          trackHeight: 3,
+                                          thumbShape:
+                                              const RoundSliderThumbShape(
+                                                  enabledThumbRadius: 6),
+                                        ),
+                                        child: Slider(
+                                          value: durationMs > 0 ? positionMs : 0,
+                                          max: durationMs > 0 ? durationMs : 1,
+                                          onChanged: durationMs > 0
+                                              ? (v) {
+                                                  _poke();
+                                                  setState(
+                                                      () => _dragValue = v);
+                                                }
+                                              : null,
+                                          onChangeEnd: (v) {
+                                            setState(() => _dragValue = null);
+                                            unawaited(_session.seek(Duration(
+                                                milliseconds: v.round())));
+                                          },
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                  Text(_fmtClock(_session.duration),
-                                      style: const TextStyle(
-                                          color: Colors.white, fontSize: 11)),
-                                  IconButton(
-                                    icon: const Icon(Icons.fullscreen,
-                                        color: Colors.white),
-                                    tooltip: '全屏播放',
-                                    onPressed: widget.onExpand,
-                                  ),
-                                ],
+                                    Text(_fmtClock(_session.duration),
+                                        style: const TextStyle(
+                                            color: Colors.white, fontSize: 11)),
+                                    IconButton(
+                                      icon: const Icon(Icons.fullscreen,
+                                          color: Colors.white),
+                                      tooltip: '全屏播放',
+                                      onPressed: widget.onExpand,
+                                    ),
+                                  ],
                               ),
                             ],
                           ),

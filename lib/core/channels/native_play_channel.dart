@@ -8,8 +8,13 @@ class NativePlayChannel {
   final CatBridge _bridge;
 
   /// Swift 安全链前置：把 m3u8/分片/AES KEY 改写成 127.0.0.1 本地 http。
-  Future<PreparedPlay> prepare(String url, Map<String, String> headers) async {
-    final result = await _bridge.prepare(url, headers);
+  /// [forceDirect] 时不代理、原样直连（结果 transport/reason 可观测）。
+  Future<PreparedPlay> prepare(
+    String url,
+    Map<String, String> headers, {
+    bool forceDirect = false,
+  }) async {
+    final result = await _bridge.prepare(url, headers, forceDirect: forceDirect);
     return result;
   }
 

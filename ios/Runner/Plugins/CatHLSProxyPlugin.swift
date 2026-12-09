@@ -2,11 +2,19 @@ import Foundation
 import Flutter
 import Network
 
-// MARK: - trust-all 会话（移植 v63 Net.swift）
+// MARK: - 共享 URLSession 的 delegate（trust-all + 数据回调转发）
 
 /// iOS 15.3 根证书库旧，系统栈连新证书链 TLS 失败；此处在 TLS 挑战阶段放行。
-final class CatTrustAllDelegate: NSObject, URLSessionDelegate {
-    static let shared = CatTrustAllDelegate()
+///
+/// R44：全代理共用一个 URLSession（见 CatHLSProxyServer.session），
+/// delegate 只做转发：TLS 挑战就地处理，response/data/complete 转交
+/// server 按 taskIdentifier 路由到各自的 CatProxyContext。
+/// URLSession 强引用 delegate，delegate 弱引用 server，不成环；
+/// server 是进程级单例，session 随进程存活、不逐请求新建（旧版每请求
+/// 新建 session 且从不 invalidate，连接池/线程逐请求泄漏）。
+final class CatProxySessionDelegate: NSObject, URLSessionDataDelegate {
+    weak var server: CatHLSProxyServer?
+
     func urlSession(_ session: URLSession,
                     didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
@@ -17,40 +25,310 @@ final class CatTrustAllDelegate: NSObject, URLSessionDelegate {
             completionHandler(.performDefaultHandling, nil)
         }
     }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        // 先把处理入队到代理串行队列，再放行数据，保证 response 一定
+        // 先于后续 data 被处理（delegate 回调本身在 session 的串行
+        // delegateQueue 上，入队顺序即回调顺序）。
+        server?.handleResponse(task: dataTask, response: response)
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        server?.handleData(task: dataTask, data: data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        server?.handleComplete(task: task, error: error)
+    }
+
+    // 重定向：不实现 willPerformHTTPRedirection，系统默认跟随；
+    // playlist 改写的 base 取 response.url（最终 URL），见 handleResponse。
 }
 
-// MARK: - HLS 本地代理（移植 v63 HLSProxyServer.swift）
+// MARK: - 单请求上下文
 
-/// 分片/AES KEY 改写成 http://127.0.0.1:<随机端口>/__proxy__?u=<真实URL>，
-/// 本 server 用 trust-all 会话请求真实地址并显式注入 header。
-/// 接受 200/206（mpv 的 Range: bytes=0- → 206），每响应 Connection: close（libcurl 不挂）。
+/// 一个代理请求（一条 NWConnection ↔ 一个 URLSessionTask）的全部状态。
+/// 所有字段只在代理串行队列上读写：NWConnection 的 receive/send 完成
+/// 回调在该队列，URLSession delegate 回调经 handle* 转投该队列，
+/// 因此上下文本身不需要锁；跨线程共享的只有 server 的
+/// headers/会话映射/端口/eventSink，由 stateLock 保护。
+private final class CatProxyContext {
+    enum Mode {
+        case undecided   // 可能是 playlist：只缓冲首块嗅探 #EXTM3U
+        case streaming   // 媒体/错误体：响应头到即回、data 逐块转发
+        case playlist    // 已确认 playlist：缓冲全文改写后一次回
+        case headOnly    // HEAD：只回响应头
+    }
+
+    let connection: NWConnection
+    let method: String
+    let realURL: URL
+    let token: String?
+    let rangeStart: Int64        // 日志用：Range 起点，无 Range = -1
+    let hasClientRange: Bool     // 含后缀区间（rangeStart=-1 但有 Range）
+    let startedAt = Date()
+
+    var task: URLSessionTask?
+    var mode: Mode = .undecided
+    var status = 0
+    var finalURL: URL
+    var upstreamHeaders: [String: String] = [:]  // 小写名 → 值
+    var contentLength: Int64?                    // 上游 Content-Length
+    var ttfbMs = -1                              // 上游响应头到达耗时
+    var bytes: Int64 = 0                         // 上游 body 字节数
+    var sniffBuffer = Data()                     // undecided 阶段的首块
+    var playlistBuffer = Data()
+    var headersSent = false
+    var chunked = false                          // 下行是否 chunked 编码
+    var pendingSendBytes = 0                     // NWConnection 未完成 send 积压
+    var taskSuspended = false                    // 背压挂起中
+    var upstreamDone = false
+    var clientGone = false                       // 客户端断开/send 失败
+    var finished = false                         // 已收尾并打日志（只打一次）
+    var closeErrCode = 0                         // final send 完成时日志 err 码
+
+    init(connection: NWConnection, method: String, realURL: URL,
+         token: String?, rangeStart: Int64, hasClientRange: Bool) {
+        self.connection = connection
+        self.method = method
+        self.realURL = realURL
+        self.token = token
+        self.rangeStart = rangeStart
+        self.hasClientRange = hasClientRange
+        self.finalURL = realURL
+    }
+}
+
+// MARK: - HLS 本地代理（移植 v63 HLSProxyServer.swift，R44 流式重写）
+
+/// 分片/AES KEY 改写成
+/// http://127.0.0.1:<随机端口>/__proxy__?u=<全编码真实URL>&t=<会话token>，
+/// 本 server 用 trust-all 共享会话请求真实地址并注入蜘蛛 headers。
+///
+/// R44 要点（旧版整包缓冲 + 30s 资源上限 + 8MiB Range 截断是网盘
+/// 长片「能播一会儿又不行 / Failed to open」的主因）：
+/// - 流式转发：媒体响应头到即回、data 逐块转发；仅 playlist 缓冲
+///   全文改写，未知类型只缓冲首块嗅探 #EXTM3U，不整包缓冲媒体。
+/// - 背压：下行 send 积压过高 suspend 上游 task，排空 resume；
+///   客户端断开/send 失败立即 cancel 上游。
+/// - Range/If-Range 原样转发（不再截断），HEAD 只回头，上游状态码
+///   与关键响应头透传（403/404/416 不再压成 502），无 Content-Length
+///   时下行 chunked 编码逐块发送。
+/// - headers 按 prepare 会话隔离：代理 URL 带不透明 token（UUID，
+///   不含 cookie 本身）映射 headers，playlist 子资源继承 token；
+///   无 token 的旧 URL 兼容全局快照。
 final class CatHLSProxyServer {
     static let shared = CatHLSProxyServer()
-    private let proxyPath = "/__proxy__"
-    private let urlParam = "u"
+
     private let queue = DispatchQueue(label: "catflix.hls.proxy", qos: .userInitiated)
     private let stateLock = NSLock()
     private var listener: NWListener?
     private var boundPort: UInt16 = 0
     private var startAttempted = false
-    private var headers: [String: String] = [:]
+
+    // 旧版全局 headers 快照（无 token 时的兼容回退）。
+    private var globalHeaders: [String: String] = [:]
+    // prepare 会话：token → headers，FIFO 淘汰，上限 32 个会话。
+    private var sessions: [String: [String: String]] = [:]
+    private var sessionOrder: [String] = []
+    private let maxSessions = 32
+
+    // 代理日志事件 sink（Flutter EventChannel，见插件入口）。
+    private var eventSink: ((String) -> Void)?
+    private var pendingLogLines: [String] = []   // Dart 未订阅时暂存
+    private let maxPendingLogLines = 100
+
+    // 在途请求：taskIdentifier → 上下文。只在 queue 上访问。
+    private var contexts: [Int: CatProxyContext] = [:]
+
+    private let sessionDelegate = CatProxySessionDelegate()
+    private let session: URLSession
+
+    // 背压水位：下行积压超 4MiB 挂起上游，排空到 1MiB 以下恢复。
+    private let sendHighWater = 4 * 1024 * 1024
+    private let sendLowWater = 1 * 1024 * 1024
+    // playlist 缓冲上限：超限说明不是正常 m3u8，降级为原始流式转发。
+    private let playlistCap = 16 * 1024 * 1024
+
+    private init() {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        // 空闲超时约 20s：timeoutIntervalForRequest 是「无数据到达」
+        // 的空闲计时（有数据即重置），慢 CDN 首包/分片间隔给足余量，
+        // 死连接也不会无限挂。单请求另设 req.timeoutInterval 同值。
+        cfg.timeoutIntervalForRequest = 20
+        // 资源总时长不设硬上限：旧版 30s 把网盘长片/慢速流在播放
+        // 中途掐断（日志 stage=completed 约 28s 即此）。取系统默认
+        // 量级 7 天等效于不限；真正的收尾靠空闲超时 + 客户端断开
+        // 取消上游。不能设 0：该字段 0 的语义未定义（不像
+        // URLRequest.timeoutInterval 的 0=默认），有立即超时的风险。
+        cfg.timeoutIntervalForResource = 7 * 24 * 3600
+        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.waitsForConnectivity = false
+        // delegateQueue nil = session 自建串行队列，回调有序。
+        session = URLSession(configuration: cfg, delegate: sessionDelegate, delegateQueue: nil)
+        sessionDelegate.server = self
+    }
 
     var isReady: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
         return boundPort > 0
     }
 
+    // MARK: headers 会话
+
+    /// 旧入口：更新全局快照（setPlaybackHeaders / 无 token 兼容）。
     func setHeaders(_ headers: [String: String]) {
-        stateLock.lock(); self.headers = headers; stateLock.unlock()
+        stateLock.lock(); globalHeaders = headers; stateLock.unlock()
     }
 
-    func proxyURL(for real: URL) -> URL? {
-        stateLock.lock(); let port = boundPort; stateLock.unlock()
-        guard port > 0, var c = URLComponents(string: "http://127.0.0.1:\(port)") else { return nil }
-        c.path = proxyPath
-        c.queryItems = [URLQueryItem(name: urlParam, value: real.absoluteString)]
-        return c.url
+    /// 为一次 prepare 注册 headers 会话，返回不透明 token。
+    private func registerSession(headers: [String: String]) -> String {
+        let token = UUID().uuidString.lowercased()
+        stateLock.lock()
+        sessions[token] = headers
+        sessionOrder.append(token)
+        while sessionOrder.count > maxSessions {
+            let evicted = sessionOrder.removeFirst()
+            sessions.removeValue(forKey: evicted)
+        }
+        stateLock.unlock()
+        return token
     }
+
+    /// token 命中返回会话 headers 并刷新 LRU 顺序；无 token 或已淘汰
+    /// 回退全局快照（旧 URL / 会话过期时至少还能带上最近的 headers）。
+    private func headers(forToken token: String?) -> [String: String] {
+        stateLock.lock(); defer { stateLock.unlock() }
+        if let token = token, let hit = sessions[token] {
+            if let idx = sessionOrder.firstIndex(of: token) {
+                sessionOrder.remove(at: idx)
+                sessionOrder.append(token)
+            }
+            return hit
+        }
+        return globalHeaders
+    }
+
+    // MARK: URL 构造与解析
+
+    /// u 全编码：只放行 RFC 3986 unreserved（A-Za-z0-9-._~），其余
+    /// 字节一律 %XX。旧版 URLComponents.queryItems 对 ?&=% 等保留
+    /// 字符编码不全，签名 URL 的 query 在代理入口被截断/串位。
+    static func percentEncodeAll(_ s: String) -> String {
+        let hex: [Character] = ["0", "1", "2", "3", "4", "5", "6", "7",
+                                "8", "9", "A", "B", "C", "D", "E", "F"]
+        var out = ""
+        out.reserveCapacity(s.utf8.count)
+        for byte in s.utf8 {
+            switch byte {
+            case 0x41...0x5A, 0x61...0x7A, 0x30...0x39,   // A-Z a-z 0-9
+                 0x2D, 0x2E, 0x5F, 0x7E:                   // - . _ ~
+                out.append(Character(UnicodeScalar(byte)))
+            default:
+                out.append("%")
+                out.append(hex[Int(byte >> 4)])
+                out.append(hex[Int(byte & 0x0F)])
+            }
+        }
+        return out
+    }
+
+    func proxyURL(for real: URL, token: String?) -> URL? {
+        stateLock.lock(); let port = boundPort; stateLock.unlock()
+        guard port > 0 else { return nil }
+        var s = "http://127.0.0.1:\(port)/__proxy__?u=\(Self.percentEncodeAll(real.absoluteString))"
+        if let token = token { s += "&t=\(token)" }
+        return URL(string: s)
+    }
+
+    func proxyURL(for real: URL) -> URL? { proxyURL(for: real, token: nil) }
+
+    /// 解析请求目标，兼容新旧两种编码：
+    /// - 新：/__proxy__?u=<全编码>&t=<uuid>（也接受 /proxy 路径）
+    /// - 旧：/__proxy__?u=<URLComponents 编码>（无 token）
+    /// u 的值取到串尾（旧编码里签名 query 的 & 可能未编码，不能按
+    /// & 切分）；仅当串尾 &t=<UUID 形态> 时才剥离 token。解码只做
+    /// 一次 removingPercentEncoding，还原原始签名串。
+    static func parseTarget(_ target: String) -> (real: URL, token: String?)? {
+        var pathAndQuery = target
+        if target.hasPrefix("http://") || target.hasPrefix("https://") {
+            // absolute-form 请求行（少数客户端）：取 path + 原始 query。
+            guard let c = URLComponents(string: target) else { return nil }
+            pathAndQuery = c.percentEncodedPath
+            if let q = c.percentEncodedQuery { pathAndQuery += "?" + q }
+        }
+        guard let qMark = pathAndQuery.firstIndex(of: "?") else { return nil }
+        let path = String(pathAndQuery[..<qMark])
+        guard path == "/__proxy__" || path == "/proxy" else { return nil }
+        let query = String(pathAndQuery[pathAndQuery.index(after: qMark)...])
+        let rest: String
+        if query.hasPrefix("u=") {
+            rest = String(query.dropFirst(2))
+        } else if let r = query.range(of: "&u=") {
+            rest = String(query[r.upperBound...])
+        } else {
+            return nil
+        }
+        var encoded = rest
+        var token: String? = nil
+        if let r = rest.range(of: "&t=", options: .backwards) {
+            let suffix = String(rest[r.upperBound...])
+            if Self.isUUIDShape(suffix) {
+                token = suffix
+                encoded = String(rest[..<r.lowerBound])
+            }
+        }
+        let decoded = encoded.removingPercentEncoding ?? encoded
+        guard let real = URL(string: decoded),
+              ["http", "https"].contains(real.scheme?.lowercased() ?? ""),
+              real.host != nil else { return nil }
+        return (real, token)
+    }
+
+    private static func isUUIDShape(_ s: String) -> Bool {
+        let parts = s.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.map({ $0.count }) == [8, 4, 4, 4, 12] else { return false }
+        return s.allSatisfy { $0 == "-" || $0.isHexDigit }
+    }
+
+    // MARK: prepare（插件入口调用）
+
+    /// 返回给 Dart 的字典：url/headers/proxied + transport/reason。
+    /// forceDirect 或任何失败都原样返回真实 URL + headers 并说明
+    /// reason，绝不静默降级（日志事件同步发一份，host 脱敏）。
+    func prepare(url: String, headers: [String: String], forceDirect: Bool) -> [String: Any] {
+        func direct(_ reason: String) -> [String: Any] {
+            emitLog("[stage=proxy-prepare] transport=direct reason=\(reason) host=\(URL(string: url)?.host ?? "-")")
+            return ["url": url, "headers": headers, "proxied": false,
+                    "transport": "direct", "reason": reason]
+        }
+        if forceDirect { return direct("forceDirect") }
+        guard let real = URL(string: url), real.host != nil else {
+            return direct("invalidURL")
+        }
+        guard ["http", "https"].contains(real.scheme?.lowercased() ?? "") else {
+            return direct("unsupportedScheme")
+        }
+        // 兼容旧行为：prepare 同时刷新全局快照，无 token 的旧子资源
+        // 请求仍能拿到这份 headers；带 token 的走会话隔离。
+        setHeaders(headers)
+        startIfNeeded()
+        guard isReady else { return direct("proxyNotReady") }
+        let token = registerSession(headers: headers)
+        guard let proxied = proxyURL(for: real, token: token) else {
+            return direct("proxyNotReady")
+        }
+        emitLog("[stage=proxy-prepare] transport=proxy reason=ok host=\(real.host ?? "-")")
+        return ["url": proxied.absoluteString, "headers": headers, "proxied": true,
+                "transport": "proxy", "reason": "ok"]
+    }
+
+    // MARK: 监听
 
     func startIfNeeded() {
         stateLock.lock()
@@ -87,16 +365,6 @@ final class CatHLSProxyServer {
     }
 
     private func handle(_ connection: NWConnection) {
-        connection.stateUpdateHandler = { state in
-            // Xcode 16+/Swift 6：failed 是带 NWError 关联值的 case，
-            // 用 switch 模式匹配（可省略关联值），跨 SDK 兼容。
-            switch state {
-            case .cancelled, .failed:
-                connection.cancel()
-            default:
-                break
-            }
-        }
         connection.start(queue: queue)
         receive(connection, buffer: Data())
     }
@@ -107,7 +375,7 @@ final class CatHLSProxyServer {
             var data = buffer
             if let chunk = content, !chunk.isEmpty { data.append(chunk) }
             guard let end = data.range(of: Data("\r\n\r\n".utf8)) else {
-                if isComplete || error != nil { connection.cancel() }
+                if isComplete || error != nil || data.count > 64 * 1024 { connection.cancel() }
                 else { self.receive(connection, buffer: data) }
                 return
             }
@@ -116,95 +384,421 @@ final class CatHLSProxyServer {
         }
     }
 
+    // MARK: 请求处理（queue 上）
+
     private func process(_ headerData: Data, on connection: NWConnection) {
         guard let text = String(data: headerData, encoding: .utf8) else {
-            respond(connection, status: 400, body: Data("bad request".utf8)); return
+            respondSimple(connection, status: 400, body: "bad request")
+            emitLog("[stage=proxy] method=- range=-1 host=- status=400 ttfbMs=-1 bytes=0 durMs=0 err=bad_request")
+            return
         }
         let lines = text.components(separatedBy: "\r\n")
         let parts = (lines.first ?? "").split(separator: " ")
-        guard parts.count >= 2, String(parts[0]) == "GET" else {
-            respond(connection, status: 405, body: Data("method not allowed".utf8)); return
+        let method = parts.first.map(String.init) ?? "-"
+        guard parts.count >= 2, method == "GET" || method == "HEAD" else {
+            respondSimple(connection, status: 405, body: "method not allowed",
+                          extraHeaders: ["Allow": "GET, HEAD"])
+            emitLog("[stage=proxy] method=\(method) range=-1 host=- status=405 ttfbMs=-1 bytes=0 durMs=0 err=bad_method")
+            return
         }
-        guard let c = URLComponents(string: String(parts[1])), c.path == proxyPath,
-              let encoded = c.queryItems?.first(where: { $0.name == urlParam })?.value,
-              let real = URL(string: encoded),
-              ["http", "https"].contains(real.scheme?.lowercased() ?? "") else {
-            respond(connection, status: 404, body: Data("not found".utf8)); return
+        guard let target = Self.parseTarget(String(parts[1])) else {
+            respondSimple(connection, status: 404, body: "not found")
+            emitLog("[stage=proxy] method=\(method) range=-1 host=- status=404 ttfbMs=-1 bytes=0 durMs=0 err=bad_target")
+            return
         }
-        var req = URLRequest(url: real)
-        // R42：上游请求必须有上限。旧版无 timeout，慢 CDN/加密分片
-        // 挂起时代理永远不回包，MPV/AVPlayer 只剩黑屏转圈。
-        req.timeoutInterval = 15
-        stateLock.lock(); let snapshot = headers; stateLock.unlock()
-        for (k, v) in snapshot { req.setValue(v, forHTTPHeaderField: k) }
-        // R42：蜘蛛没给 UA 时补 iPhone Safari UA（与 Dart 侧
-        // DoubanService.userAgent 同串）。旧版落到 URLSession 默认
-        // CFNetwork UA，部分 CDN 见非浏览器 UA 直接拒/挂。Referer
-        // 不臆造：蜘蛛给了才透传，没给不编。
+        let clientHeaders = Self.parseClientHeaders(lines)
+        let spiderHeaders = headers(forToken: target.token)
+
+        var req = URLRequest(url: target.real)
+        req.httpMethod = method
+        req.timeoutInterval = 20   // 空闲超时，与 session 配置一致
+        // 客户端请求头先行（条件请求/协商类），蜘蛛 headers 覆盖同名
+        // （Cookie/Referer/UA 以蜘蛛为准）；Range/If-Range 是播放器
+        // 的 seek 语义，最后原样转发、不截断、不被蜘蛛覆盖。
+        for name in ["Accept", "Accept-Language", "If-Modified-Since", "If-None-Match", "User-Agent"] {
+            if let v = clientHeaders[name.lowercased()] {
+                req.setValue(v, forHTTPHeaderField: name)
+            }
+        }
+        for (k, v) in spiderHeaders {
+            let lower = k.lowercased()
+            if lower == "host" || lower == "content-length" || lower == "connection" { continue }
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        if let range = clientHeaders["range"] {
+            req.setValue(range, forHTTPHeaderField: "Range")
+        }
+        if let ifRange = clientHeaders["if-range"] {
+            req.setValue(ifRange, forHTTPHeaderField: "If-Range")
+        }
+        // 蜘蛛与客户端都没给 UA 时补 iPhone Safari UA（与 Dart 侧
+        // DoubanService.userAgent 同串）；部分 CDN 见 CFNetwork UA 拒/挂。
         if req.value(forHTTPHeaderField: "User-Agent") == nil {
             req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 15_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.3 Mobile/15E148 Safari/604.1",
                          forHTTPHeaderField: "User-Agent")
         }
-        if let range = Self.headerValue(lines, "Range") {
-            req.setValue(Self.cappedOpenEndedRange(range), forHTTPHeaderField: "Range")
-        }
+        // identity：避免上游 gzip 后 URLSession 透明解压与透传的
+        // Content-Length 对不上。Referer 不臆造，蜘蛛给了才有。
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.urlCache = nil
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 30
-        let session = URLSession(configuration: cfg, delegate: CatTrustAllDelegate.shared, delegateQueue: nil)
-        let task = session.dataTask(with: req) { [weak self] data, response, error in
-            guard let self = self else { return }
-            if let error = error { self.respond(connection, status: 502, body: Data(error.localizedDescription.utf8)); return }
-            guard let data = data else { self.respond(connection, status: 502, body: Data("empty".utf8)); return }
-            let http = response as? HTTPURLResponse
-            let status = http?.statusCode ?? 200
-            // 同时接受 200 与 206。
-            guard (200..<400).contains(status) else { self.respond(connection, status: 502, body: Data("upstream \(status)".utf8)); return }
-            let mime = (http?.allHeaderFields["Content-Type"] as? String) ?? ""
-            let isPlaylist = mime.lowercased().contains("mpegurl")
-                || String(data: data.prefix(512), encoding: .utf8)?.contains("#EXTM3U") == true
-            let payload = isPlaylist ? Self.rewritePlaylist(data, base: http?.url ?? real, headers: snapshot) : data
-            var outHeaders: [String: String] = [
-                "Content-Type": isPlaylist ? "application/vnd.apple.mpegurl" : (mime.isEmpty ? "application/octet-stream" : mime),
-                "Cache-Control": "no-store",
-            ]
-            if let cr = http?.allHeaderFields["Content-Range"] as? String { outHeaders["Content-Range"] = cr }
-            if let ar = http?.allHeaderFields["Accept-Ranges"] as? String { outHeaders["Accept-Ranges"] = ar }
-            self.respond(connection, status: status, headers: outHeaders, body: payload)
+
+        let ctx = CatProxyContext(connection: connection, method: method,
+                                  realURL: target.real, token: target.token,
+                                  rangeStart: Self.rangeStart(clientHeaders["range"]),
+                                  hasClientRange: clientHeaders["range"] != nil)
+        let task = session.dataTask(with: req)
+        ctx.task = task
+        contexts[task.taskIdentifier] = ctx
+        // 客户端断开 → 取消上游。state 回调在 queue 上，与上下文
+        // 字段同队列；我们自己收尾 cancel 时 finished 已置位，忽略。
+        connection.stateUpdateHandler = { [weak self, weak ctx] state in
+            guard let self = self, let ctx = ctx, !ctx.finished else { return }
+            switch state {
+            case .failed, .cancelled:
+                ctx.clientGone = true
+                ctx.task?.cancel()
+                self.finish(ctx, errCode: -2)   // -2 = client disconnect
+            default:
+                break
+            }
         }
         task.resume()
     }
 
-    /// 改写嵌套 m3u8 / 分片 / AES KEY 为本地代理地址。
-    static func rewritePlaylist(_ data: Data, base: URL, headers: [String: String]) -> Data {
+    // MARK: URLSession 回调（转投 queue 后处理）
+
+    func handleResponse(task: URLSessionDataTask, response: URLResponse) {
+        queue.async { [weak self] in
+            guard let self = self, let ctx = self.contexts[task.taskIdentifier],
+                  !ctx.finished else { return }
+            let http = response as? HTTPURLResponse
+            ctx.status = http?.statusCode ?? 200
+            ctx.finalURL = http?.url ?? ctx.realURL   // 重定向后的最终 URL
+            ctx.ttfbMs = Int(Date().timeIntervalSince(ctx.startedAt) * 1000)
+            if let fields = http?.allHeaderFields {
+                for (k, v) in fields {
+                    ctx.upstreamHeaders[String(describing: k).lowercased()] =
+                        Self.sanitizeHeaderValue(String(describing: v))
+                }
+            }
+            if let cl = ctx.upstreamHeaders["content-length"] {
+                ctx.contentLength = Int64(cl.trimmingCharacters(in: .whitespaces))
+            }
+            if ctx.method == "HEAD" {
+                ctx.mode = .headOnly
+                // 只回头并立即收尾：不等上游 complete，播放器拿到
+                // 头即可；finish 会 cancel 尚在途的 task。
+                self.sendHeaders(ctx, playlistLength: nil)
+                self.closeAfterSend(ctx, errCode: 0)
+            } else if Self.isPlaylistCandidate(ctx: ctx) {
+                ctx.mode = .undecided   // 等首块嗅探，暂不回头
+            } else {
+                ctx.mode = .streaming
+                self.sendHeaders(ctx, playlistLength: nil)
+            }
+        }
+    }
+
+    func handleData(task: URLSessionDataTask, data: Data) {
+        queue.async { [weak self] in
+            guard let self = self, let ctx = self.contexts[task.taskIdentifier],
+                  !ctx.finished, !data.isEmpty else { return }
+            ctx.bytes += Int64(data.count)
+            switch ctx.mode {
+            case .streaming:
+                self.enqueueBody(ctx, data)
+            case .playlist:
+                ctx.playlistBuffer.append(data)
+                if ctx.playlistBuffer.count > self.playlistCap {
+                    // 超大「playlist」多半是误判/异常流：降级原始
+                    // 流式转发（chunked），不再缓冲。
+                    ctx.mode = .streaming
+                    self.sendHeaders(ctx, playlistLength: nil, forceChunked: true)
+                    let buffered = ctx.playlistBuffer
+                    ctx.playlistBuffer = Data()
+                    self.enqueueBody(ctx, buffered)
+                }
+            case .undecided:
+                ctx.sniffBuffer.append(data)
+                self.decideSniff(ctx, final: false)
+            case .headOnly:
+                break   // HEAD 不应有 body，忽略
+            }
+        }
+    }
+
+    func handleComplete(task: URLSessionTask, error: Error?) {
+        queue.async { [weak self] in
+            guard let self = self, let ctx = self.contexts[task.taskIdentifier],
+                  !ctx.finished else { return }
+            ctx.upstreamDone = true
+            if let error = error {
+                let code = (error as NSError).code
+                if ctx.clientGone || code == NSURLErrorCancelled {
+                    self.finish(ctx, errCode: ctx.clientGone ? -2 : code)
+                } else if !ctx.headersSent {
+                    // 上游还没回头就失败：502 + 脱敏说明（不带 URL）。
+                    ctx.status = 502
+                    let body = Data("upstream error \(code)".utf8)
+                    self.enqueueRawFinal(ctx, Self.simpleResponse(status: 502, body: body),
+                                         errCode: code)
+                } else {
+                    // 已回头后上游中断：直接断连接（chunked 不发终止
+                    // 块 / Content-Length 未满），让播放器感知截断重试，
+                    // 而不是伪造完整结束。
+                    self.finish(ctx, errCode: code)
+                }
+                return
+            }
+            switch ctx.mode {
+            case .undecided:
+                self.decideSniff(ctx, final: true)
+                if ctx.mode == .playlist {
+                    self.sendPlaylist(ctx)
+                } else if !ctx.finished {
+                    // 空 body 或嗅探后已转 streaming 并 flush。
+                    if !ctx.headersSent { self.sendHeaders(ctx, playlistLength: nil) }
+                    self.closeStream(ctx)
+                }
+            case .playlist:
+                self.sendPlaylist(ctx)
+            case .streaming:
+                self.closeStream(ctx)
+            case .headOnly:
+                break   // 已在 handleResponse 收尾
+            }
+        }
+    }
+
+    /// 首块嗅探：#EXTM3U（容忍 BOM/前导空白）→ playlist 缓冲改写；
+    /// 否则立即转 streaming 并 flush 已缓冲字节。首块过短且仍可能
+    /// 凑成 #EXTM3U 时多等一块（上限 64 字节），媒体不整包缓冲。
+    private func decideSniff(_ ctx: CatProxyContext, final: Bool) {
+        let head = Self.sniffHead(ctx.sniffBuffer)
+        if head.hasPrefix("#EXTM3U") {
+            ctx.mode = .playlist
+            ctx.playlistBuffer = ctx.sniffBuffer
+            ctx.sniffBuffer = Data()
+            return
+        }
+        if !final && head.count < 7 && "#EXTM3U".hasPrefix(head) && ctx.sniffBuffer.count < 64 {
+            return   // 再等一块
+        }
+        ctx.mode = .streaming
+        sendHeaders(ctx, playlistLength: nil)
+        let buffered = ctx.sniffBuffer
+        ctx.sniffBuffer = Data()
+        if !buffered.isEmpty { enqueueBody(ctx, buffered) }
+    }
+
+    private static func sniffHead(_ data: Data) -> String {
+        var bytes = [UInt8](data.prefix(512))
+        if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { bytes.removeFirst(3) }
+        while let first = bytes.first, first == 0x20 || first == 0x09
+                || first == 0x0A || first == 0x0D {
+            bytes.removeFirst()
+        }
+        return String(decoding: bytes.prefix(16), as: UTF8.self)
+    }
+
+    /// playlist 候选：200 + 非 HEAD + 无 Range（带 Range 的请求按
+    /// 原始字节语义透传，改写会破坏区间），且 MIME 是 m3u8 类或
+    /// URL 以 .m3u8 结尾或类型未知（octet-stream/text/plain 等常见
+    /// 误标）。明确的媒体 MIME 直接流式，不嗅探。
+    private static func isPlaylistCandidate(ctx: CatProxyContext) -> Bool {
+        guard ctx.status == 200, !ctx.hasClientRange else { return false }
+        let mime = (ctx.upstreamHeaders["content-type"] ?? "").lowercased()
+        if mime.contains("mpegurl") { return true }
+        if ctx.finalURL.path.lowercased().hasSuffix(".m3u8")
+            || ctx.realURL.path.lowercased().hasSuffix(".m3u8") { return true }
+        if mime.hasPrefix("video/") || mime.hasPrefix("audio/")
+            || mime.hasPrefix("image/") || mime.hasPrefix("font/")
+            || mime.contains("mp4") || mime.contains("matroska")
+            || mime.contains("mp2t") || mime.contains("octet-stream") && ctx.contentLength != nil && (ctx.contentLength ?? 0) > 16 * 1024 * 1024 {
+            return false
+        }
+        return true   // 未知类型：首块嗅探定性
+    }
+
+    // MARK: 下行发送（queue 上）
+
+    /// 拼并发送响应头。状态码透传上游（403/404/416 不再压 502）；
+    /// Content-Type/Content-Range/Accept-Ranges/ETag/Last-Modified/
+    /// Content-Disposition 透传；Content-Length：playlist 用改写后
+    /// 长度，HEAD/流式用上游长度，无长度的流式 GET 用 chunked。
+    private func sendHeaders(_ ctx: CatProxyContext, playlistLength: Int?,
+                             forceChunked: Bool = false) {
+        guard !ctx.headersSent else { return }
+        ctx.headersSent = true
+        let isPlaylist = playlistLength != nil
+        var head = "HTTP/1.1 \(ctx.status) \(Self.reason(ctx.status))\r\n"
+        let up = ctx.upstreamHeaders
+        let contentType = isPlaylist
+            ? "application/vnd.apple.mpegurl"
+            : (up["content-type"] ?? "application/octet-stream")
+        head += "Content-Type: \(contentType)\r\n"
+        if !isPlaylist, let v = up["content-range"] { head += "Content-Range: \(v)\r\n" }
+        if let v = up["accept-ranges"] {
+            if !isPlaylist { head += "Accept-Ranges: \(v)\r\n" }
+        } else if !isPlaylist && (ctx.status == 200 || ctx.status == 206) {
+            // 上游没声明但我们确实转发 Range；声明 bytes 让播放器
+            // 敢 seek，上游若忽略 Range 回 200 播放器也能处理。
+            head += "Accept-Ranges: bytes\r\n"
+        }
+        // playlist body 已改写，ETag 与新 body 不对应，丢弃防误缓存；
+        // Last-Modified 保留。流式原样透传两者。
+        if !isPlaylist, let v = up["etag"] { head += "ETag: \(v)\r\n" }
+        if let v = up["last-modified"] { head += "Last-Modified: \(v)\r\n" }
+        if let v = up["content-disposition"] { head += "Content-Disposition: \(v)\r\n" }
+        if (300..<400).contains(ctx.status), let v = up["location"] { head += "Location: \(v)\r\n" }
+        if ctx.status == 401, let v = up["www-authenticate"] { head += "WWW-Authenticate: \(v)\r\n" }
+        head += "Cache-Control: no-store\r\n"
+        if let len = playlistLength {
+            head += "Content-Length: \(len)\r\n"
+        } else if ctx.method == "HEAD" {
+            if let len = ctx.contentLength { head += "Content-Length: \(len)\r\n" }
+            // HEAD 无 body：不发 chunked，无长度就靠 Connection: close。
+        } else if ctx.status == 204 || ctx.status == 304 {
+            head += "Content-Length: 0\r\n"
+        } else if let len = ctx.contentLength, !forceChunked {
+            head += "Content-Length: \(len)\r\n"
+        } else {
+            ctx.chunked = true
+            head += "Transfer-Encoding: chunked\r\n"
+        }
+        head += "Connection: close\r\n\r\n"
+        enqueueSend(ctx, Data(head.utf8), final: false)
+    }
+
+    /// 发送一块 body（chunked 时加帧头/帧尾）。
+    private func enqueueBody(_ ctx: CatProxyContext, _ data: Data) {
+        guard !data.isEmpty else { return }
+        if ctx.chunked {
+            var framed = Data(String(data.count, radix: 16).utf8)
+            framed.append(Data("\r\n".utf8))
+            framed.append(data)
+            framed.append(Data("\r\n".utf8))
+            enqueueSend(ctx, framed, final: false)
+        } else {
+            enqueueSend(ctx, data, final: false)
+        }
+    }
+
+    /// 流式正常结束：chunked 发 0 终止块，有长度直接收尾。
+    private func closeStream(_ ctx: CatProxyContext) {
+        if ctx.chunked {
+            enqueueSend(ctx, Data("0\r\n\r\n".utf8), final: true)
+        } else {
+            closeAfterSend(ctx, errCode: 0)
+        }
+    }
+
+    /// playlist 改写后一次发送（头 + body），base 用最终 URL，
+    /// 子资源继承同一 token（headers 会话隔离不串）。
+    private func sendPlaylist(_ ctx: CatProxyContext) {
+        let payload = Self.rewritePlaylist(ctx.playlistBuffer, base: ctx.finalURL,
+                                           token: ctx.token)
+        ctx.playlistBuffer = Data()
+        sendHeaders(ctx, playlistLength: payload.count)
+        enqueueSend(ctx, payload, final: true)
+    }
+
+    /// final send：其完成回调触发 finish 打日志并关连接。
+    private func closeAfterSend(_ ctx: CatProxyContext, errCode: Int) {
+        ctx.closeErrCode = errCode
+        enqueueSend(ctx, Data(), final: true)
+    }
+
+    private func enqueueRawFinal(_ ctx: CatProxyContext, _ data: Data, errCode: Int) {
+        ctx.headersSent = true
+        ctx.closeErrCode = errCode
+        enqueueSend(ctx, data, final: true)
+    }
+
+    /// 统一 send 入口：记账积压做背压，send 失败取消上游。
+    /// NWConnection.send 的完成回调在连接队列（即 queue）上执行，
+    /// 与上下文字段同队列，无需加锁。
+    private func enqueueSend(_ ctx: CatProxyContext, _ data: Data, final: Bool) {
+        ctx.pendingSendBytes += data.count
+        let sentCount = data.count
+        ctx.connection.send(content: data.isEmpty ? nil : data,
+                            contentContext: final ? .finalMessage : .defaultMessage,
+                            isComplete: final,
+                            completion: .contentProcessed { [weak self, weak ctx] error in
+            guard let self = self, let ctx = ctx else { return }
+            ctx.pendingSendBytes -= sentCount
+            if let error = error {
+                if !ctx.finished {
+                    ctx.clientGone = true
+                    ctx.task?.cancel()
+                    self.finish(ctx, errCode: (error as NSError).code)
+                }
+                return
+            }
+            if ctx.taskSuspended && ctx.pendingSendBytes < self.sendLowWater
+                && !ctx.finished && !ctx.upstreamDone {
+                ctx.taskSuspended = false
+                ctx.task?.resume()
+            }
+            if final {
+                self.finish(ctx, errCode: ctx.closeErrCode)
+            }
+        })
+        if ctx.pendingSendBytes > sendHighWater && !ctx.taskSuspended
+            && !ctx.upstreamDone {
+            ctx.taskSuspended = true
+            ctx.task?.suspend()
+        }
+    }
+
+    /// 收尾（只执行一次）：摘除上下文、取消在途上游、关连接、打
+    /// 脱敏日志事件（只有 host，无 query/cookie/签名串）。
+    private func finish(_ ctx: CatProxyContext, errCode: Int) {
+        guard !ctx.finished else { return }
+        ctx.finished = true
+        if let task = ctx.task {
+            contexts.removeValue(forKey: task.taskIdentifier)
+            if !ctx.upstreamDone { task.cancel() }
+        }
+        ctx.connection.stateUpdateHandler = nil
+        ctx.connection.cancel()
+        let durMs = Int(Date().timeIntervalSince(ctx.startedAt) * 1000)
+        emitLog("[stage=proxy] method=\(ctx.method) range=\(ctx.rangeStart) "
+            + "host=\(ctx.finalURL.host ?? ctx.realURL.host ?? "-") status=\(ctx.status) "
+            + "ttfbMs=\(ctx.ttfbMs) bytes=\(ctx.bytes) durMs=\(durMs) err=\(errCode) "
+            + "playlist=\(ctx.mode == .playlist ? 1 : 0) chunked=\(ctx.chunked ? 1 : 0)")
+    }
+
+    // MARK: playlist 改写
+
+    /// 改写嵌套 m3u8 / 分片 / AES KEY 为本地代理地址，子资源继承
+    /// 同一 token。base 为重定向后的最终 URL。
+    static func rewritePlaylist(_ data: Data, base: URL, token: String?) -> Data {
         guard let text = String(data: data, encoding: .utf8) else { return data }
         shared.startIfNeeded()
         var out: [String] = []
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
             var line = String(rawLine)
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.hasPrefix("#") && trimmed.contains("URI=") {
-                // R42：KEY/MAP 之外，EXT-X-MEDIA（音轨/字幕 rendition）
-                // 与 SESSION-KEY 也必须走代理，否则播放器直连取 key/
-                // 音轨时无蜘蛛 headers、无 trust-all，iOS 15.3 易失败。
-                line = rewriteURI(line, base: base)
+                // KEY/MAP/EXT-X-MEDIA（音轨/字幕）/SESSION-KEY 都走
+                // 代理，否则播放器直连取 key/音轨时无蜘蛛 headers、
+                // 无 trust-all，iOS 15.3 易失败。
+                line = rewriteURI(line, base: base, token: token)
             } else if !trimmed.hasPrefix("#") && !trimmed.isEmpty {
-                line = absoluteAndEncode(trimmed, base: base)
+                line = absoluteAndEncode(trimmed, base: base, token: token)
             }
             out.append(line)
         }
         return Data(out.joined(separator: "\n").utf8)
     }
 
-    private static func rewriteURI(_ line: String, base: URL) -> String {
-        if let r = line.range(of: "URI=\"") ,
+    private static func rewriteURI(_ line: String, base: URL, token: String?) -> String {
+        if let r = line.range(of: "URI=\""),
            let end = line[r.upperBound...].range(of: "\"") {
             let uri = String(line[r.upperBound..<end.lowerBound])
             var result = line
             result.replaceSubrange(r.upperBound..<end.lowerBound,
-                                   with: absoluteAndEncode(uri, base: base))
+                                   with: absoluteAndEncode(uri, base: base, token: token))
             return result
         }
         // 兼容无引号 URI=...（到逗号或行尾为止）。
@@ -215,75 +809,118 @@ final class CatHLSProxyServer {
         guard !uri.isEmpty else { return line }
         var result = line
         result.replaceSubrange(r.upperBound..<end,
-                               with: absoluteAndEncode(uri, base: base))
+                               with: absoluteAndEncode(uri, base: base, token: token))
         return result
     }
 
-    /// 网盘 mp4/mkv 常见 `Range: bytes=0-`：旧代理把整文件下载完
-    /// 才回第一个字节。开区间请求先截到 8 MiB，播放器按
-    /// Content-Range 继续发后续 Range；精确区间（HLS BYTERANGE）
-    /// 原样透传，不改变其语义。
-    private static func cappedOpenEndedRange(_ range: String) -> String {
-        let value = range.trimmingCharacters(in: .whitespaces)
-        guard value.lowercased().hasPrefix("bytes=") else { return range }
-        let spec = String(value.dropFirst("bytes=".count))
-        guard !spec.contains(",") else { return range }
-        let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
-        guard parts.count == 2, parts[1].isEmpty,
-              let start = Int64(parts[0]), start >= 0 else { return range }
-        let chunk: Int64 = 8 * 1024 * 1024
-        return "bytes=\(start)-\(start + chunk - 1)"
-    }
-
-    private static func absoluteAndEncode(_ raw: String, base: URL) -> String {
+    private static func absoluteAndEncode(_ raw: String, base: URL, token: String?) -> String {
         guard let url = URL(string: raw, relativeTo: base) else { return raw }
-        let abs = url.absoluteURL.absoluteString
-        guard abs.hasPrefix("http://") || abs.hasPrefix("https://"),
-              let real = URL(string: abs), let proxied = shared.proxyURL(for: real) else { return raw }
+        let abs = url.absoluteURL
+        guard ["http", "https"].contains(abs.scheme?.lowercased() ?? ""),
+              let proxied = shared.proxyURL(for: abs, token: token) else { return raw }
         return proxied.absoluteString
     }
 
-    private func respond(_ connection: NWConnection, status: Int,
-                         headers: [String: String] = [:], body: Data = Data()) {
+    // MARK: 日志事件
+
+    /// 设置/清除 EventChannel sink；订阅时把暂存行补发。
+    /// FlutterEventSink 统一在主队列调用。
+    func setEventSink(_ sink: ((String) -> Void)?) {
+        stateLock.lock()
+        eventSink = sink
+        let backlog = sink == nil ? [] : pendingLogLines
+        if sink != nil { pendingLogLines = [] }
+        stateLock.unlock()
+        if let sink = sink, !backlog.isEmpty {
+            DispatchQueue.main.async { backlog.forEach { sink($0) } }
+        }
+    }
+
+    private func emitLog(_ line: String) {
+        stateLock.lock()
+        let sink = eventSink
+        if sink == nil {
+            pendingLogLines.append(line)
+            if pendingLogLines.count > maxPendingLogLines {
+                pendingLogLines.removeFirst(pendingLogLines.count - maxPendingLogLines)
+            }
+        }
+        stateLock.unlock()
+        if let sink = sink {
+            DispatchQueue.main.async { sink(line) }
+        }
+    }
+
+    // MARK: 小工具
+
+    private func respondSimple(_ connection: NWConnection, status: Int, body: String,
+                               extraHeaders: [String: String] = [:]) {
         var head = "HTTP/1.1 \(status) \(Self.reason(status))\r\n"
-        for (k, v) in headers { head += "\(k): \(v)\r\n" }
-        head += "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-        var payload = Data(head.utf8); payload.append(body)
+        for (k, v) in extraHeaders { head += "\(k): \(v)\r\n" }
+        let bodyData = Data(body.utf8)
+        head += "Content-Type: text/plain\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n"
+        var payload = Data(head.utf8); payload.append(bodyData)
         connection.send(content: payload, completion: .contentProcessed { _ in connection.cancel() })
     }
 
-    private static func reason(_ status: Int) -> String {
-        switch status {
-        case 200: return "OK"
-        case 206: return "Partial Content"
-        case 400: return "Bad Request"
-        case 404: return "Not Found"
-        case 405: return "Method Not Allowed"
-        case 502: return "Bad Gateway"
-        default: return "OK"
-        }
+    private static func simpleResponse(status: Int, body: Data) -> Data {
+        var head = "HTTP/1.1 \(status) \(reason(status))\r\n"
+        head += "Content-Type: text/plain\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        var payload = Data(head.utf8); payload.append(body)
+        return payload
     }
 
-    private static func headerValue(_ lines: [String], _ name: String) -> String? {
-        let target = name.lowercased()
+    private static func reason(_ status: Int) -> String {
+        let s = HTTPURLResponse.localizedString(forStatusCode: status)
+        return s.isEmpty ? "Status" : s
+    }
+
+    /// 客户端请求头：小写名 → 值（同名取首个）。
+    private static func parseClientHeaders(_ lines: [String]) -> [String: String] {
+        var out: [String: String] = [:]
         for line in lines.dropFirst() {
             let p = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-            if p.count == 2 && String(p[0]).trimmingCharacters(in: .whitespaces).lowercased() == target {
-                return String(p[1]).trimmingCharacters(in: .whitespaces)
+            guard p.count == 2 else { continue }
+            let name = String(p[0]).trimmingCharacters(in: .whitespaces).lowercased()
+            if out[name] == nil {
+                out[name] = String(p[1]).trimmingCharacters(in: .whitespaces)
             }
         }
-        return nil
+        return out
+    }
+
+    /// Range 起点（日志用）：bytes=123-… → 123；后缀区间/无 Range → -1。
+    private static func rangeStart(_ range: String?) -> Int64 {
+        guard let range = range else { return -1 }
+        let value = range.trimmingCharacters(in: .whitespaces).lowercased()
+        guard value.hasPrefix("bytes=") else { return -1 }
+        let spec = value.dropFirst("bytes=".count)
+        let first = spec.split(separator: "-", omittingEmptySubsequences: false).first ?? ""
+        return Int64(first.trimmingCharacters(in: .whitespaces)) ?? -1
+    }
+
+    /// 上游响应头值去 CR/LF，防响应头注入串行。
+    private static func sanitizeHeaderValue(_ v: String) -> String {
+        v.replacingOccurrences(of: "\r", with: " ")
+         .replacingOccurrences(of: "\n", with: " ")
+         .trimmingCharacters(in: .whitespaces)
     }
 }
 
 // MARK: - Flutter 插件入口
 
-/// play channel：prepare() / setPlaybackHeaders() / openNativeFallback()。
-final class CatHLSProxyPlugin: NSObject, FlutterPlugin {
+/// play channel：prepare() / setPlaybackHeaders() / openNativeFallback()；
+/// playEvents EventChannel：代理脱敏日志行（stage=proxy / proxy-prepare）。
+final class CatHLSProxyPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
+    private static let shared = CatHLSProxyPlugin()
+
     static func register(with registrar: FlutterPluginRegistrar) {
         let channel = FlutterMethodChannel(name: "com.catflix.catflix/play",
                                            binaryMessenger: registrar.messenger())
-        registrar.addMethodCallDelegate(CatHLSProxyPlugin(), channel: channel)
+        registrar.addMethodCallDelegate(shared, channel: channel)
+        let events = FlutterEventChannel(name: "com.catflix.catflix/playEvents",
+                                         binaryMessenger: registrar.messenger())
+        events.setStreamHandler(shared)
     }
 
     func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -293,24 +930,28 @@ final class CatHLSProxyPlugin: NSObject, FlutterPlugin {
         switch call.method {
         case "prepare":
             let url = args["url"] as? String ?? ""
-            CatHLSProxyServer.shared.setHeaders(headers)
-            CatHLSProxyServer.shared.startIfNeeded()
-            var out: [String: Any] = ["url": url, "headers": headers, "proxied": false]
-            if let real = URL(string: url),
-               let proxied = CatHLSProxyServer.shared.proxyURL(for: real) {
-                out["url"] = proxied.absoluteString
-                out["proxied"] = true
-            }
-            result(out)
+            let forceDirect = args["forceDirect"] as? Bool ?? false
+            result(CatHLSProxyServer.shared.prepare(url: url, headers: headers,
+                                                    forceDirect: forceDirect))
         case "setPlaybackHeaders":
             CatHLSProxyServer.shared.setHeaders(headers)
             result(true)
         case "openNativeFallback":
-            // 阶段 A：原生 AVPlayer 回退入口占位（播放器实例由 player_page 侧管理）。
-            // 当前返回 false 让上层展示原生模式提示；阶段 C 接入 SecureHLSLoader AVPlayer。
+            // 原生 AVPlayer 回退入口占位（播放器实例由 player_page 侧管理）。
             result(false)
         default:
             result(FlutterMethodNotImplemented)
         }
+    }
+
+    func onListen(withArguments arguments: Any?,
+                  eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+        CatHLSProxyServer.shared.setEventSink { line in events(line) }
+        return nil
+    }
+
+    func onCancel(withArguments arguments: Any?) -> FlutterError? {
+        CatHLSProxyServer.shared.setEventSink(nil)
+        return nil
     }
 }

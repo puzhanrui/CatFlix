@@ -81,6 +81,7 @@ class BackupService {
     'play.picture.contrast.v1': '画面对比度',
     'play.picture.saturation.v1': '画面饱和度',
     'play.skip_marks.v1': '片头/片尾标记',
+    'play.gravity_rotation.v1': '重力旋转',
     'badge.enabled.v1': '媒体徽章总开关',
     'badge.show_in_player.v1': '播放器显示徽章',
     'badge.follow_controls.v1': '徽章随控件显隐',

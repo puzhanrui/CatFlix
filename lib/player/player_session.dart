@@ -30,6 +30,44 @@ enum PlayerPhase { idle, loading, playing, paused, error }
 /// - closed：无会话。
 enum DockState { fullscreen, docked, hidden, closed }
 
+/// R44：一次打开尝试的传输方式。proxy=Swift 本地代理改写，
+/// direct=forceDirect 直连真实地址（仅 MPV 梯子步），file=离线文件。
+enum _Transport {
+  proxy,
+  direct,
+  file;
+
+  String get label => switch (this) {
+        _Transport.proxy => 'proxy',
+        _Transport.direct => 'direct',
+        _Transport.file => 'file',
+      };
+}
+
+/// R44：恢复梯子的一步候选。reResolve 步先重新解析当前集拿到新
+/// URL（urlGeneration+1）再以 proxy 打开，key 在解析后才确定。
+typedef _RecoveryCandidate = ({
+  PlayKernel kernel,
+  _Transport transport,
+  bool reResolve,
+  String label,
+});
+
+/// R44：打开进行中收到的内核失败（看门狗/错误流），打开返回后
+/// 由 _open/梯子循环取走处理，避免与正在执行的打开并发抢状态机。
+typedef _PendingFailure = ({
+  String reason,
+  Duration pos,
+  PlayKernel kernel,
+  int seq,
+});
+
+/// R44：打开已被手动刷新/切内核/换集/stop 作废的内部信号，
+/// 调用方静默丢弃，绝不进恢复梯子或错误态。
+class _StaleOpen implements Exception {
+  const _StaleOpen();
+}
+
 /// 集数上下文里的一集（名称用于标题/选集面板/徽章解析，
 /// index 是线路内原始集序号，sessionKey 构造用它）。
 class EpisodeEntry {
@@ -57,7 +95,10 @@ class EpisodeContext {
 
   /// 解析第 pos 集的播放地址：内部走详情页现有的 play 解析与
   /// 历史记录，失败返回 null 且已 toast（会话保持当前集继续播）。
-  final Future<PlayResult?> Function(int pos) resolve;
+  /// R44：[silent] 为 true 时是刷新/自动恢复的当前集重新解析，
+  /// 失败静默返回 null 不 toast、不记历史，由会话退回旧 URL 或
+  /// 继续恢复梯子（签名 URL 可能已过期，旧 URL 只是兜底）。
+  final Future<PlayResult?> Function(int pos, {bool silent}) resolve;
 
   /// 第 pos 集的 sessionKey（续播断点按集隔离，与详情页同格式）。
   final String Function(int pos) sessionKeyFor;
@@ -153,7 +194,7 @@ class PlayerSession extends ChangeNotifier {
   Store? _store;
   void Function(String reason)? _onPlaybackFailed;
   PreparedPlay? _preparedPlay;
-  final Set<PlayKernel> _triedKernels = <PlayKernel>{};
+  _Transport _preparedTransport = _Transport.proxy;
   bool _opening = false;
 
   /// 打开进行中又收到刷新/换集时排队的下一次打开参数（只留最新
@@ -161,18 +202,53 @@ class PlayerSession extends ChangeNotifier {
   /// 会话停在新集标题+旧集画面。
   ({bool forcePrepare, Duration? startAt, PlayKernel? kernel, bool intro})?
       _pendingOpen;
+  /// 自动恢复/切内核进行中。R44 起所有出口（start/stop/_open/
+  /// 梯子 finally/手动操作）都复位，绝不再出现旧版卡死后迟到错误
+  /// 被吞、黑屏无限转圈。
   bool _switchingKernel = false;
   bool _switchingEpisode = false;
   bool _prepared = false;
   bool get prepared => _prepared;
+
+  /// 会话内代次：手动刷新/切内核/换集/stop 时递增，作废在途打开
+  /// 与在途恢复。_sessionSeq 区分 start/stop 前后的不同会话，
+  /// 旧会话的 _open finally 不得动新会话的 _opening/_pendingOpen。
   int _gen = 0;
+  int _sessionSeq = 0;
+  int _attemptSeq = 0;
+  int _armedAttemptSeq = 0;
   bool _failedFired = false;
   bool _outroTriggered = false;
   bool _completedHandled = false;
+  bool _userPaused = false;
 
-  final Set<PlayKernel> _firstFrameLogged = <PlayKernel>{};
-  DateTime? _openStartedAt;
+  // ---- R44 自动恢复梯子状态（有界，见 _runRecovery） ----
+  bool _recovering = false;
+  int _recoveryGen = 0;
+  int _recoveryAttempts = 0;
+  DateTime? _recoveryWindowStart;
+  Timer? _recoveryDeadlineTimer;
+
+  /// 本恢复窗口已尝试的 (kernel,transport,urlGeneration) key，
+  /// 同一组合不重复；手动打开的尝试也记入，失败后梯子直接跳过
+  /// 与手动尝试相同的第一步。首帧后推进 >5s 或手动操作清空。
+  final Set<String> _recoveryTriedKeys = <String>{};
+  final List<String> _recoveryTriedLabels = <String>[];
+  bool _reResolveTriedInWindow = false;
+
+  /// 当前集 URL 代次：重新解析/换集成功后递增，签名 URL 换新后
+  /// 同一 (kernel,transport) 组合允许再试一次。
+  int _urlGeneration = 0;
+  _PendingFailure? _pendingFailure;
+
+  // ---- R44 首帧/停滞追踪 ----
+  bool _firstFrameSeenThisOpen = false;
+  Duration _progressBaseline = Duration.zero;
+  DateTime? _kernelOpenStartedAt;
   Duration _currentStartAt = Duration.zero;
+  DateTime? _lastAdvanceAt;
+  Duration _lastAdvancePos = Duration.zero;
+  Timer? _stallTimer;
   double _lastPositionSeconds = 0;
   DateTime? _lastLibrarySync;
   DateTime? _lastNotifyAt;
@@ -185,6 +261,86 @@ class PlayerSession extends ChangeNotifier {
   void _toast(String message, {bool isError = false}) {
     final ctx = rootMessengerKey.currentContext;
     if (ctx != null) showAppToast(ctx, message, isError: isError);
+  }
+
+
+  bool get _isFileLine {
+    final url = _line?.url ?? '';
+    return url.startsWith('file://') || url.startsWith('/');
+  }
+
+  String _attemptKey(PlayKernel kernel, _Transport transport) =>
+      '${kernel.name}/${transport.name}/g$_urlGeneration';
+
+  String _attemptLabel(PlayKernel kernel, _Transport transport) =>
+      '${kernel.label}/${transport.label}/g$_urlGeneration';
+
+  /// R44：有界等待 stop/dispose/seek 等内核操作。超时/异常只记
+  /// stage 日志并继续，绝不让挂起的内核阻塞恢复梯子与切集；
+  /// 迟到结果由各控制器 generation 隔离。
+  Future<void> _bounded(
+      String stage, Future<void>? future, Duration timeout) async {
+    if (future == null) return;
+    try {
+      await future.timeout(timeout);
+    } on TimeoutException {
+      AppLogger.instance.warn(
+          '[stage=$stage-timeout] ${timeout.inSeconds}s 未返回，继续不阻塞',
+          screen: '播放',
+          operation: 'playback');
+    } catch (e) {
+      AppLogger.instance.warn('[stage=$stage-failed] $e',
+          screen: '播放', operation: 'playback');
+    }
+  }
+
+  /// R44：清空恢复预算（尝试数/窗口/已试组合）。手动 refresh/
+  /// 切内核/换集、首帧后真实推进 >5s 时调用。
+  void _resetRecoveryBudget(String why, {bool silent = false}) {
+    if (!silent &&
+        (_recoveryAttempts > 0 || _recoveryTriedKeys.isNotEmpty)) {
+      AppLogger.instance.info(
+          '[stage=recovery-budget-reset] why=$why '
+          'attempts=$_recoveryAttempts tried=${_recoveryTriedLabels.join(',')}',
+          screen: '播放',
+          operation: 'recovery');
+    }
+    _recoveryAttempts = 0;
+    _recoveryWindowStart = null;
+    _recoveryTriedKeys.clear();
+    _recoveryTriedLabels.clear();
+    _reResolveTriedInWindow = false;
+    _recoveryDeadlineTimer?.cancel();
+    _recoveryDeadlineTimer = null;
+  }
+
+  /// R44：作废在途恢复（手动切内核/换集/refresh/stop/start）。
+  /// 梯子循环在每个 await 后按 _recoveryGen/_gen 校验并退出，
+  /// 其 finally 只在仍是当前代时才复位标志，不误清新状态。
+  void _invalidateRecovery(String why) {
+    _recoveryGen++;
+    _recovering = false;
+    _switchingKernel = false;
+    _pendingFailure = null;
+    _recoveryDeadlineTimer?.cancel();
+    _recoveryDeadlineTimer = null;
+    AppLogger.instance.info('[stage=recovery-invalidated] why=$why',
+        screen: '播放', operation: 'recovery');
+  }
+
+  _PendingFailure? _takePendingFailure(int seq) {
+    final pending = _pendingFailure;
+    if (pending == null) return null;
+    _pendingFailure = null;
+    if (pending.seq != seq) {
+      AppLogger.instance.info(
+          '[stage=recovery-pending-stale] 丢弃旧尝试失败 seq=${pending.seq} '
+          'currentSeq=$seq reason=${pending.reason}',
+          screen: '播放',
+          operation: 'recovery');
+      return null;
+    }
+    return pending;
   }
 
   /// 开始一个新会话并立即打开播放。已有会话先 stop（同一时刻
@@ -200,7 +356,16 @@ class PlayerSession extends ChangeNotifier {
     void Function(String reason)? onPlaybackFailed,
   }) {
     if (active) stop();
+    _sessionSeq++;
     _gen++;
+    _invalidateRecovery('start');
+    _resetRecoveryBudget('start', silent: true);
+    _urlGeneration++;
+    _opening = false;
+    _switchingEpisode = false;
+    _firstFrameSeenThisOpen = false;
+    _userPaused = false;
+    _preparedTransport = _Transport.proxy;
     active = true;
     _line = line;
     this.sessionKey = sessionKey;
@@ -238,6 +403,9 @@ class PlayerSession extends ChangeNotifier {
     _cacheSpeedTimer?.cancel();
     _cacheSpeedTimer =
         Timer.periodic(const Duration(seconds: 1), (_) => _pollCacheSpeed());
+    _stallTimer?.cancel();
+    _stallTimer =
+        Timer.periodic(const Duration(seconds: 2), (_) => _checkStall());
     notifyListeners();
     unawaited(_open(applyIntroSkip: true));
   }
@@ -253,6 +421,9 @@ class PlayerSession extends ChangeNotifier {
     // 迟到事件不得污染状态，与旧版 failedKernel 识别同理）。
     _subs.add(mpv.position.listen((pos) {
       if (kernel != PlayKernel.mpv) return;
+      if (pos > _currentStartAt + const Duration(milliseconds: 500)) {
+        _markFirstFrame(PlayKernel.mpv, pos);
+      }
       _onPosition(pos);
     }));
     _subs.add(mpv.durationStream.listen((d) {
@@ -267,6 +438,10 @@ class PlayerSession extends ChangeNotifier {
     }));
     _subs.add(mpv.bufferingStream.listen((b) {
       if (kernel != PlayKernel.mpv) return;
+      // R44：刚进入 buffering 时重置停滞计时，给满一个停滞窗口。
+      if (b && !buffering && phase == PlayerPhase.playing) {
+        _lastAdvanceAt = DateTime.now();
+      }
       buffering = b;
       if (!b) cacheSpeedBytesPerSec = null;
       notifyListeners();
@@ -303,7 +478,7 @@ class PlayerSession extends ChangeNotifier {
     _subs.add(av.position.listen((pos) {
       if (kernel != PlayKernel.avplayer) return;
       if (pos > _currentStartAt + const Duration(milliseconds: 500)) {
-        _logFirstFrame(PlayKernel.avplayer, pos);
+        _markFirstFrame(PlayKernel.avplayer, pos);
       }
       _onPosition(pos);
       _checkAvCompleted();
@@ -315,6 +490,11 @@ class PlayerSession extends ChangeNotifier {
       final value = c.value;
       if (value.duration > Duration.zero) duration = value.duration;
       buffered = av.buffered;
+      if (value.isBuffering &&
+          !buffering &&
+          phase == PlayerPhase.playing) {
+        _lastAdvanceAt = DateTime.now();
+      }
       buffering = value.isBuffering;
       final size = value.size;
       if (size.width > 0 && size.height > 0) {
@@ -325,6 +505,7 @@ class PlayerSession extends ChangeNotifier {
         phase =
             value.isPlaying ? PlayerPhase.playing : PlayerPhase.paused;
       }
+      _checkAvCompleted();
       _notifyThrottled();
     }));
   }
@@ -339,16 +520,54 @@ class PlayerSession extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _logFirstFrame(PlayKernel kernel, Duration pos) {
-    if (!_firstFrameLogged.add(kernel)) return;
-    final elapsed = _openStartedAt == null
+  /// R44：首帧确认（位置相对 startAt 真实推进 >500ms）。
+  /// 只认当前已布防尝试的内核事件，旧尝试迟到位置不冒充首帧。
+  /// 首帧后以当前位置为推进基线，真实推进 >5s 时在 _onPosition
+  /// 清空恢复预算。
+  void _markFirstFrame(PlayKernel frameKernel, Duration pos) {
+    if (_firstFrameSeenThisOpen || frameKernel != kernel) return;
+    if (_armedAttemptSeq != _attemptSeq) return;
+    _firstFrameSeenThisOpen = true;
+    _progressBaseline = pos;
+    _lastAdvancePos = pos;
+    _lastAdvanceAt = DateTime.now();
+    final elapsed = _kernelOpenStartedAt == null
         ? -1
-        : DateTime.now().difference(_openStartedAt!).inMilliseconds;
+        : DateTime.now().difference(_kernelOpenStartedAt!).inMilliseconds;
     AppLogger.instance.info(
-        '[stage=first-frame] kernel=${kernel.label} pos=${pos.inMilliseconds}ms '
-        'elapsed=${elapsed}ms',
+        '[stage=first-frame] kernel=${frameKernel.label} '
+        'pos=${pos.inMilliseconds}ms elapsed=${elapsed}ms',
         screen: '播放',
         operation: 'playback');
+  }
+
+  /// R44：错误原因脱敏/截断。mpv「Failed to open <完整签名代理
+  /// URL>」类文案绝不原样进错误页/日志（真机截图：签名 URL 铺满
+  /// 横屏错误层）：URL 替换为 host+路径后缀，保留 stage 标签与
+  /// Failed to open 等可诊断词；整体截断到 220 字符。
+  String _sanitizeReason(String reason) {
+    var out = reason.replaceAllMapped(
+      RegExp(r'https?://[^\s\]\)\"\x27]+'),
+      (match) {
+        final uri = Uri.tryParse(match.group(0)!);
+        if (uri == null || uri.host.isEmpty) return '[url]';
+        final segments =
+            uri.pathSegments.where((seg) => seg.isNotEmpty).toList();
+        final tail = segments.isEmpty ? '' : '/${segments.last}';
+        final suffix = tail.length > 40
+            ? '…${tail.substring(tail.length - 39)}'
+            : tail;
+        return '[url ${uri.host}$suffix]';
+      },
+    );
+    // 无 scheme 的签名串（token/sign/auth 等查询残片）一并遮掉。
+    out = out.replaceAll(
+        RegExp(r'(token|sign|auth|key|expires)=[^\s&\]\)]+',
+            caseSensitive: false),
+        r'$1=***');
+    out = out.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (out.length > 220) out = '${out.substring(0, 217)}…';
+    return out;
   }
 
   /// 打开当前集。[forcePrepare] 重新走本地代理准备（刷新/重试）；
@@ -356,6 +575,12 @@ class PlayerSession extends ChangeNotifier {
   /// 否则读 Store 断点；[kernelOverride] 给定时用该内核（刷新保
   /// 当前内核），否则用设置默认内核；[applyIntroSkip] 仅新集打开
   /// 时为 true，刷新/切内核不重复跳片头。
+  ///
+  /// R44：打开失败不再直接进错误层——先跑有界恢复梯子
+  /// （_runRecovery），梯子耗尽才 _finalizeFailure。用户不用点
+  /// 重试；竖屏 00:00 黑缓冲的等待上限 = 梯子窗口 90s，每步
+  /// stage 日志可查。打开进行中又收到刷新/换集时排队最新一次
+  /// （_pendingOpen），在途尝试按 _gen 作废。
   Future<void> _open({
     bool forcePrepare = false,
     Duration? startAtOverride,
@@ -370,16 +595,18 @@ class PlayerSession extends ChangeNotifier {
         kernel: kernelOverride,
         intro: applyIntroSkip,
       );
+      AppLogger.instance.info('[stage=open-queued] 打开进行中，排队下一次打开',
+          screen: '播放', operation: 'playback');
       return;
     }
     _opening = true;
+    // R44：_open 入口复位切换标志，旧版卡死的 _switchingKernel
+    // 不再吞掉后续失败（手动操作已先作废在途恢复）。
+    _switchingKernel = false;
+    final session = _sessionSeq;
     final gen = _gen;
-    _openStartedAt = DateTime.now();
     _outroTriggered = false;
-    _completedHandled = false;
     try {
-      _triedKernels.clear();
-      _firstFrameLogged.clear();
       error = null;
       _prepared = false;
       phase = PlayerPhase.loading;
@@ -390,60 +617,41 @@ class PlayerSession extends ChangeNotifier {
             PlaySettings.instance.kernel, '[stage=prepare-empty] 播放地址为空');
         return;
       }
-      // P03：Swift 安全链前置，把 m3u8/分片/KEY 改写为本地 http（trust-all）。
-      // 只准备一次，内核切换复用同一份 PreparedPlay；刷新/错误重试时
-      // forcePrepare 重新走一遍代理准备（刷新代理 header 快照）。
-      if (forcePrepare) _preparedPlay = null;
-      try {
-        // R43 离线下载：本地文件不走 Swift 代理准备，直接喂内核。
-        if (line.url.startsWith('file://') || line.url.startsWith('/')) {
-          _preparedPlay ??= PreparedPlay(url: line.url);
-        } else {
-          _preparedPlay ??= await CatBridge.instance
-              .prepare(line.url, line.headers)
-              .timeout(const Duration(seconds: 10));
-        }
-      } catch (e) {
-        // prepare 失败与内核无关，绝不拿它去触发切内核（旧版会把
-        // prepared=null 的二次失败吞在 _switchingKernel 里无限转圈）。
-        if (gen == _gen) {
-          _finalizeFailure(PlaySettings.instance.kernel,
-              '[stage=prepare] 播放地址准备失败：$e');
-        }
-        return;
-      }
-      if (gen != _gen || !active) return;
-      final prepared = _preparedPlay!;
-      final preparedUri = Uri.tryParse(prepared.url);
-      AppLogger.instance.info(
-          '[stage=prepared] proxied=${prepared.proxied} '
-          'host=${preparedUri?.host ?? '?'} '
-          'headerKeys=${prepared.headers.keys.join(',')}',
-          screen: '播放',
-          operation: 'playback');
       final resume = startAtOverride ??
           Duration(seconds: (_store?.resumePosition(sessionKey) ?? 0).toInt());
       final targetKernel = kernelOverride ?? PlaySettings.instance.kernel;
-      _triedKernels.add(targetKernel);
-      // 换集/刷新时旧内核可能还在出声（尤其默认内核与当前内核
-      // 不同时），打开前先停掉两边，杜绝双路音频叠播。
-      _safety?.dispose();
+      final transport = _isFileLine ? _Transport.file : _Transport.proxy;
       try {
-        await _mpv?.stop();
-      } catch (_) {}
-      try {
-        await _av?.stop();
-      } catch (_) {}
-      if (gen != _gen || !active) return;
-      try {
-        await _openWithKernel(targetKernel, resume);
+        final seq = await _attemptOpen(
+          target: targetKernel,
+          startAt: resume,
+          transport: transport,
+          forcePrepare: forcePrepare,
+          session: session,
+          gen: gen,
+        );
+        if (session != _sessionSeq || gen != _gen || !active) return;
+        if (error != null) return;
+        final pending = _takePendingFailure(seq);
+        if (pending != null) {
+          await _runRecovery(
+              reason: pending.reason, pos: pending.pos, failed: pending.kernel);
+          return;
+        }
+      } on _StaleOpen {
+        AppLogger.instance.info('[stage=open-stale] 打开已被新操作作废',
+            screen: '播放', operation: 'playback');
+        return;
       } catch (e) {
-        if (gen != _gen || !active) return;
-        await _handleKernelFailure(e.toString(), resume,
-            failedKernel: targetKernel);
+        if (session != _sessionSeq || gen != _gen || !active) return;
+        if (error != null) return;
+        await _runRecovery(
+            reason: e.toString(), pos: resume, failed: targetKernel);
         return;
       }
-      if (gen != _gen || !active || error != null) return;
+      if (session != _sessionSeq || gen != _gen || !active || error != null) {
+        return;
+      }
       // R43 片头自动跳过：断点在片头结束点之前才跳；已看过片头
       // （断点在标记之后）不回跳。只在新集打开时执行一次。
       if (applyIntroSkip) {
@@ -458,33 +666,155 @@ class PlayerSession extends ChangeNotifier {
         }
       }
     } finally {
-      _opening = false;
-      final pending = _pendingOpen;
-      _pendingOpen = null;
-      if (pending != null && active) {
-        unawaited(_open(
-          forcePrepare: pending.forcePrepare,
-          startAtOverride: pending.startAt,
-          kernelOverride: pending.kernel,
-          applyIntroSkip: pending.intro,
-        ));
+      // 旧会话的 _open 收尾不得动新会话的标志/队列。
+      if (session == _sessionSeq) {
+        _opening = false;
+        final pending = _pendingOpen;
+        _pendingOpen = null;
+        if (pending != null && active) {
+          unawaited(_open(
+            forcePrepare: pending.forcePrepare,
+            startAtOverride: pending.startAt,
+            kernelOverride: pending.kernel,
+            applyIntroSkip: pending.intro,
+          ));
+        }
       }
     }
   }
 
-  /// 用指定内核打开（失败时抛错，由 _open / _handleKernelFailure 接住）。
-  Future<void> _openWithKernel(PlayKernel targetKernel, Duration startAt) async {
+  /// R44：一次打开尝试（手动打开与恢复梯子共用）：有界停双内核 →
+  /// 按 transport 准备（proxy/direct/file）→ 内核打开并布防看门狗。
+  /// 尝试的 (kernel,transport,urlGeneration) 记入已试集合，梯子
+  /// 据此去重。失败抛错（原因已带 stage），被新操作作废抛
+  /// _StaleOpen。返回尝试序号 seq。
+  Future<int> _attemptOpen({
+    required PlayKernel target,
+    required Duration startAt,
+    required _Transport transport,
+    required bool forcePrepare,
+    required int session,
+    required int gen,
+  }) async {
+    final seq = ++_attemptSeq;
+    final mpv = _mpv;
+    final av = _av;
+    final safety = _safety;
+    if (mpv == null || av == null || safety == null) {
+      throw '[stage=open] 内核未初始化';
+    }
+    bool stale() => session != _sessionSeq || gen != _gen || !active;
+    _recoveryTriedKeys.add(_attemptKey(target, transport));
+    _completedHandled = false;
+    _firstFrameSeenThisOpen = false;
+    _progressBaseline = startAt;
+    _lastAdvancePos = startAt;
+    _lastAdvanceAt = DateTime.now();
+    _userPaused = false;
+    _prepared = false;
+    phase = PlayerPhase.loading;
+    notifyListeners();
+    // 换集/刷新/恢复时旧内核可能还在出声，打开前有界停掉两边，
+    // 杜绝双路音频叠播；任一 stop 挂起最多等 2s 不阻塞梯子。
+    safety.dispose();
+    await Future.wait(<Future<void>>[
+      _bounded('mpv-stop', mpv.stop(), AppConfig.playKernelStopTimeout),
+      _bounded('avplayer-stop', av.stop(), AppConfig.playKernelStopTimeout),
+    ]);
+    if (stale()) throw const _StaleOpen();
+    final line = _line;
+    if (line == null || line.url.isEmpty) {
+      throw '[stage=prepare-empty] 播放地址为空';
+    }
+    // P03 安全链：proxy 把 m3u8/分片/KEY 改写为本地 http；
+    // direct（forceDirect）跳过代理改写、直连真实地址（梯子第
+    // 3 步，代理层本身坏掉时的逃生口）；file 离线文件不走代理。
+    if (forcePrepare ||
+        _preparedPlay == null ||
+        _preparedTransport != transport) {
+      try {
+        if (transport == _Transport.file) {
+          _preparedPlay = PreparedPlay(url: line.url);
+        } else {
+          _preparedPlay = await CatBridge.instance
+              .prepare(line.url, line.headers,
+                  forceDirect: transport == _Transport.direct)
+              .timeout(const Duration(seconds: 10));
+        }
+      } catch (e) {
+        throw '[stage=prepare] 播放地址准备失败 '
+            'transport=${transport.label}：${_sanitizeReason(e.toString())}';
+      }
+      _preparedTransport = transport;
+      // 代理不可用时 prepare 降级直连：proxy 与 direct 实际同路，
+      // 把 direct 组合也记为已试，梯子不白跑一遍相同尝试。
+      final preparedNow = _preparedPlay!;
+      if (transport == _Transport.proxy &&
+          !preparedNow.proxied &&
+          preparedNow.url == line.url) {
+        _recoveryTriedKeys.add(_attemptKey(target, _Transport.direct));
+      }
+      if (transport == _Transport.direct && preparedNow.proxied) {
+        AppLogger.instance.warn(
+            '[stage=prepare-direct-ignored] forceDirect 仍返回代理地址',
+            screen: '播放',
+            operation: 'playback');
+      }
+    }
+    if (stale()) throw const _StaleOpen();
+    final prepared = _preparedPlay!;
+    final preparedUri = Uri.tryParse(prepared.url);
+    AppLogger.instance.info(
+        '[stage=prepared] transport=${transport.label} '
+        'actualTransport=${prepared.transport} reason=${prepared.reason} '
+        'proxied=${prepared.proxied} host=${preparedUri?.host ?? '?'} '
+        'headerKeys=${prepared.headers.keys.join(',')}',
+        screen: '播放',
+        operation: 'playback');
+    await _openWithKernel(
+      target,
+      startAt,
+      seq: seq,
+      mpv: mpv,
+      av: av,
+      safety: safety,
+      session: session,
+      gen: gen,
+    );
+    return seq;
+  }
+
+  /// 用指定内核打开（失败时抛错，由 _open / 恢复梯子接住）。
+  /// R44：看门狗在真正 open 之前布防，截止以 kernel-open 时刻
+  /// 为基准；open 本身的超时按基础预算剩余时间算，不再叠加。
+  Future<void> _openWithKernel(
+    PlayKernel targetKernel,
+    Duration startAt, {
+    required int seq,
+    required MediaKitController mpv,
+    required AvPlayerController av,
+    required NativeHlsSafety safety,
+    required int session,
+    required int gen,
+  }) async {
     kernel = targetKernel;
     _currentStartAt = startAt;
     position = startAt;
     final prepared = _preparedPlay;
     if (prepared == null) throw '[stage=prepare] 播放地址尚未准备好';
+    final openStartedAt = DateTime.now();
+    _kernelOpenStartedAt = openStartedAt;
+    _armedAttemptSeq = seq;
     AppLogger.instance.info(
         '[stage=kernel-open] kernel=${targetKernel.label} '
-        'startAt=${startAt.inSeconds}s proxied=${prepared.proxied}',
+        'startAt=${startAt.inSeconds}s transport=${_preparedTransport.label} '
+        'proxied=${prepared.proxied} attemptSeq=$seq '
+        'plannedBase=${AppConfig.playFirstFrameTimeout.inSeconds}s '
+        'plannedExtended=${(AppConfig.playFirstFrameTimeout + AppConfig.playFirstFrameActivityExtension).inSeconds}s',
         screen: '播放',
         operation: 'playback');
     notifyListeners();
+    bool stale() => session != _sessionSeq || gen != _gen || !active;
     if (targetKernel == PlayKernel.mpv) {
       // MPV 初始化兜底（Q2/P01）：若启动期 MediaKit.ensureInitialized() 失败，
       // 这里在真正播放前再尝试一次。media_kit 内部幂等，重复调用安全。
@@ -497,135 +827,521 @@ class PlayerSession extends ChangeNotifier {
           operation: 'mpv',
         );
       }
-      await _mpv!
+      // 看门狗先于 open 布防：open 挂起也能按预算报失败进梯子。
+      safety.watch(
+        startAt: startAt,
+        startedAt: openStartedAt,
+        onFirstFrame: () {
+          if (seq == _attemptSeq) {
+            _markFirstFrame(PlayKernel.mpv, mpv.lastPosition);
+          }
+        },
+        onFailure: (reason, pos) {
+          if (seq != _attemptSeq) {
+            AppLogger.instance.info(
+                '[stage=kernel-stale-error] 忽略旧尝试 MPV 失败 seq=$seq：'
+                '${_sanitizeReason(reason)}',
+                screen: '播放',
+                operation: 'recovery');
+            return;
+          }
+          unawaited(_handleKernelFailure(reason, pos,
+              failedKernel: PlayKernel.mpv));
+        },
+      );
+      final remaining = openStartedAt
+          .add(AppConfig.playFirstFrameTimeout)
+          .difference(DateTime.now());
+      await mpv
           .open(prepared, startAt: startAt)
-          .timeout(AppConfig.playFirstFrameTimeout, onTimeout: () {
+          .timeout(remaining.isNegative ? Duration.zero : remaining,
+              onTimeout: () {
         throw TimeoutException(
             '[stage=mpv-open-timeout] '
-            '${AppConfig.playFirstFrameTimeout.inSeconds}s 未完成 open');
+            'planned=${AppConfig.playFirstFrameTimeout.inSeconds}s '
+            'elapsed=${DateTime.now().difference(openStartedAt).inMilliseconds}ms '
+            '未完成 open');
       });
-      if (!active) return;
+      if (stale()) {
+        await _bounded(
+            'mpv-stop', mpv.stop(), AppConfig.playKernelStopTimeout);
+        throw const _StaleOpen();
+      }
       if (error != null) {
-        await _mpv!.stop();
+        await _bounded(
+            'mpv-stop', mpv.stop(), AppConfig.playKernelStopTimeout);
         return;
       }
       _prepared = true;
       phase = PlayerPhase.playing;
       notifyListeners();
-      _safety!.watch(
-        startAt: startAt,
-        onFirstFrame: () => _logFirstFrame(PlayKernel.mpv, _mpv!.lastPosition),
-        onFailure: (reason, pos) =>
-            _handleKernelFailure(reason, pos, failedKernel: PlayKernel.mpv),
-      );
-      if (rate != 1.0) await _mpv!.setRate(rate);
+      if (rate != 1.0) {
+        await _bounded(
+            'mpv-rate', mpv.setRate(rate), AppConfig.playKernelStopTimeout);
+      }
       unawaited(_fetchCodecs());
     } else {
-      await _av!.open(prepared, startAt: startAt);
-      if (!active) return;
+      // AVPlayer 看门狗在控制器内部 open 入口布防（先于释放旧
+      // controller），预算基准同样传 kernel-open 时刻。
+      await av.open(prepared, startAt: startAt, openStartedAt: openStartedAt);
+      if (stale()) {
+        await _bounded(
+            'avplayer-stop', av.stop(), AppConfig.playKernelStopTimeout);
+        throw const _StaleOpen();
+      }
       if (error != null) {
-        await _av!.stop();
+        await _bounded(
+            'avplayer-stop', av.stop(), AppConfig.playKernelStopTimeout);
         return;
       }
       _prepared = true;
       phase = PlayerPhase.playing;
       notifyListeners();
       AppLogger.instance.info(
-          '[stage=kernel-open-ok] kernel=${targetKernel.label} initialize 已返回，等待首帧',
+          '[stage=kernel-open-ok] kernel=${targetKernel.label} initialize 已返回，等待首帧 '
+          'elapsed=${DateTime.now().difference(openStartedAt).inMilliseconds}ms',
           screen: '播放',
           operation: 'playback');
-      if (rate != 1.0) await _av!.setPlaybackSpeed(rate);
+      if (rate != 1.0) {
+        await _bounded('avplayer-rate', av.setPlaybackSpeed(rate),
+            AppConfig.playKernelStopTimeout);
+      }
     }
   }
 
+  /// 梯子耗尽/无可用步时的最终失败：错误层只展示脱敏截断后的
+  /// reason（保留 stage 与 Failed to open，不铺签名 URL），日志
+  /// 带 tried 列表与窗口耗时。有界停双内核，防错误层后迟到出声。
   void _finalizeFailure(PlayKernel failedKernel, String reason) {
     if (!active || error != null) return;
+    final clean = _sanitizeReason(reason);
+    final elapsedMs = _recoveryWindowStart == null
+        ? -1
+        : DateTime.now().difference(_recoveryWindowStart!).inMilliseconds;
     AppLogger.instance.warn(
         '[stage=playback-failed] kernel=${failedKernel.label} '
-        'tried=${_triedKernels.map((k) => k.label).join(',')} reason=$reason',
+        'attempts=$_recoveryAttempts/${AppConfig.playRecoveryMaxAttempts} '
+        'windowElapsed=${elapsedMs}ms '
+        'tried=[${_recoveryTriedLabels.join(',')}] reason=$clean',
         screen: '播放',
         operation: 'playback');
+    _recoveryDeadlineTimer?.cancel();
+    _recoveryDeadlineTimer = null;
+    _recovering = false;
+    _switchingKernel = false;
+    _pendingFailure = null;
     _prepared = false;
-    error = '播放失败：$reason';
+    error = '播放失败：$clean';
     phase = PlayerPhase.error;
     notifyListeners();
+    final mpv = _mpv;
+    final av = _av;
+    _safety?.dispose();
+    unawaited(Future.wait(<Future<void>>[
+      _bounded('mpv-stop', mpv?.stop(), AppConfig.playKernelStopTimeout),
+      _bounded(
+          'avplayer-stop', av?.stop(), AppConfig.playKernelStopTimeout),
+    ]));
   }
 
-  /// 某内核播放失败：按设置决定真切换另一内核（从失败位置续播），
-  /// 或两个内核都试过/开关关闭 → 进错误态。
-  ///
-  /// R42 状态机修复（原样保留）：旧版第二内核同步打开失败时，
-  /// catch 里递归调用本函数，但 _switchingKernel 仍为 true，
-  /// 递归被直接吞掉，最终无错误页、无日志、黑屏无限转圈。
-  /// 现改为：切换前先把另一内核记入 _triedKernels，切换尝试的
-  /// 失败直接 _finalizeFailure；切换期间旧内核的迟到错误按
-  /// failedKernel 识别并忽略，不误杀正在打开的新内核。
+  /// 内核失败事件入口（看门狗/错误流/早期 EOF/停滞）。
+  /// 打开或恢复进行中收到的失败先挂起（_pendingFailure），由
+  /// 正在执行的打开/梯子循环取走，避免并发抢状态机；旧内核
+  /// 迟到错误按 failedKernel 识别忽略。最终都进有界恢复梯子，
+  /// 错误层只在梯子耗尽后出现，用户不用点重试。
   Future<void> _handleKernelFailure(String reason, Duration pos,
       {PlayKernel? failedKernel}) async {
     if (!active || error != null) return;
     final failed = failedKernel ?? kernel;
-    if (_switchingKernel) {
-      if (failed != kernel) {
-        AppLogger.instance.info(
-            '[stage=kernel-stale-error] 忽略旧内核 ${failed.label} 迟到错误：$reason',
-            screen: '播放',
-            operation: 'kernel-switch');
-        return;
-      }
-      _switchingKernel = false;
-      _finalizeFailure(failed, reason);
-      return;
-    }
     if (failed != kernel) {
       AppLogger.instance.info(
-          '[stage=kernel-stale-error] 忽略非当前内核 ${failed.label} 错误：$reason',
+          '[stage=kernel-stale-error] 忽略非当前内核 ${failed.label} 错误：'
+          '${_sanitizeReason(reason)}',
           screen: '播放',
-          operation: 'kernel-switch');
+          operation: 'recovery');
       return;
     }
-    final settings = PlaySettings.instance;
-    if (settings.autoSwitchKernel && !_triedKernels.contains(failed.other)) {
-      final other = failed.other;
-      _switchingKernel = true;
-      _triedKernels.add(other);
-      AppLogger.instance.warn(
-          '[stage=kernel-switch] ${failed.label} → ${other.label}（$reason）',
-          screen: '播放',
-          operation: 'kernel-switch');
-      _toast('${failed.label} 播放失败，正在切换到 ${other.label}…');
-      // 停掉失败的内核：MPV 停播后可复用；AVPlayer 下次 open 时内部释放。
-      try {
-        if (failed == PlayKernel.mpv) {
-          _safety?.dispose();
-          await _mpv?.stop();
-        } else {
-          await _av?.stop();
-        }
-      } catch (e) {
-        AppLogger.instance.warn('停掉失败内核 ${failed.label} 异常: $e',
-            screen: '播放', operation: 'kernel-switch');
-      }
-      if (!active) {
-        _switchingKernel = false;
+    if (_recovering || _opening) {
+      // 新尝试尚未布防（stop/prepare 阶段）时到达的错误属于旧
+      // 尝试，忽略之，否则新打开成功后会被误触发一轮恢复。
+      if (_armedAttemptSeq != _attemptSeq) {
+        AppLogger.instance.info(
+            '[stage=kernel-stale-error] 忽略未布防阶段的旧尝试错误：'
+            '${_sanitizeReason(reason)}',
+            screen: '播放',
+            operation: 'recovery');
         return;
       }
-      _prepared = false;
-      phase = PlayerPhase.loading;
-      notifyListeners();
-      try {
-        await _openWithKernel(other, pos);
-        AppLogger.instance.info(
-            '[stage=kernel-switch-open-ok] kernel=${other.label}，等待首帧',
-            screen: '播放',
-            operation: 'kernel-switch');
-      } catch (e) {
-        if (active) _finalizeFailure(other, e.toString());
-      } finally {
-        _switchingKernel = false;
-      }
+      _pendingFailure =
+          (reason: reason, pos: pos, kernel: failed, seq: _attemptSeq);
+      AppLogger.instance.info(
+          '[stage=recovery-pending] 打开/恢复进行中，挂起失败待处理：'
+          '${_sanitizeReason(reason)}',
+          screen: '播放',
+          operation: 'recovery');
       return;
     }
-    _finalizeFailure(failed, reason);
+    await _runRecovery(reason: reason, pos: pos, failed: failed);
+  }
+
+  /// R44 有界自动恢复梯子。每集一个恢复窗口：自动尝试
+  /// ≤[AppConfig.playRecoveryMaxAttempts]、总时长
+  /// ≤[AppConfig.playRecoveryTotalTimeout]、退避首步 0.8s 其后
+  /// 2s、同一 (kernel,transport,urlGeneration) 不重复。顺序：
+  /// 1 当前内核代理重试 → 2 重新解析当前集+当前内核代理 →
+  /// 3 MPV 直连（forceDirect，仅 MPV；当前非 MPV 时受自动切
+  /// 内核设置约束）→ 4 另一内核代理（尊重 autoSwitchKernel；
+  /// AVPlayer 只在格式可判定适合或无法判定时尝试，日志说明）。
+  /// file:// 只同内核重开一次，不走代理/直连。尝试 open 成功
+  /// 后返回等待首帧：首帧后推进 >5s 清预算；再失败（看门狗/
+  /// 错误/停滞/早期 EOF）重新进入本函数续跑同一窗口。手动
+  /// refresh/切内核/换集/stop 作废在途恢复。
+  Future<void> _runRecovery({
+    required String reason,
+    required Duration pos,
+    required PlayKernel failed,
+  }) async {
+    if (!active || error != null) return;
+    if (_recovering) {
+      AppLogger.instance.info(
+          '[stage=recovery-busy] 恢复进行中，忽略并发失败：'
+          '${_sanitizeReason(reason)}',
+          screen: '播放',
+          operation: 'recovery');
+      return;
+    }
+    final session = _sessionSeq;
+    final gen = _gen;
+    final rGen = ++_recoveryGen;
+    bool stale() =>
+        session != _sessionSeq || gen != _gen || rGen != _recoveryGen || !active;
+    _recovering = true;
+    _switchingKernel = true;
+    var resumePos = pos > Duration.zero ? pos : position;
+    if (resumePos < Duration.zero) resumePos = Duration.zero;
+    var lastReason = reason;
+    var failedKernel = failed;
+    try {
+      _ensureRecoveryWindow(session, gen);
+      if (_recoveryAttempts == 0) _toast('播放中断，正在自动恢复…');
+      while (true) {
+        if (stale() || error != null) return;
+        final windowElapsed = _recoveryWindowStart == null
+            ? Duration.zero
+            : DateTime.now().difference(_recoveryWindowStart!);
+        if (_recoveryAttempts >= AppConfig.playRecoveryMaxAttempts ||
+            windowElapsed >= AppConfig.playRecoveryTotalTimeout) {
+          _finalizeFailure(
+              failedKernel,
+              '$lastReason（自动恢复已达上限 '
+              'attempts=$_recoveryAttempts '
+              'elapsed=${windowElapsed.inSeconds}s）');
+          return;
+        }
+        final candidate = _nextRecoveryCandidate();
+        if (candidate == null) {
+          _finalizeFailure(failedKernel, lastReason);
+          return;
+        }
+        if (candidate.reResolve) _reResolveTriedInWindow = true;
+        final backoff = _recoveryAttempts == 0
+            ? AppConfig.playRecoveryFirstBackoff
+            : AppConfig.playRecoveryBackoff;
+        _recoveryAttempts++;
+        _recoveryTriedLabels.add(candidate.label);
+        AppLogger.instance.warn(
+            '[stage=recovery-attempt] '
+            'attempt=$_recoveryAttempts/${AppConfig.playRecoveryMaxAttempts} '
+            'step=${candidate.label} backoff=${backoff.inMilliseconds}ms '
+            'windowElapsed=${windowElapsed.inMilliseconds}ms '
+            'resumePos=${resumePos.inSeconds}s '
+            'reason=${_sanitizeReason(lastReason)}',
+            screen: '播放',
+            operation: 'recovery');
+        if (candidate.kernel != kernel) {
+          _toast('${kernel.label} 播放失败，正在切换到 '
+              '${candidate.kernel.label}…');
+        }
+        _prepared = false;
+        phase = PlayerPhase.loading;
+        notifyListeners();
+        await Future<void>.delayed(backoff);
+        if (stale() || error != null) return;
+        try {
+          if (candidate.reResolve) {
+            final ok = await _reResolveCurrent('recovery');
+            if (stale() || error != null) return;
+            if (!ok) throw '[stage=re-resolve] 重新解析当前集失败';
+          }
+          final seq = await _attemptOpen(
+            target: candidate.kernel,
+            startAt: resumePos,
+            transport: candidate.transport,
+            forcePrepare: true,
+            session: session,
+            gen: gen,
+          );
+          if (stale() || error != null) return;
+          final pending = _takePendingFailure(seq);
+          if (pending != null) {
+            lastReason = pending.reason;
+            failedKernel = pending.kernel;
+            if (pending.pos > Duration.zero) resumePos = pending.pos;
+            continue;
+          }
+          AppLogger.instance.info(
+              '[stage=recovery-open-ok] attempt=$_recoveryAttempts '
+              'step=${candidate.label}，等待首帧',
+              screen: '播放',
+              operation: 'recovery');
+          return;
+        } on _StaleOpen {
+          return;
+        } catch (e) {
+          if (stale() || error != null) return;
+          lastReason = e.toString();
+          failedKernel = candidate.kernel;
+          AppLogger.instance.warn(
+              '[stage=recovery-attempt-failed] '
+              'attempt=$_recoveryAttempts step=${candidate.label} '
+              'reason=${_sanitizeReason(lastReason)}',
+              screen: '播放',
+              operation: 'recovery');
+          continue;
+        }
+      }
+    } finally {
+      if (rGen == _recoveryGen) {
+        _recovering = false;
+        _switchingKernel = false;
+      }
+    }
+  }
+
+  /// 恢复窗口计时：首次失败时开窗，90s 到期仍未恢复（loading/
+  /// buffering/无首帧）则 finalize，黑缓冲等待有明确上限；
+  /// 已在正常播放（playing 且不 buffering 且有首帧）不误杀，
+  /// 预算靠推进 >5s 清空。手动操作递增 _gen 使旧计时失效。
+  void _ensureRecoveryWindow(int session, int gen) {
+    if (_recoveryWindowStart != null) return;
+    _recoveryWindowStart = DateTime.now();
+    AppLogger.instance.info(
+        '[stage=recovery-window-start] '
+        'maxAttempts=${AppConfig.playRecoveryMaxAttempts} '
+        'totalBudget=${AppConfig.playRecoveryTotalTimeout.inSeconds}s',
+        screen: '播放',
+        operation: 'recovery');
+    _recoveryDeadlineTimer?.cancel();
+    _recoveryDeadlineTimer = Timer(AppConfig.playRecoveryTotalTimeout, () {
+      if (session != _sessionSeq || gen != _gen || !active) return;
+      if (error != null) return;
+      if (phase == PlayerPhase.playing &&
+          !buffering &&
+          _firstFrameSeenThisOpen) {
+        AppLogger.instance.info(
+            '[stage=recovery-deadline-passed] 已恢复播放，不 finalize',
+            screen: '播放',
+            operation: 'recovery');
+        return;
+      }
+      AppLogger.instance.warn(
+          '[stage=recovery-deadline] 自动恢复超过 '
+          '${AppConfig.playRecoveryTotalTimeout.inSeconds}s，'
+          'attempts=$_recoveryAttempts phase=$phase buffering=$buffering',
+          screen: '播放',
+          operation: 'recovery');
+      _finalizeFailure(kernel,
+          '[stage=recovery-deadline] 自动恢复超时（${AppConfig.playRecoveryTotalTimeout.inSeconds}s）');
+    });
+  }
+
+  /// 按梯子顺序取下一个未试候选；无可用步返回 null（finalize）。
+  _RecoveryCandidate? _nextRecoveryCandidate() {
+    final current = kernel;
+    if (_isFileLine) {
+      // 离线文件：只同内核重开一次，不走代理/直连重复尝试。
+      if (_recoveryTriedKeys.contains(_attemptKey(current, _Transport.file))) {
+        return null;
+      }
+      return (
+        kernel: current,
+        transport: _Transport.file,
+        reResolve: false,
+        label: _attemptLabel(current, _Transport.file),
+      );
+    }
+    final autoSwitch = PlaySettings.instance.autoSwitchKernel;
+    final candidates = <_RecoveryCandidate>[
+      (
+        kernel: current,
+        transport: _Transport.proxy,
+        reResolve: false,
+        label: _attemptLabel(current, _Transport.proxy),
+      ),
+      if (episodeContext != null &&
+          currentEpisodePos >= 0 &&
+          !_reResolveTriedInWindow)
+        (
+          kernel: current,
+          transport: _Transport.proxy,
+          reResolve: true,
+          label: '${current.label}/proxy/re-resolve',
+        ),
+      if (current == PlayKernel.mpv || autoSwitch)
+        (
+          kernel: PlayKernel.mpv,
+          transport: _Transport.direct,
+          reResolve: false,
+          label: _attemptLabel(PlayKernel.mpv, _Transport.direct),
+        ),
+      if (autoSwitch && _avSuitabilityAllows(current.other))
+        (
+          kernel: current.other,
+          transport: _Transport.proxy,
+          reResolve: false,
+          label: _attemptLabel(current.other, _Transport.proxy),
+        ),
+    ];
+    for (final candidate in candidates) {
+      if (candidate.reResolve) return candidate;
+      if (!_recoveryTriedKeys
+          .contains(_attemptKey(candidate.kernel, candidate.transport))) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  /// 另一内核为 AVPlayer 时的格式判定：m3u8/mp4/mov 等可判定
+  /// 适合才试；mkv/avi/flv 等可判定不适合则跳过并日志；无后缀
+  /// 无法判断时允许尝试并日志说明。另一内核为 MPV 恒允许。
+  bool _avSuitabilityAllows(PlayKernel other) {
+    if (other != PlayKernel.avplayer) return true;
+    final url = (_line?.url ?? '').toLowerCase();
+    final path = Uri.tryParse(url)?.path ?? url;
+    const suitable = <String>[
+      '.m3u8',
+      '.mp4',
+      '.mov',
+      '.m4v',
+      '.mp3',
+      '.aac',
+      '.m4a',
+    ];
+    const unsuitable = <String>[
+      '.mkv',
+      '.avi',
+      '.flv',
+      '.wmv',
+      '.rmvb',
+      '.ts',
+      '.mpg',
+      '.mpeg',
+      '.webm',
+      '.ogv',
+    ];
+    if (suitable.any(path.endsWith) || url.contains('.m3u8')) return true;
+    if (unsuitable.any(path.endsWith)) {
+      AppLogger.instance.info(
+          '[stage=recovery-skip-avplayer] 格式不适合 AVPlayer，跳过切内核步',
+          screen: '播放',
+          operation: 'recovery');
+      return false;
+    }
+    AppLogger.instance.info(
+        '[stage=recovery-avplayer-unknown-format] 无法判断格式，尝试 AVPlayer',
+        screen: '播放',
+        operation: 'recovery');
+    return true;
+  }
+
+  /// R44：重新解析当前集（refresh/梯子第 2 步共用）。静默解析，
+  /// 成功更新 _line/sessionKey/episodeName 并递增 urlGeneration；
+  /// 失败/无上下文/离线文件返回 false，调用方退回旧 URL。
+  /// 日志只记 host，不记签名 URL。
+  Future<bool> _reResolveCurrent(String why) async {
+    final ctx = episodeContext;
+    final pos = currentEpisodePos;
+    if (_isFileLine) {
+      AppLogger.instance.info(
+          '[stage=re-resolve] skip why=$why reason=file',
+          screen: '播放',
+          operation: 'recovery');
+      return false;
+    }
+    if (ctx == null || pos < 0 || pos >= ctx.episodes.length) {
+      AppLogger.instance.info(
+          '[stage=re-resolve] skip why=$why reason=no-context pos=$pos',
+          screen: '播放',
+          operation: 'recovery');
+      return false;
+    }
+    final session = _sessionSeq;
+    final gen = _gen;
+    try {
+      final result = await ctx
+          .resolve(pos, silent: true)
+          .timeout(AppConfig.detailRetryTimeout);
+      if (session != _sessionSeq || gen != _gen || !active) {
+        AppLogger.instance.info(
+            '[stage=re-resolve] stale why=$why pos=$pos',
+            screen: '播放',
+            operation: 'recovery');
+        return false;
+      }
+      if (result == null || result.url.isEmpty) {
+        AppLogger.instance.warn(
+            '[stage=re-resolve] fail why=$why pos=$pos，退回旧 URL',
+            screen: '播放',
+            operation: 'recovery');
+        return false;
+      }
+      _line = result;
+      _urlGeneration++;
+      sessionKey = ctx.sessionKeyFor(pos);
+      episodeName = ctx.episodes[pos].name;
+      _preparedPlay = null;
+      AppLogger.instance.info(
+          '[stage=re-resolve] ok why=$why pos=$pos '
+          'host=${Uri.tryParse(result.url)?.host ?? '?'} '
+          'urlGeneration=$_urlGeneration',
+          screen: '播放',
+          operation: 'recovery');
+      notifyListeners();
+      return true;
+    } catch (e) {
+      AppLogger.instance.warn(
+          '[stage=re-resolve] fail why=$why pos=$pos '
+          'error=${_sanitizeReason(e.toString())}，退回旧 URL',
+          screen: '播放',
+          operation: 'recovery');
+      return false;
+    }
+  }
+
+  /// R44 中途停滞：首帧后 playing 且 buffering、位置连续
+  /// [AppConfig.playStallTimeout] 不推进 → 走恢复梯子从当前
+  /// 位置续播。暂停/拖动（seek 重置计时）/loading/错误/恢复中
+  /// 不触发；离线文件不触发。触发后重置计时防连环。
+  void _checkStall() {
+    if (!active || error != null || _recovering || _opening) return;
+    if (!_prepared || !_firstFrameSeenThisOpen || _userPaused) return;
+    if (phase != PlayerPhase.playing || !buffering || _isFileLine) return;
+    final last = _lastAdvanceAt;
+    if (last == null) return;
+    if (DateTime.now().difference(last) < AppConfig.playStallTimeout) return;
+    _lastAdvanceAt = DateTime.now();
+    AppLogger.instance.warn(
+        '[stage=stall-recover] kernel=${kernel.label} '
+        'pos=${position.inSeconds}s duration=${duration.inSeconds}s '
+        'buffered=${buffered.inSeconds}s buffering=$buffering '
+        'stall=${AppConfig.playStallTimeout.inSeconds}s',
+        screen: '播放',
+        operation: 'recovery');
+    unawaited(_handleKernelFailure(
+        '[stage=stall] 位置 ${AppConfig.playStallTimeout.inSeconds}s 不推进',
+        position,
+        failedKernel: kernel));
   }
 
   /// 续播记忆（P02）：进度统一写 Store；同一进度节流回写
@@ -634,6 +1350,22 @@ class PlayerSession extends ChangeNotifier {
   void _onPosition(Duration pos) {
     if (!active) return;
     position = pos;
+    // R44：位置真实推进追踪（停滞判定）+ 首帧后推进 >5s 清空
+    // 恢复预算（本集已证明能播，后续故障重新给满梯子）。
+    if (pos > _lastAdvancePos + const Duration(milliseconds: 300)) {
+      _lastAdvancePos = pos;
+      _lastAdvanceAt = DateTime.now();
+    }
+    if (_firstFrameSeenThisOpen &&
+        pos > _progressBaseline + const Duration(seconds: 5) &&
+        (_recoveryAttempts > 0 || _recoveryTriedKeys.isNotEmpty)) {
+      AppLogger.instance.info(
+          '[stage=recovery-budget-clear] 首帧后推进 '
+          '${(pos - _progressBaseline).inSeconds}s，清预算',
+          screen: '播放',
+          operation: 'recovery');
+      _resetRecoveryBudget('progress', silent: true);
+    }
     _store?.updateProgress(sessionKey, pos.inSeconds.toDouble());
     _lastPositionSeconds = pos.inSeconds.toDouble();
     final now = DateTime.now();
@@ -669,12 +1401,22 @@ class PlayerSession extends ChangeNotifier {
   }
 
   void _checkAvCompleted() {
-    if (duration <= Duration.zero || _completedHandled) return;
+    if (duration <= Duration.zero || _completedHandled || error != null) {
+      return;
+    }
+    if (!_prepared || kernel != PlayKernel.avplayer) return;
     final c = _av?.controller;
     if (c == null) return;
-    if (!c.value.isPlaying &&
-        position >= duration - const Duration(milliseconds: 500) &&
-        position > _currentStartAt + const Duration(seconds: 1)) {
+    final value = c.value;
+    if (value.isPlaying || _userPaused || _recovering || _opening) return;
+    if (position <= _currentStartAt + const Duration(seconds: 1)) return;
+    if (position >= duration - const Duration(milliseconds: 500)) {
+      _onCompleted();
+    } else if (_firstFrameSeenThisOpen &&
+        !value.isBuffering &&
+        position < duration - AppConfig.playEarlyCompletedMargin) {
+      // R44：AVPlayer 无 completed 事件，isPlaying 自行落下且距
+      // 结尾尚远 = 流提前结束（EOF），交给 _onCompleted 走恢复。
       _onCompleted();
     }
   }
@@ -682,8 +1424,31 @@ class PlayerSession extends ChangeNotifier {
   void _onCompleted() {
     if (!active || _completedHandled || error != null) return;
     _completedHandled = true;
+    // R44 早期 EOF：时长已知且位置距结尾超过余量、且非片尾标记
+    // 触发时，是流被截断（签名过期/代理断流），不切下一集，
+    // 走自动恢复从 pos-2s 续播；接近结尾才正常下一集。
+    final early = duration > Duration.zero &&
+        position < duration - AppConfig.playEarlyCompletedMargin &&
+        !_outroTriggered;
+    if (early) {
+      AppLogger.instance.warn(
+          '[stage=early-completed] kernel=${kernel.label} '
+          'pos=${position.inSeconds}s duration=${duration.inSeconds}s '
+          'buffered=${buffered.inSeconds}s hasNext=$hasNext',
+          screen: '播放',
+          operation: 'recovery');
+      final resume = position > const Duration(seconds: 2)
+          ? position - const Duration(seconds: 2)
+          : Duration.zero;
+      unawaited(_handleKernelFailure(
+          '[stage=early-completed] 流提前结束', resume,
+          failedKernel: kernel));
+      return;
+    }
     AppLogger.instance.info(
-        '[stage=completed] kernel=${kernel.label} hasNext=$hasNext',
+        '[stage=completed] kernel=${kernel.label} '
+        'pos=${position.inSeconds}s duration=${duration.inSeconds}s '
+        'hasNext=$hasNext',
         screen: '播放',
         operation: 'playback');
     if (hasNext) {
@@ -700,8 +1465,14 @@ class PlayerSession extends ChangeNotifier {
     // 编码属性要在流真正打开后才有值，稍等再读；读不到保持 null。
     await Future<void>.delayed(const Duration(seconds: 2));
     if (!active || kernel != PlayKernel.mpv || _mpv == null) return;
-    final props = await MpvProps.getAll(
-        _mpv!.player, const <String>['video-codec', 'audio-codec']);
+    Map<String, String> props;
+    try {
+      props = await MpvProps.getAll(
+              _mpv!.player, const <String>['video-codec', 'audio-codec'])
+          .timeout(const Duration(seconds: 5));
+    } on TimeoutException {
+      return;
+    }
     if (!active) return;
     videoCodec = props['video-codec'];
     audioCodec = props['audio-codec'];
@@ -711,7 +1482,13 @@ class PlayerSession extends ChangeNotifier {
   Future<void> _pollCacheSpeed() async {
     if (!active || kernel != PlayKernel.mpv || _mpv == null) return;
     if (!buffering && phase != PlayerPhase.loading) return;
-    final raw = await MpvProps.get(_mpv!.player, 'cache-speed');
+    String? raw;
+    try {
+      raw = await MpvProps.get(_mpv!.player, 'cache-speed')
+          .timeout(const Duration(seconds: 2));
+    } on TimeoutException {
+      return;
+    }
     final value = raw == null ? null : double.tryParse(raw);
     final next = (value != null && value > 0) ? value : null;
     if (next != cacheSpeedBytesPerSec) {
@@ -723,18 +1500,24 @@ class PlayerSession extends ChangeNotifier {
   // ---- 控件层操作 ----
 
   Future<void> play() async {
+    _userPaused = false;
+    _lastAdvanceAt = DateTime.now();
     if (kernel == PlayKernel.mpv) {
-      await _mpv?.play();
+      await _bounded('mpv-play', _mpv?.play(), AppConfig.playKernelStopTimeout);
     } else {
-      await _av?.play();
+      await _bounded(
+          'avplayer-play', _av?.play(), AppConfig.playKernelStopTimeout);
     }
   }
 
   Future<void> pause() async {
+    _userPaused = true;
     if (kernel == PlayKernel.mpv) {
-      await _mpv?.pause();
+      await _bounded(
+          'mpv-pause', _mpv?.pause(), AppConfig.playKernelStopTimeout);
     } else {
-      await _av?.pause();
+      await _bounded(
+          'avplayer-pause', _av?.pause(), AppConfig.playKernelStopTimeout);
     }
     if (error == null && _prepared) {
       phase = PlayerPhase.paused;
@@ -749,33 +1532,55 @@ class PlayerSession extends ChangeNotifier {
     if (clamped < Duration.zero) clamped = Duration.zero;
     if (duration > Duration.zero && clamped > duration) clamped = duration;
     position = clamped;
+    // R44：拖动重置停滞计时与推进基线，seek 本身有界等待。
+    _lastAdvanceAt = DateTime.now();
+    _lastAdvancePos = clamped;
+    _progressBaseline = clamped;
     notifyListeners();
     if (kernel == PlayKernel.mpv) {
-      await _mpv?.seek(clamped);
+      await _bounded('mpv-seek', _mpv?.seek(clamped), AppConfig.playSeekTimeout);
     } else {
-      await _av?.seek(clamped);
+      await _bounded(
+          'avplayer-seek', _av?.seek(clamped), AppConfig.playSeekTimeout);
     }
   }
 
   Future<void> seekBy(Duration delta) => seek(position + delta);
 
-  /// 刷新：重走 prepare + open 当前集，保留位置与当前内核。
+  /// 刷新：先重新解析当前集（签名 URL 可能已过期，旧版只重走
+  /// prepare 仍拿旧 URL，点重试继续黑屏），成功用新 URL、失败
+  /// 退回旧 URL；再重走 prepare + open，保留位置与当前内核。
+  /// R44：手动 refresh 作废在途恢复并重置恢复预算；单集/无
+  /// 上下文/离线文件直接用旧 URL。恢复进行中也可点，梯子按
+  /// _gen 作废后本刷新接管。
   Future<void> refresh() async {
-    if (!active || _opening) return;
+    if (!active) return;
     final pos = position;
+    final targetKernel = kernel;
+    _gen++;
+    _invalidateRecovery('refresh');
+    _resetRecoveryBudget('refresh');
     AppLogger.instance.info(
-        '[stage=refresh] kernel=${kernel.label} pos=${pos.inSeconds}s',
+        '[stage=refresh] kernel=${targetKernel.label} pos=${pos.inSeconds}s',
         screen: '播放',
         operation: 'playback');
     _failedFired = false;
+    await _reResolveCurrent('refresh');
+    if (!active) return;
     await _open(
-        forcePrepare: true, startAtOverride: pos, kernelOverride: kernel);
+        forcePrepare: true,
+        startAtOverride: pos,
+        kernelOverride: targetKernel);
   }
 
   /// 手动切换内核并从当前位置续播（不改默认内核偏好）。
-  /// 切换后若新内核失败，仍按「自动切换内核」设置回切一次。
+  /// R44：作废在途恢复并重置预算；打开进行中时排队执行，
+  /// 不再被 _opening/_switchingKernel 守卫吞掉。
   Future<void> switchKernel(PlayKernel target) async {
-    if (!active || target == kernel || _opening || _switchingKernel) return;
+    if (!active || target == kernel) return;
+    _gen++;
+    _invalidateRecovery('manual-kernel-switch');
+    _resetRecoveryBudget('manual-kernel-switch');
     AppLogger.instance.info(
         '[stage=kernel-manual-switch] ${kernel.label} → ${target.label}',
         screen: '播放',
@@ -793,6 +1598,8 @@ class PlayerSession extends ChangeNotifier {
       return;
     }
     _switchingEpisode = true;
+    // R44：换集作废在途恢复（旧集梯子不得在解析新集期间重开旧集）。
+    _invalidateRecovery('switch-episode');
     final gen = _gen;
     try {
       _toast('正在打开 ${ctx.episodes[pos].name}…');
@@ -808,6 +1615,8 @@ class PlayerSession extends ChangeNotifier {
       // 作废上一集尚在途的打开（其 await 返回后按 gen 丢弃），
       // 本次 _open 若被 _opening 排队也会在旧打开收尾后执行。
       _gen++;
+      _resetRecoveryBudget('switch-episode');
+      _urlGeneration++;
       _line = result;
       sessionKey = ctx.sessionKeyFor(pos);
       episodeName = ctx.episodes[pos].name;
@@ -832,9 +1641,11 @@ class PlayerSession extends ChangeNotifier {
     rate = value;
     notifyListeners();
     if (kernel == PlayKernel.mpv) {
-      await _mpv?.setRate(value);
+      await _bounded(
+          'mpv-rate', _mpv?.setRate(value), AppConfig.playKernelStopTimeout);
     } else {
-      await _av?.setPlaybackSpeed(value);
+      await _bounded('avplayer-rate', _av?.setPlaybackSpeed(value),
+          AppConfig.playKernelStopTimeout);
     }
   }
 
@@ -844,14 +1655,25 @@ class PlayerSession extends ChangeNotifier {
   Future<bool> setHwdec(bool value) async {
     await PlaySettings.instance.setHwdec(value);
     if (kernel != PlayKernel.mpv || _mpv == null) return false;
-    return MpvProps.set(_mpv!.player, 'hwdec', value ? 'auto' : 'no');
+    try {
+      return await MpvProps.set(_mpv!.player, 'hwdec', value ? 'auto' : 'no')
+          .timeout(AppConfig.playKernelStopTimeout);
+    } on TimeoutException {
+      return false;
+    }
   }
 
   /// 画面调节（仅 MPV）：立即下发属性，持久化由调用方松手时
   /// 经 PlaySettings.setPicture 落盘。
   Future<void> setPictureProperty(String name, int value) async {
     if (kernel != PlayKernel.mpv || _mpv == null) return;
-    await MpvProps.set(_mpv!.player, name, value.toString());
+    try {
+      await MpvProps.set(_mpv!.player, name, value.toString())
+          .timeout(AppConfig.playKernelStopTimeout);
+    } on TimeoutException {
+      AppLogger.instance.warn('[stage=mpv-prop-set-timeout] $name',
+          screen: '播放', operation: 'mpv');
+    }
   }
 
   /// 信息面板的真实流属性（仅 MPV 能取到编码/码率；AVPlayer
@@ -860,13 +1682,17 @@ class PlayerSession extends ChangeNotifier {
     if (kernel != PlayKernel.mpv || _mpv == null) {
       return const <String, String>{};
     }
-    return MpvProps.getAll(_mpv!.player, const <String>[
-      'video-codec',
-      'audio-codec',
-      'video-bitrate',
-      'audio-bitrate',
-      'hwdec-current',
-    ]);
+    try {
+      return await MpvProps.getAll(_mpv!.player, const <String>[
+        'video-codec',
+        'audio-codec',
+        'video-bitrate',
+        'audio-bitrate',
+        'hwdec-current',
+      ]).timeout(const Duration(seconds: 5));
+    } on TimeoutException {
+      return const <String, String>{};
+    }
   }
 
   /// 截图（仅 MPV）：存应用沙盒 Documents，返回文件名；
@@ -874,7 +1700,9 @@ class PlayerSession extends ChangeNotifier {
   /// 相册保存需额外插件，本轮不做（见 R43 说明）。
   Future<String?> screenshotToSandbox() async {
     if (kernel != PlayKernel.mpv || _mpv == null) return null;
-    final bytes = await _mpv!.screenshot();
+    final bytes = await _mpv!
+        .screenshot()
+        .timeout(const Duration(seconds: 5), onTimeout: () => null);
     if (bytes == null || bytes.isEmpty) return null;
     try {
       final dir = await getApplicationDocumentsDirectory();
@@ -948,7 +1776,14 @@ class PlayerSession extends ChangeNotifier {
   /// 成功播放后停止 error 为 null，不触发——与旧版 dispose 语义一致）。
   void stop() {
     if (!active) return;
+    _sessionSeq++;
     _gen++;
+    // R44：stop 作废在途恢复并复位全部状态机标志，旧会话迟到
+    // 结果按 session/gen 丢弃，不污染下一会话。
+    _invalidateRecovery('stop');
+    _resetRecoveryBudget('stop', silent: true);
+    _opening = false;
+    _switchingEpisode = false;
     active = false;
     // 退出时补一次最终进度（节流窗口内没写到的部分）。
     if (_lastPositionSeconds > 0) {
@@ -964,15 +1799,34 @@ class PlayerSession extends ChangeNotifier {
     _pendingOpen = null;
     _cacheSpeedTimer?.cancel();
     _cacheSpeedTimer = null;
+    _stallTimer?.cancel();
+    _stallTimer = null;
     for (final sub in _subs) {
       sub.cancel();
     }
     _subs.clear();
-    _safety?.dispose();
+    // dispose 有界：控制器内部对原生 dispose 做 2s 超时竞速，
+    // 这里再防同步抛错，任一步失败不阻塞会话关闭。
+    try {
+      _safety?.dispose();
+    } catch (e) {
+      AppLogger.instance.warn('[stage=safety-dispose-failed] $e',
+          screen: '播放', operation: 'playback');
+    }
     _safety = null;
-    _mpv?.dispose();
+    try {
+      _mpv?.dispose();
+    } catch (e) {
+      AppLogger.instance.warn('[stage=mpv-dispose-failed] $e',
+          screen: '播放', operation: 'playback');
+    }
     _mpv = null;
-    _av?.dispose();
+    try {
+      _av?.dispose();
+    } catch (e) {
+      AppLogger.instance.warn('[stage=avplayer-dispose-failed] $e',
+          screen: '播放', operation: 'playback');
+    }
     _av = null;
     videoController = null;
     _prepared = false;

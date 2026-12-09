@@ -14,6 +14,8 @@ import '../../widgets/theme.dart';
 /// R43 补：MPV 硬件解码开关（mpv hwdec 属性 auto/no，经
 /// mpv_props.dart 隔离层下发，播放页顶栏「硬解」同源）；AVPlayer
 /// 侧硬解是系统默认，无开关，行内说明写明。
+/// R44 补：重力旋转开关（播放页跟随手机重力横竖切换，默认开；
+/// 播放页旋转按钮点按同源开关、长按手动翻转）。
 /// 省掉的项（见 R41 说明 §4）：内核设置（缓冲/磁盘缓存/渲染器/
 /// 播放日志）——两个 Dart 播放器都不暴露这些参数，日志已在日志中心；
 /// KSPlayer/MDK——无官方 Flutter 插件，需手写原生插件，是独立的
@@ -159,6 +161,20 @@ class _PlaySettingsPageState extends State<PlaySettingsPage> {
                   activeColor: AppTheme.pink,
                   onChanged: (v) =>
                       settings.setAutoSwitchLine(v),
+                ),
+                const Divider(height: 1, indent: 16, endIndent: 0),
+                SwitchListTile(
+                  title: const Text('重力旋转',
+                      style:
+                          TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                  subtitle: const Text(
+                    '播放页画面跟随手机重力方向横竖切换；关闭后方向锁定，'
+                    '播放页旋转按钮长按可手动翻转。传感器不可用时自动改用系统旋转',
+                    style: TextStyle(fontSize: 13, color: Colors.grey),
+                  ),
+                  value: settings.gravityRotation,
+                  activeColor: AppTheme.pink,
+                  onChanged: (v) => settings.setGravityRotation(v),
                 ),
               ],
             ),

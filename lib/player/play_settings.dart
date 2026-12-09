@@ -40,6 +40,7 @@ class PlaySettings extends ChangeNotifier {
   static const String _kContrast = 'play.picture.contrast.v1';
   static const String _kSaturation = 'play.picture.saturation.v1';
   static const String _kSkipMarks = 'play.skip_marks.v1';
+  static const String _kGravityRotation = 'play.gravity_rotation.v1';
 
   /// 默认内核：MPV（现有行为不变）。
   PlayKernel kernel = PlayKernel.mpv;
@@ -81,6 +82,12 @@ class PlaySettings extends ChangeNotifier {
   final Map<String, Map<String, double>> _skipMarks =
       <String, Map<String, double>>{};
 
+  /// R44：重力旋转（播放页画面跟随手机重力方向横竖切换）。
+  /// 默认开：进播放页即跟随重力（传感器不可用时降级系统自动
+  /// 旋转）；关则冻结进入/关闭时的方向，播放页旋转按钮长按可
+  /// 手动横竖翻转（翻转同时关重力）。设置页「播放」同源开关。
+  bool gravityRotation = true;
+
   double? introEndFor(String libraryKey) => _skipMarks[libraryKey]?['intro'];
   double? outroStartFor(String libraryKey) =>
       _skipMarks[libraryKey]?['outro'];
@@ -97,6 +104,7 @@ class PlaySettings extends ChangeNotifier {
       brightness = prefs.getInt(_kBrightness) ?? 0;
       contrast = prefs.getInt(_kContrast) ?? 0;
       saturation = prefs.getInt(_kSaturation) ?? 0;
+      gravityRotation = prefs.getBool(_kGravityRotation) ?? true;
       final rawMarks = prefs.getString(_kSkipMarks);
       if (rawMarks != null && rawMarks.isNotEmpty) {
         final decoded = jsonDecode(rawMarks);
@@ -145,6 +153,14 @@ class PlaySettings extends ChangeNotifier {
     hwdec = value;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kHwdec, value);
+    notifyListeners();
+  }
+
+  Future<void> setGravityRotation(bool value) async {
+    if (gravityRotation == value) return;
+    gravityRotation = value;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kGravityRotation, value);
     notifyListeners();
   }
 

@@ -243,14 +243,19 @@ Future<void> main() async {
 
   // 引擎事件流（L02），早于 runApp 建立监听。
   guard.runSync('CatBridge.initEventStream', () {
+    // R44：Swift 流式代理的脱敏日志（stage=proxy*）进 Dart
+    // 日志页；回调注入避开 app_logger <-> cat_bridge 循环 import。
+    CatBridge.instance.onPlayLog = (line) =>
+        AppLogger.instance.info(line, screen: '播放', operation: 'proxy');
     CatBridge.instance.initEventStream();
   });
 
-  // 竖屏优先，播放页可横屏（由 PlayerPage 侧临时放开）。
+  // 全局只竖屏正向（R44 起去掉 portraitDown：Info.plist iPhone
+  // 本就不支持倒置，下发它只会让方向集与系统不一致）；播放页
+  // 重力旋转/手动旋转时临时放开横屏，退出恢复 portraitUp。
   await guard.run('SystemChrome.setPreferredOrientations', () async {
     await SystemChrome.setPreferredOrientations(<DeviceOrientation>[
       DeviceOrientation.portraitUp,
-      DeviceOrientation.portraitDown,
     ]);
   });
 

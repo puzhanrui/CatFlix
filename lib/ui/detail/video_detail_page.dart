@@ -2869,8 +2869,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   /// 供卡片点播与小窗/全屏的上一集/下一集/选集共用同一解析链）。
   /// 失败返回 null 且已 toast；成功返回可直接喂会话的 PlayResult，
   /// 历史记录由调用方记（点播走 _openPlayer，切集走上下文 resolve）。
+  /// R44：[silent] 为刷新/自动恢复的当前集重新解析——失败静默
+  /// 返回 null 不 toast，由会话退回旧 URL 或继续恢复梯子。
   Future<PlayResult?> _resolveCard(ResourceCard card,
-      {String? siteKey}) async {
+      {String? siteKey, bool silent = false}) async {
     // R42：与 _playEpisode 共用防重入/忙碌态；旧卡片路连点会并发
     // 多次 play、可能推多个 PlayerPage，按钮也不转圈。
     if (_isPlayingEpisode) {
@@ -2884,7 +2886,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       // R41：与 _playEpisode 同理，静默 return 改为日志 + 可操作提示。
       AppLogger.instance.warn('卡片播放失败：站点已不在当前源 $key',
           screen: '详情', operation: 'episode');
-      showAppToast(context, '该源已切换，请重新搜索后播放', isError: true);
+      if (!silent) {
+        showAppToast(context, '该源已切换，请重新搜索后播放', isError: true);
+      }
       return null;
     }
     AppLogger.instance.info(
@@ -2901,7 +2905,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       final real = urls.firstWhere((r) => r.url.isNotEmpty,
           orElse: () => const PlayResult(url: ''));
       if (real.url.isEmpty) {
-        _cardHint('该资源暂无可用播放地址，请检查网盘登录状态后重试。');
+        if (!silent) {
+          _cardHint('该资源暂无可用播放地址，请检查网盘登录状态后重试。');
+        }
         return null;
       }
       return PlayResult(
@@ -2915,9 +2921,11 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       if (!mounted) return null;
       final msg = e.toString();
       final needLogin = msg.contains('登录') || msg.contains('500');
-      _cardHint(needLogin
-          ? '该线路需要先在配置中心登录对应网盘（如迅雷）后再播放。'
-          : '该资源解析失败：${card.fileName}');
+      if (!silent) {
+        _cardHint(needLogin
+            ? '该线路需要先在配置中心登录对应网盘（如迅雷）后再播放。'
+            : '该资源解析失败：${card.fileName}');
+      }
       AppLogger.instance.warn('卡片 play 失败 ${card.name}: $e',
           screen: '详情', operation: 'card-play');
       return null;
@@ -2965,9 +2973,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       ],
       currentPos: pos,
       sessionKeyFor: sessionKeyFor,
-      resolve: (p) async {
-        final result = await _resolveCard(siblings[p], siteKey: siteKey);
-        if (result != null) {
+      resolve: (p, {silent = false}) async {
+        final result =
+            await _resolveCard(siblings[p], siteKey: siteKey, silent: silent);
+        if (result != null && !silent) {
           unawaited(UserLibrary.instance.recordWatch(
             widget.target,
             episodeIndex: siblings[p].index,
@@ -3007,11 +3016,15 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   /// “已是 ***”守卫——旧版 app_logger 副本连该守卫都没有，值已是 ***
   /// 后还会再替换再递归）。此处 F0 把 catch 改为 catch (e, s)，日志追加
   /// runtimeType 与栈顶前 5 行，下次真机复现看栈帧定罪，不要再靠猜。
+  /// R44：[silent] 为刷新/自动恢复的当前集重新解析——失败静默
+  /// 返回 null 不 toast，且不回退预解析首集 URL（那比会话当前
+  /// URL 更旧），由会话退回当前 URL 或继续恢复梯子。
   Future<PlayResult?> _resolveEpisode(
     PlayResult line,
     String siteKey,
     DetailEpisode ep, {
     int? totalEpisodes,
+    bool silent = false,
   }) async {
     // R40 F5：防重入——进行中再次点按直接 return（快速连点曾并发跑
     // 多个 play、各自记日志、各自推 PlayerPage）。
@@ -3028,7 +3041,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       // 在当前源站点表里；给用户可操作的提示，不再无声。
       AppLogger.instance.warn('选集 play 失败：站点已不在当前源 $siteKey',
           screen: '详情', operation: 'episode');
-      showAppToast(context, '该源已切换，请重新搜索后播放', isError: true);
+      if (!silent) {
+        showAppToast(context, '该源已切换，请重新搜索后播放', isError: true);
+      }
       return null;
     }
     // R14-QA-01：回传 play 的 flag 必须是 DetailLine 原始协议 flag，
@@ -3051,7 +3066,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       final real = urls.firstWhere((r) => r.url.isNotEmpty,
           orElse: () => const PlayResult(url: ''));
       if (real.url.isEmpty) {
-        if (ep.index == 0 && line.url.isNotEmpty) {
+        if (!silent && ep.index == 0 && line.url.isNotEmpty) {
           return line;
         }
         AppLogger.instance.warn(
@@ -3059,8 +3074,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             'flag=$protocolFlag urls=${urls.length}',
             screen: '详情',
             operation: 'episode');
-        showAppToast(context, '该集暂无可用播放地址，请检查网盘登录状态后重试',
-            isError: true);
+        if (!silent) {
+          showAppToast(context, '该集暂无可用播放地址，请检查网盘登录状态后重试',
+              isError: true);
+        }
         return null;
       }
       return PlayResult(
@@ -3084,15 +3101,17 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             '选集 play 栈溢出，不回退 ${ep.name}：type=${e.runtimeType} stack=$frames',
             screen: '详情',
             operation: 'episode');
-        showAppToast(context, '该集打开失败（解析栈溢出）：${ep.name}，请把日志发回定位',
-            isError: true);
+        if (!silent) {
+          showAppToast(context, '该集打开失败（解析栈溢出）：${ep.name}，请把日志发回定位',
+              isError: true);
+        }
         return null;
       }
       // R40 F4：回退不得偷换集数——line.url 是探测期预解析的首集直链，
       // 只有当用户点的正是首集（ep.index == 0）时它才是当前集的 URL；
       // 点了 E219 之类非首集时直接报错，绝不静默播第 1 集、
       // 绝不把历史记成第 0 集。
-      if (line.url.isNotEmpty && ep.index == 0) {
+      if (!silent && line.url.isNotEmpty && ep.index == 0) {
         AppLogger.instance.warn(
             '选集 play 异常，回退首集 URL ${ep.name}：type=${e.runtimeType} error=$e stack=$frames',
             screen: '详情',
@@ -3103,7 +3122,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           '选集解析失败 ${ep.name}：type=${e.runtimeType} error=$e stack=$frames',
           screen: '详情',
           operation: 'episode');
-      showAppToast(context, '该集解析失败：${ep.name}（$e）', isError: true);
+      if (!silent) {
+        // R44：错误文案不带原始异常串（可能含签名 URL），细节看日志。
+        showAppToast(context, '该集解析失败：${ep.name}', isError: true);
+      }
       return null;
     } finally {
       client.dispose();
@@ -3156,10 +3178,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       ],
       currentPos: pos,
       sessionKeyFor: sessionKeyFor,
-      resolve: (p) async {
+      resolve: (p, {silent = false}) async {
         final result = await _resolveEpisode(line, siteKey, episodes[p],
-            totalEpisodes: totalEpisodes ?? episodes.length);
-        if (result != null) {
+            totalEpisodes: totalEpisodes ?? episodes.length, silent: silent);
+        if (result != null && !silent) {
           unawaited(UserLibrary.instance.recordWatch(
             widget.target,
             episodeIndex: episodes[p].index,
