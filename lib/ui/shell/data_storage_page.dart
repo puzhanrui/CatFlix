@@ -14,6 +14,7 @@ import '../../data/subscription_script_cache.dart';
 import '../../data/user_library.dart';
 import '../../player/media_badge.dart';
 import '../../services/trakt/trakt_service.dart';
+import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 import '../settings/backup_restore_page.dart';
 import '../settings/download_settings_page.dart';
@@ -233,11 +234,11 @@ class _DataStoragePageState extends State<DataStoragePage> {
     final confirm = await showModalBottomSheet<bool>(
       context: context,
       backgroundColor: Colors.transparent,
-      builder: (sheetContext) => Container(
-        decoration: const BoxDecoration(
-          color: Colors.black,
-          borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-        ),
+      // R46：原实心黑底确认 sheet 改毛玻璃（本页强制黑底白字）。
+      builder: (sheetContext) => GlassSurface(
+        borderRadius:
+            const BorderRadius.vertical(top: Radius.circular(28)),
+        tintOpacity: 0.42,
         padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
         child: SafeArea(
           top: false,

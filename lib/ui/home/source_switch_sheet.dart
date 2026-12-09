@@ -3,6 +3,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
+import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 import '../subscribe/source_swapper.dart';
 
@@ -37,13 +38,17 @@ Future<void> showSourceSwitchSheet(BuildContext context, Store store) async {
   await showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
-    backgroundColor: Colors.black,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-    ),
+    // R46：原实心黑底 sheet 改毛玻璃（hero 仍露在上方，模糊可见）；
+    // 高度仍由 SizedBox 写死 0.72 屏高，GlassSurface 只做表面。
+    backgroundColor: Colors.transparent,
     builder: (ctx) => SizedBox(
       height: MediaQuery.of(ctx).size.height * 0.72,
-      child: _SourceSwitchSheet(store: store),
+      child: GlassSurface(
+        borderRadius:
+            const BorderRadius.vertical(top: Radius.circular(20)),
+        tintOpacity: 0.42,
+        child: _SourceSwitchSheet(store: store),
+      ),
     ),
   );
 }

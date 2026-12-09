@@ -10,7 +10,10 @@ import CoreMotion
 ///   isAvailable -> Bool（CMMotionManager.isDeviceMotionAvailable）
 /// EventChannel `com.catflix.catflix/orientationEvents`：
 ///   每帧发送 ["x": Double, "y": Double, "z": Double]（deviceMotion.gravity，
-///   单位 g；竖屏正握时 y≈-1，横屏时 x≈∓1，平放时 z≈±1）。
+///   单位 g；设备坐标 x 向右边缘、y 向摄像头端、z 出屏，gravity 向下：
+///   竖屏正握 y≈-1，倒置 y≈+1，摄像头在右的横屏 x≈+1，摄像头在左的
+///   横屏 x≈-1，平放 z≈∓1。Dart 侧分类器据此下发界面方向——注意 iOS
+///   界面方向与设备姿态互逆命名，映射推演见 orientation_sensor.dart）。
 ///
 /// 设计要点：
 /// - 10Hz 足够方向判定（Dart 侧还要连续 3 样本确认），不费电；

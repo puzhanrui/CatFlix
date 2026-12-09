@@ -110,6 +110,17 @@ class _TraktSettingsPageState extends State<TraktSettingsPage> {
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
+        // R46 毛玻璃扫查：AlertDialog 表面由框架绘制、无 BackdropFilter
+        // 入口，暗色下半透明黑 + 细亮边近似玻璃（无模糊，见回报）；
+        // 浅色保持框架默认，避免黑底黑字。
+        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+            ? Colors.black.withValues(alpha: 0.85)
+            : null,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(
+              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+        ),
         title: const Text('退出登录'),
         content:
             const Text('退出后仅清除登录令牌，密钥保留，本地追剧不受影响'),

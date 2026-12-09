@@ -4,9 +4,11 @@ import 'package:flutter/services.dart';
 import '../../api/douban_service.dart';
 import '../../api/tmdb_config.dart';
 import '../../api/tmdb_service.dart';
+import '../../core/app_settings.dart';
 import '../../core/logging/app_logger.dart';
 import '../../data/cache_store.dart' show CacheStore;
 import '../../data/store.dart';
+import '../../widgets/glass_surface.dart';
 import '../../core/models/video_item.dart';
 import 'carousel.dart';
 import 'home_model.dart';
@@ -25,7 +27,7 @@ import 'source_switch_sheet.dart';
 /// R38：合并 R34/R35/R36 到用户 R37 树 + 四项修复（搜索安全区、Trakt 行、
 /// 换源提速、首页海报 UA）；换源链见 source_swapper.dart（O1/O2/O6）。
 /// R33：首页无 AppBar，kDiagVersion 不再显示于首页，仍由设置页引用；协调方统一 bump。
-const String kDiagVersion = 'v64-R45';
+const String kDiagVersion = 'v64-R46';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -169,8 +171,11 @@ class _HomePageState extends State<HomePage> {
     // R41：同时监听 Store——首页药丸读 store.activeSourceName，旧版
     // 只监听 _model，药丸全靠 MainShell 重建父级兜底；父级一旦不重建
     // 药丸就读不到新值。直接监听 Store 后切源成功即刷新，不依赖兜底。
+    // R46：再并入 AppSettings——设置页改首页轮播/自动滚动后回首页
+    // 即时生效（AnimatedBuilder 随任一 listenable 通知重建）。
     return AnimatedBuilder(
-      animation: Listenable.merge([_model, widget.store]),
+      animation:
+          Listenable.merge([_model, widget.store, AppSettings.instance]),
       builder: (context, _) {
         // R33：main_shell 在外层包了 SafeArea(top)，会把页面顶出状态栏高度；
         // 全幅 hero 要求海报顶到屏幕上缘，故把 body 上移被 SafeArea 吃掉的那部分。
@@ -206,15 +211,27 @@ class _HomePageState extends State<HomePage> {
     // TMDB pill 规则：hero 数据来自 TmdbService 当且仅当 _model.source == 'tmdb'
     //（siteKey 不可靠：缓存只存 id/title/pic/remarks，恢复后 siteKey 为空）。
     final isTmdb = _model.source == 'tmdb';
+    final appSettings = AppSettings.instance;
     return ListView(
       padding: const EdgeInsets.only(bottom: 24),
       children: [
-        if (heroItems.isNotEmpty)
+        // R46：设置 → 首页与导航 → 首页轮播海报关时不渲染海报区
+        // （hero 底部 overlay 随之不渲染），但源 pill / TMDB pill /
+        // 分类 pill 行保留为单独一行，顶部留状态栏高度（本页已被
+        // build 的 Transform 上移 shift，故与轮播开时 pill 的
+        // statusBarHeight + 12 同口径）。
+        if (!appSettings.homeCarousel)
+          Padding(
+            padding: EdgeInsets.fromLTRB(16, statusBarHeight + 12, 16, 0),
+            child: _pillRow(isTmdb),
+          )
+        else if (heroItems.isNotEmpty)
           Stack(
             children: [
               HeroCarousel(
                 items: heroItems,
                 resetKey: '${_model.source}.${_model.category}',
+                autoScroll: appSettings.carouselAutoScroll,
                 onPageChanged: (i) {
                   if (mounted && i != _heroIndex) setState(() => _heroIndex = i);
                 },
@@ -223,19 +240,7 @@ class _HomePageState extends State<HomePage> {
                 top: statusBarHeight + 12,
                 left: 16,
                 right: 16,
-                child: Row(
-                  children: [
-                    _sourcePill(),
-                    // R35：TMDB pill 常驻（豆瓣态也显示，否则切不回 TMDB），
-                    // 点按切换豆瓣/TMDB 数据源（见 _tmdbPill）。
-                    const SizedBox(width: 10),
-                    _tmdbPill(isTmdb),
-                    const Spacer(),
-                    // 分类只在 TMDB 态起作用（豆瓣 fetch 忽略 category），
-                    // 豆瓣态不渲染，避免点按无反应的死按钮。
-                    if (isTmdb) _categoryPill(),
-                  ],
-                ),
+                child: _pillRow(isTmdb),
               ),
               // R35：hero 底部叠加层（对标 biecuile：标题/年份 + 评分
               // chips + dots 居中于海报底部渐隐区）；标题行是海报未加载/
@@ -255,20 +260,37 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// 深色半透明圆角 pill（对标截图左上两 pill）：白字，细白边。
+  /// hero 左上 pill 行：源 pill + TMDB pill +（TMDB 态）分类 pill。
+  /// R46 抽出共用：轮播开时叠在海报左上，轮播关时单独成行保留。
+  Widget _pillRow(bool isTmdb) {
+    return Row(
+      children: [
+        _sourcePill(),
+        // R35：TMDB pill 常驻（豆瓣态也显示，否则切不回 TMDB），
+        // 点按切换豆瓣/TMDB 数据源（见 _tmdbPill）。
+        const SizedBox(width: 10),
+        _tmdbPill(isTmdb),
+        const Spacer(),
+        // 分类只在 TMDB 态起作用（豆瓣 fetch 忽略 category），
+        // 豆瓣态不渲染，避免点按无反应的死按钮。
+        if (isTmdb) _categoryPill(),
+      ],
+    );
+  }
+
+  /// 毛玻璃圆角 pill（对标截图左上两 pill）：白字，细白边。
   /// R35：borderColor 供 TMDB pill 的未激活态用淡边。
+  /// R46：原黑 0.45 实心半透明无模糊，悬于 hero 海报之上改
+  /// GlassSurface 真毛玻璃；同屏最多 3 枚，模糊面积小。
   Widget _pill(
       {required Widget child,
       void Function(BuildContext ctx)? onTap,
       Color? borderColor}) {
-    final content = Container(
+    final content = GlassSurface(
+      borderRadius: const BorderRadius.all(Radius.circular(20)),
+      tintOpacity: 0.32,
+      borderOpacity: borderColor?.opacity ?? 0.35,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-      decoration: BoxDecoration(
-        color: Colors.black.withOpacity(0.45),
-        borderRadius: BorderRadius.circular(20),
-        border:
-            Border.all(color: borderColor ?? Colors.white.withOpacity(0.35)),
-      ),
       child: child,
     );
     if (onTap == null) return content;
@@ -418,6 +440,16 @@ class _HomePageState extends State<HomePage> {
     final screen = MediaQuery.of(ctx).size;
     final value = await showMenu<String>(
       context: ctx,
+      // R46：showMenu 表面由框架绘制、无 BackdropFilter 入口，暗色下
+      // 半透明黑 + 细亮边近似玻璃（无模糊）；浅色保持框架默认。
+      color: Theme.of(ctx).brightness == Brightness.dark
+          ? Colors.black.withValues(alpha: 0.85)
+          : null,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+            color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+      ),
       position: RelativeRect.fromLTRB(
         offset.dx,
         offset.dy,

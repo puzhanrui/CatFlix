@@ -7,6 +7,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:video_player/video_player.dart';
 
 import '../../core/app_toast.dart';
+import '../../core/channels/native_play_channel.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/models/play_result.dart';
 import '../../data/store.dart';
@@ -14,6 +15,7 @@ import '../../player/media_badge.dart';
 import '../../player/orientation_sensor.dart';
 import '../../player/play_settings.dart';
 import '../../player/player_session.dart';
+import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 
 /// R43：播放页全功能 + 小窗停靠。
@@ -27,9 +29,15 @@ import '../../widgets/theme.dart';
 /// 锁屏/旋转/截图/倍速/字幕/音轨/比例/画面/信息/选集/上一集/
 /// 下一集/±10s/进度拖动/单击显隐/双击快进退/加载速度（MPV
 /// cache-speed 真实属性，取不到降级显示缓冲进度）。
-/// 省略（无后端/无插件，不画死按钮）：评论、投屏、弹幕
-/// （danmuSearchUrl 字段现代码未保留、协议不明）、参考图左侧
-/// 音符/闪光与右侧电话锁三个语义不明图标。
+/// 省略（无后端/无插件，不画死按钮）：评论、弹幕
+/// （danmuSearchUrl 字段现代码未保留、协议不明）、代理
+/// （本地代理/直连由恢复梯子自动选，无用户级开关 API）、
+/// 参考图左侧音符/闪光与右侧第三个语义不明图标。
+/// R46：投屏已真实现（底部「投屏」-> 系统 AirPlay 路由选择器；
+/// MPV 内核先提示一键切 AVPlayer，见 _showAirPlay）；小窗图标
+/// 移到底部文字行（投屏右侧，对齐参考视频）；旋转按钮点按改
+/// 打开「播放旋转」菜单（自动感应/锁定当前/固定横屏左右/
+/// 固定竖屏，长按仍手动翻转）；选集面板补正序/倒序切换。
 ///
 /// R44：控件黑框修复（表面保活/子 widget 缓存、渐变减负+
 /// IgnorePointer、sheet shrink-wrap+轻 barrier、手势按下即
@@ -330,13 +338,17 @@ Future<T?> _showPlayerSheet<T>(
 }) {
   return showModalBottomSheet<T>(
     context: context,
-    backgroundColor: const Color(0xFF1C1C22),
+    // R46：毛玻璃统一，sheet 透明底 + GlassSurface（原实心黑板）。
+    backgroundColor: Colors.transparent,
     barrierColor: Colors.black38,
     isScrollControlled: true,
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
     ),
-    builder: (ctx) => SafeArea(
+    builder: (ctx) => GlassSurface(
+      borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+      tintOpacity: 0.55,
+      child: SafeArea(
       child: ConstrainedBox(
         constraints:
             BoxConstraints(maxHeight: MediaQuery.sizeOf(ctx).height * 0.6),
@@ -365,6 +377,7 @@ Future<T?> _showPlayerSheet<T>(
             ],
           ),
         ),
+      ),
       ),
     ),
   );
@@ -725,25 +738,52 @@ Future<void> _showEpisodeSheet(BuildContext context, PlayerSession session) asyn
   final landscape = MediaQuery.orientationOf(context) == Orientation.landscape;
   final picked = await showModalBottomSheet<int>(
     context: context,
-    backgroundColor: const Color(0xFF1C1C22),
+    // R46：毛玻璃统一（原实心黑板）。
+    backgroundColor: Colors.transparent,
     // R44：选集面板保留约 55% 高（集数多需要网格空间），
     // 但 barrier 与其它 sheet 一样降轻，不再整屏压黑。
     barrierColor: Colors.black38,
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
     ),
-    builder: (sheetCtx) => SafeArea(
-      child: SizedBox(
-        height: MediaQuery.sizeOf(sheetCtx).height * 0.55,
-        child: Column(
-          children: [
-            const SizedBox(height: 12),
-            const Text('选集',
-                style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold)),
-            const SizedBox(height: 8),
+    builder: (sheetCtx) {
+      // R46：正序/倒序切换（参考视频选集面板的「正序」钮）；
+      // 只翻转展示顺序，点按仍回传真实集数下标。
+      var reversed = false;
+      return GlassSurface(
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        tintOpacity: 0.55,
+        child: SafeArea(
+        child: StatefulBuilder(
+          builder: (ctx, setSheetState) => SizedBox(
+            height: MediaQuery.sizeOf(sheetCtx).height * 0.55,
+            child: Column(
+              children: [
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    const SizedBox(width: 72),
+                    const Expanded(
+                      child: Text('选集',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 16,
+                              fontWeight: FontWeight.bold)),
+                    ),
+                    SizedBox(
+                      width: 72,
+                      child: TextButton(
+                        onPressed: () =>
+                            setSheetState(() => reversed = !reversed),
+                        child: Text(reversed ? '倒序' : '正序',
+                            style: const TextStyle(
+                                color: Colors.white70, fontSize: 13)),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
             Expanded(
               child: GridView.builder(
                 padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
@@ -755,10 +795,12 @@ Future<void> _showEpisodeSheet(BuildContext context, PlayerSession session) asyn
                 ),
                 itemCount: ctx.episodes.length,
                 itemBuilder: (_, i) {
-                  final current = i == session.currentEpisodePos;
+                  final epIndex =
+                      reversed ? ctx.episodes.length - 1 - i : i;
+                  final current = epIndex == session.currentEpisodePos;
                   return InkWell(
                     borderRadius: BorderRadius.circular(10),
-                    onTap: () => Navigator.of(sheetCtx).pop(i),
+                    onTap: () => Navigator.of(sheetCtx).pop(epIndex),
                     child: Container(
                       decoration: BoxDecoration(
                         color: current
@@ -773,7 +815,7 @@ Future<void> _showEpisodeSheet(BuildContext context, PlayerSession session) asyn
                         child: Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 4),
                           child: Text(
-                            ctx.episodes[i].name,
+                            ctx.episodes[epIndex].name,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -790,12 +832,15 @@ Future<void> _showEpisodeSheet(BuildContext context, PlayerSession session) asyn
                     ),
                   );
                 },
-              ),
+                ),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
-      ),
-    ),
+        ),
+      );
+    },
   );
   if (picked != null) await session.switchEpisode(picked);
 }
@@ -1184,22 +1229,106 @@ class _PlayerPageState extends State<PlayerPage>
         SystemChrome.setPreferredOrientations(<DeviceOrientation>[candidate]));
   }
 
-  /// 旋转按钮点按：开/关重力旋转（持久化，与设置页同源）。
-  /// 关时冻结当前方向；开时重新确认（清降级标记重试传感器）。
-  Future<void> _toggleGravity() async {
+  /// R46 旋转按钮点按：打开「播放旋转」菜单（对齐参考视频
+  /// 20–24s 的弹层）。只列现有机制真能做到的项：自动感应
+  /// （重力传感器，持久化开关与设置页同源）、锁定当前方向、
+  /// 固定横屏（左/右）、固定竖屏（后三者仅本次播放，不冒充
+  /// 参考视频里「以后沿用」的持久化默认方向——PlaySettings
+  /// 无此字段，本轮不画假承诺）。长按仍手动横竖翻转。
+  Future<void> _showRotationSheet() async {
     _poke();
-    final target = !PlaySettings.instance.gravityRotation;
-    if (target) {
+    final gravity = PlaySettings.instance.gravityRotation;
+    String? choice;
+    await _openSheet(() async {
+      choice = await _showPlayerSheet<String>(
+        context,
+        title: '播放旋转',
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _sheetOption(
+              label: '自动感应方向',
+              subtitle: '四方向感应，系统锁定旋转时也可转屏',
+              selected: gravity,
+              onTap: () => Navigator.of(context).pop('auto'),
+            ),
+            _sheetOption(
+              label: '锁定当前方向',
+              subtitle: '保持此刻屏幕的方向，直到重新选择',
+              selected: !gravity && _appliedOrientation == null,
+              onTap: () => Navigator.of(context).pop('lock'),
+            ),
+            _sheetOption(
+              label: '固定横屏（左）',
+              subtitle: '本次播放固定为此横屏方向',
+              selected: !gravity &&
+                  _appliedOrientation == DeviceOrientation.landscapeLeft,
+              onTap: () => Navigator.of(context).pop('left'),
+            ),
+            _sheetOption(
+              label: '固定横屏（右）',
+              subtitle: '本次播放固定为此横屏方向',
+              selected: !gravity &&
+                  _appliedOrientation == DeviceOrientation.landscapeRight,
+              onTap: () => Navigator.of(context).pop('right'),
+            ),
+            _sheetOption(
+              label: '固定竖屏',
+              subtitle: '本次播放固定为竖屏',
+              selected: !gravity &&
+                  _appliedOrientation == DeviceOrientation.portraitUp,
+              onTap: () => Navigator.of(context).pop('portrait'),
+            ),
+          ],
+        ),
+      );
+    });
+    if (!mounted || choice == null) return;
+    await _applyRotationMode(choice!);
+  }
+
+  Future<void> _applyRotationMode(String mode) async {
+    if (mode == 'auto') {
       _sensorFailed = false;
       _classifier.reset();
       _resetCandidate();
+      if (PlaySettings.instance.gravityRotation) {
+        // 开关本就开着但可能已降级停传感器：手动再同步一次。
+        _syncGravity();
+      } else {
+        // notify -> _onPlaySettingsChanged -> _syncGravity 启动。
+        await PlaySettings.instance.setGravityRotation(true);
+      }
+      if (mounted) showAppToast(context, '已切换为自动感应方向');
+      return;
     }
-    // notify -> _onPlaySettingsChanged -> _syncGravity 启停。
-    await PlaySettings.instance.setGravityRotation(target);
+    // 其余模式都先关重力（_stopGravity 冻结当前方向），固定
+    // 方向再在其后下发单一方向，覆盖冻结下发（通道顺序执行）。
+    if (PlaySettings.instance.gravityRotation) {
+      await PlaySettings.instance.setGravityRotation(false);
+    }
+    if (!mounted) return;
+    if (mode == 'lock') {
+      showAppToast(context, '已锁定当前方向');
+      return;
+    }
+    final target = switch (mode) {
+      'left' => DeviceOrientation.landscapeLeft,
+      'right' => DeviceOrientation.landscapeRight,
+      _ => DeviceOrientation.portraitUp,
+    };
+    _appliedOrientation = target;
+    _lastOrientationSentAt = DateTime.now();
+    await SystemChrome.setPreferredOrientations(
+        <DeviceOrientation>[target]);
     if (!mounted) return;
     showAppToast(
       context,
-      target ? '重力旋转已开启，画面跟随手机方向' : '重力旋转已关闭，方向已锁定',
+      switch (mode) {
+        'left' => '已固定为横屏（左）',
+        'right' => '已固定为横屏（右）',
+        _ => '已固定为竖屏',
+      },
     );
   }
 
@@ -1240,6 +1369,60 @@ class _PlayerPageState extends State<PlayerPage>
       name != null ? '截图已保存到应用沙盒：$name' : '截图失败（当前无画面）',
       isError: name == null,
     );
+  }
+
+  /// R46 投屏：弹系统 AirPlay 路由选择器。
+  /// AVPlayer 内核直接弹（选定后画面+声音投到接收端）；
+  /// MPV 内核画面走纹理渲染投不过去（只能路由音频），先弹层
+  /// 说明并提供一键切 AVPlayer 再投，或保持 MPV 仅投声音。
+  Future<void> _showAirPlay() async {
+    _poke();
+    if (_session.kernel == PlayKernel.mpv) {
+      String? choice;
+      await _openSheet(() async {
+        choice = await _showPlayerSheet<String>(
+          context,
+          title: '投屏（AirPlay）',
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _sheetMessage(
+                  '当前为 MPV 内核，画面无法投到电视（只能投声音）。\n切换到 AVPlayer 后可投画面+声音。'),
+              _sheetOption(
+                label: '切换到 AVPlayer 并投屏',
+                subtitle: '从当前进度继续播放',
+                selected: false,
+                onTap: () => Navigator.of(context).pop('switch'),
+              ),
+              _sheetOption(
+                label: '保持 MPV，仅投声音',
+                subtitle: '画面仍留在手机上',
+                selected: false,
+                onTap: () => Navigator.of(context).pop('audioOnly'),
+              ),
+            ],
+          ),
+        );
+      });
+      if (!mounted || choice == null) return;
+      if (choice == 'switch') {
+        showAppToast(context, '正在切换到 AVPlayer…');
+        await _session.switchKernel(PlayKernel.avplayer);
+        if (!mounted) return;
+        // 切换失败（错误态/仍停在 MPV）时不弹选择器冒充能投画面。
+        if (_session.error != null ||
+            _session.kernel != PlayKernel.avplayer) {
+          showAppToast(context, '切换 AVPlayer 失败，未打开投屏',
+              isError: true);
+          return;
+        }
+      }
+    }
+    final shown = await NativePlayChannel().showAirPlayPicker();
+    if (!mounted) return;
+    if (!shown) {
+      showAppToast(context, '投屏选择器打开失败，请稍后再试', isError: true);
+    }
   }
 
   Future<void> _toggleHwdec() async {
@@ -1389,13 +1572,11 @@ class _PlayerPageState extends State<PlayerPage>
                   alignment: _seekFlashLeft
                       ? const Alignment(-0.5, 0)
                       : const Alignment(0.5, 0),
-                  child: Container(
+                  child: GlassSurface(
+                    borderRadius: BorderRadius.circular(20),
+                    tintOpacity: 0.45,
                     padding: const EdgeInsets.symmetric(
                         horizontal: 14, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: Colors.black54,
-                      borderRadius: BorderRadius.circular(20),
-                    ),
                     child: Text(_seekFlash!,
                         style: const TextStyle(
                             color: Colors.white,
@@ -1499,9 +1680,13 @@ class _PlayerPageState extends State<PlayerPage>
     bool selected = false,
     double size = 48,
   }) {
-    // R44：圆钮底 black45 -> black30 减负；selected（重力
-    // 旋转开）粉色图标 + 粉色半透明底，一眼可辨开关状态。
-    final button = IconButton(
+    // R46：圆钮改真毛玻璃（原黑 alpha 0.30 无模糊黑底）；
+    // selected（重力旋转开）粉罩 + 粉图标，一眼可辨开关状态。
+    final button = GlassSurface(
+      borderRadius: BorderRadius.all(Radius.circular(size / 2)),
+      tintOpacity: selected ? 0.28 : 0.30,
+      tintColor: selected ? AppTheme.pink : Colors.black,
+      child: IconButton(
       icon: Icon(
         icon,
         color: !enabled
@@ -1515,9 +1700,9 @@ class _PlayerPageState extends State<PlayerPage>
       style: IconButton.styleFrom(
         minimumSize: Size.square(size),
         padding: EdgeInsets.all(size >= 48 ? 12 : 8),
-        backgroundColor:
-            selected ? AppTheme.pink.withValues(alpha: 0.28) : Colors.black.withValues(alpha: 0.30),
+        backgroundColor: Colors.transparent,
         shape: const CircleBorder(),
+      ),
       ),
     );
     if (onLongPress == null || !enabled) return button;
@@ -1680,13 +1865,6 @@ class _PlayerPageState extends State<PlayerPage>
                           ),
                         ),
                       ),
-                      if (_session.canDock)
-                        IconButton(
-                          icon: const Icon(Icons.picture_in_picture_alt,
-                              color: Colors.white),
-                          tooltip: '小窗播放',
-                          onPressed: _dockAndPop,
-                        ),
                     ],
                   ),
                   // 视口只占内容宽（右对齐）：左侧空白点击穿透
@@ -1764,10 +1942,10 @@ class _PlayerPageState extends State<PlayerPage>
                     _circleButton(
                       icon: Icons.screen_rotation,
                       tooltip: settings.gravityRotation
-                          ? '重力旋转：开（点按关闭，长按手动旋转）'
-                          : '重力旋转：关（点按开启，长按手动旋转）',
+                          ? '播放旋转：自动感应（点按打开菜单，长按手动旋转）'
+                          : '播放旋转：已锁定（点按打开菜单，长按手动旋转）',
                       selected: settings.gravityRotation,
-                      onPressed: () => unawaited(_toggleGravity()),
+                      onPressed: () => unawaited(_showRotationSheet()),
                       onLongPress: () => unawaited(_manualRotate()),
                     ),
                     const SizedBox(height: 14),
@@ -1971,6 +2149,25 @@ class _PlayerPageState extends State<PlayerPage>
                           unawaited(
                               _openSheet(() => _showInfoSheet(context, _session)));
                         }),
+                        _textButton('投屏',
+                            onPressed: () => unawaited(_showAirPlay())),
+                        // R46：小窗图标在投屏右侧（参考视频底栏
+                        // 顺序 …信息/投屏/小窗/选集；选集在上一行
+                        // 右侧，414pt 竖屏单行放不下，保留 R44
+                        // 两行布局，本行可横向滚动不裁切）。
+                        if (_session.canDock)
+                          IconButton(
+                            icon: const Icon(
+                                Icons.picture_in_picture_alt,
+                                color: Colors.white,
+                                size: 22),
+                            tooltip: '小窗播放',
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 6),
+                            constraints: const BoxConstraints(
+                                minWidth: 40, minHeight: 36),
+                            onPressed: _dockAndPop,
+                          ),
                         ],
                       ),
                     ),

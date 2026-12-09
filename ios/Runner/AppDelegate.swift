@@ -18,6 +18,8 @@ import Flutter
         if let r = self.registrar(forPlugin: "CatConfigWebViewPlugin") { CatConfigWebViewPlugin.register(with: r) }
         // R44：重力方向传感器（播放页重力旋转，CoreMotion）。
         if let r = self.registrar(forPlugin: "CatOrientationPlugin") { CatOrientationPlugin.register(with: r) }
+        // R46：AirPlay 投屏路由选择器（AVRoutePickerView）。
+        if let r = self.registrar(forPlugin: "CatAirPlayPlugin") { CatAirPlayPlugin.register(with: r) }
         // R29：Python 运行时改由 serious_python_darwin 插件经
         // GeneratedPluginRegistrant 自动注册（进程内 dart_bridge 直连），
         // R28 的 CatPythonPlugin 通道边界插件已删除，不再显式注册。

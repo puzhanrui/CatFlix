@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../core/app_toast.dart';
 import '../../data/backup_service.dart';
 import '../../data/download_manager.dart';
+import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 
 /// R43 对照修正：备份与恢复页（数据与存储 → 备份与恢复）。
@@ -408,14 +409,16 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (sheetContext) => StatefulBuilder(
-        builder: (context, setSheetState) => Container(
+        // R46：原实心黑底 sheet 改毛玻璃；高度仍写死 0.86 屏高
+        // （SizedBox 紧约束，内层 Expanded 不撑满失控）。
+        builder: (context, setSheetState) => SizedBox(
           height: MediaQuery.of(context).size.height * 0.86,
-          decoration: const BoxDecoration(
-            color: Colors.black,
-            borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-          ),
-          padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
-          child: SafeArea(
+          child: GlassSurface(
+            borderRadius:
+                const BorderRadius.vertical(top: Radius.circular(28)),
+            tintOpacity: 0.42,
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
+            child: SafeArea(
             top: false,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -473,6 +476,7 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
                   ),
                 ),
               ],
+            ),
             ),
           ),
         ),

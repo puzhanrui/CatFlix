@@ -420,8 +420,15 @@ class _MyPageState extends State<MyPage> {
         Rect.fromLTWH(offset.dx - 120, offset.dy + box.size.height + 8, 160, 96),
         Offset.zero & screen,
       ),
-      color: const Color(0xFF1E1E24),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      // R46：原实心 0xFF1E1E24 菜单改半透明黑 + 细亮边近似玻璃；
+      // showMenu 无 BackdropFilter 入口，无模糊（见回报）。本页强制
+      // 黑底白字，故不分明暗。
+      color: Colors.black.withValues(alpha: 0.85),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+            color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+      ),
       items: <PopupMenuEntry<String>>[
         _sortMenuItem('recent', '最近', _sort == _MySort.recent),
         _sortMenuItem('name', '名称', _sort == _MySort.name),

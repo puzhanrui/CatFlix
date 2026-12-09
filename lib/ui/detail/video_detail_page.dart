@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../../api/node_cat_client.dart';
 import '../../core/app_toast.dart';
+import '../../core/channels/native_play_channel.dart';
 import '../../core/config/app_config.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/models/play_result.dart';
@@ -20,6 +21,7 @@ import '../../player/player_session.dart';
 import '../../services/trakt/trakt_models.dart';
 import '../../services/trakt/trakt_service.dart';
 import '../../widgets/empty_state.dart';
+import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 import '../player/player_page.dart';
 import '../trakt/trakt_sheet.dart';
@@ -32,6 +34,15 @@ class _FirstLine {
   const _FirstLine(this.siteKey, this.line);
   final String siteKey;
   final PlayResult line;
+}
+
+/// R46：大播放按钮的目标集。exactHistory=true 表示该集就是历史里
+/// 最近播的那一集（同名/同序号/同集号命中），此时才允许用历史
+/// positionSeconds 续播；钳位回退的集不是看过的那集，不套用进度。
+class _PlayTarget {
+  const _PlayTarget(this.episode, {this.exactHistory = false});
+  final DetailEpisode episode;
+  final bool exactHistory;
 }
 
 /// R43 对照修正：下载选集弹层的一行。episode/card 二选一；
@@ -207,12 +218,16 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     _following = UserLibrary.instance.isFollowing(key);
     // R43：会话状态变化（停靠/收起/停止/进度）驱动停靠窗显隐。
     PlayerSession.instance.addListener(_onSessionChanged);
+    // R46：观看历史变化（播了新的一集后 recordWatch 通知）驱动
+    // 大播放按钮跟随最近播的集，不用退出重进详情才刷新。
+    UserLibrary.instance.addListener(_onLibraryChanged);
     _load();
   }
 
   @override
   void dispose() {
     PlayerSession.instance.removeListener(_onSessionChanged);
+    UserLibrary.instance.removeListener(_onLibraryChanged);
     // R43 取舍：详情页销毁时若本标题会话还在（停靠/收起/全屏），
     // 真停止会话。停靠窗宿主就是本页，页面没了会话无处停靠，
     // 继续播只会音频泄漏且失败回调指向已销毁页面；用户从详情
@@ -235,6 +250,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   }
 
   void _onSessionChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _onLibraryChanged() {
     if (mounted) setState(() {});
   }
 
@@ -295,11 +314,13 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   /// 收起状态的细条：标题 + 播放/暂停 + 展开 + 关闭。窗口虽
   /// 收起，会话仍在播，细条让用户随时能控制/找回（下拉同样恢复）。
   Widget _hiddenSessionBar(PlayerSession session) {
-    return Container(
+    return SizedBox(
       height: 48,
-      color: Colors.black.withOpacity(0.92),
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      child: Row(
+      child: GlassSurface(
+        borderRadius: BorderRadius.zero,
+        tintOpacity: 0.55,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Row(
         children: [
           const Icon(Icons.graphic_eq, color: AppTheme.pink, size: 20),
           const SizedBox(width: 8),
@@ -331,6 +352,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             onPressed: session.stop,
           ),
         ],
+        ),
       ),
     );
   }
@@ -788,15 +810,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                   Padding(
                     padding: const EdgeInsets.only(right: 12),
                     child: Center(
-                      child: Container(
+                      child: GlassSurface(
+                        borderRadius: BorderRadius.circular(20),
                         padding: const EdgeInsets.symmetric(
                             horizontal: 12, vertical: 7),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withOpacity(0.45),
-                          borderRadius: BorderRadius.circular(20),
-                          border: Border.all(
-                              color: Colors.white.withOpacity(0.35)),
-                        ),
                         child: const Text('TMDB',
                             style: TextStyle(
                                 color: Colors.white,
@@ -902,11 +919,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                         const Center(child: CircularProgressIndicator()),
                         const SizedBox(height: 14),
                       ],
-                      // 深色胶囊播放按钮（录像：▶ 播放 凡人修仙传 S01E177 [1.5GB]）。
+                      // R46 毛玻璃播放按钮：跟随最近播的集（见 _targetForLine）。
                       _buildPlayButton(lines),
                       const SizedBox(height: 16),
-                      // R34：搜索 / 收藏 / 日历 / … 四圆钮（录像有 5 个，
-                      // 下载无对应功能故省略，见 R34 说明；绝不画死按钮）。
+                      // R46：搜索 / 下载 / 收藏 / 日历 / … 五圆钮等分毛玻璃。
                       _buildActionRow(),
                       if (lines.isNotEmpty) ...[
                         const SizedBox(height: 20),
@@ -973,13 +989,11 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
               left: 0,
               right: 0,
               child: Center(
-                child: Container(
+                child: GlassSurface(
+                  borderRadius: BorderRadius.circular(20),
+                  tintOpacity: 0.45,
                   padding:
                       const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withOpacity(0.75),
-                    borderRadius: BorderRadius.circular(20),
-                  ),
                   child: Text(
                     _pullDownDistance > 70
                         ? '松手进入小窗播放'
@@ -1025,21 +1039,35 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     required VoidCallback onPressed,
   }) {
     return Center(
-      child: Container(
+      child: SizedBox(
         width: 40,
         height: 40,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: Colors.black.withOpacity(0.45),
-          border: Border.all(color: Colors.white.withOpacity(0.35)),
-        ),
-        child: IconButton(
-          icon: Icon(icon, size: 18, color: iconColor),
-          tooltip: tooltip,
-          padding: EdgeInsets.zero,
-          onPressed: onPressed,
+        child: GlassSurface(
+          borderRadius: BorderRadius.circular(20),
+          child: IconButton(
+            icon: Icon(icon, size: 18, color: iconColor),
+            tooltip: tooltip,
+            padding: EdgeInsets.zero,
+            onPressed: onPressed,
+          ),
         ),
       ),
+    );
+  }
+
+  /// 半透明无模糊表面（选集胶囊/剧集行/方块/分类等）：整页背景
+  /// 本就是模糊海报 + 黑罩，再逐个 BackdropFilter 视觉增益近乎
+  /// 为零，却每个都是一次 saveLayer，横滑胶囊与长列表行滚动时
+  /// 反复重绘。真毛玻璃只给大播放钮、五圆钮、返回钮、菜单
+  ///（全页约 8 个 BackdropFilter）；其余用同色系半透明 + 细亮
+  /// 边，选中态保留粉色实底。
+  BoxDecoration _translucentDecoration(
+      {double radius = 16, bool selected = false}) {
+    return BoxDecoration(
+      color: selected ? AppTheme.pink : Colors.white.withOpacity(0.10),
+      borderRadius: BorderRadius.circular(radius),
+      border: Border.all(
+          color: Colors.white.withOpacity(selected ? 0.25 : 0.14)),
     );
   }
 
@@ -1134,136 +1162,282 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     return parts;
   }
 
-  /// R34：深色胶囊播放按钮（录像款）。文案 = 播放/继续播放 + 片名 +
-  /// 当前线路首集名（+大小，如 S01E177 [1.5GB]）+ 有断点时追加 mm:ss。
-  /// R42：点击行为与文案统一到当前选中线路首集；无分集时才回退
-  /// 预解析直链/资源卡。旧版文案是选中线路、动作却播首条预解析
-  /// 线路或第 0 线首卡，切到「瓜子网页」点大按钮仍可能播瓜子APP。
+  /// R46：本片的观看历史条目（UserLibrary 持久化，key=站点::id）。
+  /// episodeIndex/episodeName/positionSeconds 由播放开始时
+  /// recordWatch、播放中 updatePosition 回写；换源后 siteKey 不同
+  /// 即无条目（不同源视为不同片，不跨源套用集数/进度）。
+  LibraryEntry? get _historyEntry {
+    final key = UserLibrary.keyFor(widget.target);
+    for (final e in UserLibrary.instance.history) {
+      if (e.key == key) return e;
+    }
+    return null;
+  }
+
+  /// 从集名解析集号：S05E003 / 第3集 / 开头纯数字（03.mkv）。
+  /// 解析不到返回 null，绝不猜。开头 4 位年份（2022…）不算集号。
+  int? _episodeNumber(String name) {
+    final se = RegExp(r'[Ss]\d{1,2}[Ee](\d{1,4})').firstMatch(name);
+    if (se != null) return int.tryParse(se.group(1) ?? '');
+    final cn = RegExp(r'第\s*(\d{1,4})\s*[集话期回]').firstMatch(name);
+    if (cn != null) return int.tryParse(cn.group(1) ?? '');
+    final lead = RegExp(r'^(\d{1,3})(?:\D|$)').firstMatch(name.trim());
+    if (lead != null) return int.tryParse(lead.group(1) ?? '');
+    return null;
+  }
+
+  /// R46：大按钮目标集——跟随最近播过的集，没播过显示首集。
+  ///
+  /// 旧版恒取 eps.first：源按倒序给集时 first 就是最新一集
+  ///（用户实证「一直显示最后一集」），且完全没读历史。
+  /// 命中顺序：历史集名全等 → 历史序号全等 → 历史集号全等
+  ///（换线路集名格式不同但集号可比）。都命不中（换线路后该集
+  /// 不存在）时钳位回退：集号不小于看过集号的最小一集，没有
+  /// 则最大一集（与 _tryNextLine 同款钳位）；集号也解析不到时
+  /// 按序号同法钳位。钳位集 exactHistory=false，不套用进度。
+  /// 无历史：集号最小的一集（源倒序时也是第 1 集）；集号全
+  /// 解析不到才退回源顺序第一集。
+  _PlayTarget? _targetForLine(List<DetailEpisode> eps) {
+    if (eps.isEmpty) return null;
+    final entry = _historyEntry;
+    if (entry != null &&
+        (entry.episodeIndex != null ||
+            (entry.episodeName ?? '').isNotEmpty)) {
+      final name = entry.episodeName ?? '';
+      if (name.isNotEmpty) {
+        for (final ep in eps) {
+          if (ep.name == name) return _PlayTarget(ep, exactHistory: true);
+        }
+      }
+      // 集号全等优先于序号全等：换线路后序号指向的集可能已不同，
+      // 集号才是同一集的语义标识；序号只在集号解析不到/无此集时兜底。
+      final entryNum = _episodeNumber(name);
+      if (entryNum != null) {
+        DetailEpisode? clamp;
+        var clampNum = 1 << 30;
+        DetailEpisode? largest;
+        var largestNum = -1;
+        for (final ep in eps) {
+          final n = _episodeNumber(ep.name);
+          if (n == null) continue;
+          if (n == entryNum) return _PlayTarget(ep, exactHistory: true);
+          if (n > entryNum && n < clampNum) {
+            clamp = ep;
+            clampNum = n;
+          }
+          if (n > largestNum) {
+            largest = ep;
+            largestNum = n;
+          }
+        }
+        if (entry.episodeIndex != null) {
+          for (final ep in eps) {
+            if (ep.index == entry.episodeIndex) {
+              return _PlayTarget(ep, exactHistory: true);
+            }
+          }
+        }
+        final fallback = clamp ?? largest;
+        if (fallback != null) return _PlayTarget(fallback);
+      } else if (entry.episodeIndex != null) {
+        for (final ep in eps) {
+          if (ep.index == entry.episodeIndex) {
+            return _PlayTarget(ep, exactHistory: true);
+          }
+        }
+      }
+      if (entry.episodeIndex != null) {
+        for (final ep in eps) {
+          if (ep.index >= entry.episodeIndex!) return _PlayTarget(ep);
+        }
+        return _PlayTarget(eps.last);
+      }
+    }
+    DetailEpisode? first;
+    var firstNum = 1 << 30;
+    for (final ep in eps) {
+      final n = _episodeNumber(ep.name);
+      if (n != null && n < firstNum) {
+        first = ep;
+        firstNum = n;
+      }
+    }
+    return _PlayTarget(first ?? eps.first);
+  }
+
+  /// 目标集的续播秒数：Store 内存进度与历史持久化进度取大者
+  ///（后者只在 exactHistory 时算数）。旧版只读 Store，App 重启
+  /// 后内存进度清零、历史里的 positionSeconds 从没人读，续播
+  /// 实际只在同一次运行内有效——R46 在此接通。
+  double _targetResumeSeconds(
+      int lineIndex, _PlayTarget target, LibraryEntry? entry) {
+    var seconds = _resumeSecondsFor(lineIndex, target.episode);
+    if (target.exactHistory &&
+        entry != null &&
+        entry.positionSeconds > seconds) {
+      seconds = entry.positionSeconds;
+    }
+    return seconds;
+  }
+
+  /// 大按钮集名短文案：能解析集号只显示「第N集」（图 1 长文件名
+  /// 必截断）；单集（电影）不拼文件名；多集解析不到集号才用
+  /// 原集名并靠省略号兜底。片名不再拼进来——标题就在按钮上方。
+  String _shortEpisodeLabel(_PlayTarget target, int totalEpisodes) {
+    final n = _episodeNumber(target.episode.name);
+    if (n != null) return '第$n集';
+    if (totalEpisodes <= 1) return '';
+    return target.episode.name;
+  }
+
+  /// R46：毛玻璃胶囊播放按钮。文案 = 播放/继续播放 + 短集名
+  ///（+ 断点 mm:ss），目标集见 _targetForLine；点按播目标集，
+  /// 会话按 Store 进度续播，点按前把历史持久化进度回填 Store
+  ///（重启后 Store 为空，不回填就从头播）。无分集时回退预解析
+  /// 直链/资源卡（R41/R42 语义不变）。
   Widget _buildPlayButton(List<DetailLine> lines) {
     final first = _firstPlayable;
     final firstCard = _firstCard;
-    // R41（视频实证 + 代码）：有线路、有分集，但无预解析直链、无资源卡
-    // 时旧版 canPlay=false，按钮灰掉「暂无资源」，点按零反应。现加第
-    // 三路：当前线路首集可走现场 play(flag, token)（与分集行同一条
-    // _playResultForLine → _playEpisode 链路），按钮不再死掉；失败
-    // 时 _playEpisode 弹 SnackBar 报错，不再无声。
-    final hasEpisodes = lines.isNotEmpty &&
-        _episodesOfLine(lines[_selectedLineClamped(lines)].line).isNotEmpty;
+    final lineIndex =
+        lines.isEmpty ? 0 : lines[_selectedLineClamped(lines)].line;
+    final eps = lines.isEmpty
+        ? const <DetailEpisode>[]
+        : _episodesOfLine(lineIndex);
+    final target = _targetForLine(eps);
+    final hasEpisodes = target != null;
     final canPlay = first != null || firstCard != null || hasEpisodes;
-    // 首播集名：优先当前线路首集，否则首张卡片名。
-    String epLabel = '';
-    if (lines.isNotEmpty) {
-      final eps = _episodesOfLine(lines[_selectedLineClamped(lines)].line);
-      if (eps.isNotEmpty) epLabel = _episodeLabel(lines[_selectedLineClamped(lines)].line, eps.first);
-    }
-    if (epLabel.isEmpty && firstCard != null) epLabel = _cardLabel(firstCard);
-    final resume = _primaryResumeSeconds(lines);
-    final title = widget.target.title.isNotEmpty
-        ? widget.target.title
-        : (_info?.title ?? '影片');
-    // R40 F6：解析进行中（_isPlayingEpisode）时按钮转圈 + 文案
-    // “正在打开播放器…”、不可再点；解析结束/失败时 _playEpisode 的
-    // finally 撤掉。视频实证：R39 点“▶ 播放”后 1 秒内无任何反应，
-    // 用户只能看到“点了没反应”；MiraPlay 是立刻进播放器黑屏转圈。
+    final entry = _historyEntry;
+    final resume = target != null
+        ? _targetResumeSeconds(lineIndex, target, entry)
+        : _primaryResumeSeconds(lines);
+    final epLabel = target != null
+        ? _shortEpisodeLabel(target, eps.length)
+        : (firstCard != null ? _cardLabel(firstCard) : '');
+    final continued =
+        resume > 0 || (target != null && target.exactHistory);
+    // R40 F6：解析进行中转圈 + “正在打开播放器…”，不可再点。
     final busy = _isPlayingEpisode;
     final label = busy
         ? '正在打开播放器…'
         : !canPlay
             ? (_loading ? '资源加载中…' : '暂无资源')
-            : (resume > 0 ? '继续播放' : '播放') +
-                ' $title${epLabel.isEmpty ? '' : ' $epLabel'}' +
+            : (continued ? '继续播放' : '播放') +
+                (epLabel.isEmpty ? '' : ' $epLabel') +
                 (resume > 0 ? ' · ${_formatClock(resume)}' : '');
+    VoidCallback? onTap;
+    if (!busy && canPlay) {
+      if (target != null) {
+        // 非空别名供闭包捕获，避免可空变量类型提升问题。
+        final playTarget = target;
+        onTap = () {
+          // R46：历史进度回填 Store，会话 start 读 Store
+          // resumePosition 起播；只在目标集就是看过那集且
+          // Store 里还没有更新进度时回填，不覆盖本轮运行中
+          // 更新的内存进度。
+          if (playTarget.exactHistory &&
+              entry != null &&
+              entry.positionSeconds > 0) {
+            final key =
+                '${widget.target.siteKey}::${widget.target.id}::$lineIndex::${playTarget.episode.index}';
+            if (widget.store.resumePosition(key) < entry.positionSeconds) {
+              widget.store.updateProgress(key, entry.positionSeconds);
+            }
+          }
+          _playEpisode(
+            _playResultForLine(lineIndex),
+            widget.target.siteKey,
+            playTarget.episode,
+            totalEpisodes: eps.length,
+          );
+        };
+      } else if (first != null) {
+        onTap = () => _playFirst(first.siteKey, first.line);
+      } else {
+        onTap = () => _playCard(firstCard!);
+      }
+    }
     return SizedBox(
       width: double.infinity,
-      height: 50,
-      child: ElevatedButton.icon(
-        onPressed: busy || !canPlay
-            ? null
-            : hasEpisodes
-                ? () {
-                    // R42：大按钮与选中线路一致，现场 play 首集；
-                    // 预解析直链只在 _playEpisode 解析失败且首集时
-                    // 作回退，不再抢在选中线路前面。
-                    final lineIndex =
-                        lines[_selectedLineClamped(lines)].line;
-                    final eps = _episodesOfLine(lineIndex);
-                    _playEpisode(
-                      _playResultForLine(lineIndex),
-                      widget.target.siteKey,
-                      eps.first,
-                      totalEpisodes: eps.length,
-                    );
-                  }
-                : first != null
-                    ? () => _playFirst(first.siteKey, first.line)
-                    : () => _playCard(firstCard!),
-        icon: busy
-            ? const SizedBox(
-                width: 20,
-                height: 20,
-                child: CircularProgressIndicator(
-                    strokeWidth: 2, color: Colors.white))
-            : const Icon(Icons.play_arrow, size: 22),
-        label: Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-        ),
-        style: ButtonStyle(
-          backgroundColor: MaterialStateProperty.all<Color>(
-              const Color(0xFF26262E)),
-          foregroundColor: MaterialStateProperty.resolveWith<Color>((states) {
-            if (states.contains(MaterialState.disabled)) return Colors.white38;
-            return Colors.white;
-          }),
-          shape: MaterialStateProperty.all<OutlinedBorder>(
-            RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(25),
+      height: 52,
+      child: GlassSurface(
+        borderRadius: BorderRadius.circular(26),
+        tintOpacity: onTap == null ? 0.45 : 0.32,
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(26),
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  if (busy)
+                    const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(
+                            strokeWidth: 2, color: Colors.white))
+                  else
+                    Icon(Icons.play_arrow,
+                        size: 22,
+                        color: onTap == null ? Colors.white38 : Colors.white),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color:
+                              onTap == null ? Colors.white38 : Colors.white),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
-          minimumSize:
-              MaterialStateProperty.all<Size>(const Size(double.infinity, 50)),
-          padding: MaterialStateProperty.all<EdgeInsetsGeometry>(
-            const EdgeInsets.symmetric(horizontal: 16),
-          ),
-          elevation: MaterialStateProperty.all<double>(0),
         ),
       ),
     );
   }
 
-  /// R34：搜索 / 下载 / 收藏 / 日历 / … 五个圆形操作按钮（录像款，56 圆）。
-  /// R43 下载已接通（直链文件真下载，HLS 明确提示不支持）；每个按钮都有真实动作。
+  /// R46：搜索 / 下载 / 收藏 / 日历 / … 五个毛玻璃圆钮，五等分。
+  ///
+  /// 旧版固定 56 直径 + 24 间距 = 5×56+4×24 = 376pt，页面左右
+  /// padding 各 16：414 宽可用 382，仅剩 6 余量；375 宽（显示
+  /// 缩放）可用 343，溢出 33pt，「…」被裁（图 1 实证）。
+  /// 新版每钮 Expanded 等分、圆径写死 52：
+  /// 414：内容宽 382，单槽 76.4，圆间净距 24.4，两端圆边距
+  /// 屏边 16+12.2=28.2；375：内容宽 343，单槽 68.6，净距
+  /// 16.6，圆边距屏边 24.3。两档五钮全可见、不贴边、永不溢出
+  ///（槽宽随屏宽缩放，圆径不变）。
   Widget _buildActionRow() {
     return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
       children: [
         _circleAction(
           icon: Icons.search,
           tooltip: '搜索',
           onPressed: _openSearch,
         ),
-        const SizedBox(width: 24),
         _circleAction(
           icon: Icons.download_outlined,
           tooltip: '下载',
           onPressed: _showDownloadSheet,
         ),
-        const SizedBox(width: 24),
         _circleAction(
           icon: _favorite ? Icons.favorite : Icons.favorite_border,
           iconColor: _favorite ? AppTheme.pink : Colors.white,
           tooltip: _favorite ? '已收藏' : '收藏',
           onPressed: _toggleFavorite,
         ),
-        const SizedBox(width: 24),
         _circleAction(
           icon: Icons.calendar_month_outlined,
           tooltip: '追更日历',
           onPressed: _showFollowSheet,
         ),
-        const SizedBox(width: 24),
         _circleAction(
           key: _moreButtonKey,
           icon: Icons.more_horiz,
@@ -1281,20 +1455,22 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     required String tooltip,
     required VoidCallback onPressed,
   }) {
-    return Container(
-      key: key,
-      width: 56,
-      height: 56,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        color: const Color(0xFF26262E).withOpacity(0.85),
-        border: Border.all(color: Colors.white.withOpacity(0.14)),
-      ),
-      child: IconButton(
-        icon: Icon(icon, size: 24, color: iconColor),
-        tooltip: tooltip,
-        padding: EdgeInsets.zero,
-        onPressed: onPressed,
+    return Expanded(
+      child: Center(
+        child: SizedBox(
+          key: key,
+          width: 52,
+          height: 52,
+          child: GlassSurface(
+            borderRadius: BorderRadius.circular(26),
+            child: IconButton(
+              icon: Icon(icon, size: 23, color: iconColor),
+              tooltip: tooltip,
+              padding: EdgeInsets.zero,
+              onPressed: onPressed,
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -1557,10 +1733,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       onTap: onTap,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-        decoration: BoxDecoration(
-          color: selected ? AppTheme.pink : const Color(0xFF26262E),
-          borderRadius: BorderRadius.circular(16),
-        ),
+        decoration: _translucentDecoration(selected: selected),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -1592,10 +1765,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       onTap: onTap,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-        decoration: BoxDecoration(
-          color: const Color(0xFF26262E),
-          borderRadius: BorderRadius.circular(16),
-        ),
+        decoration: _translucentDecoration(),
         child: Icon(icon,
             size: 16,
             color: selected ? AppTheme.pink : Colors.white70),
@@ -1615,10 +1785,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       },
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-        decoration: BoxDecoration(
-          color: const Color(0xFF26262E),
-          borderRadius: BorderRadius.circular(16),
-        ),
+        decoration: _translucentDecoration(),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -1642,10 +1809,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       onTap: onTap,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-        decoration: BoxDecoration(
-          color: selected ? AppTheme.pink : const Color(0xFF26262E),
-          borderRadius: BorderRadius.circular(16),
-        ),
+        decoration: _translucentDecoration(selected: selected),
         child: Text(label,
             style: TextStyle(
                 fontSize: 13,
@@ -1669,10 +1833,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         size.isEmpty ? ep.name : '${ep.name} $size');
     return Container(
       constraints: const BoxConstraints(minHeight: 48),
-      decoration: BoxDecoration(
-        color: const Color(0xFF26262E).withOpacity(0.85),
-        borderRadius: BorderRadius.circular(10),
-      ),
+      decoration: _translucentDecoration(radius: 10),
       child: InkWell(
         borderRadius: BorderRadius.circular(10),
         onTap: () => _playEpisode(
@@ -1733,10 +1894,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   Widget _gridEpisodeButton(
       {required String label, required VoidCallback onTap}) {
     return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFF26262E).withOpacity(0.85),
-        borderRadius: BorderRadius.circular(10),
-      ),
+      decoration: _translucentDecoration(radius: 10),
       child: InkWell(
         borderRadius: BorderRadius.circular(10),
         onTap: onTap,
@@ -1821,9 +1979,11 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                     Container(
                       width: 56,
                       height: 56,
-                      decoration: const BoxDecoration(
+                      decoration: BoxDecoration(
                         shape: BoxShape.circle,
-                        color: Color(0xFF26262E),
+                        color: Colors.white.withOpacity(0.10),
+                        border: Border.all(
+                            color: Colors.white.withOpacity(0.14)),
                       ),
                       child: const Icon(Icons.person_outline,
                           size: 28, color: Colors.white54),
@@ -1866,10 +2026,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
               Container(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF26262E).withOpacity(0.85),
-                  borderRadius: BorderRadius.circular(8),
-                ),
+                decoration: _translucentDecoration(radius: 8),
                 child: Text(g,
                     style:
                         const TextStyle(fontSize: 13, color: Colors.white)),
@@ -1888,12 +2045,15 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     final selected = _selectedLineClamped(lines);
     final result = await showModalBottomSheet<int>(
       context: context,
-      backgroundColor: const Color(0xFF1C1C22),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
+      backgroundColor: Colors.transparent,
       builder: (ctx) {
-        return SafeArea(
+        return GlassSurface(
+          borderRadius:
+              const BorderRadius.vertical(top: Radius.circular(20)),
+          tintOpacity: 0.55,
+          child: SizedBox(
+            width: double.infinity,
+            child: SafeArea(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
             child: Column(
@@ -1944,6 +2104,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                     onTap: () => Navigator.of(ctx).pop(i),
                   ),
               ],
+            ),
+          ),
             ),
           ),
         );
@@ -2034,10 +2196,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: const Color(0xFF1C1C22),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
+      backgroundColor: Colors.transparent,
       builder: (ctx) {
         return StatefulBuilder(
           builder: (sheetCtx, setSheetState) {
@@ -2054,7 +2213,13 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                 unawaited(loadAirDays(shownMonth, setSheetState));
               });
             }
-            return SafeArea(
+            return GlassSurface(
+              borderRadius:
+                  const BorderRadius.vertical(top: Radius.circular(20)),
+              tintOpacity: 0.55,
+              child: SizedBox(
+                width: double.infinity,
+                child: SafeArea(
               child: SingleChildScrollView(
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
@@ -2281,10 +2446,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                           Container(
                             width: 48,
                             height: 48,
-                            decoration: const BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: Color(0xFF26262E),
-                            ),
+                            decoration:
+                                _translucentDecoration(radius: 24),
                             child: IconButton(
                               icon: const Icon(Icons.close,
                                   color: Colors.white70),
@@ -2296,6 +2459,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                       ),
                     ],
                   ),
+                ),
+              ),
                 ),
               ),
             );
@@ -2386,44 +2551,163 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     );
   }
 
-  /// R34：「…」菜单——只有「排序」是真实动作（投屏/评论无对应功能，
-  /// 不画死按钮）。点按切换正序/倒序并回到第一页。
+  /// R46：「…」菜单（图 2 biecuile 款）：毛玻璃浮层三行
+  /// 投屏 / 评论 / 排序，右缘与「…」钮右缘对齐、浮层底边在
+  /// 钮上方 10pt（上方放不下才改到钮下方），点浮层外关闭。
+  /// 投屏走 NativePlayChannel.showAirPlayPicker 真功能；
+  /// 评论无后端，保留行但点按如实提示，不假装能评论；
+  /// 排序接现有正序/倒序并显示当前态。
   Future<void> _showMoreMenu() async {
-    final box = _moreButtonKey.currentContext?.findRenderObject() as RenderBox?;
+    final box =
+        _moreButtonKey.currentContext?.findRenderObject() as RenderBox?;
     if (box == null) return;
     final offset = box.localToGlobal(Offset.zero);
     final screen = MediaQuery.of(context).size;
-    final result = await showMenu<String>(
+    const menuWidth = 224.0;
+    // 三行各 54 + 上下 padding 各 8，与下方 _moreMenuRow 写死一致。
+    const menuHeight = 54.0 * 3 + 16;
+    var right = screen.width - (offset.dx + box.size.width);
+    if (right < 12) right = 12;
+    var top = offset.dy - menuHeight - 10;
+    if (top < MediaQuery.of(context).padding.top + 8) {
+      top = offset.dy + box.size.height + 10;
+    }
+    final result = await showGeneralDialog<String>(
       context: context,
-      position: RelativeRect.fromRect(
-        Rect.fromLTWH(
-            offset.dx - 120, offset.dy + box.size.height + 8, 160, 96),
-        Offset.zero & screen,
-      ),
-      color: const Color(0xFF1E1E24),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      items: <PopupMenuEntry<String>>[
-        PopupMenuItem<String>(
-          value: 'sort',
-          child: Row(
-            children: [
-              Text(
-                _descending ? '排序：倒序' : '排序：正序',
-                style: const TextStyle(color: Colors.white, fontSize: 14),
+      barrierDismissible: true,
+      barrierLabel: '关闭菜单',
+      barrierColor: Colors.black.withOpacity(0.25),
+      transitionDuration: const Duration(milliseconds: 160),
+      pageBuilder: (ctx, _, __) {
+        return Stack(
+          children: [
+            Positioned(
+              right: right,
+              top: top,
+              width: menuWidth,
+              child: Material(
+                type: MaterialType.transparency,
+                child: GlassSurface(
+                  borderRadius: BorderRadius.circular(24),
+                  tintOpacity: 0.42,
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _moreMenuRow(
+                        ctx,
+                        icon: Icons.cast,
+                        label: '投屏',
+                        value: 'cast',
+                      ),
+                      _moreMenuRow(
+                        ctx,
+                        icon: Icons.chat_bubble_outline,
+                        label: '评论',
+                        value: 'comment',
+                        trailing: '暂无服务',
+                        trailingMuted: true,
+                      ),
+                      _moreMenuRow(
+                        ctx,
+                        icon: Icons.sort,
+                        label: '排序',
+                        value: 'sort',
+                        trailing: _descending ? '倒序' : '正序',
+                      ),
+                    ],
+                  ),
+                ),
               ),
-              const Spacer(),
-              const Icon(Icons.check_rounded,
-                  size: 18, color: AppTheme.pink),
-            ],
+            ),
+          ],
+        );
+      },
+      transitionBuilder: (ctx, animation, _, child) {
+        return FadeTransition(
+          opacity: animation,
+          child: ScaleTransition(
+            scale: Tween<double>(begin: 0.96, end: 1).animate(animation),
+            alignment: Alignment.topRight,
+            child: child,
           ),
-        ),
-      ],
+        );
+      },
     );
-    if (result == 'sort' && mounted) {
+    if (!mounted || result == null) return;
+    if (result == 'sort') {
       setState(() {
         _descending = !_descending;
         _rangePage = 0;
       });
+    } else if (result == 'comment') {
+      showAppToast(context, '暂无评论服务');
+    } else if (result == 'cast') {
+      await _castAction();
+    }
+  }
+
+  /// 「…」菜单一行：图标 + 文字（+ 右侧当前态），高写死 54。
+  Widget _moreMenuRow(
+    BuildContext ctx, {
+    required IconData icon,
+    required String label,
+    required String value,
+    String? trailing,
+    bool trailingMuted = false,
+  }) {
+    return InkWell(
+      onTap: () => Navigator.of(ctx).pop(value),
+      child: SizedBox(
+        height: 54,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 22),
+          child: Row(
+            children: [
+              Icon(icon, size: 24, color: Colors.white),
+              const SizedBox(width: 16),
+              Text(label,
+                  style: const TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white)),
+              const Spacer(),
+              if (trailing != null) ...[
+                Text(trailing,
+                    style: TextStyle(
+                        fontSize: 14,
+                        color: trailingMuted
+                            ? Colors.white38
+                            : AppTheme.pink)),
+                if (!trailingMuted) ...[
+                  const SizedBox(width: 4),
+                  const Icon(Icons.check_rounded,
+                      size: 18, color: AppTheme.pink),
+                ],
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// R46 投屏：调原生 AirPlay 路由选择器。返回 false 或抛错
+  /// 都如实 toast，不假装已投屏成功。
+  Future<void> _castAction() async {
+    try {
+      final ok = await NativePlayChannel().showAirPlayPicker();
+      if (!ok && mounted) {
+        showAppToast(context, '投屏未打开，请确认电视与手机在同一 Wi-Fi 后重试',
+            isError: true);
+      }
+    } catch (e) {
+      AppLogger.instance.warn('投屏选择器打开失败：$e',
+          screen: '详情', operation: 'airplay-picker');
+      if (mounted) {
+        showAppToast(context, '投屏未打开，请确认电视与手机在同一 Wi-Fi 后重试',
+            isError: true);
+      }
     }
   }
 
@@ -2539,13 +2823,13 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         return StatefulBuilder(
           builder: (context, setSheetState) {
             final allPicked = picked.length == choices.length;
-            return Container(
+            return SizedBox(
               height: MediaQuery.of(context).size.height * 0.88,
-              decoration: const BoxDecoration(
-                color: Colors.black,
-                borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-              ),
-              child: SafeArea(
+              child: GlassSurface(
+                borderRadius:
+                    const BorderRadius.vertical(top: Radius.circular(28)),
+                tintOpacity: 0.55,
+                child: SafeArea(
                 top: false,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2683,6 +2967,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                   ],
                 ),
               ),
+                ),
             );
           },
         );
@@ -2811,19 +3096,11 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   /// 首张资源卡片（网盘线路也可能没有预解析直链，一键播放兜底走它）。
   ResourceCard? get _firstCard => _cards.isEmpty ? null : _cards.first;
 
-  /// 读取首个可播放资源对应的续播秒数（复用 Store 已写入的进度，不新造机制）。
+  /// 无分集时大按钮回退路（资源卡/预解析直链）的续播秒数，
+  /// 复用 Store 内存进度；有分集时走 _targetResumeSeconds。
   /// sessionKey 格式与 _openPlayer 完全一致：$siteKey::id::line::index。
   double _primaryResumeSeconds(List<DetailLine> lines) {
     final target = widget.target;
-    // R42：续播秒数与大按钮实际播放的选中线路首集对齐。
-    if (lines.isNotEmpty) {
-      final lineIndex = lines[_selectedLineClamped(lines)].line;
-      final eps = _episodesOfLine(lineIndex);
-      if (eps.isNotEmpty) {
-        final seconds = _resumeSecondsFor(lineIndex, eps.first);
-        if (seconds > 0) return seconds;
-      }
-    }
     final card = _firstCard;
     if (card != null) {
       final key =

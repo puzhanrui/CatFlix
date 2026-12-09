@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/app_toast.dart';
 import '../../player/media_badge.dart';
+import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 
 /// R43：媒体徽章设置页（设置 → 通用 → 媒体徽章）。
@@ -61,6 +62,17 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
     final url = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
+        // R46 毛玻璃扫查：AlertDialog 表面由框架绘制、无 BackdropFilter
+        // 入口，暗色下半透明黑 + 细亮边近似玻璃（无模糊，见回报）；
+        // 浅色保持框架默认，避免黑底黑字。
+        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+            ? Colors.black.withValues(alpha: 0.85)
+            : null,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(
+              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+        ),
         title: const Text('导入徽章包'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -114,6 +126,17 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
+        // R46 毛玻璃扫查：AlertDialog 表面由框架绘制、无 BackdropFilter
+        // 入口，暗色下半透明黑 + 细亮边近似玻璃（无模糊，见回报）；
+        // 浅色保持框架默认，避免黑底黑字。
+        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+            ? Colors.black.withValues(alpha: 0.85)
+            : null,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(
+              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+        ),
         title: const Text('删除徽章包'),
         content: Text('删除「${pack.name}」及其已下载的图标？'),
         actions: [
@@ -155,7 +178,11 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
   void _showPackActions(MediaBadgePack pack) {
     showModalBottomSheet<void>(
       context: context,
-      builder: (ctx) => SafeArea(
+      // R46：原框架默认实心 sheet 改毛玻璃；浅色保持 lightSurface
+      // 实心（GlassSurface 是深色罩，浅色黑字会不可读）。
+      backgroundColor: Colors.transparent,
+      builder: (ctx) {
+        final content = SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -178,7 +205,24 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
             ),
           ],
         ),
-      ),
+        );
+        if (Theme.of(ctx).brightness != Brightness.dark) {
+          return Container(
+            decoration: const BoxDecoration(
+              color: AppTheme.lightSurface,
+              borderRadius:
+                  BorderRadius.vertical(top: Radius.circular(20)),
+            ),
+            child: content,
+          );
+        }
+        return GlassSurface(
+          borderRadius:
+              const BorderRadius.vertical(top: Radius.circular(20)),
+          tintOpacity: 0.42,
+          child: content,
+        );
+      },
     );
   }
 

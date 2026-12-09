@@ -7,6 +7,7 @@ import '../../core/app_toast.dart';
 import '../../core/models/play_result.dart';
 import '../../data/download_manager.dart';
 import '../../data/store.dart';
+import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 import '../home/home_page.dart' show picHeadersFor;
 import '../player/player_page.dart';
@@ -628,11 +629,12 @@ class _DownloadsPageState extends State<DownloadsPage> {
   }
 
   Widget _sheetShell({required String title, required Widget child}) {
-    return Container(
-      decoration: const BoxDecoration(
-        color: Colors.black,
-        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-      ),
+    // R46：原实心黑底 sheet 外壳改毛玻璃（更多/位置/确认三弹层共用；
+    // 本页强制黑底白字）。内层 darkSurface 卡片保持实心作层次，
+    // 不嵌套第二层模糊。
+    return GlassSurface(
+      borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+      tintOpacity: 0.42,
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
       child: SafeArea(
         top: false,

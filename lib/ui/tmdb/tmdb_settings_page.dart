@@ -147,6 +147,17 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
+        // R46 毛玻璃扫查：AlertDialog 表面由框架绘制、无 BackdropFilter
+        // 入口，暗色下半透明黑 + 细亮边近似玻璃（无模糊，见回报）；
+        // 浅色保持框架默认，避免黑底黑字。
+        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+            ? Colors.black.withValues(alpha: 0.85)
+            : null,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(
+              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+        ),
         title: const Text('清除 API Key'),
         content: const Text('清除后首页 TMDB 数据将不可用，直至重新填写 Key'),
         actions: [

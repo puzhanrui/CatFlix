@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../data/cache_store.dart';
 import '../../data/store.dart';
+import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 import '../detail/video_detail_page.dart';
 import '../home/home_page.dart';
@@ -281,25 +282,36 @@ class _MainShellState extends State<MainShell> {
 
   /// biecuile 式独立圆形搜索按钮：胶囊外右下角，深色圆底 + 白色放大镜。
   /// R35：实测 61pt 圆、图标 18pt → 取 60pt 圆、20pt 图标。
+  /// R46：与左侧胶囊统一真毛玻璃（原为黑 0.55 实心半透明、无模糊）；
+  /// sigma 与胶囊同为 14。尺寸由 SizedBox 写死 60×60，内层 Center
+  /// 被紧约束钉住，不重蹈 R39 裸 Center 撑满。
   Widget _searchButton() {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: _openSearch,
       child: Container(
-        width: 60,
-        height: 60,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
-          color: Colors.black.withOpacity(0.55),
-          border: Border.all(color: Colors.white.withOpacity(0.16), width: 0.8),
           boxShadow: [
             BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 18, offset: const Offset(0, 6)),
           ],
         ),
-        child: const Icon(
-          Icons.search_rounded,
-          size: 20,
-          color: Colors.white,
+        child: const SizedBox(
+          width: 60,
+          height: 60,
+          child: GlassSurface(
+            borderRadius: BorderRadius.all(Radius.circular(30)),
+            tintOpacity: 0.40,
+            sigma: 14,
+            borderOpacity: 0.16,
+            child: Center(
+              child: Icon(
+                Icons.search_rounded,
+                size: 20,
+                color: Colors.white,
+              ),
+            ),
+          ),
         ),
       ),
     );

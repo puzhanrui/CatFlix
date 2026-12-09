@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../../core/app_toast.dart';
 import '../../services/trakt/trakt_models.dart';
 import '../../services/trakt/trakt_service.dart';
+import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 
 /// R36：Trakt 设备码登录弹层（设置 → Trakt 账号 → 登录 Trakt）。
@@ -28,16 +29,27 @@ Future<bool> showTraktSheet(BuildContext context) async {
   final result = await showModalBottomSheet<bool>(
     context: context,
     isScrollControlled: true,
-    backgroundColor: Theme.of(context).brightness == Brightness.dark
-        ? AppTheme.darkSurface
-        : AppTheme.lightSurface,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-    ),
+    // R46：原 darkSurface 实心 sheet 改毛玻璃；浅色保持 lightSurface
+    // 实心（GlassSurface 是深色罩，浅色黑字会不可读）。
+    backgroundColor: Colors.transparent,
     builder: (ctx) => Padding(
       padding:
           EdgeInsets.only(bottom: MediaQuery.of(ctx).viewInsets.bottom),
-      child: const _TraktSheet(),
+      child: Theme.of(ctx).brightness == Brightness.dark
+          ? const GlassSurface(
+              borderRadius:
+                  BorderRadius.vertical(top: Radius.circular(20)),
+              tintOpacity: 0.42,
+              child: _TraktSheet(),
+            )
+          : Container(
+              decoration: const BoxDecoration(
+                color: AppTheme.lightSurface,
+                borderRadius:
+                    BorderRadius.vertical(top: Radius.circular(20)),
+              ),
+              child: const _TraktSheet(),
+            ),
     ),
   );
   return result ?? false;

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../player/play_settings.dart';
+import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 
 /// R41：播放设置页（设置 → 播放）。
@@ -15,7 +16,10 @@ import '../../widgets/theme.dart';
 /// mpv_props.dart 隔离层下发，播放页顶栏「硬解」同源）；AVPlayer
 /// 侧硬解是系统默认，无开关，行内说明写明。
 /// R44 补：重力旋转开关（播放页跟随手机重力横竖切换，默认开；
-/// 播放页旋转按钮点按同源开关、长按手动翻转）。
+/// R46 起播放页旋转按钮点按打开「播放旋转」菜单、长按手动翻转，
+/// 菜单里「自动感应方向」与本开关同源）。
+/// R46 补：默认倍速（0.5–2.0 六档，新会话开始时 session.rate
+/// 取此值、两内核开播下发；播放中临时改倍速不回写此偏好）。
 /// 省掉的项（见 R41 说明 §4）：内核设置（缓冲/磁盘缓存/渲染器/
 /// 播放日志）——两个 Dart 播放器都不暴露这些参数，日志已在日志中心；
 /// KSPlayer/MDK——无官方 Flutter 插件，需手写原生插件，是独立的
@@ -54,11 +58,11 @@ class _PlaySettingsPageState extends State<PlaySettingsPage> {
     final settings = PlaySettings.instance;
     final picked = await showModalBottomSheet<PlayKernel>(
       context: context,
-      backgroundColor: _surfaceColor(),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (ctx) => SafeArea(
+      // R46：原 darkSurface 实心 sheet 改毛玻璃；浅色保持实心
+      // （GlassSurface 是深色罩，浅色黑字会不可读）。
+      backgroundColor: Colors.transparent,
+      builder: (ctx) {
+        final content = SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -91,10 +95,88 @@ class _PlaySettingsPageState extends State<PlaySettingsPage> {
             const SizedBox(height: 8),
           ],
         ),
-      ),
+        );
+        if (Theme.of(ctx).brightness != Brightness.dark) {
+          return Container(
+            decoration: const BoxDecoration(
+              color: AppTheme.lightSurface,
+              borderRadius:
+                  BorderRadius.vertical(top: Radius.circular(20)),
+            ),
+            child: content,
+          );
+        }
+        return GlassSurface(
+          borderRadius:
+              const BorderRadius.vertical(top: Radius.circular(20)),
+          tintOpacity: 0.42,
+          child: content,
+        );
+      },
     );
     if (picked != null) {
       await settings.setKernel(picked);
+    }
+  }
+
+  /// 默认倍速选择 sheet（同内核选择弹层样式）：六档，当前项粉色 ✓。
+  Future<void> _pickDefaultRate() async {
+    final settings = PlaySettings.instance;
+    const rates = <double>[0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+    final picked = await showModalBottomSheet<double>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) {
+        final content = SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(height: 8),
+              Container(
+                width: 36,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: Colors.grey.shade600,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              const SizedBox(height: 8),
+              const Text('默认倍速',
+                  style:
+                      TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 8),
+              for (final rate in rates)
+                ListTile(
+                  title: Text('${rate}x'),
+                  trailing: rate == settings.defaultRate
+                      ? const Icon(Icons.check, color: AppTheme.pink)
+                      : null,
+                  onTap: () => Navigator.of(ctx).pop(rate),
+                ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        );
+        if (Theme.of(ctx).brightness != Brightness.dark) {
+          return Container(
+            decoration: const BoxDecoration(
+              color: AppTheme.lightSurface,
+              borderRadius:
+                  BorderRadius.vertical(top: Radius.circular(20)),
+            ),
+            child: content,
+          );
+        }
+        return GlassSurface(
+          borderRadius:
+              const BorderRadius.vertical(top: Radius.circular(20)),
+          tintOpacity: 0.42,
+          child: content,
+        );
+      },
+    );
+    if (picked != null) {
+      await settings.setDefaultRate(picked);
     }
   }
 
@@ -120,6 +202,21 @@ class _PlaySettingsPageState extends State<PlaySettingsPage> {
                   trailing: const Icon(Icons.chevron_right,
                       color: Colors.grey),
                   onTap: _pickKernel,
+                ),
+                const Divider(height: 1, indent: 16, endIndent: 0),
+                _buildRow(
+                  title: '默认倍速',
+                  subtitle: '新播放开始时使用的倍速，播放中仍可临时调整',
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text('${settings.defaultRate}x',
+                          style: const TextStyle(
+                              fontSize: 15, color: Colors.grey)),
+                      const Icon(Icons.chevron_right, color: Colors.grey),
+                    ],
+                  ),
+                  onTap: _pickDefaultRate,
                 ),
                 const Divider(height: 1, indent: 16, endIndent: 0),
                 SwitchListTile(
@@ -169,7 +266,8 @@ class _PlaySettingsPageState extends State<PlaySettingsPage> {
                           TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
                   subtitle: const Text(
                     '播放页画面跟随手机重力方向横竖切换；关闭后方向锁定，'
-                    '播放页旋转按钮长按可手动翻转。传感器不可用时自动改用系统旋转',
+                    '播放页旋转按钮点按可锁定/固定方向、长按手动翻转。'
+                    '传感器不可用时自动改用系统旋转',
                     style: TextStyle(fontSize: 13, color: Colors.grey),
                   ),
                   value: settings.gravityRotation,

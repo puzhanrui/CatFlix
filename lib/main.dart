@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api/tmdb_config.dart';
 import 'app.dart';
+import 'core/app_settings.dart';
 import 'core/channels/cat_bridge.dart';
 import 'core/config/app_config.dart';
 import 'core/http_client.dart';
@@ -277,6 +278,10 @@ Future<void> main() async {
   // R41：播放器设置与 TMDB 配置（SharedPreferences）在首帧前加载完成，
   // load() 内部已 try/catch，读不到只留默认值，绝不阻塞启动。
   await guard.run('PlaySettings.load', () => PlaySettings.instance.load());
+  // R46：通用设置（外观/字号/液态玻璃/首页轮播/搜索历史记录）在
+  // 首帧前加载完成，app.dart 首帧即按偏好选主题与字号；load()
+  // 内部已 try/catch，读不到只留默认值（深色等），绝不阻塞启动。
+  await guard.run('AppSettings.load', () => AppSettings.instance.load());
   await guard.run('TmdbConfig.load', () => TmdbConfig.instance.load());
   // R43：媒体徽章开关/徽章包选择在首帧前加载，播放页与资源卡片
   // 直接读单例；load() 内部 try/catch，读不到只留默认值。

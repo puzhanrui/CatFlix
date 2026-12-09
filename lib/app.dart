@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'core/app_settings.dart';
 import 'core/app_toast.dart';
 import 'core/logging/app_logger.dart';
 import 'core/root_messenger.dart';
@@ -92,37 +93,56 @@ class _CatFlixAppState extends State<CatFlixApp> {
     return _buildNormalApp();
   }
 
-  MaterialApp _buildNormalApp() {
+  Widget _buildNormalApp() {
     // store 在正常路径下必定非空（main 已注入）；?? 兜底保证即使构造失败
     // 也能给出可用页面，绝不因空实例让首帧崩溃。
     final store = widget.store ?? Store();
     final cacheStore = widget.cacheStore ?? CacheStore(MemoryPrefs());
-    return MaterialApp(
-      title: 'CatFlix',
-      debugShowCheckedModeBanner: false,
-      // R41：根 messenger key，供页面在 dispose 时收掉残留提示药丸。
-      scaffoldMessengerKey: rootMessengerKey,
-      theme: AppTheme.dark(),
-      darkTheme: AppTheme.dark(),
-      themeMode: ThemeMode.dark,
-      home: MainShell(store: store, cacheStore: cacheStore),
-      routes: <String, WidgetBuilder>{
-        '/logs': (_) => const LogCenterPage(),
+    // R46：监听通用设置——外观模式/字号在设置页改动后整 App 即时
+    // 生效（默认仍深色、字号 1.0，与此前硬编码行为一致）。
+    return ListenableBuilder(
+      listenable: AppSettings.instance,
+      builder: (context, _) {
+        final settings = AppSettings.instance;
+        return MaterialApp(
+          title: 'CatFlix',
+          debugShowCheckedModeBanner: false,
+          // R41：根 messenger key，供页面在 dispose 时收掉残留提示药丸。
+          scaffoldMessengerKey: rootMessengerKey,
+          theme: AppTheme.light(),
+          darkTheme: AppTheme.dark(),
+          themeMode: switch (settings.themeMode) {
+            'light' => ThemeMode.light,
+            'system' => ThemeMode.system,
+            _ => ThemeMode.dark,
+          },
+          home: MainShell(store: store, cacheStore: cacheStore),
+          routes: <String, WidgetBuilder>{
+            '/logs': (_) => const LogCenterPage(),
+          },
+          onUnknownRoute: (settings) => MaterialPageRoute<void>(
+            builder: (_) => MainShell(store: store, cacheStore: cacheStore),
+          ),
+          builder: (context, child) {
+            // 全局未捕获 Flutter 错误写入日志（L01）。
+            FlutterError.onError = (details) {
+              FlutterError.presentError(details);
+              AppLogger.instance.error(
+                '${details.exceptionAsString()}\n${details.stack ?? ''}',
+                screen: '全局',
+                operation: 'flutterError',
+              );
+            };
+            // R46：全局字号缩放叠加到 MediaQuery（设置 → 外观 →
+            // 字体与字号，0.85–1.3）；其余 MediaQuery 字段原样保留。
+            return MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: TextScaler.linear(settings.textScale),
+              ),
+              child: child ?? const SizedBox(),
+        );
       },
-      onUnknownRoute: (settings) => MaterialPageRoute<void>(
-        builder: (_) => MainShell(store: store, cacheStore: cacheStore),
-      ),
-      builder: (context, child) {
-        // 全局未捕获 Flutter 错误写入日志（L01）。
-        FlutterError.onError = (details) {
-          FlutterError.presentError(details);
-          AppLogger.instance.error(
-            '${details.exceptionAsString()}\n${details.stack ?? ''}',
-            screen: '全局',
-            operation: 'flutterError',
-          );
-        };
-        return child ?? const SizedBox();
+        );
       },
     );
   }

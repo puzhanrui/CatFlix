@@ -41,6 +41,7 @@ class PlaySettings extends ChangeNotifier {
   static const String _kSaturation = 'play.picture.saturation.v1';
   static const String _kSkipMarks = 'play.skip_marks.v1';
   static const String _kGravityRotation = 'play.gravity_rotation.v1';
+  static const String _kDefaultRate = 'play.default_rate.v1';
 
   /// 默认内核：MPV（现有行为不变）。
   PlayKernel kernel = PlayKernel.mpv;
@@ -88,6 +89,12 @@ class PlaySettings extends ChangeNotifier {
   /// 手动横竖翻转（翻转同时关重力）。设置页「播放」同源开关。
   bool gravityRotation = true;
 
+  /// R46：默认倍速（设置 → 播放 → 默认倍速）。新播放会话开始时
+  /// session.rate 取此值（见 player_session.dart start），开播后
+  /// 两内核均按 rate!=1.0 下发；播放中临时改倍速不回写此偏好。
+  /// 默认 1.0（原行为），可选 0.5/0.75/1.0/1.25/1.5/2.0。
+  double defaultRate = 1.0;
+
   double? introEndFor(String libraryKey) => _skipMarks[libraryKey]?['intro'];
   double? outroStartFor(String libraryKey) =>
       _skipMarks[libraryKey]?['outro'];
@@ -105,6 +112,8 @@ class PlaySettings extends ChangeNotifier {
       contrast = prefs.getInt(_kContrast) ?? 0;
       saturation = prefs.getInt(_kSaturation) ?? 0;
       gravityRotation = prefs.getBool(_kGravityRotation) ?? true;
+      defaultRate =
+          (prefs.getDouble(_kDefaultRate) ?? 1.0).clamp(0.5, 2.0).toDouble();
       final rawMarks = prefs.getString(_kSkipMarks);
       if (rawMarks != null && rawMarks.isNotEmpty) {
         final decoded = jsonDecode(rawMarks);
@@ -161,6 +170,15 @@ class PlaySettings extends ChangeNotifier {
     gravityRotation = value;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kGravityRotation, value);
+    notifyListeners();
+  }
+
+  Future<void> setDefaultRate(double value) async {
+    final clamped = value.clamp(0.5, 2.0).toDouble();
+    if (defaultRate == clamped) return;
+    defaultRate = clamped;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_kDefaultRate, clamped);
     notifyListeners();
   }
 

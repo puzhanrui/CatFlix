@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../api/node_cat_client.dart';
+import '../../core/app_settings.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/models/search_entry.dart';
 import '../../core/models/site.dart';
@@ -69,6 +70,9 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   Future<void> _rememberKeyword(String kw) async {
+    // R46：设置 → 搜索与输入 → 记录搜索历史关时不记录、不写盘
+    // （已有历史保留，仍可点选/清除）。
+    if (!AppSettings.instance.recordSearchHistory) return;
     final next = <String>[kw, ..._history.where((h) => h != kw)];
     if (next.length > _historyMax) next.removeRange(_historyMax, next.length);
     setState(() => _history = next);

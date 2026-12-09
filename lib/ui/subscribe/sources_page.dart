@@ -66,6 +66,12 @@ class _SourcesPageState extends State<SourcesPage> {
   final Set<String> _probing = <String>{};
   bool _autoProbed = false;
 
+  /// R46：批量测速进度（视频 1:44 工具栏「16/57」口径）。
+  /// _probeTotal 为 0 = 无批量测速在跑，工具栏不显示计数；
+  /// 单卡测速/添加后测速不计入。
+  int _probeTotal = 0;
+  int _probeDone = 0;
+
   /// R32：卡片「…」菜单的落点（GestureDetector onTapDown 记录，
   /// showMenu 锚在该点弹出；菜单项与 R31 的 PopupMenuButton 一致）。
   Offset? _menuTapPosition;
@@ -121,15 +127,35 @@ class _SourcesPageState extends State<SourcesPage> {
     if (mounted) setState(() {});
   }
 
-  Future<void> _openAdd() async {
+  /// R46：打开添加表单 sheet（地址 / 粘贴两种模式，见
+  /// subscription_page.dart）。添加成功后刷新列表、弹成功提示，
+  /// 并立刻对新条目测速——卡片一出现就带真实延迟，不停在「未检测」
+  /// 等下次进页（视频里添加后列表直接带延迟/日期）。
+  Future<void> _openAdd({required bool pasteMode}) async {
     final manager = _subscriptions;
     if (manager == null) return;
-    final changed = await Navigator.of(context).push<bool>(
-      MaterialPageRoute<bool>(
-        builder: (_) => SubscriptionPage(manager: manager),
-      ),
+    final added = await showAddSourceSheet(
+      context,
+      manager: manager,
+      pasteMode: pasteMode,
     );
-    if (changed == true && mounted) setState(() {});
+    if (added == null || added.isEmpty || !mounted) return;
+    // 新卡必须立刻可见：清掉可能把它挡住的类型筛选与名称搜索
+    // （排序不影响可见性，保留用户选择）。
+    setState(() {
+      _typeFilter = null;
+      _nameQuery = '';
+      _searchController.clear();
+    });
+    showAppToast(
+      context,
+      added.length == 1
+          ? '已添加「${added.first.name}」，点卡片即可换源'
+          : '已添加 ${added.length} 条资源',
+    );
+    for (final entry in added) {
+      unawaited(_probeLatency(entry));
+    }
   }
 
   /// R31：卡片/菜单的换源入口包装——负责本页的换源锁（_swapping，
@@ -172,8 +198,15 @@ class _SourcesPageState extends State<SourcesPage> {
   void _probeAll() {
     final subs = _subscriptions;
     if (subs == null) return;
-    for (final e in subs.entries) {
-      unawaited(_probeLatency(e));
+    final targets =
+        subs.entries.where((e) => !_probing.contains(e.id)).toList();
+    if (targets.isEmpty) return;
+    setState(() {
+      _probeTotal = targets.length;
+      _probeDone = 0;
+    });
+    for (final e in targets) {
+      unawaited(_probeLatency(e, countProgress: true));
     }
   }
 
@@ -197,7 +230,8 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 不下载）：拿到任何 HTTP 响应即记耗时（状态码不论，测的是连通
   /// 与响应速度）；异常/超时记失败。结果经 SubscriptionManager
   /// 持久化，重启后仍显示；全程 mounted/disposed 守卫。
-  Future<void> _probeLatency(SubscriptionEntry entry) async {
+  Future<void> _probeLatency(SubscriptionEntry entry,
+      {bool countProgress = false}) async {
     if (_probing.contains(entry.id)) return;
     _probing.add(entry.id);
     if (mounted) setState(() {});
@@ -219,59 +253,93 @@ class _SourcesPageState extends State<SourcesPage> {
       _subscriptions?.recordLatencyFailure(entry.id);
     } finally {
       _probing.remove(entry.id);
+      if (countProgress && _probeTotal > 0) {
+        _probeDone++;
+        if (_probeDone >= _probeTotal) {
+          _probeTotal = 0;
+          _probeDone = 0;
+        }
+      }
       if (mounted) setState(() {});
     }
   }
 
-  /// R31：添加资源底部弹层（对齐 biecuile 视频 f028 的行样式：
-  /// 彩色圆形图标 + 粗体标题 + 灰色副标题 + chevron）。只列
-  /// CatFlix 真实存在的添加路径：网络地址订阅（其表单内含单个
-  /// 地址 / 订阅地址 / 粘贴 JSON 批量三种模式）。biecuile 的
-  /// WebDAV/直播/ZIP 等行 CatFlix 不支持，不放占位行。
+  /// R46：添加资源方式列表（对齐 biecuile 资源添加视频 0:05 的
+  /// sheet：抓手 +「添加资源」标题 + 圆形 ×，分组标题下整块圆角
+  /// 卡，行 = 40pt 彩色圆形图标 + 粗体标题 + 灰色副标题 +
+  /// chevron）。只列 CatFlix 真实存在的两条路径：TVBox 影视源
+  /// （地址添加，含 .md5/.js/.py/TVBox 配置）与粘贴站点/配置文本。
+  /// 视频里的 Emby/Jellyfin/Kazumi/网络挂载/直播/HTML/本地文件·
+  /// ZIP 导入 CatFlix 无对应引擎或插件，诚实省略、不放死行。
   Future<void> _showAddSheet() async {
-    final sheetColor = Theme.of(context).cardColor;
+    final dark = Theme.of(context).brightness == Brightness.dark;
     await showModalBottomSheet<void>(
       context: context,
-      backgroundColor: sheetColor,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 14, 8, 6),
-              child: Row(
-                children: [
-                  const Text('添加资源',
-                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-                  const Spacer(),
-                  IconButton(
-                    icon: const Icon(Icons.close),
-                    onPressed: () => Navigator.pop(ctx),
-                  ),
-                ],
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => AddSheetShell(
+        title: '添加资源',
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Padding(
+                padding: EdgeInsets.only(left: 4, bottom: 8),
+                child: Text('影视源',
+                    style: TextStyle(fontSize: 13, color: Colors.grey)),
               ),
-            ),
-            _buildAddRow(
-              icon: Icons.link,
-              color: AppTheme.pink,
-              title: '网络地址订阅',
-              subtitle: '.md5 / .js / .py / TVBox 配置地址，也可粘贴 JSON 批量添加',
-              onTap: () {
-                Navigator.pop(ctx);
-                _openAdd();
-              },
-            ),
-            const SizedBox(height: 10),
-          ],
+              Container(
+                decoration: BoxDecoration(
+                  color: dark
+                      ? Colors.white.withValues(alpha: 0.07)
+                      : const Color(0xFFF0F0F5),
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: Column(
+                  children: [
+                    _buildAddRow(
+                      icon: Icons.layers,
+                      color: const Color(0xFF2E7CF6),
+                      title: 'TVBox 影视源',
+                      subtitle: '填配置地址，聚合多个点播平台（.md5 / .js / .py）',
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        unawaited(_openAdd(pasteMode: false));
+                      },
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 68),
+                      child: Divider(
+                        height: 0.5,
+                        thickness: 0.5,
+                        color: dark
+                            ? Colors.white.withValues(alpha: 0.08)
+                            : Colors.black.withValues(alpha: 0.06),
+                      ),
+                    ),
+                    _buildAddRow(
+                      icon: Icons.description_outlined,
+                      color: const Color(0xFF35B6D9),
+                      title: '粘贴站点 / 配置文本',
+                      subtitle: '配置里的一个或几个站点（含 .js 源），或整份配置',
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        unawaited(_openAdd(pasteMode: true));
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 
+  /// R46：添加方式行（固定高 68pt 防拉伸，414pt 宽下副标题单行
+  /// 省略；图标圆 40pt 与视频一致）。
   Widget _buildAddRow({
     required IconData icon,
     required Color color,
@@ -279,18 +347,46 @@ class _SourcesPageState extends State<SourcesPage> {
     required String subtitle,
     required VoidCallback onTap,
   }) {
-    return ListTile(
-      leading: Container(
-        width: 42,
-        height: 42,
-        decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-        child: Icon(icon, color: Colors.white, size: 22),
-      ),
-      title: Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
-      subtitle: Text(subtitle,
-          style: const TextStyle(color: Colors.grey, fontSize: 12)),
-      trailing: const Icon(Icons.chevron_right, color: Colors.grey),
+    return InkWell(
       onTap: onTap,
+      borderRadius: BorderRadius.circular(20),
+      child: SizedBox(
+        height: 68,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          child: Row(
+            children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+                child: Icon(icon, color: Colors.white, size: 21),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title,
+                        style: const TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.w600),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                    const SizedBox(height: 2),
+                    Text(subtitle,
+                        style:
+                            const TextStyle(color: Colors.grey, fontSize: 12),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                  ],
+                ),
+              ),
+              const Icon(Icons.chevron_right, color: Colors.grey, size: 20),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -302,6 +398,16 @@ class _SourcesPageState extends State<SourcesPage> {
     final pos = _menuTapPosition ?? Offset.zero;
     final value = await showMenu<String>(
       context: context,
+      // R46：菜单表面由框架绘制、无 BackdropFilter 入口，暗色下
+      // 半透明黑 + 细亮边近似玻璃（无模糊）；浅色保持框架默认。
+      color: Theme.of(context).brightness == Brightness.dark
+          ? Colors.black.withValues(alpha: 0.85)
+          : null,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+            color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+      ),
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx, pos.dy),
       items: const [
         PopupMenuItem(value: 'use', child: Text('使用 / 换源')),
@@ -342,6 +448,17 @@ class _SourcesPageState extends State<SourcesPage> {
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
+        // R46 毛玻璃扫查：AlertDialog 表面由框架绘制、无 BackdropFilter
+        // 入口，暗色下半透明黑 + 细亮边近似玻璃（无模糊，见回报）；
+        // 浅色保持框架默认，避免黑底黑字。
+        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+            ? Colors.black.withValues(alpha: 0.85)
+            : null,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(
+              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+        ),
         title: const Text('删除源'),
         content: Text('确定删除「${entry.name}」？'),
         actions: [
@@ -376,6 +493,17 @@ class _SourcesPageState extends State<SourcesPage> {
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
+        // R46 毛玻璃扫查：AlertDialog 表面由框架绘制、无 BackdropFilter
+        // 入口，暗色下半透明黑 + 细亮边近似玻璃（无模糊，见回报）；
+        // 浅色保持框架默认，避免黑底黑字。
+        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+            ? Colors.black.withValues(alpha: 0.85)
+            : null,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(
+              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+        ),
         title: const Text('重命名'),
         content: TextField(controller: controller),
         actions: [
@@ -455,6 +583,16 @@ class _SourcesPageState extends State<SourcesPage> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 PopupMenuButton<_SourceSort>(
+                  // R46：同卡片菜单，暗色半透明黑 + 细亮边（无模糊）。
+                  color: Theme.of(context).brightness == Brightness.dark
+                      ? Colors.black.withValues(alpha: 0.85)
+                      : null,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    side: BorderSide(
+                        color: Colors.white.withValues(alpha: 0.18),
+                        width: 0.8),
+                  ),
                   icon: const Icon(Icons.tune, size: 20),
                   tooltip: '排序',
                   initialValue: _sort,
@@ -465,7 +603,7 @@ class _SourcesPageState extends State<SourcesPage> {
                     PopupMenuItem(value: _SourceSort.latency, child: Text('按延迟')),
                   ],
                 ),
-                _toolbarButton(Icons.search, '按名称搜索', () {
+                _toolbarButton(Icons.search, '搜索资源名称、地址或类型', () {
                   setState(() {
                     _searchOpen = !_searchOpen;
                     if (!_searchOpen) {
@@ -475,7 +613,23 @@ class _SourcesPageState extends State<SourcesPage> {
                   });
                 }),
                 _toolbarButton(Icons.add, '添加资源', _showAddSheet),
-                _toolbarButton(Icons.speed, '全部测速', _probeAll),
+                // 批量测速中在图标旁显示完成计数（视频「16/57」），
+                // 跑完自动收起；点按仍可对未测条目再触发一轮。
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _toolbarButton(Icons.speed, '全部测速', _probeAll),
+                    if (_probeTotal > 0)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: Text(
+                          '$_probeDone/$_probeTotal',
+                          style: const TextStyle(
+                              fontSize: 12, color: Colors.grey),
+                        ),
+                      ),
+                  ],
+                ),
               ],
             ),
           ),
@@ -502,7 +656,7 @@ class _SourcesPageState extends State<SourcesPage> {
         controller: _searchController,
         autofocus: true,
         decoration: InputDecoration(
-          hintText: '按名称筛选源',
+          hintText: '搜索资源名称、地址或类型',
           prefixIcon: const Icon(Icons.search, size: 20),
           isDense: true,
           filled: true,
@@ -694,9 +848,15 @@ class _SourcesPageState extends State<SourcesPage> {
           SubscriptionDescriptor.classify(e.address).kind != _typeFilter) {
         return false;
       }
-      if (_nameQuery.isNotEmpty &&
-          !e.name.toLowerCase().contains(_nameQuery.toLowerCase())) {
-        return false;
+      if (_nameQuery.isNotEmpty) {
+        // 视频 1:28 搜索口径：名称 / 地址 / 类型都可搜。
+        final q = _nameQuery.toLowerCase();
+        final kind = SubscriptionDescriptor.classify(e.address).kind;
+        if (!e.name.toLowerCase().contains(q) &&
+            !e.address.toLowerCase().contains(q) &&
+            !_kindName(kind).toLowerCase().contains(q)) {
+          return false;
+        }
       }
       return true;
     }).toList();
@@ -718,10 +878,33 @@ class _SourcesPageState extends State<SourcesPage> {
 
   List<Widget> _buildGridSection(SubscriptionManager subs) {
     if (subs.entries.isEmpty) {
-      return const [
+      // R46：空状态给真按钮直达添加列表，不只是一行提示文字。
+      return [
         Padding(
-          padding: EdgeInsets.all(32),
-          child: Center(child: Text('还没有源，点右上角 + 添加')),
+          padding: const EdgeInsets.all(32),
+          child: Column(
+            children: [
+              const Text('还没有源，添加一个开始使用',
+                  style: TextStyle(color: Colors.grey)),
+              const SizedBox(height: 16),
+              SizedBox(
+                width: 180,
+                height: 48,
+                child: FilledButton.icon(
+                  onPressed: _showAddSheet,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: AppTheme.pink,
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
+                  icon: const Icon(Icons.add, size: 20),
+                  label: const Text('添加资源'),
+                ),
+              ),
+            ],
+          ),
         ),
       ];
     }

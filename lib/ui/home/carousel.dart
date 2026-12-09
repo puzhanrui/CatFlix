@@ -35,6 +35,7 @@ class HeroCarousel extends StatefulWidget {
     this.height = 400,
     this.onTap,
     this.onPageChanged,
+    this.autoScroll = true,
   });
 
   final List<VideoItem> items;
@@ -44,6 +45,10 @@ class HeroCarousel extends StatefulWidget {
   final double height;
   final void Function(VideoItem item)? onTap;
   final void Function(int index)? onPageChanged;
+
+  /// R46：轮播自动滚动开关（设置 → 首页与导航）；关时只手动滑动，
+  /// 已武装的 Timer 在 didUpdateWidget 里取消。默认开（原行为）。
+  final bool autoScroll;
 
   @override
   State<HeroCarousel> createState() => _HeroCarouselState();
@@ -70,7 +75,7 @@ class _HeroCarouselState extends State<HeroCarousel> {
   bool _animating = false;
 
   bool get _userInteracting => _activePointers > 0;
-  bool get _autoEligible => widget.items.length >= 2;
+  bool get _autoEligible => widget.autoScroll && widget.items.length >= 2;
 
   /// 取消现有 Timer 后重新武装一个完整间隔（reset、松手、滚动停稳时用）。
   /// 不满足条件（items<2 / 用户触摸中）时只取消、不武装。
@@ -108,7 +113,8 @@ class _HeroCarouselState extends State<HeroCarousel> {
       return;
     }
     final count = widget.items.length;
-    if (count < 2) return;
+    // R46：自动滚动已关（Timer 本应在 didUpdateWidget 取消，此为兜底）。
+    if (!widget.autoScroll || count < 2) return;
     if (!_controller.hasClients) {
       // PageView 尚未 attach（items 刚异步到达的极端时序）：隔一个
       // 间隔再试，而不是就此停摆。
@@ -143,6 +149,15 @@ class _HeroCarouselState extends State<HeroCarousel> {
   @override
   void didUpdateWidget(covariant HeroCarousel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // R46：自动滚动开关翻转——关转开补武装，开转关取消已武装 Timer
+    // （_autoEligible 已叠加 autoScroll，其余路径不会再误武装）。
+    if (widget.autoScroll != oldWidget.autoScroll) {
+      if (widget.autoScroll) {
+        _ensureAuto();
+      } else {
+        _cancelAuto();
+      }
+    }
     if (widget.resetKey != _lastResetKey) {
       _lastResetKey = widget.resetKey;
       _currentPage = 0;

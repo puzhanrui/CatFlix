@@ -2,6 +2,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../widgets/glass_surface.dart';
+
 import 'root_messenger.dart';
 
 /// 全 App 统一提示（R42，对标 biecuile 的黑药丸）：
@@ -62,19 +64,16 @@ void showAppToast(
       content: Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Container(
+          // R46：toast 药丸改毛玻璃（原黑 0.88 实心），tint 0.70 保可读。
+          ConstrainedBox(
             constraints: BoxConstraints(maxWidth: maxPillWidth),
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: 0.88),
+            child: GlassSurface(
               borderRadius: BorderRadius.circular(20),
-              border: Border.all(
-                color: isError
-                    ? const Color(0xFFFF6B6B).withValues(alpha: 0.45)
-                    : Colors.white.withValues(alpha: 0.08),
-              ),
-            ),
-            child: Row(
+              tintOpacity: 0.70,
+              borderColor: isError ? const Color(0xFFFF6B6B) : Colors.white,
+              borderOpacity: isError ? 0.45 : 0.08,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
                 if (isError) ...[
@@ -125,6 +124,7 @@ void showAppToast(
                   ),
                 ],
               ],
+              ),
             ),
           ),
         ],

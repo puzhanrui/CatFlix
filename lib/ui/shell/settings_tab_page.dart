@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/app_settings.dart';
 import '../../data/store.dart';
 import '../../player/media_badge.dart';
 import '../../player/play_settings.dart';
@@ -9,6 +10,7 @@ import '../config/config_page.dart';
 import '../home/home_page.dart' show kDiagVersion;
 import '../player/play_settings_page.dart';
 import '../settings/account_management_page.dart';
+import '../settings/general_settings_pages.dart';
 import '../settings/media_badge_settings_page.dart';
 import 'data_storage_page.dart';
 import 'user_agreement_page.dart';
@@ -63,6 +65,17 @@ import 'user_agreement_page.dart';
 /// 新增（默认内核 MPV/AVPlayer + 失败自动切换，见
 /// lib/ui/player/play_settings_page.dart）。其余原入口的导航与
 /// 行为与 v1 完全一致，只改呈现与分组位置。
+///
+/// R46 设置对齐（biecuile 设置视频逐帧核对后）：分组重组为
+/// biecuile 的「通用 / 账号与服务 / 数据 / 关于」。此前「通用组
+/// 整体省略」的结论作废——外观（主题/字号/液态玻璃，见
+/// core/app_settings.dart + app.dart）、首页与导航（轮播海报/
+/// 自动滚动/数据源）、搜索与输入（记录/清除搜索历史）现在都有
+/// 真实接线，子页见 ui/settings/general_settings_pages.dart；
+/// 播放、媒体徽章按 biecuile 位置并入通用组。仍省略（无后端、
+/// 不做死行）：组件、AI 大模型、AI 写/改源、TV 友好、推送识别、
+/// 匿名启动统计。原有全部入口（资源/猫源配置与网盘登录/账号
+/// 管理/日志中心/数据与存储/用户协议/关于）保留，导航不变。
 class SettingsTabPage extends StatefulWidget {
   const SettingsTabPage({super.key, required this.store});
 
@@ -83,12 +96,15 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
     TraktService.instance.load();
     TraktService.instance.addListener(_onTraktChanged);
     PlaySettings.instance.addListener(_onTraktChanged);
+    // R46：外观行右侧当前模式、播放行默认倍速随设置即时刷新。
+    AppSettings.instance.addListener(_onTraktChanged);
   }
 
   @override
   void dispose() {
     TraktService.instance.removeListener(_onTraktChanged);
     PlaySettings.instance.removeListener(_onTraktChanged);
+    AppSettings.instance.removeListener(_onTraktChanged);
     _searchController.dispose();
     super.dispose();
   }
@@ -129,6 +145,59 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
         : '登录后追剧与 Trakt watchlist 同步';
     // 每组先按查询过滤行，空组整组不渲染（_buildCard 会跳过 null 行，
     // 这里再以 any 决定组标题是否出现）。
+    // R46：通用组（biecuile 顺序：外观 / 首页与导航 / 搜索与输入 /
+    // 播放 / 媒体徽章；组件无对应功能省略）。外观行右侧显示当前
+    // 模式中文，副标题随模式写实话（如「深色、液态玻璃、字号」）。
+    final appSettings = AppSettings.instance;
+    final appearanceSubtitle =
+        '${appSettings.themeModeLabel}、液态玻璃、字号';
+    final generalRows = <Widget?>[
+      _matches('外观 深色 浅色 跟随系统', appearanceSubtitle)
+          ? _buildRow(
+              color: const Color(0xFF5E5CE6),
+              icon: Icons.brightness_6_rounded,
+              title: '外观',
+              subtitle: appearanceSubtitle,
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(appSettings.themeModeLabel,
+                      style: const TextStyle(
+                          fontSize: 15, color: Colors.grey)),
+                  const Icon(Icons.chevron_right, color: Colors.grey),
+                ],
+              ),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                    builder: (_) => const AppearanceSettingsPage()),
+              ),
+            )
+          : null,
+      _matches('首页与导航', '首页轮播海报、自动滚动与数据源')
+          ? _buildRow(
+              color: const Color(0xFF0A84FF),
+              icon: Icons.home_rounded,
+              title: '首页与导航',
+              subtitle: '首页轮播海报、自动滚动与数据源',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                    builder: (_) => const HomeNavSettingsPage()),
+              ),
+            )
+          : null,
+      _matches('搜索与输入', '搜索历史记录与清除')
+          ? _buildRow(
+              color: const Color(0xFF64D2FF),
+              icon: Icons.keyboard_rounded,
+              title: '搜索与输入',
+              subtitle: '搜索历史记录与清除',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                    builder: (_) => const SearchInputSettingsPage()),
+              ),
+            )
+          : null,
+    ];
     final accountRows = <Widget?>[
       _matches('资源（订阅与源）', '添加 / 切换猫源与 PY 源、查看当前源站点')
           ? _buildRow(
@@ -167,13 +236,13 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
             )
           : null,
     ];
-    // R41：播放组（默认内核 + 失败自动切换，真实设置，见
-    // lib/ui/player/play_settings_page.dart）。
+    // R41 播放行 + R43 媒体徽章行，R46 起按 biecuile 位置并入
+    // 通用组（接在搜索与输入之后）。
     final playSettings = PlaySettings.instance;
     final playSubtitle =
-        '默认内核 ${playSettings.kernel.label} · 失败自动切换内核${playSettings.autoSwitchKernel ? '开' : '关'}';
-    final playRows = <Widget?>[
-      _matches('播放 内核', playSubtitle)
+        '默认内核 ${playSettings.kernel.label} · 默认倍速 ${playSettings.defaultRate}x · 失败自动切换内核${playSettings.autoSwitchKernel ? '开' : '关'}';
+    generalRows.addAll(<Widget?>[
+      _matches('播放 内核 倍速', playSubtitle)
           ? _buildRow(
               color: const Color(0xFFFF9500),
               icon: Icons.play_circle_outline,
@@ -185,8 +254,7 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
               ),
             )
           : null,
-      // R43：媒体徽章（参考设置页「通用」组的同名行；CatFlix 无
-      // 通用组，挂在播放组——徽章主要出现在播放页与资源卡片）。
+      // R43：媒体徽章（biecuile「通用」组同名行，R46 起归通用组）。
       // 开关/徽章包是真实设置，见 media_badge_settings_page。
       _matches('媒体徽章', '4K、杜比、HDR 等规格徽章的开关、显示位置和徽章包')
           ? ListenableBuilder(
@@ -215,7 +283,7 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
               },
             )
           : null,
-    ];
+    ]);
     final dataRows = <Widget?>[
       _matches('日志中心', '运行日志 / 引擎诊断 / 崩溃快照，可复制导出')
           ? _buildRow(
@@ -264,8 +332,8 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
           : null,
     ];
 
-    final hasAnyRow = accountRows.any((r) => r != null) ||
-        playRows.any((r) => r != null) ||
+    final hasAnyRow = generalRows.any((r) => r != null) ||
+        accountRows.any((r) => r != null) ||
         dataRows.any((r) => r != null) ||
         aboutRows.any((r) => r != null);
 
@@ -325,13 +393,13 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
                 ? ListView(
                     padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
                     children: [
+                      if (generalRows.any((r) => r != null)) ...[
+                        _buildSectionHeader('通用'),
+                        _buildCard(generalRows),
+                      ],
                       if (accountRows.any((r) => r != null)) ...[
                         _buildSectionHeader('账号与服务'),
                         _buildCard(accountRows),
-                      ],
-                      if (playRows.any((r) => r != null)) ...[
-                        _buildSectionHeader('播放'),
-                        _buildCard(playRows),
                       ],
                       if (dataRows.any((r) => r != null)) ...[
                         _buildSectionHeader('数据'),

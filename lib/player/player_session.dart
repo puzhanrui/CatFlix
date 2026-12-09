@@ -381,7 +381,10 @@ class PlayerSession extends ChangeNotifier {
     dockState = DockState.fullscreen;
     fullscreenMounted = false;
     surfaceKey = GlobalKey();
-    rate = 1.0;
+    // R46：新会话倍速取设置 → 播放 → 默认倍速（默认 1.0 不变）；
+    // _open 两内核分支均在 rate!=1.0 时下发（mpv setRate /
+    // AVPlayer setPlaybackSpeed），换集沿用本会话 rate 不重置。
+    rate = PlaySettings.instance.defaultRate;
     position = Duration.zero;
     duration = Duration.zero;
     buffered = Duration.zero;
