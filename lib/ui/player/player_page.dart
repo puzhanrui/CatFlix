@@ -1513,7 +1513,7 @@ class _PlayerPageState extends State<PlayerPage>
         minimumSize: Size.square(size),
         padding: EdgeInsets.all(size >= 48 ? 12 : 8),
         backgroundColor:
-            selected ? AppTheme.pink.withValues(alpha: 0.28) : Colors.black30,
+            selected ? AppTheme.pink.withValues(alpha: 0.28) : Colors.black.withValues(alpha: 0.30),
         shape: const CircleBorder(),
       ),
     );
