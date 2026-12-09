@@ -326,6 +326,12 @@ class SourceSwapper {
     void Function(String) setStage,
   ) async {
     setStage('local');
+    AppLogger.instance.info(
+      '本地源换源开始[stage=local] name=${entry.name} '
+      'kind=${entry.localKind} address=${entry.address}',
+      screen: '订阅',
+      operation: 'swap',
+    );
     final rel = LocalSourceStore.entryRelPath(entry);
     if (rel == null) {
       throw '本地源入口路径损坏（${entry.address}），请删除后重新导入';

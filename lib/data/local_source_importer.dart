@@ -6,6 +6,7 @@ import 'package:archive/archive.dart';
 import 'package:flutter/services.dart';
 import 'package:uuid/uuid.dart';
 
+import '../core/logging/app_logger.dart';
 import 'local_source_store.dart';
 import 'subscription_manager.dart';
 import 'subscription_script_cache.dart';
@@ -47,22 +48,35 @@ class LocalSourceImporter {
   static const int _maxZipTotalBytes = 256 * 1024 * 1024;
 
   /// [zipMode] true = 「从 ZIP 本地包导入」（只收 .zip）；
-  /// false = 「导入文件」（.js/.py/.json/.md5/.zip，可多选成套）。
-  /// R48：原生选择器 UTType.data 全放行（.py/.js 无系统 UTType，
-  /// 按类型过滤会被灰掉点不动），类型过滤在这里按扩展名做，
+  /// false = 「导入文件」（.js/.py/.json/.md5/.zip）。
+  /// [allowMultiple] R49：默认 false 单选——点文件即回调导入
+  /// （与 biecuile 一致；R47/R48 多选模式点文件只是勾选、还
+  /// 要点右上角「打开」，用户反复点表现为点不动，逐帧证据见
+  /// CatDocumentPickerPlugin 文件头）。true 仅「多选成套导入」
+  /// （index.js + config + .md5 一起勾选）。
+  /// 原生选择器类型全放行，类型过滤在这里按扩展名做，
   /// 不支持的逐条进 notes 由 UI toast。选择器/复制层失败抛
-  /// PlatformException，UI 如实 toast。
+  /// PlatformException，UI 如实 toast。每步记 AppLogger
+  /// [stage=import-*]，用户回传日志即可定位卡在哪一段。
   static Future<LocalImportResult> importPicked({
     required SubscriptionManager manager,
     required bool zipMode,
+    bool allowMultiple = false,
   }) async {
     final root = await LocalSourceStore.rootDir();
     final staging =
         Directory('${root.path}/.staging-${const Uuid().v4()}');
     await staging.create(recursive: true);
     try {
+      AppLogger.instance.info(
+        '本地导入打开选择器[stage=import-picker] zipMode=$zipMode '
+        'allowMultiple=$allowMultiple',
+        screen: '订阅',
+        operation: 'localImport',
+      );
       final raw = await _channel.invokeMethod<dynamic>('pickFiles', {
         'destDir': staging.path,
+        'allowMultiple': allowMultiple,
       });
       final picked = <({String name, String path})>[];
       if (raw is List) {
@@ -77,9 +91,39 @@ class LocalSourceImporter {
         }
       }
       if (picked.isEmpty) {
+        // 空数组 = 用户取消（原生约定）；非空但解析不出条目是
+        // 选择器返回形态异常，必须报错说明，不能冒充取消静默。
+        final rawCount = raw is List ? raw.length : -1;
+        if (rawCount == 0) {
+          AppLogger.instance.info(
+            '本地导入用户取消[stage=import-cancelled]',
+            screen: '订阅',
+            operation: 'localImport',
+          );
+          return const LocalImportResult(
+              added: <SubscriptionEntry>[],
+              notes: <String>[],
+              cancelled: true);
+        }
+        AppLogger.instance.error(
+          '本地导入选择器返回无法识别[stage=import-picker-result] '
+          'rawType=${raw.runtimeType} rawCount=$rawCount',
+          screen: '订阅',
+          operation: 'localImport',
+        );
         return const LocalImportResult(
-            added: <SubscriptionEntry>[], notes: <String>[], cancelled: true);
+          added: <SubscriptionEntry>[],
+          notes: <String>['导入失败[stage=import-picker-result]：'
+              '文件选择器返回了无法识别的结果，请重试'],
+          cancelled: false,
+        );
       }
+      AppLogger.instance.info(
+        '本地导入已选文件[stage=import-picked] '
+        '${picked.map((f) => f.name).join('、')}',
+        screen: '订阅',
+        operation: 'localImport',
+      );
       final added = <SubscriptionEntry>[];
       final notes = <String>[];
       // 本批内已注册的内容 md5，与既有条目一起判重。
@@ -91,7 +135,22 @@ class LocalSourceImporter {
           batchMd5: batchMd5,
           notes: notes,
         );
-        if (entry != null) added.add(entry);
+        if (entry != null) {
+          added.add(entry);
+          AppLogger.instance.info(
+            '本地导入注册成功[stage=import-registered] '
+            'name=${entry.name} kind=${entry.localKind} id=${entry.id}',
+            screen: '订阅',
+            operation: 'localImport',
+          );
+        }
+      }
+      if (notes.isNotEmpty) {
+        AppLogger.instance.warn(
+          '本地导入跳过/失败[stage=import-notes] ${notes.join('；')}',
+          screen: '订阅',
+          operation: 'localImport',
+        );
       }
       return LocalImportResult(added: added, notes: notes, cancelled: false);
     } finally {
@@ -114,7 +173,9 @@ class LocalSourceImporter {
     final md5Files = <({String name, String path})>[];
     final candidates = <_Candidate>[];
     for (final file in picked) {
-      final lower = file.name.toLowerCase();
+      // 文件名首尾空白（下载工具常见）不影响扩展名判定；
+      // 大小写不敏感（.PY/.Py 同样认）。
+      final lower = file.name.trim().toLowerCase();
       // R48：选择器全放行后 ZIP 模式在这里过滤——非 .zip 明确
       // 说明并指回「导入文件」，不静默当普通文件注册。
       if (zipMode && !lower.endsWith('.zip')) {
@@ -146,7 +207,8 @@ class LocalSourceImporter {
           mainFile: file,
         ));
       } else {
-        notes.add('「${file.name}」类型不支持，已跳过（支持 .js / .py / .json / .zip）');
+        notes.add('「${file.name}」类型不支持，已跳过'
+            '（支持 .js / .py / .json / .zip；无扩展名的 PY 源请改名为 .py 后重试）');
       }
     }
     final usedConfigs = <String>{};

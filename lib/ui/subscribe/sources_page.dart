@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/app_toast.dart';
 import '../../core/config/app_config.dart';
+import '../../core/logging/app_logger.dart';
 import '../../core/models/site.dart';
 import '../../data/local_source_importer.dart';
 import '../../data/local_source_store.dart';
@@ -52,6 +53,10 @@ class _SourcesPageState extends State<SourcesPage> {
   SubscriptionManager? _subscriptions;
   late final SourceSwapper _swapper;
   bool _swapping = false;
+
+  /// R49：本地导入进行中锁（选择器打开到注册完成）。防连点
+  /// 叠弹选择器/原生 busy 报错；重复点只记日志不静默吞。
+  bool _importing = false;
 
   /// R31：正在换源的目标条目 id（卡片上转圈用）；_swapping 仍是
   /// 全局锁，语义与 R30 一致。
@@ -352,11 +357,15 @@ class _SourcesPageState extends State<SourcesPage> {
                 ),
                 child: Column(
                   children: [
+                    // R49：单选点选即导入（对齐 biecuile；多选模式
+                    // 点文件只是勾选、还要点右上角「打开」，是
+                    // R47/R48「PY 点不动」的真因）。成套 JS 走
+                    // 下一行多选或 ZIP 包。
                     _buildAddRow(
                       icon: Icons.folder_open,
                       color: const Color(0xFFFF9F0A),
                       title: '导入文件',
-                      subtitle: 'JS 猫源 / PY 源 / TVBox 配置，可多选成套',
+                      subtitle: '点选即导入：JS 猫源 / PY 源 / TVBox 配置',
                       onTap: () {
                         Navigator.pop(ctx);
                         unawaited(_openLocalImport(zipMode: false));
@@ -373,10 +382,31 @@ class _SourcesPageState extends State<SourcesPage> {
                       ),
                     ),
                     _buildAddRow(
+                      icon: Icons.library_add_outlined,
+                      color: const Color(0xFF30D158),
+                      title: '多选成套导入',
+                      subtitle: 'index.js + config + .md5 一起勾选，点右上角「打开」',
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        unawaited(_openLocalImport(
+                            zipMode: false, allowMultiple: true));
+                      },
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 68),
+                      child: Divider(
+                        height: 0.5,
+                        thickness: 0.5,
+                        color: dark
+                            ? Colors.white.withValues(alpha: 0.08)
+                            : Colors.black.withValues(alpha: 0.06),
+                      ),
+                    ),
+                    _buildAddRow(
                       icon: Icons.archive_outlined,
                       color: const Color(0xFFBF5AF2),
                       title: '从 ZIP 本地包导入',
-                      subtitle: '包内含 index.js / 配置 JSON / .py 源',
+                      subtitle: '点选即导入：包内含 index.js / 配置 JSON / .py 源',
                       onTap: () {
                         Navigator.pop(ctx);
                         unawaited(_openLocalImport(zipMode: true));
@@ -395,40 +425,97 @@ class _SourcesPageState extends State<SourcesPage> {
   /// R47：本地导入（系统文件选择器 → 归并注册，见
   /// LocalSourceImporter）。取消不提示；成功清筛选让新卡可见；
   /// 跳过/报错逐条拼进 toast 说明，不静默。本地条目不测速。
-  Future<void> _openLocalImport({required bool zipMode}) async {
+  /// R49：默认单选点选即导入，[allowMultiple] 仅多选成套行；
+  /// 每步带 stage 的 toast/日志（import-picker/import-register
+  /// 等），失败不再只有一句笼统「导入失败」或干脆没反应。
+  Future<void> _openLocalImport({
+    required bool zipMode,
+    bool allowMultiple = false,
+  }) async {
     final manager = _subscriptions;
-    if (manager == null) return;
-    LocalImportResult result;
+    if (manager == null) {
+      AppLogger.instance.error(
+        '本地导入无订阅管理器[stage=import-manager]',
+        screen: '订阅',
+        operation: 'localImport',
+      );
+      if (mounted) {
+        showAppToast(context, '导入失败[stage=import-manager]：源列表尚未就绪，请稍后重试',
+            isError: true);
+      }
+      return;
+    }
+    if (_importing) {
+      AppLogger.instance.warn(
+        '本地导入重复点击忽略[stage=import-busy]',
+        screen: '订阅',
+        operation: 'localImport',
+      );
+      return;
+    }
+    _importing = true;
     try {
-      result = await LocalSourceImporter.importPicked(
-          manager: manager, zipMode: zipMode);
-    } on PlatformException catch (e) {
+      // 等添加 sheet 的关闭动画走完再 present 系统选择器，
+      // 避免原生 present 撞上弹层转场被吞（选择器打不开）。
+      await Future<void>.delayed(const Duration(milliseconds: 350));
       if (!mounted) return;
-      showAppToast(context, '导入失败：${e.message ?? e.code}', isError: true);
-      return;
-    } catch (e) {
-      if (!mounted) return;
-      showAppToast(context, '导入失败：$e', isError: true);
-      return;
+      LocalImportResult result;
+      try {
+        result = await LocalSourceImporter.importPicked(
+          manager: manager,
+          zipMode: zipMode,
+          allowMultiple: allowMultiple,
+        );
+      } on PlatformException catch (e) {
+        AppLogger.instance.error(
+          '本地导入选择器失败[stage=import-picker-${e.code}] ${e.message}',
+          screen: '订阅',
+          operation: 'localImport',
+        );
+        if (!mounted) return;
+        showAppToast(
+            context, '导入失败[stage=import-picker-${e.code}]：${e.message ?? e.code}',
+            isError: true);
+        return;
+      } catch (e) {
+        AppLogger.instance.error(
+          '本地导入失败[stage=import] $e',
+          screen: '订阅',
+          operation: 'localImport',
+        );
+        if (!mounted) return;
+        showAppToast(context, '导入失败[stage=import]：$e', isError: true);
+        return;
+      }
+      if (!mounted || result.cancelled) return;
+      // 成功或判重跳过都清筛选：判重时已导入的那张卡也要能
+      // 在列表里被看到，而不是藏在类型筛选后面像没导入。
+      if (result.added.isNotEmpty || result.notes.isNotEmpty) {
+        setState(() {
+          _typeFilter = null;
+          _nameQuery = '';
+          _searchController.clear();
+        });
+      }
+      final parts = <String>[
+        if (result.added.length == 1)
+          '已导入「${result.added.first.name}」，点卡片即可换源'
+        else if (result.added.isNotEmpty)
+          '已导入 ${result.added.length} 条本地源，点卡片即可换源',
+        ...result.notes,
+      ];
+      if (parts.isEmpty) {
+        // 理论上到不了（取消已在上面返回）；真到这里也明确
+        // 报错，不许静默没反应。
+        showAppToast(context, '导入未完成[stage=import-result]：没有可导入的文件',
+            isError: true);
+        return;
+      }
+      showAppToast(context, parts.join('；'),
+          isError: result.added.isEmpty);
+    } finally {
+      _importing = false;
     }
-    if (!mounted || result.cancelled) return;
-    if (result.added.isNotEmpty) {
-      setState(() {
-        _typeFilter = null;
-        _nameQuery = '';
-        _searchController.clear();
-      });
-    }
-    final parts = <String>[
-      if (result.added.length == 1)
-        '已导入「${result.added.first.name}」，点卡片即可换源'
-      else if (result.added.isNotEmpty)
-        '已导入 ${result.added.length} 条本地源',
-      ...result.notes,
-    ];
-    if (parts.isEmpty) return;
-    showAppToast(context, parts.join('；'),
-        isError: result.added.isEmpty);
   }
 
   /// R46：添加方式行（固定高 68pt 防拉伸，414pt 宽下副标题单行

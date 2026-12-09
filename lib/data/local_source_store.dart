@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:path_provider/path_provider.dart';
 
+import '../core/logging/app_logger.dart';
 import 'subscription_manager.dart';
 
 /// R47：本地导入源的主副本存储。
@@ -61,7 +62,13 @@ class LocalSourceStore {
     try {
       final dir = Directory(await entryDirAbs(entry));
       if (await dir.exists()) await dir.delete(recursive: true);
-    } catch (_) {}
+    } catch (e) {
+      AppLogger.instance.warn(
+        '本地源主副本删除失败[stage=local-delete] name=${entry.name} $e',
+        screen: '订阅',
+        operation: 'localImport',
+      );
+    }
   }
 
   /// 本地源占用统计：条目目录数（不含导入暂存目录）+ 递归字节。

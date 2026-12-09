@@ -38,6 +38,9 @@ import '../../widgets/theme.dart';
 /// 移到底部文字行（投屏右侧，对齐参考视频）；旋转按钮点按改
 /// 打开「播放旋转」菜单（自动感应/锁定当前/固定横屏左右/
 /// 固定竖屏，长按仍手动翻转）；选集面板补正序/倒序切换。
+/// R49：进度条对齐 biecuile 量测（下移、拉长、白轨白钮、
+/// 14pt 时间字），右侧合一旋转钮拆为手动旋转/截图/播放
+/// 旋转菜单三裸图标钮（详见 _bareSideButton 与进度行注释）。
 ///
 /// R44：控件黑框修复（表面保活/子 widget 缓存、渐变减负+
 /// IgnorePointer、sheet shrink-wrap+轻 barrier、手势按下即
@@ -977,7 +980,7 @@ class _PlayerPageState extends State<PlayerPage>
     if (!PlaySettings.instance.gravityRotation) {
       // 重力关：冻结进入时的方向。竖屏进就锁 portraitUp；
       // 横屏进无法从 MediaQuery 分辨左右，给双横屏让系统
-      // 停在当前一侧（长按旋转按钮可手动翻转）。
+      // 停在当前一侧（右侧手动旋转钮可翻转）。
       final landscape =
           MediaQuery.orientationOf(context) == Orientation.landscape;
       unawaited(SystemChrome.setPreferredOrientations(landscape
@@ -1229,12 +1232,12 @@ class _PlayerPageState extends State<PlayerPage>
         SystemChrome.setPreferredOrientations(<DeviceOrientation>[candidate]));
   }
 
-  /// R46 旋转按钮点按：打开「播放旋转」菜单（对齐参考视频
+  /// R46 播放旋转菜单钮点按：打开「播放旋转」菜单（对齐参考视频
   /// 20–24s 的弹层）。只列现有机制真能做到的项：自动感应
   /// （重力传感器，持久化开关与设置页同源）、锁定当前方向、
   /// 固定横屏（左/右）、固定竖屏（后三者仅本次播放，不冒充
   /// 参考视频里「以后沿用」的持久化默认方向——PlaySettings
-  /// 无此字段，本轮不画假承诺）。长按仍手动横竖翻转。
+  /// 无此字段，本轮不画假承诺）。R49 起手动横竖翻转是右侧独立钮。
   Future<void> _showRotationSheet() async {
     _poke();
     final gravity = PlaySettings.instance.gravityRotation;
@@ -1332,7 +1335,7 @@ class _PlayerPageState extends State<PlayerPage>
     );
   }
 
-  /// 旋转按钮长按：手动横竖翻转并关重力（保留旧习惯）。
+  /// R49 手动旋转钮点按：手动横竖翻转并关重力。
   /// 横屏给双方向让系统停在手持一侧，不强扭 180°。
   Future<void> _manualRotate() async {
     _poke();
@@ -1745,6 +1748,65 @@ class _PlayerPageState extends State<PlayerPage>
     return GestureDetector(onLongPress: onLongPress, child: button);
   }
 
+  /// R49 右侧裸图标钮（对照 biecuile 播放按钮视频逐帧量测：
+  /// 无圆底/无毛玻璃，白色裸图标 + 轻阴影；图标约 22–26pt，
+  /// 钮心距约 48pt）。热区仍给满 44×44（图标居中），只去
+  /// 视觉圆底，不缩小可点范围。showDot 语义同 _circleButton
+  /// （重力自动感应开启指示）。
+  Widget _bareSideButton({
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback onPressed,
+    required double iconSize,
+    bool showDot = false,
+  }) {
+    Widget button = SizedBox.square(
+      dimension: 44,
+      child: IconButton(
+        icon: Icon(
+          icon,
+          size: iconSize,
+          color: Colors.white,
+          shadows: const <Shadow>[
+            Shadow(offset: Offset(0, 1), blurRadius: 6, color: Colors.black87),
+          ],
+        ),
+        tooltip: tooltip,
+        onPressed: onPressed,
+        style: IconButton.styleFrom(
+          minimumSize: const Size.square(44),
+          padding: EdgeInsets.all((44 - iconSize) / 2),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          backgroundColor: Colors.transparent,
+          shape: const CircleBorder(),
+        ),
+      ),
+    );
+    if (!showDot) return button;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        button,
+        const Positioned(
+          right: 6,
+          bottom: 6,
+          child: IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: AppTheme.pink,
+                shape: BoxShape.circle,
+                border: Border.fromBorderSide(
+                  BorderSide(color: Colors.white, width: 1.5),
+                ),
+              ),
+              child: SizedBox.square(dimension: 8),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _textButton(
     String label, {
     required VoidCallback onPressed,
@@ -1757,9 +1819,10 @@ class _PlayerPageState extends State<PlayerPage>
       onTap: onPressed,
       onLongPress: onLongPress,
       child: Padding(
-        // R48：vertical 6 -> 5，底文字行 36 -> 约 32，
-        // 帮进度条下移；顶行文字钮同步略收紧无碍。
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+        // R48：vertical 6 -> 5；R49：5 -> 3，底文字行再收
+        // 约 4pt 帮进度条下移对齐 biecuile（见进度行注释）；
+        // 顶行文字钮同步略收紧无碍。
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
         child: Text(
           label,
           style: TextStyle(
@@ -1842,8 +1905,6 @@ class _PlayerPageState extends State<PlayerPage>
     // 带贴屏顶/底/左右出血；内容 padding 叠加 safe 内缩，
     // 按钮/文字/进度条位置与旧版逐像素一致。
     final safe = MediaQuery.paddingOf(context);
-    final screenSize = MediaQuery.sizeOf(context);
-    final landscape = screenSize.width > screenSize.height;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -1971,38 +2032,55 @@ class _PlayerPageState extends State<PlayerPage>
               ),
             ),
           ),
-          // 右侧旋转 + 截图（位置与旧 SafeArea 内一致）。
+          // R49 右侧三钮拆分对齐 biecuile（视频逐帧量测，
+          // 1920×886 帧按 XS Max 896×414pt 换算，约 2.14px/pt）：
+          // 自上而下 手动旋转 / 截图 / 播放旋转菜单，均为白色
+          // 裸图标无圆底，图标约 26/22/22pt，钮心距约 48pt，
+          // 钮心距右边缘横屏约 73pt（safe.right 44 + 29）、
+          // 竖屏约 30pt，故 right = 7 + safe.right、热区 44、
+          // 间距 4（44+4=48 钮心距），整列垂直居中。
+          // 旧合一钮（点按菜单 + 长按手动）拆开：手动钮点按
+          // 直接横竖翻转（复用 _manualRotate，关重力并下发
+          // 方向）；菜单钮点按仍开原「播放旋转」菜单（自动
+          // 感应/锁定/固定横竖，功能不丢），重力开时右下小
+          // 粉点指示（R48 去红保留）。投屏/选集在底部行，
+          // 不受影响。横屏验算：整列高 3×44+2×4=140，居中
+          // 底缘 y≈277；进度条心 y≈305（见下），thumb 顶
+          // ≈297，恒留约 20pt，不挡截图/菜单钮。
           Positioned(
-            right: 12 + safe.right,
+            right: 7 + safe.right,
             top: safe.top,
             bottom: safe.bottom,
             child: Center(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _circleButton(
-                      // R48 去红：自动感应开 = 旋转图标 + 小粉点，
-                      // 锁定 = 锁定旋转图标、无点；钮面与锁/拍照
-                      // 一致的深色毛玻璃 + 白图标。
-                      icon: settings.gravityRotation
-                          ? Icons.screen_rotation
-                          : Icons.screen_lock_rotation,
-                      tooltip: settings.gravityRotation
-                          ? '播放旋转：自动感应（点按打开菜单，长按手动旋转）'
-                          : '播放旋转：已锁定（点按打开菜单，长按手动旋转）',
-                      showDot: settings.gravityRotation,
-                      size: 44,
-                      onPressed: () => unawaited(_showRotationSheet()),
-                      onLongPress: () => unawaited(_manualRotate()),
-                    ),
-                    const SizedBox(height: 12),
-                    _circleButton(
-                      icon: Icons.photo_camera_outlined,
-                      tooltip: '截图',
-                      size: 44,
-                      onPressed: () => unawaited(_screenshot()),
-                    ),
-                  ],
+                children: [
+                  _bareSideButton(
+                    icon: Icons.screen_rotation,
+                    tooltip: '手动旋转（点按切换横竖屏）',
+                    iconSize: 26,
+                    onPressed: () => unawaited(_manualRotate()),
+                  ),
+                  const SizedBox(height: 4),
+                  _bareSideButton(
+                    // biecuile 相机为实心图标，故用 photo_camera
+                    // 而非旧描边版。
+                    icon: Icons.photo_camera,
+                    tooltip: '截图',
+                    iconSize: 22,
+                    onPressed: () => unawaited(_screenshot()),
+                  ),
+                  const SizedBox(height: 4),
+                  _bareSideButton(
+                    icon: Icons.screen_lock_rotation,
+                    tooltip: settings.gravityRotation
+                        ? '播放旋转：自动感应（点按打开菜单）'
+                        : '播放旋转：已锁定（点按打开菜单）',
+                    iconSize: 24,
+                    showDot: settings.gravityRotation,
+                    onPressed: () => unawaited(_showRotationSheet()),
+                  ),
+                ],
               ),
             ),
           ),
@@ -2013,78 +2091,102 @@ class _PlayerPageState extends State<PlayerPage>
             bottom: 0,
             child: _gradientBand(
               top: false,
+              // R49：左右 12 -> 15（biecuile 时间文字距安全区
+              // 边缘约 15pt，横竖屏一致）；底 4+safe -> safe，
+              // 帮进度条下移。顶 10 只影响渐变带高度，不动。
               padding: EdgeInsets.fromLTRB(
-                  12 + safe.left, 10, 12 + safe.right, 4 + safe.bottom),
+                  15 + safe.left, 10, 15 + safe.right, safe.bottom),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                   children: [
-                    // R48 进度条下移 + 收细 + 横向避让（IMG_3781：
-                    // 旧条横线正穿过拍照钮、总时长被钮遮住，条
-                    // 位置偏高）。三处合力把条心下移约 26pt：
-                    // 本行高 48 -> 28（overlay 半径 24 -> 14，
-                    // 触摸热区仍 28 高）、下方传输行 68 -> 56、
-                    // 文字行 36 -> 32；视觉 track 3 -> 2.5、
-                    // thumb 半径 7 -> 6。横屏再左右各内缩 52
-                    // （侧钮 44 + 8 间隙）：时长文字右端距屏边
-                    // 12+safe+52，拍照钮左缘距屏边 12+safe+44，
-                    // 恒留 8pt 间隙，条与时长都不进侧钮列；
-                    // 竖屏侧钮在屏中部、不与底部条相交，不内缩
-                    // 保条长。375pt 高横屏验算：拍照钮底缘约
-                    // y227，条心约 y248、thumb 顶约 y242，不重叠。
-                    Padding(
-                      padding: EdgeInsets.symmetric(
-                          horizontal: landscape ? 52 : 0),
-                      child: Row(
+                    // R49 进度条对齐 biecuile（视频逐帧量测，
+                    // 1920×886 帧按 XS Max 896×414pt 换算，
+                    // 约 2.14px/pt；竖屏帧同比例）：条心距底边
+                    // 横屏约 104pt；track 长横屏约 625pt
+                    // （占宽 70%）、竖屏约 230pt（占宽 56%）；
+                    // track 粗约 3.7pt，已播纯白、缓冲白约
+                    // 55%、未播白约 25%，thumb 白色实心圆直径
+                    // 约 15pt；当前/总时长 14pt 白字在 track
+                    // 两端外侧，文字宽约 38pt，与 track 端间隙
+                    // 约 39pt；条心距下方按钮行中心约 45pt。
+                    // R48 的左右各内缩 52 把条缩短了约 104pt
+                    // （用户反馈太短），且条心距底约 127pt
+                    // （太高）。R49 去掉内缩，靠右侧三钮改裸
+                    // 图标 + 整列上收（底缘 y≈277）与条下移
+                    // 避让，不再横向躲：间隙 = SizedBox 24 +
+                    // Slider overlay 内缩 14 ≈ 38。验算横屏
+                    // 896：内宽 896-2×(15+44)=778，track≈
+                    // 778-2×38(字)-2×24(隙)-2×14(内缩)=
+                    // 626≈biecuile 625；竖屏 414：384-76-
+                    // 48-28=232≈230。条心距底横屏 = safe.bottom
+                    // 21 + 文字行约 26 + 传输行 48 + 本行半高
+                    // 14 ≈ 109（R48 约 127，biecuile 104；
+                    // 我们底行是传输+文字两行、biecuile 合
+                    // 一行，不合并底行时 109 为不挤压按钮的
+                    // 下限附近）；竖屏 = 34+26+48+14=122
+                    // （biecuile 竖屏三行底栏，条心距底约
+                    // 196，本就比我们高，不追）。thumb 顶横屏
+                    // y≈414-109-7.5=297.5，右侧列底缘 277，
+                    // 不挡截图/菜单钮；时长文字右端距右边缘
+                    // 15+44=59，右侧列左缘距右边缘 7+44+44=
+                    // 95，文字在列下方（y≈298-316 vs 列底
+                    // 277）不重叠。小时级时长文字变宽时 track
+                    // 自动缩短，不裁切。
+                    Row(
                       children: [
                         Text(_fmtClock(_session.position),
                             style: const TextStyle(
-                                color: Colors.white, fontSize: 12)),
+                                color: Colors.white, fontSize: 14)),
+                        const SizedBox(width: 24),
                         Expanded(
                           child: SizedBox(
                             height: 28,
                             child: SliderTheme(
-                            data: SliderTheme.of(context).copyWith(
-                              activeTrackColor: AppTheme.pink,
-                              inactiveTrackColor: Colors.white24,
-                              secondaryActiveTrackColor: Colors.white54,
-                              thumbColor: AppTheme.pink,
-                              trackHeight: 2.5,
-                              thumbShape: const RoundSliderThumbShape(
-                                  enabledThumbRadius: 6),
-                              overlayShape: const RoundSliderOverlayShape(
-                                  overlayRadius: 14),
-                            ),
-                            child: Slider(
-                              value: durationMs > 0 ? positionMs : 0,
-                              max: durationMs > 0 ? durationMs : 1,
-                              secondaryTrackValue:
-                                  durationMs > 0 ? bufferedMs : null,
-                              onChanged: durationMs > 0
-                                  ? (v) {
-                                      _poke();
-                                      setState(() => _dragValue = v);
-                                    }
-                                  : null,
-                              onChangeEnd: (v) {
-                                setState(() => _dragValue = null);
-                                unawaited(_session
-                                    .seek(Duration(milliseconds: v.round())));
-                              },
-                            ),
+                              data: SliderTheme.of(context).copyWith(
+                                activeTrackColor: Colors.white,
+                                inactiveTrackColor: Colors.white24,
+                                secondaryActiveTrackColor: Colors.white54,
+                                thumbColor: Colors.white,
+                                trackHeight: 3.5,
+                                thumbShape: const RoundSliderThumbShape(
+                                    enabledThumbRadius: 7.5),
+                                overlayShape: const RoundSliderOverlayShape(
+                                    overlayRadius: 14),
+                              ),
+                              child: Slider(
+                                value: durationMs > 0 ? positionMs : 0,
+                                max: durationMs > 0 ? durationMs : 1,
+                                secondaryTrackValue:
+                                    durationMs > 0 ? bufferedMs : null,
+                                onChanged: durationMs > 0
+                                    ? (v) {
+                                        _poke();
+                                        setState(() => _dragValue = v);
+                                      }
+                                    : null,
+                                onChangeEnd: (v) {
+                                  setState(() => _dragValue = null);
+                                  unawaited(_session.seek(
+                                      Duration(milliseconds: v.round())));
+                                },
+                              ),
                             ),
                           ),
                         ),
+                        const SizedBox(width: 24),
                         Text(_fmtClock(_session.duration),
                             style: const TextStyle(
-                                color: Colors.white, fontSize: 12)),
+                                color: Colors.white, fontSize: 14)),
                       ],
-                      ),
                     ),
                   Row(
                     children: [
                       // R44 竖屏紧凑：两侧 64 -> 52、圆钮 48 -> 40、
                       // 播放钮 52 -> 44，下一集不再被挤出/与选集重叠
-                      // （IMG_3765 竖屏证据）。
+                      // （IMG_3765 竖屏证据）。R49 横屏传输行
+                      // 56 -> 48 帮进度条下移：圆钮 48 -> 44
+                      // （与 R48 侧钮同档）、播放钮 52 -> 46，
+                      // 行高由 constraints 48 定。
                       SizedBox(
                           width: MediaQuery.sizeOf(context).width < 500
                               ? 52
@@ -2099,7 +2201,7 @@ class _PlayerPageState extends State<PlayerPage>
                                 tooltip: '上一集',
                                 size: MediaQuery.sizeOf(context).width < 500
                                     ? 40
-                                    : 48,
+                                    : 44,
                                 enabled: _session.hasPrev,
                                 onPressed: () {
                                   _poke();
@@ -2112,7 +2214,7 @@ class _PlayerPageState extends State<PlayerPage>
                               tooltip: '后退 10 秒',
                               size: MediaQuery.sizeOf(context).width < 500
                                     ? 40
-                                    : 48,
+                                    : 44,
                               onPressed: () {
                                 _poke();
                                 unawaited(_session
@@ -2127,21 +2229,17 @@ class _PlayerPageState extends State<PlayerPage>
                               iconSize:
                                   MediaQuery.sizeOf(context).width < 500
                                       ? 44
-                                      : 52,
-                              // R48：默认 padding 8 使本行高
-                              // 52+16=68，顶高进度条；padding 2
-                              // 后行高 56（竖屏 48），播放圆视觉
-                              // 不变，热区仍 >=48。
-                              padding: const EdgeInsets.all(2),
+                                      : 46,
+                              // R48：padding 8 -> 2 降行高；
+                              // R49 横屏 padding 1 + 图标 46，
+                              // 行高 48，热区仍 48。
+                              padding: EdgeInsets.all(
+                                  MediaQuery.sizeOf(context).width < 500
+                                      ? 2
+                                      : 1),
                               constraints: BoxConstraints(
-                                minWidth:
-                                    MediaQuery.sizeOf(context).width < 500
-                                        ? 48
-                                        : 56,
-                                minHeight:
-                                    MediaQuery.sizeOf(context).width < 500
-                                        ? 48
-                                        : 56,
+                                minWidth: 48,
+                                minHeight: 48,
                               ),
                               icon: Icon(
                                 _session.isPlaying
@@ -2164,7 +2262,7 @@ class _PlayerPageState extends State<PlayerPage>
                               tooltip: '前进 10 秒',
                               size: MediaQuery.sizeOf(context).width < 500
                                     ? 40
-                                    : 48,
+                                    : 44,
                               onPressed: () {
                                 _poke();
                                 unawaited(_session
@@ -2177,7 +2275,7 @@ class _PlayerPageState extends State<PlayerPage>
                                 tooltip: '下一集',
                                 size: MediaQuery.sizeOf(context).width < 500
                                     ? 40
-                                    : 48,
+                                    : 44,
                                 enabled: _session.hasNext,
                                 onPressed: () {
                                   _poke();
@@ -2249,10 +2347,10 @@ class _PlayerPageState extends State<PlayerPage>
                             tooltip: '小窗播放',
                             padding: const EdgeInsets.symmetric(
                                 horizontal: 8, vertical: 5),
-                            // R48：36 -> 32，与文字钮同步收紧，
-                            // 帮进度条下移（见进度行注释）。
+                            // R48：36 -> 32；R49：32 -> 26，
+                            // 与文字钮同步收紧帮进度条下移。
                             constraints: const BoxConstraints(
-                                minWidth: 40, minHeight: 32),
+                                minWidth: 40, minHeight: 26),
                             onPressed: _dockAndPop,
                           ),
                         ],

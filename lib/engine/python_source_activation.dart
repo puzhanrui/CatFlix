@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../api/python_spider_client.dart';
+import '../core/logging/app_logger.dart';
 import '../core/models/site.dart';
 import '../data/subscription_manager.dart';
 import '../data/subscription_script_cache.dart';
@@ -52,6 +53,12 @@ Future<Site> activatePythonSource({
   bool Function()? shouldAbort,
 }) async {
   final ref = pyRef.trim();
+  AppLogger.instance.info(
+    'PY 激活开始[stage=python-activate] name=${entry.name} '
+    'local=${entry.isLocal} requireCached=$requireCachedFile ref=$ref',
+    screen: '订阅',
+    operation: 'pythonActivate',
+  );
   final files = PyFileStore();
   var path = '';
   try {
@@ -118,9 +125,20 @@ Future<Site> activatePythonSource({
       args: const <dynamic>[],
     );
   } catch (e) {
+    AppLogger.instance.error(
+      'PY 加载/init 验活失败[stage=python-init] name=${entry.name} $e',
+      screen: '订阅',
+      operation: 'pythonActivate',
+    );
     throw PythonSourceActivationException(
         'python-init', 'PY 源加载/init 失败：$e');
   }
+  AppLogger.instance.info(
+    'PY init 验活通过[stage=python-init-ok] name=${entry.name} '
+    'siteKey=${site.key} path=$path',
+    screen: '订阅',
+    operation: 'pythonActivate',
+  );
 
   // 冷启动恢复用：init 验活期间用户可能已手动换源，写 Store
   // 前最后一刻再判，不覆盖用户的选择。

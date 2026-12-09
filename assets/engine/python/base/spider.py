@@ -5,11 +5,29 @@ import json
 import re
 import urllib.parse
 
-import requests
+try:
+    import requests
+except Exception:  # noqa: BLE001 打包缺失时不让整个基类导入失败
+    # R49：requests 在 requirements.txt 里正常打包；万一某轮
+    # 打包漏了它，裸 import 会让所有 `from base.spider import
+    # Spider` 的源在加载期整片失败（upload.py 有兜底类所以
+    # 幸免，多数源没有）。保护后基类可导入，不用 fetch 的源
+    # 照常工作，用 fetch 的在调用点报明确错误。
+    requests = None
 
 from base.localProxy import Proxy
 
-requests.packages.urllib3.disable_warnings()
+if requests is not None:
+    try:
+        requests.packages.urllib3.disable_warnings()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _require_requests():
+    if requests is None:
+        raise RuntimeError('requests 未打包进 Python 运行时，无法使用 fetch/post')
+    return requests
 
 
 class Spider(object):
@@ -96,14 +114,14 @@ class Spider(object):
 
     def fetch(self, url, params=None, cookies=None, headers=None, timeout=5, verify=True, stream=False,
               allow_redirects=True):
-        rsp = requests.get(url, params=params, cookies=cookies, headers=headers, timeout=timeout, verify=verify,
+        rsp = _require_requests().get(url, params=params, cookies=cookies, headers=headers, timeout=timeout, verify=verify,
                            stream=stream, allow_redirects=allow_redirects)
         rsp.encoding = 'utf-8'
         return rsp
 
     def post(self, url, params=None, data=None, json=None, cookies=None, headers=None, timeout=5, verify=True,
              stream=False, allow_redirects=True):
-        rsp = requests.post(url, params=params, data=data, json=json, cookies=cookies, headers=headers,
+        rsp = _require_requests().post(url, params=params, data=data, json=json, cookies=cookies, headers=headers,
                             timeout=timeout, verify=verify, stream=stream, allow_redirects=allow_redirects)
         rsp.encoding = 'utf-8'
         return rsp
@@ -113,10 +131,10 @@ class Spider(object):
         return self.fetch(url, **kwargs)
 
     def head(self, url, **kwargs):
-        return requests.head(url, **kwargs)
+        return _require_requests().head(url, **kwargs)
 
     def request(self, method, url, **kwargs):
-        rsp = requests.request(method, url, **kwargs)
+        rsp = _require_requests().request(method, url, **kwargs)
         rsp.encoding = 'utf-8'
         return rsp
 

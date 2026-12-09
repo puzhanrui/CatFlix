@@ -6,24 +6,34 @@ import Flutter
 /// R47：本地导入文件选择器插件。
 ///
 /// MethodChannel `com.catflix.catflix/document_picker`：
-///   pickFiles {destDir: String}
+///   pickFiles {destDir: String, allowMultiple: Bool}
 ///     -> [{name: String, path: String}]
 ///   用户取消 -> []（空数组，Dart 侧据此不提示）
 ///
 /// 实现与边界：
 /// - UIDocumentPickerViewController（iOS 14+ 的 UTType 初始化器，
-///   部署目标 15.0 可用），allowsMultipleSelection 多选，
-///   asCopy: false 拿到 security-scoped URL，逐个
-///   startAccessingSecurityScopedResource 后复制到 Dart 传入的
-///   destDir（应用容器内暂存目录），再 stopAccessing。只走路径、
-///   不走 channel 传字节（源文件可达数 MB）。
+///   部署目标 15.0 可用），asCopy: false 拿到 security-scoped
+///   URL，逐个 startAccessingSecurityScopedResource 后经
+///   NSFileCoordinator 复制到 Dart 传入的 destDir（应用容器内
+///   暂存目录），再 stopAccessing。只走路径、不走 channel 传
+///   字节（源文件可达数 MB）。
 /// - 只读用户在系统选择器里亲手选中的文件，不申请任何相册/
 ///   文件权限。
-/// - R48：选择器一律 UTType.data（public.data）全放行。R47 按
-///   UTType(filenameExtension:) 过滤，.py/.js/.md5 无系统
-///   UTType、只得到动态类型，真机上文件可见但灰掉点不动
-///   （用户视频 58-72s 反复点泥视频.py 无反应）。类型过滤改到
-///   Dart 导入期按扩展名做，不支持的逐条 toast 说明。
+/// - R49 真因修正（逐帧复核 py-upload-compare-73s.mp4）：R47
+///   选择器里 泥视频.py 与 .json 是亮的（可选）、.ipa/.zip 才是
+///   灰的——.py 本就有系统 UTType public.python-script，R48
+///   「无系统 UTType 被灰掉」的判断不成立，改 UTType.data 后
+///   用户仍报点不动也印证了这点。真正的卡点是
+///   allowsMultipleSelection=true：多选模式下点文件只是勾选、
+///   还要点右上角「打开」才回调 delegate，用户按 biecuile 的
+///   单选习惯反复点（勾上又取消），表现为「点着没反应」。
+///   R49 起默认单选（点选即回调、立即导入，与 biecuile 一致），
+///   只有 Dart 明确传 allowMultiple=true 的「多选成套导入」才
+///   开多选。类型表同时做宽：.item（物理层级根，动态类型
+///   dyn.* 也在其下）+ .data + .content + .pythonScript/.json/
+///   .plainText + js/py/json/md5/zip 的 filenameExtension 类型
+///   （含 conformingTo .item 的动态兜底），过滤仍在 Dart 导入
+///   期按扩展名做，不支持的逐条 toast 说明。
 /// - 同名文件复制时加 -1/-2 后缀防覆盖；任一文件复制失败整批
 ///   返回 FlutterError（Dart 侧清理暂存目录并 toast 真实原因），
 ///   不静默丢文件假装成功。
@@ -32,12 +42,18 @@ final class CatDocumentPickerPlugin: NSObject, FlutterPlugin, UIDocumentPickerDe
     private var pendingResult: FlutterResult?
     private var destDir: String = ""
 
+    /// R49：静态持有实例。UIDocumentPickerDelegate 是弱引用，
+    /// 不能只靠 registrar 的保留语义兜底——delegate 若在选择器
+    /// 打开期间被释放，用户点选后无人回调，Dart 侧永远等不到
+    /// 结果（静默没反应）。静态实例与 App 同寿，pendingResult
+    /// 也随之稳定。
+    private static let shared = CatDocumentPickerPlugin()
+
     static func register(with registrar: FlutterPluginRegistrar) {
-        let instance = CatDocumentPickerPlugin()
         let channel = FlutterMethodChannel(
             name: "com.catflix.catflix/document_picker",
             binaryMessenger: registrar.messenger())
-        registrar.addMethodCallDelegate(instance, channel: channel)
+        registrar.addMethodCallDelegate(shared, channel: channel)
     }
 
     func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -45,15 +61,20 @@ final class CatDocumentPickerPlugin: NSObject, FlutterPlugin, UIDocumentPickerDe
         case "pickFiles":
             let args = call.arguments as? [String: Any]
             let dest = args?["destDir"] as? String ?? ""
+            // 缺省单选：点选即回调（R49，见文件头真因说明）。
+            let allowMultiple = args?["allowMultiple"] as? Bool ?? false
             DispatchQueue.main.async { [weak self] in
-                self?.presentPicker(destDir: dest, result: result)
+                self?.presentPicker(destDir: dest,
+                                    allowMultiple: allowMultiple,
+                                    result: result)
             }
         default:
             result(FlutterMethodNotImplemented)
         }
     }
 
-    private func presentPicker(destDir: String, result: @escaping FlutterResult) {
+    private func presentPicker(destDir: String, allowMultiple: Bool,
+                               result: @escaping FlutterResult) {
         guard pendingResult == nil else {
             result(FlutterError(code: "busy", message: "文件选择器已打开", details: nil))
             return
@@ -66,8 +87,8 @@ final class CatDocumentPickerPlugin: NSObject, FlutterPlugin, UIDocumentPickerDe
             result(FlutterError(code: "no_presenter", message: "找不到可呈现选择器的页面", details: nil))
             return
         }
-        // R48：全放行（见文件头注释），过滤在 Dart 导入期。
-        let types: [UTType] = [.data]
+        // R49：类型表做宽（见文件头注释），过滤在 Dart 导入期。
+        let types = Self.allowedTypes()
         do {
             try FileManager.default.createDirectory(
                 atPath: destDir, withIntermediateDirectories: true, attributes: nil)
@@ -80,8 +101,35 @@ final class CatDocumentPickerPlugin: NSObject, FlutterPlugin, UIDocumentPickerDe
         let picker = UIDocumentPickerViewController(
             forOpeningContentTypes: types, asCopy: false)
         picker.delegate = self
-        picker.allowsMultipleSelection = true
+        // R49：默认单选点选即导入；多选仅「多选成套导入」行。
+        picker.allowsMultipleSelection = allowMultiple
+        // 始终显示扩展名，用户能确认点的是 .py/.js 本体。
+        picker.shouldShowFileExtensions = true
+        NSLog("[CatDocumentPicker] present allowMultiple=%@ types=%@ presenter=%@",
+              allowMultiple ? "true" : "false",
+              types.map { $0.identifier }.joined(separator: ","),
+              String(describing: type(of: presenter)))
         presenter.present(picker, animated: true, completion: nil)
+    }
+
+    /// R49 放行类型表：.item 是物理层级根（public.item），
+    /// 所有文件类型（含文件提供方给的动态类型 dyn.*）都在其
+    /// 下；.data/.content 覆盖字节流与文档内容两棵层级；
+    /// .pythonScript（public.python-script，.py 的系统类型）/
+    /// .json/.plainText 明示目标类型；再补 js/py/json/md5/zip
+    /// 的 filenameExtension 类型，md5 这类无系统类型的扩展名
+    /// 得到动态类型也一并放行。按 identifier 去重。
+    private static func allowedTypes() -> [UTType] {
+        var types: [UTType] = [.item, .data, .content,
+                               .pythonScript, .json, .plainText]
+        for ext in ["js", "py", "json", "md5", "zip"] {
+            if let t = UTType(filenameExtension: ext) { types.append(t) }
+            if let t = UTType(filenameExtension: ext, conformingTo: .item) {
+                types.append(t)
+            }
+        }
+        var seen = Set<String>()
+        return types.filter { seen.insert($0.identifier).inserted }
     }
 
     // MARK: - UIDocumentPickerDelegate
@@ -90,6 +138,9 @@ final class CatDocumentPickerPlugin: NSObject, FlutterPlugin, UIDocumentPickerDe
                         didPickDocumentsAt urls: [URL]) {
         let result = pendingResult
         pendingResult = nil
+        NSLog("[CatDocumentPicker] didPick count=%d names=%@",
+              urls.count,
+              urls.map { $0.lastPathComponent }.joined(separator: ","))
         var copied: [[String: String]] = []
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
@@ -97,13 +148,45 @@ final class CatDocumentPickerPlugin: NSObject, FlutterPlugin, UIDocumentPickerDe
                 if scoped { url.stopAccessingSecurityScopedResource() }
             }
             let name = url.lastPathComponent
+            // .item 放行后文件夹理论上也可能被选中（多选勾选）：
+            // 明确报错指回点进文件夹选文件，不把目录当文件复制。
+            let isDirectory = (try? url.resourceValues(
+                forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+            if isDirectory {
+                result?(FlutterError(
+                    code: "directory",
+                    message: "「\(name)」是文件夹，请点进文件夹后选具体的 .py/.js/.json/.zip 文件",
+                    details: nil))
+                return
+            }
             let destPath = uniqueDestPath(for: name)
-            do {
-                try FileManager.default.copyItem(atPath: url.path, toPath: destPath)
-            } catch {
+            // Apple 推荐 security-scoped 文件经 NSFileCoordinator
+            // 读取（文件提供方可能需要先物化 iCloud 文件），
+            // 直 copyItem 在部分提供方下会失败或读到占位。
+            var copyError: Error?
+            var coordinatorError: NSError?
+            NSFileCoordinator().coordinate(
+                readingItemAt: url, options: .withoutChanges,
+                error: &coordinatorError) { readURL in
+                do {
+                    try FileManager.default.copyItem(
+                        atPath: readURL.path, toPath: destPath)
+                } catch {
+                    copyError = error
+                }
+            }
+            let failure: Error?
+            if let copyError = copyError {
+                failure = copyError
+            } else {
+                failure = coordinatorError
+            }
+            if let failure = failure {
+                NSLog("[CatDocumentPicker] copy failed name=%@ error=%@",
+                      name, failure.localizedDescription)
                 result?(FlutterError(
                     code: "io",
-                    message: "复制「\(name)」失败：\(error.localizedDescription)",
+                    message: "复制「\(name)」失败：\(failure.localizedDescription)",
                     details: nil))
                 return
             }
@@ -118,6 +201,7 @@ final class CatDocumentPickerPlugin: NSObject, FlutterPlugin, UIDocumentPickerDe
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
         let result = pendingResult
         pendingResult = nil
+        NSLog("[CatDocumentPicker] cancelled")
         result?([[String: String]]())
     }
 

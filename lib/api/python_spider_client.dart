@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 import '../core/config/app_config.dart';
+import '../core/logging/app_logger.dart';
 import '../core/models/play_result.dart';
 import '../core/models/site.dart';
 import '../core/models/video_item.dart';
@@ -88,16 +89,28 @@ class PythonSpiderClient {
   final PyFileStore _files;
 
   Future<dynamic> _callJson(Site site, String method, List<dynamic> args) async {
-    final path = await _files.localPathFor(site);
-    final text = await _bridge.callSpider(
-      key: site.key,
-      path: path,
-      ext: site.ext,
-      method: method,
-      args: args,
-    );
-    if (text.isEmpty) return null;
-    return jsonDecode(text);
+    try {
+      final path = await _files.localPathFor(site);
+      final text = await _bridge.callSpider(
+        key: site.key,
+        path: path,
+        ext: site.ext,
+        method: method,
+        args: args,
+      );
+      if (text.isEmpty) return null;
+      return jsonDecode(text);
+    } catch (e) {
+      // R49：PY 业务调用失败带 method 记日志（home/category/
+      // search/detail/player 哪一步坏一目了然），原样上抛不吞。
+      AppLogger.instance.error(
+        'PY 调用失败[stage=python-$method] site=${site.name} '
+        'key=${site.key} $e',
+        screen: '订阅',
+        operation: 'pythonCall',
+      );
+      rethrow;
+    }
   }
 
   /// 首页分类（runner method=home）。
