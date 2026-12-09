@@ -77,6 +77,9 @@ BoxFit _fitOf(String mode) => switch (mode) {
 /// - 渐变层 IgnorePointer：旧 Container(decoration:) 整带
 ///   吞点击，点顶/底空白无法显隐控件；现空白点击穿透到
 ///   手势层，只有真实按钮/滑杆吃事件。
+/// R45：调用方必须把本带放在 SafeArea 之外全屏出血（内容
+/// padding 自行叠加安全区内缩），否则横屏左右内缩会在带
+/// 边缘形成笔直硬边，即用户说的「淡黑框」两边。
 Widget _gradientBand({
   required bool top,
   required EdgeInsets padding,
@@ -1609,10 +1612,18 @@ class _PlayerPageState extends State<PlayerPage>
         .clamp(0, durationMs > 0 ? durationMs.toInt() : 0)
         .toDouble();
 
-    return SafeArea(
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
+    // R45 黑框修复：渐变带全屏出血，交互内容留安全区。
+    // 旧实现整层 SafeArea：横屏左右各内缩约 47pt，顶/底渐变
+    // 只覆盖 SafeArea 矩形，边缘形成笔直硬边——用户看到的
+    // 「左边带锁、右边拍照是两个边，中间一个淡黑框」正是这块
+    // 内缩矩形（IMG_3766/3767/3773）；竖屏同理，顶带在状态栏
+    // 下、底带在横条上各留一条横边。现 Stack 贴满全屏，渐变
+    // 带贴屏顶/底/左右出血；内容 padding 叠加 safe 内缩，
+    // 按钮/文字/进度条位置与旧版逐像素一致。
+    final safe = MediaQuery.paddingOf(context);
+    return Stack(
+      fit: StackFit.expand,
+      children: [
           // 顶栏：关闭 + 标题/集号 + 分辨率 + 徽章；右侧文字按钮行。
           Positioned(
             top: 0,
@@ -1620,7 +1631,8 @@ class _PlayerPageState extends State<PlayerPage>
             right: 0,
             child: _gradientBand(
               top: true,
-              padding: const EdgeInsets.fromLTRB(4, 2, 8, 10),
+              padding: EdgeInsets.fromLTRB(
+                  4 + safe.left, 2 + safe.top, 8 + safe.right, 10),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -1723,11 +1735,11 @@ class _PlayerPageState extends State<PlayerPage>
               ),
             ),
           ),
-          // 左侧锁屏。
+          // 左侧锁屏（位置与旧 SafeArea 内一致：safe 内缩 + 12）。
           Positioned(
-            left: 12,
-            top: 0,
-            bottom: 0,
+            left: 12 + safe.left,
+            top: safe.top,
+            bottom: safe.bottom,
             child: Center(
               child: _circleButton(
                 icon: Icons.lock_outline,
@@ -1740,11 +1752,11 @@ class _PlayerPageState extends State<PlayerPage>
               ),
             ),
           ),
-          // 右侧旋转 + 截图。
+          // 右侧旋转 + 截图（位置与旧 SafeArea 内一致）。
           Positioned(
-            right: 12,
-            top: 0,
-            bottom: 0,
+            right: 12 + safe.right,
+            top: safe.top,
+            bottom: safe.bottom,
             child: Center(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -1775,7 +1787,8 @@ class _PlayerPageState extends State<PlayerPage>
             bottom: 0,
             child: _gradientBand(
               top: false,
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+              padding: EdgeInsets.fromLTRB(
+                  12 + safe.left, 10, 12 + safe.right, 4 + safe.bottom),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                   children: [
@@ -1966,8 +1979,7 @@ class _PlayerPageState extends State<PlayerPage>
               ),
             ),
           ),
-        ],
-      ),
+      ],
     );
   }
 }
