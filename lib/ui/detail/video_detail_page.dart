@@ -17,6 +17,7 @@ import '../../data/user_library.dart';
 import '../../engine/runtime.dart';
 import '../../player/media_badge.dart';
 import '../../player/play_settings.dart';
+import '../../player/play_url_guard.dart';
 import '../../player/player_session.dart';
 import '../../services/trakt/trakt_models.dart';
 import '../../services/trakt/trakt_service.dart';
@@ -24,6 +25,7 @@ import '../../widgets/empty_state.dart';
 import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 import '../player/player_page.dart';
+import '../player/push_play_sheet.dart';
 import '../trakt/trakt_sheet.dart';
 import '../home/home_page.dart' show picHeadersFor;
 import '../match/match_group.dart';
@@ -3490,6 +3492,33 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         showAppToast(context, '暂无可用播放地址，请检查网盘登录状态后重试',
             isError: true);
       }
+      return;
+    }
+    // R59：play 返回 push:// 网盘分享链接时转统一网盘解析；
+    // 其余非法 scheme/缺 host 立即明示，不进播放器刷错误。
+    final urlCheck = checkPlayUrl(line.url);
+    if (urlCheck.isPush) {
+      AppLogger.instance.info(
+          '[stage=open-player-push] site=$siteKey flag=${line.flag} '
+          'host=${urlCheck.host}，转网盘解析',
+          screen: '详情',
+          operation: 'open-player');
+      if (mounted) {
+        unawaited(PushPlaySheet.show(context,
+            store: widget.store,
+            url: line.url,
+            title: widget.target.title,
+            headers: line.headers));
+      }
+      return;
+    }
+    if (!urlCheck.ok) {
+      AppLogger.instance.warn(
+          '[stage=open-player-invalid-url] site=$siteKey flag=${line.flag} '
+          'scheme=${urlCheck.scheme} host=${urlCheck.host}',
+          screen: '详情',
+          operation: 'open-player');
+      if (mounted) showAppToast(context, urlCheck.reason, isError: true);
       return;
     }
     if (line.isWebParseOnly) {

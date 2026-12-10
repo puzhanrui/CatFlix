@@ -11,6 +11,7 @@ import '../../data/live_registry.dart';
 import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
 import '../subscribe/source_swapper.dart';
+import '../../player/play_url_guard.dart';
 import '../../player/player_session.dart';
 import '../../widgets/empty_state.dart';
 import '../../widgets/glass_surface.dart';
@@ -144,17 +145,30 @@ class _LivePageState extends State<LivePage> {
   /// 请求头为底、频道级覆盖。
   void _play(MergedLiveChannel channel) {
     final source = _currentSource;
+    // R59：非法 scheme/缺 host 的线路先剔除（会话层守卫会
+    // 整场判死，不能让一条坏线路拖死同频道其余好线路）。
     final lines = <PlayResult>[
       for (final line in channel.lines)
-        PlayResult(
-          url: line.url,
-          headers: <String, String>{
-            if (source != null) ...source.requestHeaders,
-            ...line.headers,
-          },
-          flag: '直播',
-        ),
+        if (checkPlayUrl(line.url).ok)
+          PlayResult(
+            url: line.url,
+            headers: <String, String>{
+              if (source != null) ...source.requestHeaders,
+              ...line.headers,
+            },
+            flag: '直播',
+          ),
     ];
+    if (lines.isEmpty) {
+      AppLogger.instance.warn(
+        '直播线路全非法[stage=live-play] channel=${channel.name} '
+        'rawLines=${channel.lines.length}',
+        screen: '直播',
+        operation: 'play',
+      );
+      showAppToast(context, '该频道线路地址不合法，无法播放', isError: true);
+      return;
+    }
     AppLogger.instance.info(
       '直播点播[stage=live-play] source=${source?.name ?? ''} '
       'channel=${channel.name} group=${channel.group} '

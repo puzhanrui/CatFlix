@@ -141,6 +141,13 @@ final class CatHLSProxyServer {
     private var pendingLogLines: [String] = []   // Dart 未订阅时暂存
     private let maxPendingLogLines = 100
 
+    // R59 日志限频：bad_target/bad_request/bad_method 同类行
+    // 5 秒窗口合并计数（R58 真机 13 秒数百行刷屏）。key=行
+    // 全文，value=(窗口起点, 窗口内总数)；首条照发，窗口内
+    // 重复只计数，窗口过期后下一条先补汇总再发本条。Dart
+    // AppLogger 另有一层同规则兜底（含 mpv-error）。
+    private var rateWindows: [String: (start: Date, count: Int)] = [:]
+
     // 在途请求：taskIdentifier → 上下文。只在 queue 上访问。
     private var contexts: [Int: CatProxyContext] = [:]
 
@@ -403,7 +410,10 @@ final class CatHLSProxyServer {
         }
         guard let target = Self.parseTarget(String(parts[1])) else {
             respondSimple(connection, status: 404, body: "not found")
-            emitLog("[stage=proxy] method=\(method) range=-1 host=- status=404 ttfbMs=-1 bytes=0 durMs=0 err=bad_target")
+            // R59：补 path 形态（去 query、字符白名单、截断）
+            // 定位播放器到底在请求什么路径；query 可能含签名
+            // 的 u=，绝不记。
+            emitLog("[stage=proxy] method=\(method) range=-1 host=- status=404 ttfbMs=-1 bytes=0 durMs=0 err=bad_target path=\(Self.sanitizedPathHead(String(parts[1])))")
             return
         }
         let clientHeaders = Self.parseClientHeaders(lines)
@@ -837,18 +847,62 @@ final class CatHLSProxyServer {
     }
 
     private func emitLog(_ line: String) {
-        stateLock.lock()
-        let sink = eventSink
-        if sink == nil {
-            pendingLogLines.append(line)
-            if pendingLogLines.count > maxPendingLogLines {
-                pendingLogLines.removeFirst(pendingLogLines.count - maxPendingLogLines)
+        // R59 限频（见 rateWindows 注释）：只限 bad_* 三类，
+        // 其余行逐条不变。汇总行不含 bad_* 标记，不会被再限。
+        var linesToSend = [line]
+        if line.contains("err=bad_target") || line.contains("err=bad_request")
+            || line.contains("err=bad_method") {
+            stateLock.lock()
+            let now = Date()
+            if var window = rateWindows[line],
+               now.timeIntervalSince(window.start) < 5 {
+                window.count += 1
+                rateWindows[line] = window
+                stateLock.unlock()
+                return
+            }
+            if let old = rateWindows[line], old.count > 1 {
+                linesToSend = [
+                    "[stage=log-rate-limit] 同类日志合并 count=\(old.count) window=5s（首条已记，其余 \(old.count - 1) 条合并）",
+                    line,
+                ]
+            }
+            rateWindows[line] = (start: now, count: 1)
+            stateLock.unlock()
+        }
+        for item in linesToSend {
+            stateLock.lock()
+            let sink = eventSink
+            if sink == nil {
+                pendingLogLines.append(item)
+                if pendingLogLines.count > maxPendingLogLines {
+                    pendingLogLines.removeFirst(pendingLogLines.count - maxPendingLogLines)
+                }
+            }
+            stateLock.unlock()
+            if let sink = sink {
+                DispatchQueue.main.async { sink(item) }
             }
         }
-        stateLock.unlock()
-        if let sink = sink {
-            DispatchQueue.main.async { sink(line) }
+    }
+
+    /// 请求目标的 path 形态（日志用）：剥 query，只留
+    /// [A-Za-z0-9/._-]，其余替换为 _，截断 48 字符。
+    static func sanitizedPathHead(_ target: String) -> String {
+        var path = target
+        if let q = path.firstIndex(of: "?") {
+            path = String(path[..<q])
         }
+        var out = ""
+        for ch in path.prefix(48) {
+            if ch.isLetter || ch.isNumber || ch == "/" || ch == "."
+                || ch == "_" || ch == "-" {
+                out.append(ch)
+            } else {
+                out.append("_")
+            }
+        }
+        return out.isEmpty ? "-" : out
     }
 
     // MARK: 小工具

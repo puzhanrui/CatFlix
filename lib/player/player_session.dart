@@ -19,6 +19,7 @@ import 'media_kit_controller.dart';
 import 'mpv_props.dart';
 import 'native_hls_safety.dart';
 import 'play_settings.dart';
+import 'play_url_guard.dart';
 
 /// R43：播放会话阶段（控件层据此显隐转圈/错误页/播放按钮）。
 enum PlayerPhase { idle, loading, playing, paused, error }
@@ -808,6 +809,29 @@ class PlayerSession extends ChangeNotifier {
     final line = _line;
     if (line == null || line.url.isEmpty) {
       throw '[stage=prepare-empty] 播放地址为空';
+    }
+    // R59：进内核前统一校验 scheme/host（全播放入口的最后
+    // 一道闸，含恢复重解析/换集产生的新 URL）。push:// 与
+    // 非法 scheme/缺 host 立即给可读错误并停恢复阶梯——旧版
+    // 非法目标喂给代理/MPV 后被高频重试（R58 日志 proxy
+    // bad_target 404 + mpv-error 数百行刷屏）。push 的正路
+    // 是入口处转网盘解析（push_play_sheet），到这里说明
+    // 某入口漏转，错误层明示而不是黑屏转圈。
+    final urlCheck = checkPlayUrl(line.url);
+    if (!urlCheck.ok || line.isWebParseOnly) {
+      final reason = !urlCheck.ok
+          ? urlCheck.reason
+          : '该线路需要网页嗅探解析，暂不支持直接播放，请换一条线路';
+      AppLogger.instance.warn(
+        '[stage=play-url-rejected] scheme=${urlCheck.scheme} '
+        'host=${urlCheck.host} push=${urlCheck.isPush} '
+        'webParse=${line.isWebParseOnly}，已停恢复阶梯',
+        screen: '播放',
+        operation: 'playback',
+      );
+      _invalidateRecovery('play-url-rejected');
+      _finalizeFailure(target, reason);
+      throw const _StaleOpen();
     }
     // P03 安全链：proxy 把 m3u8/分片/KEY 改写为本地 http；
     // direct（forceDirect）跳过代理改写、直连真实地址（梯子第

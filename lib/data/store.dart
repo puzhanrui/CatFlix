@@ -9,6 +9,16 @@ class Store extends ChangeNotifier {
   List<Site> _sites = <Site>[];
   List<Site> get sites => List.unmodifiable(_sites);
 
+  /// R59：最近一次非空的猫源站点清单（换到 HTML/直播源时
+  /// [sites] 被清空，但旧 JS/PY 引擎 worker 并未卸载——
+  /// _swapToHtml/_swapToLive 都不 unload，见 source_swapper）。
+  /// push:// 网盘分享链接解析靠它找推送/网盘站走
+  /// detail→play；搜索池仍只读 [sites]，HTML 源下保持为空，
+  /// 不假装可搜。冷启动直接进 HTML 源时为空（引擎未加载
+  /// 任何猫源），push 解析诚实提示先切一次猫源。
+  List<Site> _lastCatSites = <Site>[];
+  List<Site> get lastCatSites => List.unmodifiable(_lastCatSites);
+
   /// key = sessionID（片名+站点+id 归一），value = 已播秒数。
   final Map<String, double> _progress = <String, double>{};
   double progressOf(String key) => _progress[key] ?? 0;
@@ -48,6 +58,9 @@ class Store extends ChangeNotifier {
 
   void setSites(List<Site> sites) {
     _sites = sites;
+    // R59：非空清单即当前猫源构成，同步留存供 push 解析；
+    // 清空（HTML/直播/删除回退）不抹留存，理由见 lastCatSites。
+    if (sites.isNotEmpty) _lastCatSites = List<Site>.of(sites);
     notifyListeners();
   }
 

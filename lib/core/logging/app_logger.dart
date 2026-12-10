@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import '../channels/cat_bridge.dart';
@@ -84,7 +86,45 @@ class AppLogger {
     return result;
   }
 
+  /// R59 日志限频：proxy bad_target/bad_request/bad_method 与
+  /// mpv-error 同类高频重复行（R58 真机 13 秒数百行，把有用
+  /// 日志全冲掉）按「operation+全文」5 秒窗口合并：首条照记，
+  /// 窗口内重复只计数，窗口结束补一行汇总。只限这两类，
+  /// 其余日志逐条不变。Swift 代理侧 emitLog 同步限频，
+  /// Dart 侧再兜一层（mpv-error 只在 Dart 侧产生）。
+  final Map<String, int> _rateWindowCounts = <String, int>{};
+  final Map<String, Timer> _rateWindowTimers = <String, Timer>{};
+
+  static bool _isRateLimited(String message) =>
+      message.contains('err=bad_target') ||
+      message.contains('err=bad_request') ||
+      message.contains('err=bad_method') ||
+      message.contains('[stage=mpv-error]');
+
+  /// 返回 true 表示本条应被合并抑制（首条与非限频类返回 false）。
+  bool _shouldSuppress(String message, String operation) {
+    if (!_isRateLimited(message)) return false;
+    final key = '$operation|$message';
+    final count = (_rateWindowCounts[key] ?? 0) + 1;
+    _rateWindowCounts[key] = count;
+    if (count > 1) return true;
+    _rateWindowTimers[key] = Timer(const Duration(seconds: 5), () {
+      _rateWindowTimers.remove(key);
+      final total = _rateWindowCounts.remove(key) ?? 1;
+      if (total > 1) {
+        final sample =
+            message.length > 80 ? '${message.substring(0, 80)}…' : message;
+        log(LogLevel.warn,
+            '[stage=log-rate-limit] 同类日志合并 count=$total window=5s '
+            '（首条已记，其余 ${total - 1} 条合并）sample=$sample',
+            screen: '播放', operation: operation);
+      }
+    });
+    return false;
+  }
+
   void log(LogLevel level, String message, {String screen = '', String operation = ''}) {
+    if (_shouldSuppress(message, operation)) return;
     final safe = redact(message);
     // R58：本地时区带偏移（如 +08:00），不再是 UTC 的 Z。
     final ts = localLogTimestampNow();

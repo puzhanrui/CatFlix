@@ -15,10 +15,12 @@ import '../../core/models/video_item.dart';
 import '../../data/local_source_store.dart';
 import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
+import '../../player/play_url_guard.dart';
 import '../../player/player_session.dart';
 import '../../widgets/theme.dart';
 import '../detail/video_detail_page.dart';
 import '../player/player_page.dart';
+import '../player/push_play_sheet.dart';
 import '../search/search_page.dart';
 import 'source_switch_sheet.dart';
 
@@ -213,6 +215,14 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
             if (allowed.contains(scheme)) {
               return NavigationDecision.navigate;
             }
+            // R59：push:// 网盘分享链接不拦截了事，转统一
+            // 网盘解析（候选站 detail→play），解析不了弹诚实
+            // 提示+复制，见 push_play_sheet.dart。
+            if (scheme == 'push') {
+              unawaited(PushPlaySheet.show(context,
+                  store: widget.store, url: request.url));
+              return NavigationDecision.prevent;
+            }
             // 外部 App scheme（intent://、weixin:// 等）不放行
             // 也不假装打开，明示拦截；日志只记 scheme+host。
             AppLogger.instance.warn(
@@ -364,7 +374,7 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
       setTimeout(function () {
         if (pending[id]) {
           delete pending[id];
-          resolve({ ok: false, status: 0, statusCode: 0, headers: {}, header: {}, body: '', data: '', error: 'timeout' });
+          resolve({ ok: false, status: 0, statusCode: 0, code: 0, headers: {}, header: {}, body: '', data: '', text: '', content: '', json: null, error: 'timeout' });
         }
       }, callTimeoutMs(options));
     });
@@ -717,6 +727,39 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
     return headers.keys.any((k) => k.toLowerCase() == lower);
   }
 
+  /// R59 盘搜诊断：盘搜类接口（so.252035.xyz 等）成功也逐条
+  /// 记状态码/耗时/响应字节数/JSON 顶层 keys（不记内容），
+  /// 定位「请求成功但页面显示 0 条」是接口空回、字段形态
+  /// 不符还是页面解析问题。其余 host 成功日志按 host 5 秒
+  /// 采样一条（status+bytes），失败/慢成功恒记（既有）。
+  static bool _isPanSearchHost(String host) {
+    final h = host.toLowerCase();
+    return h == 'so.252035.xyz' ||
+        h.startsWith('so.') ||
+        h.contains('pansou') ||
+        h.contains('pansearch');
+  }
+
+  final Map<String, DateTime> _fmReqSuccessLogAt = <String, DateTime>{};
+
+  /// JSON 顶层形态摘要（只 keys/长度，不记值）：Map 列前
+  /// 12 个 key；List 记长度；其余记 non-json/empty。
+  static String _jsonShape(String body) {
+    final trimmed = body.trim();
+    if (trimmed.isEmpty) return 'empty';
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is Map) {
+        final keys = decoded.keys.map((k) => k.toString()).take(12).join(',');
+        return 'keys=[$keys]';
+      }
+      if (decoded is List) return 'listLen=${decoded.length}';
+      return 'json=${decoded.runtimeType}';
+    } catch (_) {
+      return 'non-json';
+    }
+  }
+
   /// fm.req(url, options)：Dart 侧 http 请求（只 http/https），
   /// 返回 {ok,status,statusCode,headers,header,body,data,
   /// url,error}（别名字段兼容不同页面预期）。options 宽容：
@@ -734,10 +777,14 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
           'ok': false,
           'status': 0,
           'statusCode': 0,
+          'code': 0,
           'headers': <String, String>{},
           'header': <String, String>{},
           'body': '',
           'data': '',
+          'text': '',
+          'content': '',
+          'json': null,
           'url': '',
           'error': error,
           'elapsedMs': elapsedMs,
@@ -768,7 +815,17 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
     final method =
         (options['method'] ?? 'GET').toString().trim().toUpperCase();
     final headers = _headersFrom(options['headers'] ?? options['header']);
-    final rawBody = options['body'] ?? options['data'];
+    // R59 别名兼容：params/query 对象合并进 query（部分页面
+    // 如此传盘搜关键词）；json 对象作为 JSON body。
+    final extraQuery = options['params'] ?? options['query'];
+    if (extraQuery is Map && extraQuery.isNotEmpty) {
+      uri = uri.replace(queryParameters: <String, String>{
+        ...uri.queryParameters,
+        for (final e in extraQuery.entries)
+          e.key.toString(): e.value?.toString() ?? '',
+      });
+    }
+    final rawBody = options['body'] ?? options['data'] ?? options['json'];
     String? body;
     if (rawBody != null) {
       if ((method == 'GET' || method == 'HEAD') && rawBody is Map) {
@@ -841,14 +898,25 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
           text = text.substring(0, maxBodyChars);
           truncated = true;
         }
+        final respBytes = resp.bodyBytes.length;
         if (resp.statusCode >= 400) {
           // 失败行不采样：状态码+耗时，页面拿到 body 自行
           // 处理，4xx/5xx 不重试。
           AppLogger.instance.warn(
             'fm.req HTTP 失败[stage=html-fm-req] host=${uri.host} '
             'method=$method status=${resp.statusCode} '
-            'elapsedMs=${attemptWatch.elapsedMilliseconds} '
+            'elapsedMs=${attemptWatch.elapsedMilliseconds} bytes=$respBytes '
             'timeoutMs=$timeoutMs attempt=$attempt/$maxAttempts',
+            screen: '媒体',
+            operation: 'htmlSource',
+          );
+        } else if (_isPanSearchHost(uri.host)) {
+          // R59：盘搜成功逐条诊断（0 条定位用，只记形态）。
+          AppLogger.instance.info(
+            'fm.req 盘搜响应[stage=html-fm-req-pan] host=${uri.host} '
+            'method=$method status=${resp.statusCode} '
+            'elapsedMs=${attemptWatch.elapsedMilliseconds} bytes=$respBytes '
+            '${_jsonShape(text)} attempt=$attempt/$maxAttempts',
             screen: '媒体',
             operation: 'htmlSource',
           );
@@ -856,20 +924,59 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
           AppLogger.instance.info(
             'fm.req 慢成功[stage=html-fm-req] host=${uri.host} '
             'method=$method status=${resp.statusCode} '
-            'elapsedMs=${attemptWatch.elapsedMilliseconds} '
+            'elapsedMs=${attemptWatch.elapsedMilliseconds} bytes=$respBytes '
             'timeoutMs=$timeoutMs attempt=$attempt/$maxAttempts',
             screen: '媒体',
             operation: 'htmlSource',
           );
+        } else {
+          // R59：普通成功按 host 5 秒采样一条 status+bytes。
+          final now = DateTime.now();
+          final last = _fmReqSuccessLogAt[uri.host];
+          if (last == null || now.difference(last).inSeconds >= 5) {
+            _fmReqSuccessLogAt[uri.host] = now;
+            AppLogger.instance.info(
+              'fm.req 成功[stage=html-fm-req] host=${uri.host} '
+              'method=$method status=${resp.statusCode} '
+              'elapsedMs=${attemptWatch.elapsedMilliseconds} bytes=$respBytes'
+              '（同 host 5 秒内后续成功采样省略）',
+              screen: '媒体',
+              operation: 'htmlSource',
+            );
+          }
         }
+        // R59 响应别名补齐：code/text/content 与既有
+        // status/body/data 同值；json 为解析后的 JSON
+        // （Map/List，解析不了为 null），兼容读 r.json 的
+        // 页面；headers 补首字母大写键名副本（http 包键名
+        // 全小写，读 headers['Content-Type'] 的页面取不到）。
+        Object? parsedJson;
+        try {
+          final decoded = jsonDecode(text);
+          if (decoded is Map || decoded is List) parsedJson = decoded;
+        } catch (_) {}
+        final headersOut = <String, String>{...resp.headers};
+        resp.headers.forEach((k, v) {
+          final titled = k
+              .split('-')
+              .map((p) => p.isEmpty
+                  ? p
+                  : '${p[0].toUpperCase()}${p.substring(1).toLowerCase()}')
+              .join('-');
+          headersOut.putIfAbsent(titled, () => v);
+        });
         return <String, dynamic>{
           'ok': resp.statusCode >= 200 && resp.statusCode < 300,
           'status': resp.statusCode,
           'statusCode': resp.statusCode,
-          'headers': resp.headers,
-          'header': resp.headers,
+          'code': resp.statusCode,
+          'headers': headersOut,
+          'header': headersOut,
           'body': text,
           'data': text,
+          'text': text,
+          'content': text,
+          'json': parsedJson,
           'url': uri.toString(),
           'error': '',
           'elapsedMs': totalWatch.elapsedMilliseconds,
@@ -961,6 +1068,23 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
         final decoded = jsonDecode(raw);
         if (decoded is Map) return _headersFrom(decoded);
       } catch (_) {}
+    } else if (raw is List) {
+      // R59：headers 也可能是 ["K: V", …] 或
+      // [{name, value}, …] 形态。
+      for (final item in raw) {
+        if (item is Map) {
+          final m = item.cast<String, dynamic>();
+          headers.addAll(_headersFrom(<String, dynamic>{
+            (m['name'] ?? m['key'] ?? '').toString():
+                m['value'] ?? m['val'] ?? '',
+          }));
+        } else if (item is String && item.contains(':')) {
+          final idx = item.indexOf(':');
+          headers.addAll(_headersFrom(<String, dynamic>{
+            item.substring(0, idx): item.substring(idx + 1),
+          }));
+        }
+      }
     }
     return headers;
   }
@@ -1000,20 +1124,26 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
   void _playUrl(String url, String title, Map<String, String> headers) {
     final trimmed = url.trim();
     // fm.play 是页面明确「交给原生播放」的信号：签名直链常
-    // 无媒体后缀（路径即 token），不能按后缀拒绝；只拦
-    // 非流媒体 scheme。嗅探候选仍按后缀过滤（_isMediaUrl）。
-    final scheme = Uri.tryParse(trimmed)?.scheme.toLowerCase() ?? '';
-    const playable = <String>{'http', 'https', 'rtmp', 'rtsp'};
-    if (!playable.contains(scheme)) {
+    // 无媒体后缀（路径即 token），不能按后缀拒绝；只按
+    // scheme/host 白名单校验（play_url_guard）。嗅探候选仍
+    // 按后缀过滤（_isMediaUrl）。
+    // R59：push:// 网盘分享链接（R58 玩偶源实证三次被拒）
+    // 转统一网盘解析，不再拒绝。
+    final check = checkPlayUrl(trimmed);
+    if (check.isPush) {
+      unawaited(PushPlaySheet.show(context,
+          store: widget.store, url: trimmed, title: title, headers: headers));
+      return;
+    }
+    if (!check.ok) {
       AppLogger.instance.warn(
         'fm.play 非媒体链接已拒绝[stage=html-fm-play] '
-        'scheme=$scheme host=${Uri.tryParse(trimmed)?.host ?? ''}',
+        'scheme=${check.scheme} host=${check.host}',
         screen: '媒体',
         operation: 'htmlSource',
       );
       if (mounted) {
-        showAppToast(context, '该链接不是可直接播放的媒体地址，未播放',
-            isError: true);
+        showAppToast(context, check.reason, isError: true);
       }
       return;
     }
