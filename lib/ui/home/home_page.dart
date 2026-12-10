@@ -15,6 +15,7 @@ import '../detail/video_detail_page.dart';
 import '../live/live_page.dart';
 import '../search/search_page.dart';
 import 'carousel.dart';
+import 'html_home_page.dart';
 import 'home_model.dart';
 import 'source_switch_sheet.dart';
 
@@ -33,7 +34,8 @@ import 'source_switch_sheet.dart';
 /// R33：首页无 AppBar，kDiagVersion 不再显示于首页，仍由设置页引用；协调方统一 bump。
 /// R55：子集/JSON/live 冷启动恢复（联网重建构成）+ 构成缓存
 /// 胶囊保底 + sheet 未激活行可重试 + hero 空时 pill 行保底。
-const String kDiagVersion = 'v64-R56';
+/// R57：HTML 网页源（整页 WebView + window.fm 桥 + 嗅探）。
+const String kDiagVersion = 'v64-R57';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -92,11 +94,6 @@ class _HomePageState extends State<HomePage> {
     'douban': '豆瓣首页',
     'tmdb': 'TMDB 首页',
   };
-  static const Map<String, String> _categoryLabels = <String, String>{
-    'all': '全部',
-    'movie': '电影',
-    'tv': '剧集',
-  };
 
   /// 当前 hero 页（驱动评分行与 dots）。
   int _heroIndex = 0;
@@ -142,7 +139,8 @@ class _HomePageState extends State<HomePage> {
                 : DoubanService.sectionHot,
       );
     }
-    return _tmdb.fetch(section, category: _model.category);
+    // R57：右上角「全部」分类下拉已移除，TMDB 固定全部。
+    return _tmdb.fetch(section, category: 'all');
   }
 
   void _switchSource(String? value) {
@@ -155,15 +153,6 @@ class _HomePageState extends State<HomePage> {
     _loadAll();
   }
 
-  void _switchCategory(String? value) {
-    if (value == null) return;
-    setState(() {
-      _heroIndex = 0;
-      _model.switchContext(newCategory: value);
-      _model.restoreFromCache(_sections);
-    });
-    _loadAll();
-  }
 
   /// R53：封面点击（hero 大图 + 各栏目海报卡共用）——带片名 push
   /// 搜索页并自动搜（SearchPage.initialKeyword），搜索结果点按进
@@ -206,6 +195,21 @@ class _HomePageState extends State<HomePage> {
       animation: Listenable.merge(
           [_model, widget.store, AppSettings.instance, LiveRegistry.instance]),
       builder: (context, _) {
+        // R57：当前源是 HTML 网页时媒体页整页显示网页
+        //（工具条/桥/嗅探见 html_home_page.dart），豆瓣/TMDB
+        // 首页不渲染；切回普通源后 Store 清空 HTML 态，
+        // 本页自动恢复普通首页。key 带条目 id+address，
+        // HTML 源之间切换时重建 WebView 加载新网页。
+        final htmlEntry = widget.store.activeHtmlEntry;
+        if (htmlEntry != null &&
+            htmlEntry.id == widget.store.activeSourceId) {
+          return HtmlHomePage(
+            key: ValueKey<String>(
+                'html-${htmlEntry.id}-${htmlEntry.address}'),
+            entry: htmlEntry,
+            store: widget.store,
+          );
+        }
         // R33：main_shell 在外层包了 SafeArea(top)，会把页面顶出状态栏高度；
         // 全幅 hero 要求海报顶到屏幕上缘，故把 body 上移被 SafeArea 吃掉的那部分。
         // 用 view padding − 环境 padding 自适应：若外层去掉 SafeArea，位移自动归零。
@@ -262,7 +266,14 @@ class _HomePageState extends State<HomePage> {
             children: [
               HeroCarousel(
                 items: heroItems,
-                resetKey: '${_model.source}.${_model.category}',
+                // R57 hero 审计：biecuile 参考图（ce8a147f…）hero 高
+                // 约 1.08×屏宽（414pt 屏约 447pt），旧默认 400pt 偏矮、
+                // 竖版海报被横向裁得更狠；按屏宽比例给高并钳制，
+                // 窄屏不至于过高、宽屏不无限拉长。
+                height: (MediaQuery.of(context).size.width * 1.10)
+                    .clamp(430.0, 470.0)
+                    .toDouble(),
+                resetKey: '${_model.source}.all',
                 autoScroll: appSettings.carouselAutoScroll,
                 // R53：hero 封面点击 → 带片名进搜索页自动搜。此前
                 // HeroCarousel 有 onTap 参数、卡片也接了 GestureDetector，
@@ -271,6 +282,32 @@ class _HomePageState extends State<HomePage> {
                 onPageChanged: (i) {
                   if (mounted && i != _heroIndex) setState(() => _heroIndex = i);
                 },
+              ),
+              // R57：顶部/底部压暗渐变（纯展示、穿透点按）。轮播自带
+              // 底部渐隐（carousel.dart stops 0.55→1.0）对亮色海报
+              // 不够：R54 截图《泥面人》白底海报上白字标题/年份与
+              // 顶部 pill 几乎读不出。顶部一层保证状态栏/pill 可读，
+              // 底部多段渐变把信息区压入黑底、与下方栏目自然衔接
+              // （对标 biecuile 参考图下缘全黑的收尾）。
+              const Positioned.fill(
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        stops: [0.0, 0.22, 0.58, 0.82, 1.0],
+                        colors: [
+                          Color(0x59000000),
+                          Colors.transparent,
+                          Colors.transparent,
+                          Color(0x99000000),
+                          Colors.black,
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               ),
               Positioned(
                 top: statusBarHeight + 12,
@@ -285,7 +322,7 @@ class _HomePageState extends State<HomePage> {
                 Positioned(
                   left: 16,
                   right: 16,
-                  bottom: 14,
+                  bottom: 18,
                   // R53：底部标题/评分/dots 纯展示、无交互，包
                   // IgnorePointer 让点按穿透到 hero 封面（否则标题
                   // 文字与 chips/dots 的色块会吞掉底部中央的点击）。
@@ -298,12 +335,45 @@ class _HomePageState extends State<HomePage> {
                 ),
             ],
           ),
+        // R57：诚实空态——已加载完但所有栏目皆空（无 TMDB Key、
+        // 网络失败或接口无数据）时明说原因并给重试入口，不再只剩
+        // pill 行 + 整页黑底让人猜。豆瓣态不提 TMDB Key。
+        if (_sections.every((s) => _model.section(s).isEmpty))
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 48, 16, 0),
+            child: Column(
+              children: [
+                const Icon(Icons.movie_rounded,
+                    color: Colors.white24, size: 40),
+                const SizedBox(height: 12),
+                const Text('暂无首页数据',
+                    style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 17,
+                        fontWeight: FontWeight.bold)),
+                const SizedBox(height: 6),
+                Text(
+                  isTmdb
+                      ? '请检查网络，或确认已在设置中填写 TMDB API Key'
+                      : '请检查网络后重试',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                      color: Colors.white.withOpacity(0.55), fontSize: 14),
+                ),
+                const SizedBox(height: 14),
+                TextButton(
+                  onPressed: () => _loadAll(),
+                  child: const Text('重新加载'),
+                ),
+              ],
+            ),
+          ),
         for (final section in _sections) _section(section),
       ],
     );
   }
 
-  /// hero 左上 pill 行：源 pill + TMDB pill +（TMDB 态）分类 pill。
+  /// hero 左上 pill 行：源 pill + TMDB pill +（有直播时）直播 pill。R57 移除右上角「全部」分类下拉，行内左对齐收紧。
   /// R46 抽出共用：轮播开时叠在海报左上，轮播关时单独成行保留。
   Widget _pillRow(bool isTmdb) {
     return Row(
@@ -312,20 +382,16 @@ class _HomePageState extends State<HomePage> {
         Flexible(child: _sourcePill()),
         // R35：TMDB pill 常驻（豆瓣态也显示，否则切不回 TMDB），
         // 点按切换豆瓣/TMDB 数据源（见 _tmdbPill）。
-        const SizedBox(width: 10),
+        const SizedBox(width: 8),
         _tmdbPill(isTmdb),
         // R54：当前源含直播时才出现直播入口（无直播不画假入口）；
         // 构成随换源/冷启动恢复由 LiveRegistry 同步。
         // R55：showLivePill 含构成缓存保底——sources 暂时为空
         // 但上次构成已知含直播时也显示，点进直播页重新拉取。
         if (LiveRegistry.instance.showLivePill) ...[
-          const SizedBox(width: 10),
+          const SizedBox(width: 8),
           _livePill(),
         ],
-        const Spacer(),
-        // 分类只在 TMDB 态起作用（豆瓣 fetch 忽略 category），
-        // 豆瓣态不渲染，避免点按无反应的死按钮。
-        if (isTmdb) _categoryPill(),
       ],
     );
   }
@@ -342,7 +408,7 @@ class _HomePageState extends State<HomePage> {
       borderRadius: const BorderRadius.all(Radius.circular(20)),
       tintOpacity: 0.32,
       borderOpacity: borderColor?.opacity ?? 0.35,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       child: child,
     );
     if (onTap == null) return content;
@@ -379,7 +445,7 @@ class _HomePageState extends State<HomePage> {
               color: Colors.black.withOpacity(0.65),
               borderRadius: BorderRadius.circular(7),
             ),
-            child: const Icon(Icons.movie, color: Colors.white, size: 15),
+            child: const Icon(Icons.movie, color: Colors.white, size: 16),
           ),
           const SizedBox(width: 8),
           Flexible(
@@ -419,7 +485,7 @@ class _HomePageState extends State<HomePage> {
 
   /// TMDB pill：R35 起常驻（豆瓣态也显示，否则切不回 TMDB），点按在
   /// 豆瓣/TMDB 首页数据源之间切换——接管了 R33/R34 源 pill 下拉菜单的
-  /// 全部功能（两项切换等价于 toggle，菜单随之移除；分类下拉保留）。
+  /// 全部功能（两项切换等价于 toggle，菜单随之移除）。
   /// TMDB 态为激活态（白字/白边）；豆瓣态为未激活态（灰字/淡边）。
   /// hero 数据来自 TMDB 当且仅当 _model.source == 'tmdb'（见 _content）。
   Widget _tmdbPill(bool active) {
@@ -444,112 +510,82 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// Hero 底部叠加层（R35，对标 biecuile 媒体页 hero 底部居中一列）：
-  /// 标题行（海报未加载/失败时的兜底，用 R34 的 title/year 字段，
-  /// 不画海报自带美术字）→ 年份（有才显示）→ 评分 chips（有才显示）
-  /// → dots。全部叠在海报底部渐隐区内，不再占 hero 下方黑底空间。
+  /// Hero 底部叠加层（R57 逐帧校准 biecuile TMDB 展示视频）：
+  /// 海报为竖版 poster 全幅（非横版 backdrop），美术字即标题，
+  /// 不再叠文字标题。底部居中：TMDB 态「年份 · 评分」一行；
+  /// 豆瓣态评分芯片行；双评分俱在时第二行粉色 ✓+豆瓣分
+  /// （对标帧图第二行，无数据不渲染、不编造）→ dots。
   Widget _heroBottomOverlay(VideoItem item, int dotCount, int dotIndex) {
-    final hasScores = double.tryParse(item.remarks.trim()) != null ||
-        item.tmdbScore != null;
+    final doubanRate = double.tryParse(item.remarks.trim());
+    final tmdbScore = item.tmdbScore;
+    final metaLine = [
+      if (item.year.isNotEmpty) item.year,
+      if (tmdbScore != null && doubanRate == null)
+        tmdbScore.toStringAsFixed(1),
+    ].join(' · ');
+    const textShadow = <Shadow>[
+      Shadow(color: Color(0x99000000), blurRadius: 10, offset: Offset(0, 1)),
+    ];
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (item.title.isNotEmpty)
-          Text(item.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold)),
-        if (item.year.isNotEmpty) ...[
-          const SizedBox(height: 4),
-          Text(item.year,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                  color: Colors.white.withOpacity(0.85), fontSize: 15)),
-        ],
-        if (hasScores) ...[
-          const SizedBox(height: 8),
-          _ratingChips(item),
-        ],
+        AnimatedSwitcher(
+          duration: const Duration(milliseconds: 250),
+          child: Column(
+            key: ValueKey<String>('hero-${item.id}-${item.title}'),
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (metaLine.isNotEmpty)
+                Text(metaLine,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 17,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.5,
+                        shadows: textShadow)),
+              if (doubanRate != null) ...[
+                if (metaLine.isNotEmpty) const SizedBox(height: 7),
+                if (tmdbScore != null)
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Container(
+                        width: 20,
+                        height: 20,
+                        decoration: const BoxDecoration(
+                          gradient: LinearGradient(colors: [
+                            Color(0xFFD6336C),
+                            Color(0xFF9B5DE5),
+                          ]),
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(Icons.check,
+                            color: Colors.white, size: 13),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(doubanRate.toStringAsFixed(1),
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                              shadows: textShadow)),
+                    ],
+                  )
+                else
+                  _ratingChips(item),
+              ],
+            ],
+          ),
+        ),
         if (dotCount > 1) ...[
-          const SizedBox(height: 10),
+          const SizedBox(height: 12),
           _dots(dotCount, dotIndex),
         ],
       ],
     );
-  }
-
-  /// 分类 pill（仅 TMDB 态）：当前分类名 + 下箭头，点按弹出切换菜单。
-  Widget _categoryPill() {
-    final label = _categoryLabels[_model.category] ?? _model.category;
-    return _pill(
-      onTap: (ctx) => _showOptionMenu(
-          ctx, _categoryLabels, _model.category, _switchCategory),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(label,
-              style: const TextStyle(color: Colors.white, fontSize: 13)),
-          const SizedBox(width: 2),
-          const Icon(Icons.keyboard_arrow_down,
-              color: Colors.white70, size: 16),
-        ],
-      ),
-    );
-  }
-
-  /// 以下拉菜单形式保留 R32 的源/分类切换（点 pill 弹出，当前项打勾）。
-  Future<void> _showOptionMenu(
-    BuildContext ctx,
-    Map<String, String> items,
-    String current,
-    void Function(String?) onSelected,
-  ) async {
-    final box = ctx.findRenderObject() as RenderBox?;
-    if (box == null) return;
-    final offset = box.localToGlobal(Offset.zero);
-    final size = box.size;
-    final screen = MediaQuery.of(ctx).size;
-    final value = await showMenu<String>(
-      context: ctx,
-      // R46：showMenu 表面由框架绘制、无 BackdropFilter 入口，暗色下
-      // 半透明黑 + 细亮边近似玻璃（无模糊）；浅色保持框架默认。
-      color: Theme.of(ctx).brightness == Brightness.dark
-          ? Colors.black.withValues(alpha: 0.85)
-          : null,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(
-            color: Colors.white.withValues(alpha: 0.18), width: 0.8),
-      ),
-      position: RelativeRect.fromLTRB(
-        offset.dx,
-        offset.dy,
-        screen.width - offset.dx - size.width,
-        screen.height - offset.dy - size.height,
-      ),
-      items: items.entries
-          .map((e) => PopupMenuItem<String>(
-                value: e.key,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(e.value),
-                    if (e.key == current) ...[
-                      const SizedBox(width: 8),
-                      const Icon(Icons.check, size: 16),
-                    ],
-                  ],
-                ),
-              ))
-          .toList(),
-    );
-    if (value != null && mounted) onSelected(value);
   }
 
   /// 评分行：只渲染真实存在的分数。R34 §九.2：TMDB 态显示 TMDB 评分芯片
@@ -565,11 +601,15 @@ class _HomePageState extends State<HomePage> {
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           if (tmdbScore != null) ...[
+            // R57：对标 biecuile 参考图——TMDB 芯片为青绿渐变
+            // （旧版深灰底与海报黑底糊在一起）；分数加大到 17pt。
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
               decoration: BoxDecoration(
-                color: const Color(0xFF2A2A33),
-                borderRadius: BorderRadius.circular(4),
+                gradient: const LinearGradient(
+                  colors: [Color(0xFF01B4E4), Color(0xFF90CEA1)],
+                ),
+                borderRadius: BorderRadius.circular(5),
               ),
               child: const Text('TMDB',
                   style: TextStyle(
@@ -577,20 +617,20 @@ class _HomePageState extends State<HomePage> {
                       fontSize: 12,
                       fontWeight: FontWeight.bold)),
             ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 7),
             Text(tmdbScore.toStringAsFixed(1),
                 style: const TextStyle(
                     color: Colors.white,
-                    fontSize: 15,
+                    fontSize: 17,
                     fontWeight: FontWeight.bold)),
           ],
           if (doubanRate != null) ...[
-            if (tmdbScore != null) const SizedBox(width: 16),
+            if (tmdbScore != null) const SizedBox(width: 18),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
               decoration: BoxDecoration(
                 color: const Color(0xFF07C160),
-                borderRadius: BorderRadius.circular(4),
+                borderRadius: BorderRadius.circular(5),
               ),
               child: const Text('豆',
                   style: TextStyle(
@@ -598,11 +638,11 @@ class _HomePageState extends State<HomePage> {
                       fontSize: 12,
                       fontWeight: FontWeight.bold)),
             ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 7),
             Text(doubanRate.toStringAsFixed(1),
                 style: const TextStyle(
                     color: Colors.white,
-                    fontSize: 15,
+                    fontSize: 17,
                     fontWeight: FontWeight.bold)),
           ],
         ],
@@ -616,14 +656,16 @@ class _HomePageState extends State<HomePage> {
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           for (var i = 0; i < count && i < 8; i++)
+            // R57：对标 biecuile 参考图——当前页胶囊更长（约 20pt）、
+            // 点距更疏，未选中为淡白而非中灰。
             Container(
-              margin: const EdgeInsets.symmetric(horizontal: 3),
-              width: i == current ? 16 : 6,
+              margin: const EdgeInsets.symmetric(horizontal: 4),
+              width: i == current ? 20 : 6,
               height: 6,
               decoration: BoxDecoration(
                 color: i == current
                     ? Colors.white
-                    : Colors.grey.withOpacity(0.5),
+                    : Colors.white.withOpacity(0.35),
                 borderRadius: BorderRadius.circular(3),
               ),
             ),
@@ -638,15 +680,20 @@ class _HomePageState extends State<HomePage> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 20, 16, 10),
+          // R57：对标 biecuile 参考图栏目标题（约 24-28pt 粗体，
+          // 旧版 20pt 偏小）；「查看更多」无目标页仍不渲染。
+          padding: const EdgeInsets.fromLTRB(16, 22, 16, 12),
           child: Text(
             _sectionTitle(name),
             style: const TextStyle(
-                color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold),
+                color: Colors.white, fontSize: 25, fontWeight: FontWeight.bold),
           ),
         ),
         SizedBox(
-          height: 212,
+          // R57：旧高 212 装不下海报 186+间距 6+标题+年份行
+          // （约 225），年份行被裁掉（R54 截图卡片下无年份）；
+          // 给足 232，年份真实显示。
+          height: 232,
           child: ListView.builder(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -724,7 +771,7 @@ class _HomePageState extends State<HomePage> {
               ),
               const SizedBox(height: 6),
               Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Colors.white, fontSize: 13)),
+                  style: const TextStyle(color: Colors.white, fontSize: 14)),
               // R34 §九.2：年份行——TMDB 条目有真实年份（release_date /
               // first_air_date），显示在标题下方；豆瓣/缓存无年份时不渲染。
               if (item.year.isNotEmpty)
@@ -734,7 +781,7 @@ class _HomePageState extends State<HomePage> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                          color: Colors.white.withOpacity(0.5), fontSize: 12)),
+                          color: Colors.white.withOpacity(0.5), fontSize: 13)),
                 ),
             ],
           ),

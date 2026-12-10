@@ -129,7 +129,18 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
   /// 事；持久化 active 但未激活的行走全链重新激活（R55）。
   Future<void> _startSwap(SubscriptionEntry entry) async {
     final subs = _subscriptions;
-    if (subs == null || _swapping || _isRuntimeActive(entry)) return;
+    if (subs == null || _swapping) return;
+    // R57：当前源已是该 HTML 网页时点行 = 关弹层回媒体页
+    // 看网页（本弹层也从 HTML 工具条打开）；普通当前源行
+    // 仍不做事。
+    if (_isRuntimeActive(entry)) {
+      // 同址升级为 HTML 的当前源尚未登记整页态时不早退，
+      // 落到换源链登记（与 sources_page 同口径）。
+      if (!entry.isHtml || widget.store.activeHtmlEntry?.id == entry.id) {
+        if (entry.isHtml) Navigator.pop(context);
+        return;
+      }
+    }
     setState(() {
       _swapping = true;
       _swappingId = entry.id;
@@ -140,15 +151,19 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
       _swapping = false;
       _swappingId = null;
     });
-    if (ok) Navigator.pop(context);
+    if (ok) {
+      // R57：切到 HTML 后确保落在媒体页整页显示网页。
+      if (entry.isHtml) widget.store.setSelectedTab('media');
+      Navigator.pop(context);
+    }
   }
 
   /// 类型筛选胶囊（与 sources_page._buildCapsules 同口径：全部 +
   /// 实际存在的类型各一，带计数；选中态 App 粉填充白字）。
   List<SubscriptionEntry> _visibleEntries(SubscriptionManager subs) {
     return subs.entries.where((e) {
-      if (_typeFilter != null &&
-          SubscriptionDescriptor.classify(e.address).kind != _typeFilter) {
+      // R57：effectiveKind（含显式 kind）。
+      if (_typeFilter != null && e.effectiveKind != _typeFilter) {
         return false;
       }
       if (_nameQuery.isNotEmpty &&
@@ -274,7 +289,7 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
   Widget _buildCapsules(SubscriptionManager subs) {
     final counts = <SubscriptionKind, int>{};
     for (final e in subs.entries) {
-      final k = SubscriptionDescriptor.classify(e.address).kind;
+      final k = e.effectiveKind;
       counts[k] = (counts[k] ?? 0) + 1;
     }
     return SizedBox(
@@ -335,6 +350,8 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
         return 'PY';
       case SubscriptionKind.live:
         return '直播';
+      case SubscriptionKind.html:
+        return 'HTML';
     }
   }
 
@@ -342,7 +359,7 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
   String _subLine(SubscriptionEntry entry) {
     // R47：本地导入源标明来源（合成 address 无 host 可显示）。
     final prefix = entry.isLocal ? '本地 · ' : '';
-    switch (SubscriptionDescriptor.classify(entry.address).kind) {
+    switch (entry.effectiveKind) {
       case SubscriptionKind.md5:
         return '${prefix}MD5 猫源';
       case SubscriptionKind.js:
@@ -353,6 +370,8 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
         return '${prefix}PY 源';
       case SubscriptionKind.live:
         return '${prefix}直播列表';
+      case SubscriptionKind.html:
+        return '${prefix}HTML 网页';
     }
   }
 
@@ -420,7 +439,10 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
     return Material(
       color: Colors.transparent,
       child: InkWell(
-        onTap: (_swapping || active) ? null : () => _startSwap(entry),
+        // R57：当前 HTML 行可点（关弹层回网页）；其余当前源行禁用。
+        onTap: (_swapping || (active && !entry.isHtml))
+            ? null
+            : () => _startSwap(entry),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
           child: Row(
@@ -432,8 +454,14 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
                   color: AppTheme.darkChip,
                   borderRadius: BorderRadius.circular(12),
                 ),
-                child: const Icon(Icons.movie,
-                    size: 24, color: Colors.white),
+                // R57：HTML 行青色地球，其余胶片图标不变。
+                child: Icon(
+                  entry.isHtml ? Icons.language : Icons.movie,
+                  size: 24,
+                  color: entry.isHtml
+                      ? const Color(0xFF14B8A6)
+                      : Colors.white,
+                ),
               ),
               const SizedBox(width: 12),
               Expanded(

@@ -15,6 +15,7 @@ import '../../data/local_source_store.dart';
 import '../../data/match_collector.dart';
 import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
+import 'add_html_source_sheet.dart';
 import 'source_swapper.dart';
 import '../../engine/runtime.dart';
 import '../../widgets/theme.dart';
@@ -176,14 +177,27 @@ class _SourcesPageState extends State<SourcesPage> {
     if (_swapping) return;
     // R41：点当前源卡片不做事（与卡片「当前使用」标记同一真相源
     // Store.activeSourceId；旧版会重跑一次完整换源，白白转圈下载）。
+    // R57 例外：当前源是 HTML 时点卡 = 回媒体页看网页整页，
+    // 不是无反应。
     final storeActiveId = _store?.activeSourceId ?? '';
-    if (storeActiveId.isNotEmpty && entry.id == storeActiveId) return;
+    if (storeActiveId.isNotEmpty && entry.id == storeActiveId) {
+      // HTML 条目须已登记整页态才算「正在看网页」；同址升级
+      // 为 HTML 的当前源尚未登记，落到下方换源链登记，
+      // 否则点卡只切 tab 却看不到网页。
+      if (!entry.isHtml || _store?.activeHtmlEntry?.id == entry.id) {
+        if (entry.isHtml) _store?.setSelectedTab('media');
+        return;
+      }
+    }
     setState(() {
       _swapping = true;
       _swappingId = entry.id;
     });
     try {
-      await _swapTo(entry);
+      final ok = await _swapTo(entry);
+      // R57：HTML 换源成功直接切到媒体页整页显示网页
+      // （普通源保持停留在资源页的既有行为）。
+      if (ok && entry.isHtml) _store?.setSelectedTab('media');
     } finally {
       if (mounted) {
         setState(() {
@@ -223,8 +237,10 @@ class _SourcesPageState extends State<SourcesPage> {
   /// R31：测速目标 = 条目地址本身的主 URL（与换源的第一个请求
   /// 一致）：md5 源测其 .md5 文件、js 测脚本、py 测 .py、json 测配置。
   String _probeUrlFor(SubscriptionEntry entry) {
+    // R57：按 effectiveKind 分发（无后缀 HTML 网页地址
+    // classify 会落 json，测速目标仍是网页地址本身）。
     final d = SubscriptionDescriptor.classify(entry.address);
-    switch (d.kind) {
+    switch (entry.effectiveKind) {
       case SubscriptionKind.md5:
         return d.md5Url ?? entry.address;
       case SubscriptionKind.js:
@@ -235,6 +251,8 @@ class _SourcesPageState extends State<SourcesPage> {
         return d.jsonUrl ?? entry.address;
       case SubscriptionKind.live:
         return d.liveUrl ?? entry.address;
+      case SubscriptionKind.html:
+        return d.htmlUrl ?? entry.address;
     }
   }
 
@@ -286,8 +304,9 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 分流）——多选成套行与 ZIP 独立行已删（R49 真机日志实证
   /// 用户点了多选行，点文件只是勾选还要点「打开」，于是取消）。
   /// 成套 config 改导入后二选一提示。视频里的
-  /// Emby/Jellyfin/Kazumi/网络挂载/直播/HTML/导入直播列表/
+  /// Emby/Jellyfin/Kazumi/网络挂载/直播/导入直播列表/
   /// 导入文件夹 CatFlix 无对应引擎，诚实省略、不放死行。
+  /// R57：HTML 网页行已真功能（整页显示 + window.fm 桥）。
   Future<void> _showAddSheet() async {
     final dark = Theme.of(context).brightness == Brightness.dark;
     await showModalBottomSheet<void>(
@@ -345,6 +364,30 @@ class _SourcesPageState extends State<SourcesPage> {
                         unawaited(_openAdd(pasteMode: true));
                       },
                     ),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 68),
+                      child: Divider(
+                        height: 0.5,
+                        thickness: 0.5,
+                        color: dark
+                            ? Colors.white.withValues(alpha: 0.08)
+                            : Colors.black.withValues(alpha: 0.06),
+                      ),
+                    ),
+                    // R57：HTML 网页（biecuile 影视源组末尾行，
+                    // 在粘贴站点之后，帧 f029；青色圆形地球
+                    // 图标）。点开添加 HTML sheet（填网址或
+                    // 导入 .html 文件）。
+                    _buildAddRow(
+                      icon: Icons.language,
+                      color: const Color(0xFF14B8A6),
+                      title: 'HTML 网页',
+                      subtitle: '填网页地址或导入 .html 文件：网页应用（window.fm）、网页源、普通网页',
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        unawaited(_openAddHtml());
+                      },
+                    ),
                   ],
                 ),
               ),
@@ -372,7 +415,7 @@ class _SourcesPageState extends State<SourcesPage> {
                       icon: Icons.folder_open,
                       color: const Color(0xFFFF9F0A),
                       title: '导入文件',
-                      subtitle: '点选即导入：JS 猫源 / PY 源 / TVBox 配置 / ZIP 本地包',
+                      subtitle: '点选即导入：JS 猫源 / PY 源 / TVBox 配置 / HTML / ZIP 本地包',
                       onTap: () {
                         Navigator.pop(ctx);
                         unawaited(_openLocalImport());
@@ -388,6 +431,28 @@ class _SourcesPageState extends State<SourcesPage> {
     );
   }
 
+  /// R57：添加 HTML 网页 sheet。网址添加成功清筛选、提示、
+  /// 测速（与 _openAdd 同口径）；sheet 内「导入 .html 文件」
+  /// 回到本页走既有单选导入链（入口名记日志）。
+  Future<void> _openAddHtml() async {
+    final manager = _subscriptions;
+    if (manager == null) return;
+    final added = await showAddHtmlSourceSheet(
+      context,
+      manager: manager,
+      onImportLocal: () =>
+          unawaited(_openLocalImport(entryLabel: '导入 .html 文件')),
+    );
+    if (added == null || !mounted) return;
+    setState(() {
+      _typeFilter = null;
+      _nameQuery = '';
+      _searchController.clear();
+    });
+    showAppToast(context, '已添加「${added.name}」，点卡片即可打开网页');
+    unawaited(_probeLatency(added));
+  }
+
   /// R47：本地导入（系统文件选择器 → 归并注册，见
   /// LocalSourceImporter）。取消不提示；成功清筛选让新卡可见；
   /// 跳过/报错逐条拼进 toast 说明，不静默。本地条目不测速。
@@ -395,7 +460,7 @@ class _SourcesPageState extends State<SourcesPage> {
   /// （再选 config 文件 / 跳过），第二轮单选配对。每步带 stage
   /// 的 toast/日志，入口行名 + allowMultiple=false 记日志，
   /// 下次日志能直接定位点的是哪一行。
-  Future<void> _openLocalImport() async {
+  Future<void> _openLocalImport({String entryLabel = '导入文件'}) async {
     final manager = _subscriptions;
     if (manager == null) {
       AppLogger.instance.error(
@@ -426,13 +491,13 @@ class _SourcesPageState extends State<SourcesPage> {
       LocalImportResult result;
       try {
         AppLogger.instance.info(
-          '本地导入入口[stage=import-entry] 入口=导入文件 allowMultiple=false',
+          '本地导入入口[stage=import-entry] 入口=$entryLabel allowMultiple=false',
           screen: '订阅',
           operation: 'localImport',
         );
         result = await LocalSourceImporter.importPicked(
           manager: manager,
-          entryLabel: '导入文件',
+          entryLabel: entryLabel,
         );
       } on PlatformException catch (e) {
         AppLogger.instance.error(
@@ -717,12 +782,28 @@ class _SourcesPageState extends State<SourcesPage> {
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
           TextButton(
             onPressed: () {
+              final wasActiveHtml =
+                  entry.isHtml && entry.id == _store?.activeSourceId;
               _subscriptions?.deleteEntry(entry.id);
               // R47：本地源连带删主副本目录，不留孤儿文件。
               unawaited(LocalSourceStore.deleteEntryFiles(entry));
               // R55：删的若是直播构成所属条目，清空构成+构成
               // 缓存，不留已删源的直播胶囊。
               unawaited(LiveRegistry.instance.clearForDeletedEntry(entry.id));
+              // R57：删的若是当前 HTML 源，媒体页退出网页整页
+              // 回普通首页（持久化 active 已由 deleteEntry 落
+              // 到首条，但运行时未激活，切换 sheet 会明示
+              // 「未激活 · 点按重新激活」，不假装已切过去）；
+              // fm.cache 按源隔离数据一并清掉。
+              if (entry.isHtml) {
+                unawaited(SharedPreferences.getInstance()
+                    .then((prefs) => prefs.remove('html.fm.cache.${entry.id}')));
+              }
+              if (wasActiveHtml) {
+                _store?.setSites(const <Site>[]);
+                _store?.setActiveSource('');
+                _store?.setActiveSourceName('');
+              }
               Navigator.pop(ctx);
               if (mounted) setState(() {});
               showAppToast(context, '已删除');
@@ -739,10 +820,10 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 与最小回滚）已抽到 [SourceSwapper]（lib/ui/subscribe/source_swapper.dart，
   /// R35修正）：首页「切换资源」弹层与本页共用同一条链，行为与 R30
   /// 完全一致；这里只做转发，不再各自复制一份。
-  Future<void> _swapTo(SubscriptionEntry entry) async {
+  Future<bool> _swapTo(SubscriptionEntry entry) async {
     final subs = _subscriptions;
-    if (subs == null) return;
-    await _swapper.swap(context, entry, subs);
+    if (subs == null) return false;
+    return _swapper.swap(context, entry, subs);
   }
 
   void _rename(SubscriptionEntry entry) {
@@ -935,7 +1016,8 @@ class _SourcesPageState extends State<SourcesPage> {
   Widget _buildCapsules(SubscriptionManager subs) {
     final counts = <SubscriptionKind, int>{};
     for (final e in subs.entries) {
-      final k = SubscriptionDescriptor.classify(e.address).kind;
+      // R57：effectiveKind（含显式 kind），无后缀 HTML 不误计 JSON。
+      final k = e.effectiveKind;
       counts[k] = (counts[k] ?? 0) + 1;
     }
     return SizedBox(
@@ -996,6 +1078,8 @@ class _SourcesPageState extends State<SourcesPage> {
         return 'PY';
       case SubscriptionKind.live:
         return '直播';
+      case SubscriptionKind.html:
+        return 'HTML';
     }
   }
 
@@ -1013,6 +1097,18 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 列站点；无站点时一行说明文案，绝不留白。
   Widget _buildOverviewStrip(SubscriptionManager subs) {
     final sites = _store?.sites ?? const <Site>[];
+    // R57：当前源是 HTML 网页时无站点清单，明示网页整页
+    // 形态，不用「暂无站点清单」误导成没换源成功。
+    final htmlEntry = _store?.activeHtmlEntry;
+    if (htmlEntry != null && htmlEntry.id == _store?.activeSourceId) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 2, 16, 0),
+        child: Text(
+          '当前源 ${_store?.activeSourceName.isNotEmpty == true ? _store!.activeSourceName : htmlEntry.name} · HTML 网页（媒体页整页显示，无站点清单）',
+          style: const TextStyle(color: Colors.grey, fontSize: 12),
+        ),
+      );
+    }
     if (sites.isEmpty) {
       return const Padding(
         padding: EdgeInsets.fromLTRB(16, 2, 16, 0),
@@ -1103,14 +1199,13 @@ class _SourcesPageState extends State<SourcesPage> {
   /// R31：筛选（类型胶囊 + 名称搜索）与排序后的可见条目。
   List<SubscriptionEntry> _visibleEntries(SubscriptionManager subs) {
     final list = subs.entries.where((e) {
-      if (_typeFilter != null &&
-          SubscriptionDescriptor.classify(e.address).kind != _typeFilter) {
+      if (_typeFilter != null && e.effectiveKind != _typeFilter) {
         return false;
       }
       if (_nameQuery.isNotEmpty) {
         // 视频 1:28 搜索口径：名称 / 地址 / 类型都可搜。
         final q = _nameQuery.toLowerCase();
-        final kind = SubscriptionDescriptor.classify(e.address).kind;
+        final kind = e.effectiveKind;
         if (!e.name.toLowerCase().contains(q) &&
             !e.address.toLowerCase().contains(q) &&
             !_kindName(kind).toLowerCase().contains(q)) {
@@ -1442,7 +1537,8 @@ class _SourcesPageState extends State<SourcesPage> {
     final storeActiveId = _store?.activeSourceId ?? '';
     final active =
         entry.id == (storeActiveId.isNotEmpty ? storeActiveId : subs.activeId);
-    final descriptor = SubscriptionDescriptor.classify(entry.address);
+    // R57：卡片类型走 effectiveKind（显式 kind 优先）。
+    final kind = entry.effectiveKind;
     final swappingThis = _swappingId == entry.id;
     // 站点计数：激活且与 Store 当前源一致时显示实时值，否则显示
     // 上次换源成功记下的值，未激活过显示「-」。
@@ -1476,7 +1572,7 @@ class _SourcesPageState extends State<SourcesPage> {
             children: [
               Row(
                 children: [
-                  _typeIcon(descriptor.kind),
+                  _typeIcon(kind),
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
@@ -1517,7 +1613,7 @@ class _SourcesPageState extends State<SourcesPage> {
               ),
               const SizedBox(height: 2),
               Text(
-                active ? '当前使用' : _subLine(entry, descriptor),
+                active ? '当前使用' : _subLine(entry, kind),
                 style: TextStyle(
                   fontSize: 11,
                   color: active ? Colors.blue : Colors.grey,
@@ -1579,6 +1675,10 @@ class _SourcesPageState extends State<SourcesPage> {
       case SubscriptionKind.live:
         icon = Icons.live_tv;
         break;
+      case SubscriptionKind.html:
+        // R57：青色地球，与添加行同图标同色。
+        icon = Icons.language;
+        break;
     }
     return Container(
       // R33：真机截图类型图标约 35pt（x 95→201px，y 567→673px @3x），
@@ -1589,22 +1689,26 @@ class _SourcesPageState extends State<SourcesPage> {
         color: _chipColor(),
         borderRadius: BorderRadius.circular(8),
       ),
-      child: Icon(icon, size: 22, color: Colors.grey.shade300),
+      child: Icon(icon,
+          size: 22,
+          color: kind == SubscriptionKind.html
+              ? const Color(0xFF14B8A6)
+              : Colors.grey.shade300),
     );
   }
 
   /// 副文案：类型 · host（如「MD5 · 9280.kstore.space」），对齐
   /// biecuile 卡片的「TVBox · 潇洒」二级信息位。
-  String _subLine(SubscriptionEntry entry, SubscriptionDescriptor d) {
+  String _subLine(SubscriptionEntry entry, SubscriptionKind kind) {
     // R47：本地源副文案显示本地导入 + 类型（合成 address 无 host）。
-    if (entry.isLocal) return '${d.kindLabel} · 本地导入';
+    if (entry.isLocal) return '${_kindName(kind)} · 本地导入';
     var host = '';
     try {
       host = Uri.parse(entry.address).host;
     } catch (_) {
       host = '';
     }
-    return host.isEmpty ? d.kindLabel : '${d.kindLabel} · $host';
+    return host.isEmpty ? _kindName(kind) : '${_kindName(kind)} · $host';
   }
 
   /// 延迟文案（对齐 biecuile 配色）：<500ms 绿、500ms–2s 橙、

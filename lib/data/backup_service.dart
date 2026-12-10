@@ -25,6 +25,9 @@ import 'user_library.dart';
 /// 备份只带条目会恢复出指向不存在文件的悬空条目。导出/读备份/
 /// 恢复三处都按 localDir/local:// 合成地址排除（旧备份或手改
 /// 备份混入本地条目也不会恢复）。
+/// R57：远程 HTML 网页源是普通远程条目，条目 JSON 原样透传
+/// 带上显式 kind='html'，恢复后仍判 HTML；本地 .html 与
+/// 其它本地源同口径排除（文件不进备份，明示于此）。
 class BackupItem {
   const BackupItem({
     required this.id,
@@ -409,8 +412,23 @@ class BackupService {
         if (raw is! Map) continue;
         final item = raw.cast<String, dynamic>();
         final address = (item['address'] ?? '').toString();
-        if (address.isEmpty || addresses.contains(address)) continue;
+        if (address.isEmpty) continue;
         if (_isLocalResource(item)) continue;
+        if (addresses.contains(address)) {
+          // R57：同址条目已存在但缺显式 kind（如无后缀网页
+          // 先按 JSON 添加）时，用备份里的 kind 补齐，否则
+          // 恢复的 HTML 源仍被误判 JSON 配置。不计新增。
+          final backupKind = (item['kind'] ?? '').toString();
+          if (backupKind.isNotEmpty) {
+            for (final e in existing) {
+              if ((e['address'] ?? '').toString() == address &&
+                  (e['kind'] ?? '').toString().isEmpty) {
+                e['kind'] = backupKind;
+              }
+            }
+          }
+          continue;
+        }
         existing.add(item);
         addresses.add(address);
         added++;

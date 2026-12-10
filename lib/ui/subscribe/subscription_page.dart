@@ -236,6 +236,8 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
         return '已识别为 TVBox 配置（JSON）';
       case SubscriptionKind.live:
         return '已识别为直播列表（m3u/txt）';
+      case SubscriptionKind.html:
+        return '已识别为 HTML 网页源';
     }
   }
 
@@ -244,8 +246,13 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
   /// 检测目标与换源第一个请求一致（md5 测 .md5、js 测脚本等）。
   Future<int?> _probeStatus(String address) async {
     final d = SubscriptionDescriptor.classify(address);
-    final url =
-        d.md5Url ?? d.jsUrl ?? d.pyUrl ?? d.liveUrl ?? d.jsonUrl ?? address;
+    final url = d.md5Url ??
+        d.jsUrl ??
+        d.pyUrl ??
+        d.liveUrl ??
+        d.htmlUrl ??
+        d.jsonUrl ??
+        address;
     final client = http.Client();
     try {
       final resp = await client
@@ -293,6 +300,12 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
     final ok = widget.manager.addEntry(
       name: _name.text.trim().isEmpty ? null : _name.text.trim(),
       address: url,
+      // R57：.html/.htm 地址经 TVBox 行添加也写显式 kind，
+      // 与 HTML 添加入口同口径。
+      kind: SubscriptionDescriptor.classify(url).kind ==
+              SubscriptionKind.html
+          ? SubscriptionKind.html
+          : null,
     );
     if (!mounted) return;
     if (!ok) {
@@ -325,9 +338,15 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
     // 站点 api 是否可部署：http(s) 且后缀 .js/.md5/.py/.m3u/.txt
     // （classify 的 json 分支 = 配置地址/接口地址，站点 api 落
     // 进去说明不是脚本/直播列表直链，如 csp_xxx、…/api.php）。
-    bool deployable(String api) =>
-        (api.startsWith('http://') || api.startsWith('https://')) &&
-        SubscriptionDescriptor.classify(api).kind != SubscriptionKind.json;
+    // R57：.html 站点 api 不是可部署蜘蛛，同样排除（HTML 源
+    // 走专用添加入口，不从粘贴文本里误登记）。
+    bool deployable(String api) {
+      if (!api.startsWith('http://') && !api.startsWith('https://')) {
+        return false;
+      }
+      final kind = SubscriptionDescriptor.classify(api).kind;
+      return kind != SubscriptionKind.json && kind != SubscriptionKind.html;
+    }
 
     void collectSite(Map<dynamic, dynamic> site) {
       final api = (site['api'] ?? '').toString().trim();

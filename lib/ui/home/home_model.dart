@@ -5,11 +5,10 @@ import '../../data/cache_store.dart';
 
 /// 首页状态机（H05/H06）：骨架 → 缓存秒显 → 网络刷新；失败保留旧数据不清空。
 class HomeModel extends ChangeNotifier {
-  HomeModel(this._cache, {this.source = 'douban', this.category = 'all'});
+  HomeModel(this._cache, {this.source = 'douban'});
 
   final CacheStore _cache;
   String source;
-  String category;
 
   final Map<String, List<VideoItem>> _sections = <String, List<VideoItem>>{};
   List<VideoItem> section(String name) => List.unmodifiable(_sections[name] ?? const []);
@@ -26,7 +25,8 @@ class HomeModel extends ChangeNotifier {
   /// 首屏：先读缓存秒显（H06），不触碰 Node（H05）。
   void restoreFromCache(List<String> sectionNames) {
     for (final name in sectionNames) {
-      final key = '$source.$category.$name';
+      // R57：分类下拉移除，缓存键固定 all 段兼容旧缓存。
+      final key = '$source.all.$name';
       final raw = _cache.loadHome(key);
       if (raw.isNotEmpty) {
         _sections[name] = raw.map((m) => VideoItem.fromJson(m)).toList();
@@ -48,7 +48,8 @@ class HomeModel extends ChangeNotifier {
       final items = await fetcher();
       if (items.isNotEmpty) {
         _sections[name] = items;
-        final key = '$source.$category.$name';
+        // R57：分类下拉移除，缓存键固定 all 段兼容旧缓存。
+        final key = '$source.all.$name';
         await _cache.saveHome(
           key,
           items.map((i) => {
@@ -73,10 +74,9 @@ class HomeModel extends ChangeNotifier {
     }
   }
 
-  /// 切换源/分类：归位轮播与栏目，清内存但缓存仍在磁盘。
-  void switchContext({String? newSource, String? newCategory}) {
+  /// 切换源：归位轮播与栏目，清内存但缓存仍在磁盘。
+  void switchContext({String? newSource}) {
     if (newSource != null) source = newSource;
-    if (newCategory != null) category = newCategory;
     _sections.clear();
     _hasLoaded = false;
     notifyListeners();

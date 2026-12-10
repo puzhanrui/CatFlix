@@ -329,6 +329,14 @@ class LocalSourceImporter {
           displayName: _stripExt(file.name, '.json'),
           mainFile: file,
         ));
+      } else if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+        // R57：本地 HTML 网页源（整页显示 + window.fm 桥）。
+        candidates.add(_Candidate(
+          kind: 'html',
+          displayName: _stripExt(
+              file.name, lower.endsWith('.html') ? '.html' : '.htm'),
+          mainFile: file,
+        ));
       } else if (lower.endsWith('.zip')) {
         candidates.add(_Candidate(
           kind: 'zip',
@@ -337,7 +345,7 @@ class LocalSourceImporter {
         ));
       } else {
         notes.add('「${file.name}」类型不支持，已跳过'
-            '（支持 .js / .py / .json / .zip；无扩展名的 PY 源请改名为 .py 后重试）');
+            '（支持 .js / .py / .json / .html / .zip；无扩展名的 PY 源请改名为 .py 后重试）');
       }
     }
     final usedConfigs = <String>{};
@@ -612,8 +620,29 @@ class LocalSourceImporter {
       }
     }
     if (entryFile == null) {
+      // R57：包内无 JS/JSON/PY 入口时认 HTML 网页入口
+      // （优先最浅的 index.html，其次最浅的 .html/.htm）；
+      // 包内相对资源（css/js/图片）随包保结构，整页显示时
+      // 按主副本目录解析。排在最后：带脚本入口的包仍按
+      // 脚本源走，包里顺带的一张说明页不抢入口。
+      final htmlEntries = files
+          .where((f) =>
+              base(f.rel).endsWith('.html') || base(f.rel).endsWith('.htm'))
+          .toList()
+        ..sort((a, b) {
+          final ai = base(a.rel) == 'index.html' ? 0 : 1;
+          final bi = base(b.rel) == 'index.html' ? 0 : 1;
+          if (ai != bi) return ai.compareTo(bi);
+          return depth(a.rel).compareTo(depth(b.rel));
+        });
+      if (htmlEntries.isNotEmpty) {
+        entryFile = htmlEntries.first;
+        kind = 'html';
+      }
+    }
+    if (entryFile == null) {
       notes.add(
-          '「${candidate.mainFile.name}」包内未找到 index.js、配置 JSON 或 .py 入口，已跳过');
+          '「${candidate.mainFile.name}」包内未找到 index.js、配置 JSON、.py 或 .html 入口，已跳过');
       return null;
     }
     if (entryFile.bytes.isEmpty) {
@@ -649,7 +678,7 @@ class _Candidate {
     this.companions = const <({String name, String path})>[],
   });
 
-  /// 'js' / 'py' / 'json' / 'zip'（zip 注册时归一到 js/json/py）。
+  /// 'js' / 'py' / 'json' / 'html' / 'zip'（zip 注册时归一到 js/json/py/html）。
   final String kind;
   final String displayName;
   final ({String name, String path}) mainFile;

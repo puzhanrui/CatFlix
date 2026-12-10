@@ -45,7 +45,37 @@ class SubscriptionEntry {
   /// 判重：内容相同跳过并提示，同名不同内容并存。
   String? localMd5;
 
+  /// R57：显式类型（枚举名，如 'html'）。普通网页 URL 无后缀
+  /// 可判（https://example.com/app 与 JSON 配置地址同形），
+  /// 必须靠添加时写入的显式 kind 区分；老数据/旧备份缺此
+  /// 字段为 null，按 [effectiveKind] 从 localKind/address
+  /// 推导，双向兼容（老版本读到多出的键自动忽略）。
+  String? kind;
+
   bool get isLocal => localDir != null && localDir!.isNotEmpty;
+
+  /// R57：条目的有效类型——显式 [kind] 优先，其次本地入口
+  /// 类型 [localKind]，最后按地址形态 classify。所有条目级
+  /// 分发（换源/角标/筛选/冷启动）都走这里，不再直接对
+  /// address classify，否则无后缀的 HTML 网页源会被误判
+  /// JSON 配置。
+  SubscriptionKind get effectiveKind {
+    final explicit = SubscriptionDescriptor.kindFromName(kind);
+    if (explicit != null) return explicit;
+    switch (localKind) {
+      case 'js':
+        return SubscriptionKind.js;
+      case 'py':
+        return SubscriptionKind.py;
+      case 'json':
+        return SubscriptionKind.json;
+      case 'html':
+        return SubscriptionKind.html;
+    }
+    return SubscriptionDescriptor.classify(address).kind;
+  }
+
+  bool get isHtml => effectiveKind == SubscriptionKind.html;
 
   SubscriptionEntry({
     String? id,
@@ -59,6 +89,7 @@ class SubscriptionEntry {
     this.localDir,
     this.localKind,
     this.localMd5,
+    this.kind,
   }) : id = id ?? const Uuid().v4();
 
   /// 从地址派生可读名称（照 v63：优先路径末段去 .md5/.js，否则 host）。
@@ -73,6 +104,9 @@ class SubscriptionEntry {
       // R54：直播列表地址同样去后缀派生名称。
       if (last.endsWith('.m3u')) last = last.substring(0, last.length - 4);
       if (last.endsWith('.txt')) last = last.substring(0, last.length - 4);
+      // R57：HTML 网页地址同样去后缀派生名称。
+      if (last.endsWith('.html')) last = last.substring(0, last.length - 5);
+      if (last.endsWith('.htm')) last = last.substring(0, last.length - 4);
       return last.isEmpty ? uri.host : last;
     } catch (_) {
       return address;
@@ -94,6 +128,10 @@ class SubscriptionEntry {
         if (localDir != null) 'localDir': localDir,
         if (localKind != null) 'localKind': localKind,
         if (localMd5 != null) 'localMd5': localMd5,
+        // R57：显式类型同走可选写入（备份原样透传条目 JSON，
+        // 远程 HTML 源的 kind 随备份带走；本地 HTML 与其它
+        // 本地源同口径不进备份，见 backup_service）。
+        if (kind != null) 'kind': kind,
       };
 
   factory SubscriptionEntry.fromJson(Map<String, dynamic> json) => SubscriptionEntry(
@@ -108,12 +146,16 @@ class SubscriptionEntry {
         localDir: json['localDir']?.toString(),
         localKind: json['localKind']?.toString(),
         localMd5: json['localMd5']?.toString(),
+        kind: json['kind']?.toString(),
       );
 }
 
 /// 订阅地址形态（照 v63 SubscriptionDescriptor；R28 新增 py）。
 /// R54 新增 live：m3u/txt 直播列表地址直加为直播源。
-enum SubscriptionKind { md5, js, json, py, live }
+/// R57 新增 html：网页整页作首页 + window.fm 桥（见
+/// html_home_page.dart）；.html/.htm 地址可由 classify 判，
+/// 无后缀的普通网页 URL 靠条目显式 kind 区分。
+enum SubscriptionKind { md5, js, json, py, live, html }
 
 class SubscriptionDescriptor {
   final SubscriptionKind kind;
@@ -127,6 +169,9 @@ class SubscriptionDescriptor {
   /// R54：直播列表直链（.m3u/.txt 频道列表地址）。
   final String? liveUrl;
 
+  /// R57：HTML 网页地址（.html/.htm 直链）。
+  final String? htmlUrl;
+
   const SubscriptionDescriptor({
     required this.kind,
     this.md5Url,
@@ -134,7 +179,29 @@ class SubscriptionDescriptor {
     this.jsonUrl,
     this.pyUrl,
     this.liveUrl,
+    this.htmlUrl,
   });
+
+  /// R57：显式 kind 字段（枚举名）→ 枚举；未知/缺失返回
+  /// null，调用方回退推导（老数据/手改备份不崩）。
+  static SubscriptionKind? kindFromName(String? name) {
+    switch (name) {
+      case 'md5':
+        return SubscriptionKind.md5;
+      case 'js':
+        return SubscriptionKind.js;
+      case 'json':
+        return SubscriptionKind.json;
+      case 'py':
+        return SubscriptionKind.py;
+      case 'live':
+        return SubscriptionKind.live;
+      case 'html':
+        return SubscriptionKind.html;
+      default:
+        return null;
+    }
+  }
 
   /// 列表角标文案（R28：对齐 biecuile 资源页的类型标识）。
   String get kindLabel {
@@ -149,6 +216,8 @@ class SubscriptionDescriptor {
         return 'PY';
       case SubscriptionKind.live:
         return '直播';
+      case SubscriptionKind.html:
+        return 'HTML';
     }
   }
 
@@ -184,6 +253,10 @@ class SubscriptionDescriptor {
       if (lower.endsWith('.m3u') || lower.endsWith('.txt')) {
         return SubscriptionDescriptor(kind: SubscriptionKind.live, liveUrl: trimmed);
       }
+      // R57：本地导入的 .html/.htm 网页源。
+      if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+        return SubscriptionDescriptor(kind: SubscriptionKind.html, htmlUrl: trimmed);
+      }
       return SubscriptionDescriptor(kind: SubscriptionKind.json, jsonUrl: trimmed);
     }
     var pathEnd = trimmed.length;
@@ -216,6 +289,12 @@ class SubscriptionDescriptor {
     // 由换源时内容嗅探兜底判错并明示）。
     if (lowered.endsWith('.m3u') || lowered.endsWith('.txt')) {
       return SubscriptionDescriptor(kind: SubscriptionKind.live, liveUrl: trimmed);
+    }
+    // R57：.html/.htm 网页直链判 HTML 源。无后缀的普通网页
+    // URL 不在这里猜——与 JSON 配置地址同形，误判会伤配置
+    // 订阅；那类靠添加 HTML 时写入的显式 kind 区分。
+    if (lowered.endsWith('.html') || lowered.endsWith('.htm')) {
+      return SubscriptionDescriptor(kind: SubscriptionKind.html, htmlUrl: trimmed);
     }
     return SubscriptionDescriptor(kind: SubscriptionKind.json, jsonUrl: trimmed);
   }
@@ -272,7 +351,9 @@ class SubscriptionManager extends ChangeNotifier {
   }
 
   /// 添加订阅；名称空时从地址派生。返回是否成功（重复地址拒绝）。
-  bool addEntry({String? name, required String address}) {
+  /// R57：[kind] 为显式类型（HTML 网页添加时传入，普通网页
+  /// URL 靠它与 JSON 配置区分）；不传则按地址形态推导。
+  bool addEntry({String? name, required String address, SubscriptionKind? kind}) {
     final addr = address.trim();
     if (addr.isEmpty) return false;
     if (_entries.any((e) => e.address == addr)) return false;
@@ -281,6 +362,7 @@ class SubscriptionManager extends ChangeNotifier {
       address: addr,
       // R31：新条目盖添加时间戳，卡片可显示真实日期。
       addedAt: DateTime.now().millisecondsSinceEpoch,
+      kind: kind?.name,
     );
     _entries.add(entry);
     _persist();
@@ -310,6 +392,9 @@ class SubscriptionManager extends ChangeNotifier {
       localDir: localDir,
       localKind: localKind,
       localMd5: localMd5,
+      // R57：本地 HTML 同步写显式 kind（与 localKind 一致，
+      // effectiveKind 任一路径都判 html）。
+      kind: localKind == 'html' ? 'html' : null,
     );
     _entries.add(entry);
     _persist();
@@ -332,6 +417,19 @@ class SubscriptionManager extends ChangeNotifier {
     _entries[idx].name = name.trim();
     _persist();
     notifyListeners();
+  }
+
+  /// R57：给已有条目补/改显式类型（如同一网址先按 JSON
+  /// 配置添加、后经 HTML 入口添加时升级为 HTML，不必删了
+  /// 重加）。条目不存在返回 false。
+  bool setEntryKind(String id, SubscriptionKind kind) {
+    final idx = _entries.indexWhere((e) => e.id == id);
+    if (idx < 0) return false;
+    if (_entries[idx].kind == kind.name) return true;
+    _entries[idx].kind = kind.name;
+    _persist();
+    notifyListeners();
+    return true;
   }
 
   /// 更新地址。

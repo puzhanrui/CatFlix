@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import '../core/models/site.dart';
+import 'subscription_manager.dart';
 
 /// 全局状态：当前源、站点清单、续播进度、选中 Tab（架构类图 Store）。
 /// 续播进度（P02）由 MPV 与 Swift 回退播放器共同写入此真相源。
@@ -30,6 +31,21 @@ class Store extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// R57：当前源是 HTML 网页源时的条目（媒体页整页显示该
+  /// 网页，见 html_home_page.dart）；非 HTML 当前源为 null。
+  /// 由换源链（SourceSwapper._swapToHtml）/ 冷启动恢复写入。
+  SubscriptionEntry? _activeHtmlEntry;
+  SubscriptionEntry? get activeHtmlEntry => _activeHtmlEntry;
+
+  void setActiveHtmlEntry(SubscriptionEntry? entry) {
+    if (_activeHtmlEntry?.id == entry?.id &&
+        _activeHtmlEntry?.address == entry?.address) {
+      return;
+    }
+    _activeHtmlEntry = entry;
+    notifyListeners();
+  }
+
   void setSites(List<Site> sites) {
     _sites = sites;
     notifyListeners();
@@ -37,6 +53,14 @@ class Store extends ChangeNotifier {
 
   void setActiveSource(String id) {
     _activeSourceId = id;
+    // R57：切到任何非该 HTML 条目的源（JS/PY/子集/直播/
+    // 删除回退的空 id）都清掉 HTML 整页态——各既有换源路径
+    // 只调 setActiveSource 即可自动退出网页首页，不必逐处
+    // 补清理。HTML 换源的顺序是先 setActiveSource 再
+    // setActiveHtmlEntry，不受此清影响。
+    if (_activeHtmlEntry != null && _activeHtmlEntry!.id != id) {
+      _activeHtmlEntry = null;
+    }
     notifyListeners();
   }
 

@@ -116,10 +116,32 @@ class _MainShellState extends State<MainShell> {
               bottom: false,
               child: Stack(
                 children: [
+                  // R57：当前源为 HTML 网页时媒体页保活——
+                  // Offstage 保持 HomePage（含 WebView）挂载，
+                  // 切 tab 回来不重载网页、不丢页面状态；
+                  // TickerMode 关停离屏动画。非 HTML 态保持
+                  // N04 旧行为（只构建当前页、切 tab 重建），
+                  // 媒体页在离屏时以 SizedBox 占位即销毁。
                   Positioned.fill(
                     bottom: 78,
-                    child: _pageFor(_currentIndex),
+                    child: Offstage(
+                      offstage: _currentIndex != 0,
+                      child: TickerMode(
+                        enabled: _currentIndex == 0,
+                        child: (_currentIndex == 0 ||
+                                widget.store.activeHtmlEntry != null)
+                            ? HomePage(
+                                store: widget.store,
+                                cacheStore: widget.cacheStore)
+                            : const SizedBox.shrink(),
+                      ),
+                    ),
                   ),
+                  if (_currentIndex != 0)
+                    Positioned.fill(
+                      bottom: 78,
+                      child: _pageFor(_currentIndex),
+                    ),
                   Align(
                     alignment: Alignment.bottomCenter,
                     child: _bottomBar(context),
@@ -134,6 +156,9 @@ class _MainShellState extends State<MainShell> {
   }
 
   /// N04：switch 只构建当前页，切 tab 重建，避免 4 页同时触发副作用。
+  /// R57：媒体页（index 0）改由 build 的保活层单独挂载
+  ///（HTML 态 Offstage 保活），此处只服务其余 tab；
+  /// case 0 保留作兜底。
   Widget _pageFor(int index) {
     switch (index) {
       case 0:

@@ -91,6 +91,14 @@ class SourceSwapper {
     _swapping = true;
     var stage = 'classify';
     try {
+      // R57：远程 HTML 网页源（显式 kind 或 .html/.htm
+      // 地址）不跑 Node/PY 换源链，登记为当前源后媒体页
+      // 整页显示网页。本地 HTML 走下方本地分支校验主副本
+      // 后同样登记。
+      if (!entry.isLocal && entry.isHtml) {
+        stage = 'html';
+        return await _swapToHtml(context, entry, subscriptions);
+      }
       // R47：本地导入源走本地分支（读主副本字节部署，不联网
       // 下载、不走缓存短路的远程 md5 探针）。
       if (entry.isLocal) {
@@ -426,6 +434,17 @@ class SourceSwapper {
     final file = File('$dirAbs/$rel');
     if (!await file.exists()) {
       throw '本地源文件不存在（可能已被清理），请删除后重新导入';
+    }
+    // R57：本地 HTML（localKind 或显式 kind 任一判 html，
+    // 与 effectiveKind 同口径）主副本已在上方校验存在；
+    // 非空校验后登记为当前源，媒体页 loadFile 整页显示。
+    if (entry.isHtml) {
+      if (await file.length() == 0) {
+        throw '本地 HTML 文件是空的，请删除后重新导入';
+      }
+      setStage('html');
+      return await _swapToHtml(context, entry, subscriptions,
+          shouldAbort: shouldAbort);
     }
     switch (entry.localKind) {
       case 'js':
@@ -985,6 +1004,68 @@ class SourceSwapper {
     if (context != null && context.mounted) {
       showAppToast(
           context, '已切换到 ${entry.name}（直播 $channelCount 个频道）');
+    }
+    return true;
+  }
+
+  /// R57：HTML 网页源换源。语义与直播直给源一致（审计
+  /// [_swapToLive] 后对齐）：不跑 Node/PY 链；成功即登记
+  /// 为当前源——站点清单清空（网页源无点播站点，诚实
+  /// 呈现）、直播构成整体替换为空构成（不残留上一个源的
+  /// 直播胶囊）、构成快照落盘。媒体页随 Store.activeHtmlEntry
+  /// 整页显示网页。远程地址只校验 http/https 不预拉验活
+  ///（网页在媒体页加载，失败有整页错误态+重试）；本地
+  /// 文件存在/非空已由 [_swapLocal] 校验。失败抛错保持
+  /// 当前源（校验都在提交前）。日志只记 host。
+  Future<bool> _swapToHtml(
+    BuildContext? context,
+    SubscriptionEntry entry,
+    SubscriptionManager subscriptions, {
+    bool Function()? shouldAbort,
+  }) async {
+    if (!entry.isLocal) {
+      final uri = Uri.tryParse(entry.address.trim());
+      if (uri == null ||
+          (uri.scheme != 'http' && uri.scheme != 'https') ||
+          uri.host.isEmpty) {
+        throw 'HTML 网页地址无效，应为 http(s):// 开头的完整地址[stage=html-url]';
+      }
+    }
+    if (shouldAbort != null && shouldAbort()) {
+      throw '用户已手动换源，跳过冷启动恢复[stage=restore-abort]';
+    }
+    final store = AppRuntime.instance.store;
+    store.setSites(const <Site>[]);
+    store.setActiveSource(entry.id);
+    store.setActiveSourceName(entry.name);
+    // 顺序要点：setActiveSource 会清掉非本条目的 HTML 态，
+    // 故先标 active 再写 HTML 条目（见 store.dart）。
+    store.setActiveHtmlEntry(entry);
+    subscriptions.setActive(entry.id);
+    _recordSiteCounts(subscriptions, entry.id, const <Site>[]);
+    await LiveRegistry.instance.replaceForEntry(
+      entryId: entry.id,
+      entryName: entry.name,
+      extract: const LiveExtract(),
+      composition: SourceComposition(
+        total: 0,
+        py: 0,
+        js: 0,
+        live: 0,
+        jar: 0,
+        api: 0,
+        other: 0,
+        fetchedAt: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+    AppLogger.instance.info(
+      'HTML 网页源已启用[stage=html-ok] name=${entry.name} '
+      'host=${entry.isLocal ? 'local' : Uri.tryParse(entry.address)?.host ?? ''}',
+      screen: '订阅',
+      operation: 'swap',
+    );
+    if (context != null && context.mounted) {
+      showSourceSwitchedToast(context, entry.name);
     }
     return true;
   }

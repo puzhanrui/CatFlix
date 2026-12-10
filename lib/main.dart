@@ -176,11 +176,18 @@ Future<void> _restoreLastActiveSource() async {
       return;
     }
 
+    // R57：HTML 网页源冷启动恢复——登记为当前源，媒体页
+    // 直接整页显示网页（不跑 Node/PY 链）。本地文件丢失
+    // 时只记日志不登记，媒体页保持普通首页，用户点卡片
+    // 会看到真实错误。
+    if (entry.isHtml) {
+      await _restoreHtmlDirect(entry, userAlreadySwapped);
+      return;
+    }
+
     // R55：live 直给源（.m3u/.txt）恢复单源直播构成。此前落
     // 脚本缓存链永远 miss，杀进程后直播胶囊/当前源全丢。
-    if (!entry.isLocal &&
-        SubscriptionDescriptor.classify(entry.address).kind ==
-            SubscriptionKind.live) {
+    if (!entry.isLocal && entry.effectiveKind == SubscriptionKind.live) {
       await _restoreLiveDirect(entry, userAlreadySwapped);
       return;
     }
@@ -197,8 +204,7 @@ Future<void> _restoreLastActiveSource() async {
     // shouldAbort 判定。失败只记 stage 日志，不崩首页。
     final isJsonConfig = entry.isLocal
         ? entry.localKind == 'json'
-        : SubscriptionDescriptor.classify(entry.address).kind ==
-            SubscriptionKind.json;
+        : entry.effectiveKind == SubscriptionKind.json;
     if (isJsonConfig) {
       try {
         final ok = await SourceSwapper(store: AppRuntime.instance.store)
@@ -305,6 +311,85 @@ Future<void> _restoreLastActiveSource() async {
       // 日志系统自身不可用时静默。
     }
   }
+}
+
+/// R57：冷启动恢复 HTML 网页源。与手动换源
+/// （SourceSwapper._swapToHtml）同一登记语义：站点清空、
+/// 直播构成整体替换为空构成、Store 标 HTML 条目，媒体页
+/// 整页显示网页。本地主副本丢失/为空时不登记（只记
+/// stage 日志），不把用户困在错误页里。日志只记 host。
+Future<void> _restoreHtmlDirect(
+  SubscriptionEntry entry,
+  bool Function() shouldAbort,
+) async {
+  if (shouldAbort()) {
+    AppLogger.instance.info(
+      '冷启动恢复跳过[stage=html-restore]：用户已手动换源',
+      screen: '启动',
+      operation: 'restoreSource',
+    );
+    return;
+  }
+  if (entry.isLocal) {
+    final abs = await LocalSourceStore.entryFileAbs(entry);
+    if (abs == null ||
+        !await File(abs).exists() ||
+        await File(abs).length() == 0) {
+      AppLogger.instance.error(
+        '冷启动恢复失败[stage=html-restore]：本地 HTML 主副本不存在或为空'
+        '（${entry.name}）',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+  } else {
+    final uri = Uri.tryParse(entry.address.trim());
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty) {
+      AppLogger.instance.error(
+        '冷启动恢复失败[stage=html-restore]：HTML 网页地址无效（${entry.name}）',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+  }
+  if (shouldAbort()) {
+    AppLogger.instance.info(
+      '冷启动恢复跳过[stage=html-restore]：校验后检测到用户操作',
+      screen: '启动',
+      operation: 'restoreSource',
+    );
+    return;
+  }
+  final store = AppRuntime.instance.store;
+  store.setSites(const []);
+  store.setActiveSource(entry.id);
+  store.setActiveSourceName(entry.name);
+  store.setActiveHtmlEntry(entry);
+  await LiveRegistry.instance.replaceForEntry(
+    entryId: entry.id,
+    entryName: entry.name,
+    extract: const LiveExtract(),
+    composition: SourceComposition(
+      total: 0,
+      py: 0,
+      js: 0,
+      live: 0,
+      jar: 0,
+      api: 0,
+      other: 0,
+      fetchedAt: DateTime.now().millisecondsSinceEpoch,
+    ),
+  );
+  AppLogger.instance.info(
+    '冷启动恢复成功[stage=html-restore]：${entry.id}（${entry.name}）'
+    'host=${entry.isLocal ? 'local' : Uri.tryParse(entry.address)?.host ?? ''}',
+    screen: '启动',
+    operation: 'restoreSource',
+  );
 }
 
 /// R55：冷启动恢复 live 直给源（.m3u/.txt 地址）：恢复单源
@@ -524,8 +609,7 @@ Future<bool> _restorePythonSourceIfNeeded(SubscriptionEntry entry) async {
     } else {
       return false;
     }
-  } else if (SubscriptionDescriptor.classify(entry.address).kind ==
-      SubscriptionKind.py) {
+  } else if (entry.effectiveKind == SubscriptionKind.py) {
     pyRef = entry.address;
   } else {
     return false;
