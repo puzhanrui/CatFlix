@@ -109,21 +109,27 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
     if (mounted) setState(() {});
   }
 
-  /// R41：当前源以 Store.activeSourceId 为准（与资源页顶栏「当前源」
-  /// 同一真相源）。旧版只读本弹层 SubscriptionManager 实例的 activeId，
-  /// 换源由另一页的实例执行 setActive 时收不到通知，勾选会停在旧源上
-  ///（视频里弹层打开时勾选已是错的）。Store 为空时回退到 subs.activeId。
-  String _activeId(SubscriptionManager subs) {
-    final id = widget.store.activeSourceId;
-    return id.isNotEmpty ? id : subs.activeId;
-  }
+  /// R55：运行时已激活判定——Store.activeSourceId 是运行时真相
+  /// 源（R41 口径）。持久化 active（subs.activeId）与运行时
+  /// 不一致 = 冷启动恢复未完成/失败，该行必须可点重试（旧版
+  /// 把持久化 active 行直接禁用，恢复失败后在弹层里点不动、
+  /// 无法重试，只能去资源页）。
+  bool _isRuntimeActive(SubscriptionEntry entry) =>
+      widget.store.activeSourceId.isNotEmpty &&
+      entry.id == widget.store.activeSourceId;
+
+  /// 持久化 active 但运行时未激活（冷启动恢复失败/进行中）。
+  bool _isPersistedNotActive(
+          SubscriptionEntry entry, SubscriptionManager subs) =>
+      entry.id == subs.activeId && !_isRuntimeActive(entry);
 
   /// 点行换源：与「资源」Tab 的卡片点按同一条链（见 [SourceSwapper]）。
   /// 成功关弹层（首页胶囊随 Store 通知刷新为新源名）；失败留在弹层
-  /// 内，[stage] 报错已由换源链弹出。点已是当前源的行不做任何事。
+  /// 内，[stage] 报错已由换源链弹出。运行时已激活的行不做任何
+  /// 事；持久化 active 但未激活的行走全链重新激活（R55）。
   Future<void> _startSwap(SubscriptionEntry entry) async {
     final subs = _subscriptions;
-    if (subs == null || _swapping || entry.id == _activeId(subs)) return;
+    if (subs == null || _swapping || _isRuntimeActive(entry)) return;
     setState(() {
       _swapping = true;
       _swappingId = entry.id;
@@ -405,8 +411,11 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
 
   /// 源行（对标截图）：圆角胶片图标 + 源名 + 类型副文案 + 当前源
   /// 右侧粉色 ✓；换源中的行显示粉色转圈、其它行禁用。
+  /// R55：运行时已激活才显示 ✓ 并禁用；持久化 active 但未
+  /// 激活的行副文案明示「未激活 · 点按重新激活」且可点。
   Widget _buildRow(SubscriptionEntry entry, SubscriptionManager subs) {
-    final active = entry.id == _activeId(subs);
+    final active = _isRuntimeActive(entry);
+    final notActivated = _isPersistedNotActive(entry, subs);
     final swappingThis = _swappingId == entry.id;
     return Material(
       color: Colors.transparent,
@@ -440,9 +449,14 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      _subLine(entry),
-                      style:
-                          const TextStyle(fontSize: 13, color: Colors.grey),
+                      notActivated
+                          ? '未激活 · 点按重新激活'
+                          : _subLine(entry),
+                      style: TextStyle(
+                          fontSize: 13,
+                          color: notActivated
+                              ? AppTheme.pink
+                              : Colors.grey),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -460,7 +474,9 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
                   ),
                 )
               else if (active)
-                const Icon(Icons.check, size: 24, color: AppTheme.pink),
+                const Icon(Icons.check, size: 24, color: AppTheme.pink)
+              else if (notActivated)
+                const Icon(Icons.refresh, size: 22, color: AppTheme.pink),
             ],
           ),
         ),

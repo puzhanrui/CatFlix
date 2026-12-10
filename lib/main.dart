@@ -16,6 +16,7 @@ import 'core/config/app_config.dart';
 import 'core/http_client.dart';
 import 'core/logging/app_logger.dart';
 import 'core/logging/log_reporter.dart';
+import 'core/models/live_source.dart';
 import 'data/cache_store.dart';
 import 'data/download_manager.dart';
 import 'data/live_registry.dart';
@@ -30,6 +31,7 @@ import 'engine/source_manager.dart';
 import 'player/media_badge.dart';
 import 'player/play_settings.dart';
 import 'services/trakt/trakt_service.dart';
+import 'ui/subscribe/source_swapper.dart';
 
 /// 单个启动阶段允许的最长等待时间。
 ///
@@ -113,11 +115,33 @@ Future<void> _wireActiveSourceName(Store? store) async {
   } catch (_) {}
 }
 
-/// 冷启动恢复上次激活的源（v64-R9）。
+/// 冷启动恢复上次激活的源（v64-R9，R55 按形态分发重写）。
 ///
-/// 全程 fire-and-forget：只读 SharedPreferences + 本地脚本缓存，绝不联网；
-/// 任何失败只记日志，不影响首帧与 UI。sourceChanged 监听已在 main() 中注册，
-/// loadFirst 成功后会自动 Store.setSites / setActiveSource。
+/// 全程 fire-and-forget，不阻塞首帧；任何失败只记 stage 日志，
+/// 不影响 UI（用户点卡片/sheet 行可手动重试，见
+/// source_switch_sheet 未激活行）。sourceChanged 监听已在
+/// main() 中注册，loadFirst 成功后会自动 Store.setSites /
+/// setActiveSource。
+///
+/// 联网口径（R55 变更，明示）：旧版「冷启动绝不联网」只对
+/// 脚本缓存形态成立。子集/JSON 配置形态的构成（站点清单、
+/// 直播构成、JS 子集 Worker 端口）是进程内状态且此前不落
+/// 脚本缓存——R54 真机 xiaobai jar 子集源冷启动日志「无本地
+/// 缓存」、媒体页无直播胶囊即此因。故 R55 起按形态分发：
+/// - live 直给源：恢复单源直播构成 + setActiveSource（不拉
+///   频道列表验活，进直播页时拉取、失败诚实报错）；
+/// - 远程/本地 JSON：拉/读配置后按 spider 分发（jar/无 →
+///   子集恢复；远程 .py spider → PY 激活允许下载缓存；JS
+///   spider → 脚本缓存链、miss 联网部署），见
+///   [SourceSwapper.restoreConfigSubset]——此形态必须联网
+///   重建构成（本地 JSON 读主副本不联网）；
+/// - 本地 PY / 本地 JSON 的 .py spider / 直给远程 .py：既有
+///   PY 链（远程直给只用已缓存文件，不联网，行为不变）；
+/// - 直给 JS/MD5：既有脚本缓存链，miss 跳过不联网；
+/// - 本地 JS：脚本缓存链优先，miss 读 localsources 主副本
+///   字节 loadFirst（R55 新增，此前 miss 直接跳过）。
+/// 全程用户已操作守卫：手动换源后恢复链在提交前中止，
+/// 绝不覆盖用户选择（见 shouldAbort 判定）。
 Future<void> _restoreLastActiveSource() async {
   try {
     final prefs = await SharedPreferences.getInstance();
@@ -132,19 +156,87 @@ Future<void> _restoreLastActiveSource() async {
       return;
     }
 
+    // R55：构成与 active 条目不一致先失效清空（首帧前已在
+    // main() 校验过一次，这里兜底 prefs 在此期间变化的情况），
+    // 胶囊不误显旧源直播。
+    await LiveRegistry.instance.invalidateIfMismatch(entry.id);
+
+    final manager = AppRuntime.instance.manager;
+    bool userAlreadySwapped() =>
+        manager.hasActive ||
+        manager.isSwapping ||
+        AppRuntime.instance.store.activeSourceId.isNotEmpty;
+    if (userAlreadySwapped()) {
+      AppLogger.instance.info(
+        '冷启动恢复跳过：用户已操作源 '
+        '${AppRuntime.instance.store.activeSourceId}',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+
+    // R55：live 直给源（.m3u/.txt）恢复单源直播构成。此前落
+    // 脚本缓存链永远 miss，杀进程后直播胶囊/当前源全丢。
+    if (!entry.isLocal &&
+        SubscriptionDescriptor.classify(entry.address).kind ==
+            SubscriptionKind.live) {
+      await _restoreLiveDirect(entry, userAlreadySwapped);
+      return;
+    }
+
     // R48：PY 源冷启动恢复（本地 .py 主副本 / 本地配置的 .py
     // spider / 已缓存的远程 .py），不走下面的 JS 脚本缓存链——
     // 那条链对 .py 地址永远 cache miss，R47 前本地 PY 源杀
     // 进程后不恢复。PY 条目无论恢复成败都到此为止，不落回
-    // JS 链误报。本地 JS/JSON 仍走原链，行为不变。
+    // JS 链误报。
     if (await _restorePythonSourceIfNeeded(entry)) return;
+
+    // R55：JSON 配置（远程/本地）走无 UI 恢复入口：拉/读配置
+    // 后按 spider 分发（子集/PY/JS/直播嗅探），提交前
+    // shouldAbort 判定。失败只记 stage 日志，不崩首页。
+    final isJsonConfig = entry.isLocal
+        ? entry.localKind == 'json'
+        : SubscriptionDescriptor.classify(entry.address).kind ==
+            SubscriptionKind.json;
+    if (isJsonConfig) {
+      try {
+        final ok = await SourceSwapper(store: AppRuntime.instance.store)
+            .restoreConfigSubset(
+          entry: entry,
+          subscriptions: subscriptions,
+          shouldAbort: userAlreadySwapped,
+        );
+        AppLogger.instance.info(
+          '冷启动恢复${ok ? '成功' : '未完成'}[stage=config-restore]：'
+          '${entry.id}（${entry.name}）',
+          screen: '启动',
+          operation: 'restoreSource',
+        );
+      } catch (e) {
+        AppLogger.instance.error(
+          '冷启动恢复失败[stage=config-restore]：${entry.id} $e',
+          screen: '启动',
+          operation: 'restoreSource',
+        );
+      }
+      return;
+    }
 
     final cache = SubscriptionScriptCache();
     final Uint8List? bytes = await cache.read(entry.address);
     if (bytes == null || bytes.isEmpty) {
-      // 缓存缺失就跳过：启动期不联网下载，避免拖慢首屏/耗流量。
+      // R55：本地 JS 缓存 miss 不再直接跳过——读 localsources
+      // 主副本字节 loadFirst（主副本是真相源，脚本缓存只是
+      // 部署缓存，可能被清缓存/淘汰删掉）。
+      if (entry.isLocal && entry.localKind == 'js') {
+        await _restoreLocalJsFromMainCopy(entry, userAlreadySwapped);
+        return;
+      }
+      // 直给 JS/MD5 缓存缺失就跳过：启动期不联网下载（既有
+      // 口径不变），用户点卡片可走手动全链下载。
       AppLogger.instance.info(
-        '冷启动恢复跳过：${entry.id} 无本地缓存',
+        '冷启动恢复跳过[stage=cache-miss]：${entry.id} 无本地缓存',
         screen: '启动',
         operation: 'restoreSource',
       );
@@ -156,7 +248,6 @@ Future<void> _restoreLastActiveSource() async {
     // 完全一致。R36 抽链时丢了这一路，R38 在 source_swapper 与此处一并补回。
     final configBytes = await cache.readConfig(SubscriptionScriptCache.md5Hex(bytes));
 
-    final manager = AppRuntime.instance.manager;
     // 用户可能在恢复完成前手动换源；已有 active 时不覆盖用户的选择。
     if (manager.hasActive || manager.isSwapping) {
       AppLogger.instance.info(
@@ -213,6 +304,190 @@ Future<void> _restoreLastActiveSource() async {
     } catch (_) {
       // 日志系统自身不可用时静默。
     }
+  }
+}
+
+/// R55：冷启动恢复 live 直给源（.m3u/.txt 地址）：恢复单源
+/// 直播构成 + 标 active。registry 已是同条目且有直播构成时
+/// 原样保留（构成缓存/来源名不重写）；否则按条目地址重建
+/// 单源构成并落构成快照。不拉频道列表验活——地址是否可用
+/// 进直播页拉取时诚实报错，恢复期不为验活联网拖慢启动。
+Future<void> _restoreLiveDirect(
+  SubscriptionEntry entry,
+  bool Function() shouldAbort,
+) async {
+  if (shouldAbort()) {
+    AppLogger.instance.info(
+      '冷启动恢复跳过[stage=live-restore]：用户已手动换源',
+      screen: '启动',
+      operation: 'restoreSource',
+    );
+    return;
+  }
+  final registry = LiveRegistry.instance;
+  if (registry.entryId != entry.id || !registry.hasLive) {
+    await registry.replaceForEntry(
+      entryId: entry.id,
+      entryName: entry.name,
+      extract: LiveExtract(
+        sources: <LiveSourceEntry>[
+          LiveSourceEntry(
+            name: entry.name,
+            url: entry.address,
+            origin: 'direct',
+          ),
+        ],
+      ),
+      composition: SourceComposition(
+        total: 0,
+        py: 0,
+        js: 0,
+        live: 1,
+        jar: 0,
+        api: 0,
+        other: 0,
+        fetchedAt: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+  }
+  // replaceForEntry 期间用户可能已手动换源，标 active 前再判。
+  if (shouldAbort()) {
+    AppLogger.instance.info(
+      '冷启动恢复跳过[stage=live-restore]：构成恢复后检测到用户操作',
+      screen: '启动',
+      operation: 'restoreSource',
+    );
+    return;
+  }
+  final store = AppRuntime.instance.store;
+  store.setSites(const []);
+  store.setActiveSource(entry.id);
+  store.setActiveSourceName(entry.name);
+  AppLogger.instance.info(
+    '冷启动恢复成功[stage=live-restore]：${entry.id}（${entry.name}）'
+    '直播构成已恢复（未验活，进直播页拉取频道）',
+    screen: '启动',
+    operation: 'restoreSource',
+  );
+}
+
+/// R55：本地 JS 脚本缓存 miss 时读 localsources 主副本字节
+/// loadFirst。伴生 config 按与换源本地分支同一候选顺序读
+/// （index.config.js 优先，其次 <名>.config.js）；成功后把
+/// 字节补写脚本缓存，下次冷启动直接走缓存链。失败只记
+/// stage 日志，用户点卡片可走手动全链（会报真实错误）。
+Future<void> _restoreLocalJsFromMainCopy(
+  SubscriptionEntry entry,
+  bool Function() shouldAbort,
+) async {
+  try {
+    final fileAbs = await LocalSourceStore.entryFileAbs(entry);
+    if (fileAbs == null) {
+      AppLogger.instance.error(
+        '冷启动恢复失败[stage=local-js]：本地 JS 入口路径损坏'
+        '（${entry.address}）',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+    final file = File(fileAbs);
+    if (!await file.exists()) {
+      AppLogger.instance.error(
+        '冷启动恢复失败[stage=local-js]：本地 JS 主副本不存在（$fileAbs）',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+    final bytes = await file.readAsBytes();
+    if (bytes.isEmpty) {
+      AppLogger.instance.error(
+        '冷启动恢复失败[stage=local-js]：本地 JS 主副本是空的',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+    Uint8List? configBytes;
+    final dir = file.parent.path;
+    final candidates = <String>[
+      '$dir/index.config.js',
+      if (fileAbs.toLowerCase().endsWith('.js'))
+        '${fileAbs.substring(0, fileAbs.length - 3)}.config.js',
+    ];
+    for (final path in candidates) {
+      try {
+        final configFile = File(path);
+        if (!await configFile.exists()) continue;
+        final data = await configFile.readAsBytes();
+        if (data.isNotEmpty) {
+          configBytes = data;
+          break;
+        }
+      } catch (_) {}
+    }
+    if (shouldAbort()) {
+      AppLogger.instance.info(
+        '冷启动恢复跳过[stage=local-js]：用户已手动换源',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+    final tmpDir = await AppRuntime.instance.bootstrap.ensureReady();
+    if (tmpDir == null) {
+      AppLogger.instance.error(
+        '冷启动恢复失败[stage=local-js]：引擎未就绪',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+    if (shouldAbort()) {
+      AppLogger.instance.info(
+        '冷启动恢复跳过[stage=local-js]：引擎就绪后检测到用户操作',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+    final result = await AppRuntime.instance.manager
+        .loadFirst(entry.id, bytes, configBytes: configBytes);
+    if (!result.ok) {
+      AppLogger.instance.error(
+        '冷启动恢复失败[stage=local-js]：${entry.id} ${result.error}',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+    // 补写脚本缓存（失败不影响已恢复的源，只记日志）。
+    try {
+      await SubscriptionScriptCache().store(
+        data: bytes,
+        address: entry.address,
+        configBytes: configBytes,
+      );
+    } catch (e) {
+      AppLogger.instance.warn(
+        '本地 JS 脚本缓存补写失败[stage=local-js-cache]: $e',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+    }
+    AppLogger.instance.info(
+      '冷启动恢复成功[stage=local-js]：${entry.id} @ ${result.newPort}'
+      '（主副本字节 loadFirst）',
+      screen: '启动',
+      operation: 'restoreSource',
+    );
+  } catch (e, stack) {
+    AppLogger.instance.error(
+      '冷启动恢复异常[stage=local-js]: $e\n$stack',
+      screen: '启动',
+      operation: 'restoreSource',
+    );
   }
 }
 
@@ -379,6 +654,21 @@ Future<void> main() async {
             entryId: snapshot.activeId,
             entryName: name,
             extract: snapshot.liveExtract,
+            // R55：构成快照（JS 引擎源口径与 _finishSwap 一致），
+            // 冷启动 loadFirst 恢复的源也有构成缓存保底胶囊。
+            composition: SourceComposition(
+              total: snapshot.sites.length,
+              py: 0,
+              js: snapshot.sites.length,
+              live: snapshot.liveExtract.sources.length,
+              jar: 0,
+              api: 0,
+              other: 0,
+              jarLive: snapshot.liveExtract.jarLiveCount,
+              enabledNames:
+                  snapshot.sites.map((s) => s.name).take(100).toList(),
+              fetchedAt: DateTime.now().millisecondsSinceEpoch,
+            ),
           );
         }());
       }
@@ -437,6 +727,17 @@ Future<void> main() async {
   // R54：直播构成（SharedPreferences）在首帧前恢复，首页直播
   // 胶囊冷启动立即可见，不等源恢复；load() 内部 try/catch。
   await guard.run('LiveRegistry.load', () => LiveRegistry.instance.load());
+  // R55：首帧前校验直播构成所属条目与持久化 active 条目一致，
+  // 不一致整体失效清空——首页直播胶囊不误显旧源直播（恢复链
+  // 里还会再兜底校验一次）。读不到 active 时不清空（宁可保留
+  // 构成等恢复链判定，不误删）。
+  await guard.run('LiveRegistry.validate', () async {
+    final prefs = await SharedPreferences.getInstance();
+    final activeId = SubscriptionManager(prefs).active?.id ?? '';
+    if (activeId.isNotEmpty) {
+      await LiveRegistry.instance.invalidateIfMismatch(activeId);
+    }
+  });
 
   // R41：首页磁盘快照缓存——SharedPreferences 适配器在启动期构造一次，
   // 经 CatFlixApp → MainShell → HomePage 注入。之前 HomePage 用

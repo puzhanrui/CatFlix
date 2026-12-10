@@ -1,12 +1,16 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../core/app_toast.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/models/live_source.dart';
 import '../../core/models/play_result.dart';
 import '../../data/live_registry.dart';
 import '../../data/store.dart';
+import '../../data/subscription_manager.dart';
+import '../subscribe/source_swapper.dart';
 import '../../player/player_session.dart';
 import '../../widgets/empty_state.dart';
 import '../../widgets/glass_surface.dart';
@@ -34,6 +38,9 @@ class _LivePageState extends State<LivePage> {
   String _query = '';
   int _sourceIndex = 0;
   bool _loading = false;
+
+  /// R55：构成重新拉取（当前源全链换源）进行中。
+  bool _refetching = false;
   String? _error;
   List<LiveChannel> _channels = const <LiveChannel>[];
 
@@ -95,6 +102,37 @@ class _LivePageState extends State<LivePage> {
         _error = e.toString();
         _loading = false;
       });
+    }
+  }
+
+  /// R55：构成缓存已知含直播但 registry sources 为空（冷启动
+  /// 恢复未完成/失败）时，空态「重新拉取」走当前源换源全链
+  /// 重建构成；成功后 registry 通知触发本页重拉频道（见
+  /// [_onRegistryChanged]），失败 toast 由换源链弹出、空态保留。
+  Future<void> _refetchComposition() async {
+    if (_refetching) return;
+    setState(() => _refetching = true);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final subs = SubscriptionManager(prefs);
+      final entry = subs.active;
+      if (entry == null) {
+        if (mounted) {
+          showAppToast(context, '没有当前源，请先去资源页选择源',
+              isError: true);
+        }
+        return;
+      }
+      AppLogger.instance.info(
+        '直播构成重新拉取[stage=live-refetch] entry=${entry.name} '
+        'entryId=${entry.id}',
+        screen: '直播',
+        operation: 'refetch',
+      );
+      if (!mounted) return;
+      await SourceSwapper(store: widget.store).swap(context, entry, subs);
+    } finally {
+      if (mounted) setState(() => _refetching = false);
     }
   }
 
@@ -196,7 +234,13 @@ class _LivePageState extends State<LivePage> {
           IconButton(
             icon: const Icon(Icons.refresh, color: Colors.white, size: 22),
             tooltip: '重新拉取频道列表',
-            onPressed: _loading ? null : () => unawaited(_load(force: true)),
+            // R55：sources 为空时刷新键改走构成重新拉取（全链
+            // 换源），不再是无反应的死按钮。
+            onPressed: (_loading || _refetching)
+                ? null
+                : () => unawaited(_registry.sources.isEmpty
+                    ? _refetchComposition()
+                    : _load(force: true)),
           ),
         ],
       ),
@@ -285,6 +329,21 @@ class _LivePageState extends State<LivePage> {
 
   Widget _body() {
     if (_registry.sources.isEmpty) {
+      // R55：构成缓存已知含直播但当前未拉到构成（冷启动恢复
+      // 未完成/失败）——诚实明示并给「重新拉取」action 走
+      // 当前源换源链重建；构成未知/无直播时保持原空态文案。
+      final composition = _registry.composition;
+      if (_registry.hasKnownLiveComposition && composition != null) {
+        return EmptyState(
+          icon: Icons.live_tv_outlined,
+          title: '直播构成尚未拉取',
+          message: '上次构成含 ${composition.live} 个直播源'
+              '（${_registry.entryName}），但当前未恢复完成。'
+              '点重新拉取按当前源重新构建构成。',
+          actionLabel: _refetching ? '重新拉取中…' : '重新拉取',
+          onAction: () => unawaited(_refetchComposition()),
+        );
+      }
       return const EmptyState(
         icon: Icons.live_tv_outlined,
         title: '当前源没有直播',

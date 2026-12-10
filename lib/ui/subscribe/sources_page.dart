@@ -9,6 +9,7 @@ import '../../core/app_toast.dart';
 import '../../core/config/app_config.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/models/site.dart';
+import '../../data/live_registry.dart';
 import '../../data/local_source_importer.dart';
 import '../../data/local_source_store.dart';
 import '../../data/match_collector.dart';
@@ -719,6 +720,9 @@ class _SourcesPageState extends State<SourcesPage> {
               _subscriptions?.deleteEntry(entry.id);
               // R47：本地源连带删主副本目录，不留孤儿文件。
               unawaited(LocalSourceStore.deleteEntryFiles(entry));
+              // R55：删的若是直播构成所属条目，清空构成+构成
+              // 缓存，不留已删源的直播胶囊。
+              unawaited(LiveRegistry.instance.clearForDeletedEntry(entry.id));
               Navigator.pop(ctx);
               if (mounted) setState(() {});
               showAppToast(context, '已删除');

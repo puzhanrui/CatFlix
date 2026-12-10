@@ -203,12 +203,13 @@ class SourceSwapper {
   /// 注意：部署的是 spider JS 本身，其 /config 返回的站点为准；
   /// 配置 JSON 里 sites[] 各自独立 api 的形态不在此路径内（见说明）。
   Future<bool> _swapToJsonConfig(
-    BuildContext context,
+    BuildContext? context,
     SubscriptionEntry entry,
     SubscriptionDescriptor descriptor,
     SubscriptionManager subscriptions,
-    void Function(String) setStage,
-  ) async {
+    void Function(String) setStage, {
+    bool Function()? shouldAbort,
+  }) async {
     setStage('config');
     final configUrl = descriptor.jsonUrl ?? entry.address;
     final resp = await http
@@ -224,7 +225,7 @@ class SourceSwapper {
       if (looksLikeLivePlaylist(resp.body)) {
         setStage('live');
         return await _swapToLive(context, entry, subscriptions,
-            prefetchedText: resp.body);
+            prefetchedText: resp.body, shouldAbort: shouldAbort);
       }
       throw '配置内容不是合法 JSON';
     }
@@ -236,10 +237,16 @@ class SourceSwapper {
       // R53：无 spider 时不再直接拒绝，先看 sites[] 有无可用子集。
       return await _activateConfigSubset(context, entry, subscriptions,
           setStage,
-          configJson: decoded, configUrl: configUrl, spiderDesc: '无 spider');
+          configJson: decoded,
+          configUrl: configUrl,
+          spiderDesc: '无 spider',
+          shouldAbort: shouldAbort);
     }
     return await _deploySpider(context, entry, subscriptions, setStage,
-        spiderRaw: spiderRaw, configUrl: configUrl, configJson: decoded);
+        spiderRaw: spiderRaw,
+        configUrl: configUrl,
+        configJson: decoded,
+        shouldAbort: shouldAbort);
   }
 
   /// R47：spider 部署段（远程 JSON 配置与本地 JSON 配置共用，
@@ -249,7 +256,7 @@ class SourceSwapper {
   /// resolve 到配置所在目录的兄弟文件直接读字节，spider 是
   /// http(s) 地址时仍走远程下载。
   Future<bool> _deploySpider(
-    BuildContext context,
+    BuildContext? context,
     SubscriptionEntry entry,
     SubscriptionManager subscriptions,
     void Function(String) setStage, {
@@ -257,6 +264,7 @@ class SourceSwapper {
     String? configUrl,
     String? localBaseDir,
     Map<String, dynamic>? configJson,
+    bool Function()? shouldAbort,
   }) async {
     final segments = spiderRaw
         .split(';')
@@ -278,7 +286,8 @@ class SourceSwapper {
           spiderRef: first,
           localBaseDir: localBaseDir,
           expectedMd5: expectedMd5,
-          configJson: configJson);
+          configJson: configJson,
+          shouldAbort: shouldAbort);
     }
     final resolved = configUrl != null
         ? Uri.parse(configUrl).resolve(first).toString()
@@ -289,7 +298,8 @@ class SourceSwapper {
       return await _swapToPython(context, entry, spiderDesc, subscriptions,
           liveExtract: configJson == null
               ? null
-              : extractLiveFromConfig(configJson, baseUrl: configUrl));
+              : extractLiveFromConfig(configJson, baseUrl: configUrl),
+          shouldAbort: shouldAbort);
     }
     if (spiderDesc.kind != SubscriptionKind.js &&
         spiderDesc.kind != SubscriptionKind.md5) {
@@ -300,9 +310,45 @@ class SourceSwapper {
             setStage,
             configJson: configJson,
             configUrl: configUrl,
-            spiderDesc: 'spider 为 jar 等形态');
+            spiderDesc: 'spider 为 jar 等形态',
+            shouldAbort: shouldAbort);
       }
       throw '配置 spider 不是 JS 地址，暂不支持（jar 等形态）';
+    }
+    // R55 冷启动恢复（shouldAbort 非空即无 UI 恢复入口）：JS
+    // spider 先走现有脚本缓存链——上次换源成功时 _finishSwap
+    // 已按 entry.address（配置地址）落盘 spider 字节，命中即
+    // 复用不联网；;md5; 段给了期望 md5 时缓存字节必须自证
+    // 一致才用，不一致视为服务端已更新、落回下方联网下载。
+    // 手动换源（shouldAbort 为空）行为不变，仍重新下载 spider。
+    if (shouldAbort != null) {
+      final cachedBytes = await _cache.read(entry.address);
+      if (cachedBytes != null && cachedBytes.isNotEmpty) {
+        final cachedMd5 = SubscriptionScriptCache.md5Hex(cachedBytes);
+        if (expectedMd5 == null || expectedMd5 == cachedMd5) {
+          final cachedConfig = await _cache.readConfig(cachedMd5);
+          AppLogger.instance.info(
+            '冷启动恢复 JS spider 缓存命中[stage=cache-hit] '
+            'entryId=${entry.id} md5=$cachedMd5，跳过 spider 下载',
+            screen: '启动',
+            operation: 'restoreSource',
+          );
+          return await _finishSwap(context, entry, cachedBytes, subscriptions,
+              expectedMd5: cachedMd5,
+              configBytes: cachedConfig,
+              setStage: setStage,
+              shouldAbort: shouldAbort,
+              configLiveExtract: configJson == null
+                  ? null
+                  : extractLiveFromConfig(configJson, baseUrl: configUrl));
+        }
+        AppLogger.instance.info(
+          '冷启动恢复 JS spider 缓存 md5 与配置期望不一致'
+          '[stage=cache-miss] entryId=${entry.id}，联网重新下载',
+          screen: '启动',
+          operation: 'restoreSource',
+        );
+      }
     }
     setStage('download');
     final jsUrl = spiderDesc.jsUrl ?? resolved;
@@ -341,6 +387,7 @@ class SourceSwapper {
         expectedMd5: expectedMd5,
         configBytes: configBytes,
         setStage: setStage,
+        shouldAbort: shouldAbort,
         // R54：TVBox 配置里的 lives 随 spider 部署一并登记。
         configLiveExtract: configJson == null
             ? null
@@ -358,11 +405,12 @@ class SourceSwapper {
   ///   PyFileStore 对非 http 字符串原样当路径）。
   /// 文件丢失/损坏抛带 stage=local 的真实错误，保持当前源。
   Future<bool> _swapLocal(
-    BuildContext context,
+    BuildContext? context,
     SubscriptionEntry entry,
     SubscriptionManager subscriptions,
-    void Function(String) setStage,
-  ) async {
+    void Function(String) setStage, {
+    bool Function()? shouldAbort,
+  }) async {
     setStage('local');
     AppLogger.instance.info(
       '本地源换源开始[stage=local] name=${entry.name} '
@@ -388,7 +436,8 @@ class SourceSwapper {
         return await _finishSwap(context, entry, bytes, subscriptions,
             expectedMd5: expectedMd5,
             configBytes: configBytes,
-            setStage: setStage);
+            setStage: setStage,
+            shouldAbort: shouldAbort);
       case 'py':
         setStage('python');
         return await _swapToPython(
@@ -397,6 +446,7 @@ class SourceSwapper {
           SubscriptionDescriptor(
               kind: SubscriptionKind.py, pyUrl: file.path),
           subscriptions,
+          shouldAbort: shouldAbort,
         );
       case 'json':
         setStage('config');
@@ -415,12 +465,14 @@ class SourceSwapper {
               setStage,
               configJson: decoded,
               localBaseDir: file.parent.path,
-              spiderDesc: '无 spider');
+              spiderDesc: '无 spider',
+              shouldAbort: shouldAbort);
         }
         return await _deploySpider(context, entry, subscriptions, setStage,
             spiderRaw: spiderRaw,
             localBaseDir: file.parent.path,
-            configJson: decoded);
+            configJson: decoded,
+            shouldAbort: shouldAbort);
       default:
         throw '本地源类型未知（${entry.localKind}），请删除后重新导入';
     }
@@ -430,7 +482,7 @@ class SourceSwapper {
   /// [_deploySpider] 分流到这里）。路径穿越拒绝；.py 转 PY 路，
   /// .js/.md5 读字节 + 伴生 config 走 [_finishSwap]。
   Future<bool> _deployLocalSpider(
-    BuildContext context,
+    BuildContext? context,
     SubscriptionEntry entry,
     SubscriptionManager subscriptions,
     void Function(String) setStage, {
@@ -438,6 +490,7 @@ class SourceSwapper {
     required String localBaseDir,
     String? expectedMd5,
     Map<String, dynamic>? configJson,
+    bool Function()? shouldAbort,
   }) async {
     setStage('local');
     var rel = spiderRef.replaceAll('\\', '/');
@@ -464,6 +517,7 @@ class SourceSwapper {
         liveExtract: configJson == null
             ? null
             : extractLiveFromConfig(configJson, localBaseDir: localBaseDir),
+        shouldAbort: shouldAbort,
       );
     }
     if (descriptor.kind != SubscriptionKind.js &&
@@ -473,7 +527,8 @@ class SourceSwapper {
             setStage,
             configJson: configJson,
             localBaseDir: localBaseDir,
-            spiderDesc: 'spider 为 jar 等形态');
+            spiderDesc: 'spider 为 jar 等形态',
+            shouldAbort: shouldAbort);
       }
       throw '本地配置 spider 不是 JS 文件（$rel），暂不支持（jar 等形态）';
     }
@@ -493,6 +548,7 @@ class SourceSwapper {
         expectedMd5: expectedMd5,
         configBytes: configBytes,
         setStage: setStage,
+        shouldAbort: shouldAbort,
         configLiveExtract: configJson == null
             ? null
             : extractLiveFromConfig(configJson, localBaseDir: localBaseDir));
@@ -552,7 +608,7 @@ class SourceSwapper {
   /// SourceManager 返回的 error 已带 deploy/load/verify 阶段前缀，
   /// 这里原样透出并记日志（旧版此分支不记日志，日志中心查不到）。
   Future<bool> _finishSwap(
-    BuildContext context,
+    BuildContext? context,
     SubscriptionEntry entry,
     Uint8List bytes,
     SubscriptionManager subscriptions, {
@@ -560,6 +616,7 @@ class SourceSwapper {
     Uint8List? configBytes,
     void Function(String)? setStage,
     LiveExtract? configLiveExtract,
+    bool Function()? shouldAbort,
     // R41：cacheHit 参数已删——成功提示不再区分缓存命中与否（统一黑药丸
     // 「已切换到 X」）；缓存命中只留日志（见 _tryCachedSwap 的
     // stage=cache-hit 日志）。
@@ -579,12 +636,19 @@ class SourceSwapper {
     final ready = await AppRuntime.instance.bootstrap.ensureReady();
     if (ready == null) throw '引擎启动失败（Node 宿主未就绪，详情见日志中心 bootstrap 条目）';
 
+    // R55：冷启动恢复提交前判定——下载/缓存落盘期间用户已手动
+    // 换源则中止，绝不覆盖用户选择（缓存已落盘无害，下次可用）。
+    if (shouldAbort != null && shouldAbort()) {
+      throw '用户已手动换源，跳过冷启动恢复[stage=restore-abort]';
+    }
     setStage?.call('deploy');
     final manager = AppRuntime.instance.manager;
     // R38 合并：把伴生 config 作为 start(config) 入参传给引擎，
     // 修 smdl 缺 config 崩溃（用户 R36/R37 修复，供应侧）。
     final result = await manager.swap(entry.id, bytes, configBytes: configBytes);
-    if (!context.mounted) return false;
+    // R55：context 为空 = 无 UI 冷启动恢复，成功照常提交标记；
+    // 手动换源页面中途关闭的旧语义（返回 false）保持不变。
+    if (context != null && !context.mounted) return false;
     if (result.ok) {
       subscriptions.setActive(entry.id);
       AppRuntime.instance.store.setActiveSource(entry.id);
@@ -599,14 +663,32 @@ class SourceSwapper {
       _recordSiteCounts(subscriptions, entry.id, manager.sites);
       // R54：直播构成整体替换——TVBox 配置提取优先，JS /config
       // 提取兜底；两者皆无则清空，绝不残留上一个源的直播入口。
+      // R55：构成快照一并落盘（JS 引擎源：站点全为 JS 站，
+      // live 为最终直播构成数；jar/api/other 无从得知记 0，
+      // 不编造分类）。
+      final liveExtract =
+          _mergeLiveExtract(configLiveExtract, manager.liveExtract);
       await LiveRegistry.instance.replaceForEntry(
         entryId: entry.id,
         entryName: entry.name,
-        extract: _mergeLiveExtract(configLiveExtract, manager.liveExtract),
+        extract: liveExtract,
+        composition: SourceComposition(
+          total: manager.sites.length,
+          py: 0,
+          js: manager.sites.length,
+          live: liveExtract.sources.length,
+          jar: 0,
+          api: 0,
+          other: 0,
+          jarLive: liveExtract.jarLiveCount,
+          enabledNames: _capNames(manager.sites.map((s) => s.name)),
+          fetchedAt: DateTime.now().millisecondsSinceEpoch,
+        ),
       );
       // R41：成功提示改成 biecuile 黑药丸（见 showSourceSwitchedToast）；
       // 缓存命中只留日志（_tryCachedSwap 的 stage=cache-hit 日志不动）。
-      showSourceSwitchedToast(context, entry.name);
+      // R55：无 UI 恢复（context 为空）不弹提示，只留日志。
+      if (context != null) showSourceSwitchedToast(context, entry.name);
       return true;
     } else {
       AppLogger.instance.error(
@@ -622,7 +704,9 @@ class SourceSwapper {
       final snackText = result.error.startsWith(verifyPrefix)
           ? '换源失败[verify]：${result.error.substring(verifyPrefix.length)}'
           : '换源失败，已保持当前源：${result.error}';
-      showAppToast(context, snackText, isError: true);
+      if (context != null) {
+        showAppToast(context, snackText, isError: true);
+      }
       return false;
     }
   }
@@ -779,20 +863,40 @@ class SourceSwapper {
   /// 本地导入的 .py 传的是主副本绝对路径（见 [_swapLocal]），
   /// 远程 .py 传 URL、激活层负责下载落地。
   Future<bool> _swapToPython(
-    BuildContext context,
+    BuildContext? context,
     SubscriptionEntry entry,
     SubscriptionDescriptor descriptor,
     SubscriptionManager subscriptions, {
     LiveExtract? liveExtract,
+    bool Function()? shouldAbort,
   }) async {
     final pyRef = descriptor.pyUrl ?? entry.address;
-    final site = await activatePythonSource(entry: entry, pyRef: pyRef);
+    // R55：shouldAbort 透传激活层（写 Store 前最后一刻判定）；
+    // 远程 .py spider 冷启动恢复时 requireCachedFile 保持
+    // false——允许下载落地缓存（配置形态必须联网重建构成，
+    // 见 restoreConfigSubset 口径注释）。
+    final site = await activatePythonSource(
+        entry: entry, pyRef: pyRef, shouldAbort: shouldAbort);
     subscriptions.setActive(entry.id);
     // R54：直播构成整体替换（配置提取或清空，见 _finishSwap 同口径）。
+    // R55：构成快照（单 PY 站 + 配置直播数）。
+    final extract = liveExtract ?? const LiveExtract();
     await LiveRegistry.instance.replaceForEntry(
       entryId: entry.id,
       entryName: entry.name,
-      extract: liveExtract ?? const LiveExtract(),
+      extract: extract,
+      composition: SourceComposition(
+        total: 1,
+        py: 1,
+        js: 0,
+        live: extract.sources.length,
+        jar: 0,
+        api: 0,
+        other: 0,
+        jarLive: extract.jarLiveCount,
+        enabledNames: <String>[site.name],
+        fetchedAt: DateTime.now().millisecondsSinceEpoch,
+      ),
     );
     // R31：PY 源同样记站点计数（单站点），与 JS 路径一致。
     _recordSiteCounts(subscriptions, entry.id, <Site>[site]);
@@ -804,7 +908,10 @@ class SourceSwapper {
     );
     // 换源已经成功，页面中途被关只跳过提示，不再像旧版那样
     // 站点已切换却返回 false 让调用方以为失败。
-    if (context.mounted) showSourceSwitchedToast(context, entry.name);
+    // R55：无 UI 恢复（context 为空）不弹提示。
+    if (context != null && context.mounted) {
+      showSourceSwitchedToast(context, entry.name);
+    }
     return true;
   }
 
@@ -820,10 +927,11 @@ class SourceSwapper {
   /// 登记为当前源：无点播站点（sites 清空诚实呈现），直播构成
   /// 为该单一列表源，首页直播胶囊随即出现。
   Future<bool> _swapToLive(
-    BuildContext context,
+    BuildContext? context,
     SubscriptionEntry entry,
     SubscriptionManager subscriptions, {
     String? prefetchedText,
+    bool Function()? shouldAbort,
   }) async {
     final source = LiveSourceEntry(
       name: entry.name,
@@ -843,6 +951,10 @@ class SourceSwapper {
           await LiveRegistry.instance.fetchChannels(source, force: true);
       channelCount = channels.length;
     }
+    // R55：验活（拉列表）期间用户已手动换源则中止提交。
+    if (shouldAbort != null && shouldAbort()) {
+      throw '用户已手动换源，跳过冷启动恢复[stage=restore-abort]';
+    }
     AppRuntime.instance.store.setSites(const <Site>[]);
     AppRuntime.instance.store.setActiveSource(entry.id);
     AppRuntime.instance.store.setActiveSourceName(entry.name);
@@ -852,6 +964,17 @@ class SourceSwapper {
       entryId: entry.id,
       entryName: entry.name,
       extract: LiveExtract(sources: <LiveSourceEntry>[source]),
+      // R55：构成快照（无点播站、单直播源；total 为站点数=0）。
+      composition: SourceComposition(
+        total: 0,
+        py: 0,
+        js: 0,
+        live: 1,
+        jar: 0,
+        api: 0,
+        other: 0,
+        fetchedAt: DateTime.now().millisecondsSinceEpoch,
+      ),
     );
     AppLogger.instance.info(
       '直播源已启用[stage=live-ok] name=${entry.name} '
@@ -859,7 +982,7 @@ class SourceSwapper {
       screen: '订阅',
       operation: 'swap',
     );
-    if (context.mounted) {
+    if (context != null && context.mounted) {
       showAppToast(
           context, '已切换到 ${entry.name}（直播 $channelCount 个频道）');
     }
@@ -881,7 +1004,7 @@ class SourceSwapper {
   /// 不假装可用）。三路皆无可用时抛带构成数字的明确错误并
   /// 保持当前源；任一路有可用即切换成功，toast 明示构成。
   Future<bool> _activateConfigSubset(
-    BuildContext context,
+    BuildContext? context,
     SubscriptionEntry entry,
     SubscriptionManager subscriptions,
     void Function(String) setStage, {
@@ -889,6 +1012,7 @@ class SourceSwapper {
     String? configUrl,
     String? localBaseDir,
     required String spiderDesc,
+    bool Function()? shouldAbort,
   }) async {
     setStage('config');
     final rawSites = configJson['sites'];
@@ -972,17 +1096,28 @@ class SourceSwapper {
       }
     }
     final total = siteMaps.length;
+    // R55：统计日志补 entryId 与 PY/JS 候选站名（秒看4K/
+    // 红果短剧是否在候选内一眼可确认）；启用结果看下方
+    // config-subset-ok 的 enabledNames。
     AppLogger.instance.info(
-      '配置子集统计[stage=config-subset] name=${entry.name} $spiderDesc '
+      '配置子集统计[stage=config-subset] name=${entry.name} '
+      'entryId=${entry.id} $spiderDesc '
       'total=$total py=${pySites.length} jar/csp=$jarCount js=$jsCount '
       'api=$apiCount other=$otherCount liveSites=$liveSiteCount '
       'liveSources=${liveExtract.sources.length} '
       'liveNames=${liveExtract.sources.map((s) => s.name).join('/')} '
       'jarLive=${liveExtract.jarLiveCount}'
-      '${liveExtract.jarLiveNames.isEmpty ? '' : '(${liveExtract.jarLiveNames.join('/')})'}',
+      '${liveExtract.jarLiveNames.isEmpty ? '' : '(${liveExtract.jarLiveNames.join('/')})'} '
+      'pyNames=${pySites.map((s) => s.name).join('/')} '
+      'jsNames=${jsCandidates.map((c) => c.site.name).join('/')}',
       screen: '订阅',
       operation: 'swap',
     );
+    // R55：验活（下载/init/部署 Worker）耗时较长，开始前先判
+    // 一次用户是否已手动换源，省掉无谓工作；提交前再判一次。
+    if (shouldAbort != null && shouldAbort()) {
+      throw '用户已手动换源，跳过冷启动恢复[stage=restore-abort]';
+    }
     if (pySites.isEmpty && jsCandidates.isEmpty && !liveExtract.hasLive) {
       throw '该配置 $spiderDesc：jar 是 Android Java 插件，iOS 跑不了'
           '（biecuile 同样不支持）。配置内共 $total 站'
@@ -1056,29 +1191,55 @@ class SourceSwapper {
           '${failures.take(3).join('；')}';
     }
     final filtered = total - okSites.length - liveSiteCount;
+    // R55：提交前最后一刻判定——验活期间用户已手动换源则中止
+    // 提交并卸载刚部署的子集 Worker，绝不覆盖用户选择
+    //（PY spider 已 init 的实例留在 runner 缓存无害）。
+    if (shouldAbort != null && shouldAbort()) {
+      for (final id in jsOutcome.workerIds) {
+        await AppRuntime.instance.manager.unloadExtraWorker(id);
+      }
+      throw '用户已手动换源，跳过冷启动恢复[stage=restore-abort]';
+    }
     AppRuntime.instance.store.setSites(okSites);
     AppRuntime.instance.store.setActiveSource(entry.id);
     AppRuntime.instance.store.setActiveSourceName(entry.name);
     subscriptions.setActive(entry.id);
     _recordSiteCounts(subscriptions, entry.id, okSites);
+    // R55：构成快照随直播构成同 JSON 落盘——此前子集成功不写
+    // 任何缓存，冷启动无从恢复、胶囊无从保底（R54 真机证据）。
+    final composition = SourceComposition(
+      total: total,
+      py: pyOkCount,
+      js: jsOutcome.enabled.length,
+      live: liveExtract.sources.length,
+      jar: jarCount,
+      api: apiCount,
+      other: otherCount,
+      jarLive: liveExtract.jarLiveCount,
+      enabledNames: _capNames(okSites.map((s) => s.name)),
+      fetchedAt: DateTime.now().millisecondsSinceEpoch,
+    );
     await LiveRegistry.instance.replaceForEntry(
       entryId: entry.id,
       entryName: entry.name,
       extract: liveExtract,
       extraWorkerIds: jsOutcome.workerIds,
+      composition: composition,
     );
     AppLogger.instance.info(
       '配置子集已启用[stage=config-subset-ok] name=${entry.name} '
+      'entryId=${entry.id} '
       '启用=${okSites.length} pyOk=$pyOkCount '
       'jsOk=${jsOutcome.enabled.length} jsDrpy=${jsOutcome.drpyCount} '
       'jsFailed=${jsOutcome.failedCount} jsSkipped=${jsOutcome.skippedCount} '
       'liveSources=${liveExtract.sources.length} '
       'jarLive=${liveExtract.jarLiveCount} 过滤=$filtered '
-      '验活失败=${failures.length}',
+      '验活失败=${failures.length} '
+      'enabledNames=${composition.enabledNames.join('/')}',
       screen: '订阅',
       operation: 'swap',
     );
-    if (context.mounted) {
+    if (context != null && context.mounted) {
       final parts = <String>[
         if (pyOkCount > 0) '$pyOkCount 个 PY 站',
         if (jsOutcome.enabled.isNotEmpty)
@@ -1095,6 +1256,82 @@ class SourceSwapper {
     }
     return true;
   }
+
+  /// R55：冷启动恢复的无 UI 入口（main.dart 调用，fire-and-
+  /// forget，不阻塞首帧）。与手动换源共用同一条链、同一 stage
+  /// 标签与回滚语义，只是 context 为空（不弹 toast、失败由
+  /// 调用方记 stage 日志）且提交前经 [shouldAbort] 判定用户
+  /// 是否已手动换源——已操作则中止，绝不覆盖用户选择。
+  ///
+  /// 适用形态（JSON 配置类，含子集）：
+  /// - 远程 JSON：联网拉配置（[AppConfig.sourceDownloadTimeout]
+  ///   30s；请求头与手动 [_swapToJsonConfig] 完全一致——不显式
+  ///   带 UA，靠 main() 的 HttpOverrides 全局 iPhone UA），再按
+  ///   spider 分发：jar/无 spider → 子集核心；远程 .py spider →
+  ///   PY 激活（requireCachedFile=false，允许下载落地缓存）；
+  ///   JS spider → 先脚本缓存链、miss 联网下载部署（见
+  ///   [_deploySpider]）；内容嗅探为直播列表 → 直播登记。
+  /// - 本地 JSON：读 localsources 主副本，spider 兄弟文件/
+  ///   子集同理（见 [_swapLocal]）。
+  ///
+  /// 联网口径变更（R55 明示）：子集/JSON 形态的构成（站点
+  /// 清单、直播构成、JS 子集 Worker 端口）都是进程内状态，
+  /// 杀进程即失效且此前不落脚本缓存，冷启动必须联网重拉
+  /// 配置重建——旧版「冷启动绝不联网」口径只保留给直给
+  /// JS/MD5（脚本缓存链）与直给远程 PY（缓存文件链）。
+  /// 失败抛带 stage 的字符串错误，调用方只记日志不崩首页；
+  /// 用户随后点卡片/sheet 行可走手动全链重试并看到真实 toast。
+  Future<bool> restoreConfigSubset({
+    required SubscriptionEntry entry,
+    required SubscriptionManager subscriptions,
+    bool Function()? shouldAbort,
+  }) async {
+    if (_swapping || AppRuntime.instance.manager.isSwapping) {
+      throw '已有换源进行中，跳过冷启动恢复[stage=restore-abort]';
+    }
+    if (shouldAbort != null && shouldAbort()) {
+      throw '用户已手动换源，跳过冷启动恢复[stage=restore-abort]';
+    }
+    _swapping = true;
+    var stage = 'config';
+    try {
+      AppLogger.instance.info(
+        '冷启动恢复 JSON 配置开始[stage=config-restore] '
+        'name=${entry.name} entryId=${entry.id} local=${entry.isLocal}',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      if (entry.isLocal) {
+        stage = 'local';
+        return await _swapLocal(null, entry, subscriptions, (s) {
+          stage = s;
+        }, shouldAbort: shouldAbort);
+      }
+      final descriptor = SubscriptionDescriptor.classify(entry.address);
+      if (descriptor.kind != SubscriptionKind.json) {
+        throw '条目不是 JSON 配置形态（${descriptor.kind}），'
+            '不走子集恢复[stage=config-restore]';
+      }
+      return await _swapToJsonConfig(null, entry, descriptor, subscriptions,
+          (s) {
+        stage = s;
+      }, shouldAbort: shouldAbort);
+    } catch (e) {
+      AppLogger.instance.error(
+        '冷启动恢复 JSON 配置失败[stage=$stage] entryId=${entry.id}: $e',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      rethrow;
+    } finally {
+      _swapping = false;
+    }
+  }
+
+  /// R55：构成快照的启用站名封顶保存（防大源把 prefs 撑大）；
+  /// 截断只影响日志/缓存展示，不影响计数本身。
+  static List<String> _capNames(Iterable<String> names) =>
+      names.take(100).toList();
 
   /// R31：把一份站点清单的计数（总数 / 可搜索数，与站点总览同
   /// 口径）记回订阅条目并持久化，供卡片在非激活态显示上次已知值。

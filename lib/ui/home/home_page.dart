@@ -31,7 +31,9 @@ import 'source_switch_sheet.dart';
 /// R38：合并 R34/R35/R36 到用户 R37 树 + 四项修复（搜索安全区、Trakt 行、
 /// 换源提速、首页海报 UA）；换源链见 source_swapper.dart（O1/O2/O6）。
 /// R33：首页无 AppBar，kDiagVersion 不再显示于首页，仍由设置页引用；协调方统一 bump。
-const String kDiagVersion = 'v64-R54';
+/// R55：子集/JSON/live 冷启动恢复（联网重建构成）+ 构成缓存
+/// 胶囊保底 + sheet 未激活行可重试 + hero 空时 pill 行保底。
+const String kDiagVersion = 'v64-R55';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -247,12 +249,15 @@ class _HomePageState extends State<HomePage> {
         // 分类 pill 行保留为单独一行，顶部留状态栏高度（本页已被
         // build 的 Transform 上移 shift，故与轮播开时 pill 的
         // statusBarHeight + 12 同口径）。
-        if (!appSettings.homeCarousel)
+        // R55：轮播开但 hero 数据为空时同样保底渲染 pill 行——
+        // 旧版整行消失，源胶囊/直播胶囊无从点按（冷启动恢复
+        // 失败时连重试入口都没有）。
+        if (!appSettings.homeCarousel || heroItems.isEmpty)
           Padding(
             padding: EdgeInsets.fromLTRB(16, statusBarHeight + 12, 16, 0),
             child: _pillRow(isTmdb),
           )
-        else if (heroItems.isNotEmpty)
+        else
           Stack(
             children: [
               HeroCarousel(
@@ -311,7 +316,9 @@ class _HomePageState extends State<HomePage> {
         _tmdbPill(isTmdb),
         // R54：当前源含直播时才出现直播入口（无直播不画假入口）；
         // 构成随换源/冷启动恢复由 LiveRegistry 同步。
-        if (LiveRegistry.instance.hasLive) ...[
+        // R55：showLivePill 含构成缓存保底——sources 暂时为空
+        // 但上次构成已知含直播时也显示，点进直播页重新拉取。
+        if (LiveRegistry.instance.showLivePill) ...[
           const SizedBox(width: 10),
           _livePill(),
         ],

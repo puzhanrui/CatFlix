@@ -29,6 +29,101 @@ import '../engine/runtime.dart';
 /// 换源成功替换构成时先卸载旧 Worker，防 Node worker 泄漏与
 /// 旧站端口被继续派发。冷启动不恢复 JS 子集 Worker（端口进程
 /// 内有效，杀进程即失效；用户点卡片重新换源即重建，见说明）。
+///
+/// R55：同一份持久化 JSON（live.current.v1）新增 composition
+/// 字段（见 [SourceComposition]）——上次成功构建的源构成计数与
+/// 启用站名。冷启动恢复尚未完成/失败时，首页直播胶囊可凭
+/// 「构成已知且含直播」保底显示（点进直播页重新拉取构成），
+/// 不再因 registry sources 暂时为空而整颗消失。构成所属条目
+/// 与持久化 active 条目不一致时整体失效清空（见
+/// [LiveRegistry.invalidateIfMismatch]），绝不拿旧源的直播
+/// 入口冒充当前源。
+
+/// R55：一次成功构建的源构成快照（随 live.current.v1 持久化）。
+///
+/// 计数口径：[total] = 配置 sites[] 总数（直给源为其站点数，
+/// 直播直给源为 0）；[py]/[js] = 已启用（验活通过）的 PY/JS
+/// 站数（JS 引擎源为其全部站点数）；[live] = 可用直播列表源
+/// 数（与 registry sources 同口径，不含被过滤的 jar 直播）；
+/// [jar] = 被过滤的 jar/csp 点播站数，[jarLive] = 被过滤的
+/// jar 直播数；[api] = type 0/1 采集 API 站数；[other] = 其余
+/// 未归类站数。[enabledNames] = 已启用站点名（封顶保存，见
+/// 调用方截断）。[fetchedAt] = 构成构建时刻 epoch ms。
+/// [known] = 本快照来自一次真实构建；老数据无 composition
+/// 字段时整体为 null（未知），不伪造 known=false 的空构成。
+class SourceComposition {
+  const SourceComposition({
+    required this.total,
+    required this.py,
+    required this.js,
+    required this.live,
+    required this.jar,
+    required this.api,
+    required this.other,
+    this.jarLive = 0,
+    this.enabledNames = const <String>[],
+    required this.fetchedAt,
+    this.known = true,
+  });
+
+  final int total;
+  final int py;
+  final int js;
+  final int live;
+  final int jar;
+  final int api;
+  final int other;
+  final int jarLive;
+  final List<String> enabledNames;
+  final int fetchedAt;
+  final bool known;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'total': total,
+        'py': py,
+        'js': js,
+        'live': live,
+        'jar': jar,
+        'api': api,
+        'other': other,
+        'jarLive': jarLive,
+        'enabledNames': enabledNames,
+        'fetchedAt': fetchedAt,
+        'known': known,
+      };
+
+  /// 宽容解析：字段缺失/类型不对按 0/空处理；顶层不是 Map
+  /// 返回 null（未知构成，调用方按无缓存处理）。
+  static SourceComposition? fromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    final m = Map<String, dynamic>.from(raw);
+    int count(String key) => (m[key] as num?)?.toInt() ?? 0;
+    final rawNames = m['enabledNames'];
+    return SourceComposition(
+      total: count('total'),
+      py: count('py'),
+      js: count('js'),
+      live: count('live'),
+      jar: count('jar'),
+      api: count('api'),
+      other: count('other'),
+      jarLive: count('jarLive'),
+      enabledNames: <String>[
+        if (rawNames is List)
+          for (final n in rawNames) n.toString(),
+      ],
+      fetchedAt: count('fetchedAt'),
+      known: m['known'] == true,
+    );
+  }
+
+  /// 日志用一行摘要（构成统计/恢复日志共用口径）。
+  String get summary =>
+      'total=$total py=$py js=$js live=$live jar=$jar api=$api '
+      'other=$other jarLive=$jarLive known=$known '
+      'enabled=${enabledNames.join('/')}';
+}
+
 class LiveRegistry extends ChangeNotifier {
   LiveRegistry._();
 
@@ -43,12 +138,28 @@ class LiveRegistry extends ChangeNotifier {
   List<String> _jarLiveNames = const <String>[];
   List<String> _extraWorkerIds = const <String>[];
 
+  /// R55：上次成功构建的构成快照（null = 未知，如 R54 老数据
+  /// 无 composition 字段、或构成已失效清空）。
+  SourceComposition? _composition;
+
   String get entryId => _entryId;
   String get entryName => _entryName;
   List<LiveSourceEntry> get sources => List.unmodifiable(_sources);
   int get jarLiveCount => _jarLiveCount;
   List<String> get jarLiveNames => List.unmodifiable(_jarLiveNames);
   bool get hasLive => _sources.isNotEmpty;
+  SourceComposition? get composition => _composition;
+
+  /// R55：构成缓存已知且含可用直播（冷启动恢复未完成/失败、
+  /// sources 暂时为空时首页胶囊的保底依据）。
+  bool get hasKnownLiveComposition =>
+      _composition != null && _composition!.known && _composition!.live > 0;
+
+  /// R55：首页直播胶囊是否显示——registry 有可用直播照旧显示；
+  /// sources 空但构成缓存已知含直播时也显示（点进直播页可
+  /// 重新拉取构成，见 live_page 空态）。构成与 active 条目
+  /// 不一致时已在冷启动校验中整体清空，不会走到这里误显。
+  bool get showLivePill => hasLive || hasKnownLiveComposition;
 
   /// 频道列表内存缓存：key = 列表地址，值 = 解析结果。
   final Map<String, List<LiveChannel>> _channelCache =
@@ -77,9 +188,13 @@ class LiveRegistry extends ChangeNotifier {
         if (rawNames is List)
           for (final n in rawNames) n.toString(),
       ];
+      // R55：构成快照还原（R54 老数据无此字段 → null 未知）。
+      _composition = SourceComposition.fromJson(decoded['composition']);
       AppLogger.instance.info(
         '直播构成已恢复[stage=live-restore] entry=$_entryName '
-        'sources=${_sources.length} jarLive=$_jarLiveCount',
+        'entryId=$_entryId sources=${_sources.length} '
+        'jarLive=$_jarLiveCount '
+        'composition=${_composition?.summary ?? '未知（无缓存）'}',
         screen: '直播',
         operation: 'restore',
       );
@@ -92,11 +207,15 @@ class LiveRegistry extends ChangeNotifier {
 
   /// 换源成功后整体替换直播构成并持久化。[extraWorkerIds] 为本次
   /// 子集部署的 JS 站 Worker（无则空）；旧 Worker 在此卸载。
+  /// R55：[composition] 为本次构建的构成快照；不传即清空旧
+  /// 快照——旧构成属于上一个条目，绝不残留冒充新源（各换源
+  /// 路径现都传入自己的真实构成，见 source_swapper/main）。
   Future<void> replaceForEntry({
     required String entryId,
     required String entryName,
     required LiveExtract extract,
     List<String> extraWorkerIds = const <String>[],
+    SourceComposition? composition,
   }) async {
     final oldWorkers = _extraWorkerIds;
     _entryId = entryId;
@@ -105,15 +224,17 @@ class LiveRegistry extends ChangeNotifier {
     _jarLiveCount = extract.jarLiveCount;
     _jarLiveNames = extract.jarLiveNames;
     _extraWorkerIds = extraWorkerIds;
+    _composition = composition;
     _channelCache.clear();
     notifyListeners();
     AppLogger.instance.info(
-      '直播构成已更新[stage=live] entry=$entryName '
+      '直播构成已更新[stage=live] entry=$entryName entryId=$entryId '
       'sources=${_sources.length} '
       'names=${_sources.map((s) => s.name).join('/')} '
       'jarLive=$_jarLiveCount'
       '${_jarLiveNames.isEmpty ? '' : '(${_jarLiveNames.join('/')})'} '
-      'jsWorkers=${extraWorkerIds.length}',
+      'jsWorkers=${extraWorkerIds.length} '
+      'composition=${composition?.summary ?? '未知'}',
       screen: '直播',
       operation: 'replace',
     );
@@ -121,6 +242,57 @@ class LiveRegistry extends ChangeNotifier {
       if (!extraWorkerIds.contains(id)) {
         await AppRuntime.instance.manager.unloadExtraWorker(id);
       }
+    }
+    await _persist();
+  }
+
+  /// R55：冷启动校验——持久化构成所属条目与当前 active 条目
+  /// 不一致时整体失效清空（内存 + 落盘 + 卸载子集 Worker），
+  /// 首页胶囊不误显旧源直播。二选一口径选「清空」而非仅标记
+  /// 未知：sources 本身就是旧源的，留着只会误导；构成缓存
+  /// 保底（showLivePill）只对同条目有效。构成为空（从未换源）
+  /// 或一致时无操作。返回是否发生了失效清空。
+  Future<bool> invalidateIfMismatch(String activeEntryId) async {
+    if (_entryId.isEmpty || _entryId == activeEntryId) return false;
+    AppLogger.instance.warn(
+      '直播构成与当前源不一致，已失效清空[stage=live-mismatch] '
+      'registryEntry=$_entryName($_entryId) activeEntryId=$activeEntryId '
+      'sources=${_sources.length} '
+      'composition=${_composition?.summary ?? '未知'}',
+      screen: '直播',
+      operation: 'validate',
+    );
+    await _clearAll();
+    return true;
+  }
+
+  /// R55：删除条目时若删的正是构成所属条目，清空构成（资源页
+  /// 删除处调用），不留已删源的直播入口/构成缓存。
+  Future<void> clearForDeletedEntry(String deletedEntryId) async {
+    if (_entryId.isEmpty || _entryId != deletedEntryId) return;
+    AppLogger.instance.info(
+      '已删条目为直播构成所属源，清空构成[stage=live-delete] '
+      'entry=$_entryName($_entryId)',
+      screen: '直播',
+      operation: 'delete',
+    );
+    await _clearAll();
+  }
+
+  /// 整体清空构成（内存 + 落盘 + 卸载子集 JS Worker）。
+  Future<void> _clearAll() async {
+    final oldWorkers = _extraWorkerIds;
+    _entryId = '';
+    _entryName = '';
+    _sources = const <LiveSourceEntry>[];
+    _jarLiveCount = 0;
+    _jarLiveNames = const <String>[];
+    _extraWorkerIds = const <String>[];
+    _composition = null;
+    _channelCache.clear();
+    notifyListeners();
+    for (final id in oldWorkers) {
+      await AppRuntime.instance.manager.unloadExtraWorker(id);
     }
     await _persist();
   }
@@ -136,6 +308,9 @@ class LiveRegistry extends ChangeNotifier {
           'sources': _sources.map((s) => s.toJson()).toList(),
           'jarLiveCount': _jarLiveCount,
           'jarLiveNames': _jarLiveNames,
+          // R55：构成快照同 JSON 落盘（无快照时不写字段，
+          // 老版本读到多出的键自动忽略，双向兼容）。
+          if (_composition != null) 'composition': _composition!.toJson(),
         }),
       );
     } catch (e) {
