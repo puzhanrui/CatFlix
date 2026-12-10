@@ -486,6 +486,22 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
       }
     }
   };
+  // R62 页面取证补齐：vvee 页用 fm.pan.play({diskType,
+  // url,password,title}) 播盘搜结果，转发既有 play 通道
+  // （Dart 侧按网盘链接走 push 解析）；fm.pan.check 无
+  // 后端故不提供，页面 canCheckPanLinks 自行判 false。
+  // fm.ui/config/site/history 给诚实空值，避免页面
+  // TypeError 中断初始化（driveCheck=false、key=''）。
+  fm.pan = {
+    play: function () { send('play', Array.prototype.slice.call(arguments)); return Promise.resolve(true); }
+  };
+  fm.ui = {
+    getViewport: function () { return Promise.resolve({ chromeMode: '' }); },
+    setChrome: function () { return Promise.resolve(true); }
+  };
+  fm.config = function () { return Promise.resolve({ driveCheck: false }); };
+  fm.site = function () { return Promise.resolve({ key: '' }); };
+  fm.history = function () { return Promise.resolve([]); };
   fm.cache.delete = fm.cache.remove;
   fm.getCache = fm.cache.get;
   fm.setCache = fm.cache.set;
@@ -880,6 +896,15 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
     }
     final method =
         (options['method'] ?? 'GET').toString().trim().toUpperCase();
+    // R62 页面取证（vvee 单文件页 panFetch）：传
+    // responseType:'json' 时页面 return res.body 后直接
+    // 读 body.data.merged_by_type，预期 body 为已解析
+    // 对象；传 'text' 时页面自行 JSON.parse(body)。
+    // 此前桥忽略 responseType、body 恒回字符串，
+    // body.data 恒 undefined → 盘搜恒 0 条（真机实证：
+    // 200/apiCode=0/dataKeys=2 仍显示暂无资源）。
+    final responseType =
+        (options['responseType'] ?? '').toString().trim().toLowerCase();
     final headers = _headersFrom(options['headers'] ?? options['header']);
     // R59 别名兼容：params/query 对象合并进 query（部分页面
     // 如此传盘搜关键词）；json 对象作为 JSON body。
@@ -1108,7 +1133,7 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
                   : data is String
                       ? 'dataStrLen=${data.length}'
                       : 'dataType=${data.runtimeType}';
-          panDiag = ' apiCode=${parsedJson['code']} $dataDesc'
+          panDiag = ' apiCode=${parsedJson['code']} $dataDesc respType=$responseType'
               ' bodyKind=$bodyKind reqBodyBytes=$bodyBytesLen'
               ' ctPresent=$ctPresent';
         } else if (isPan) {
@@ -1198,6 +1223,14 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
               .join('-');
           headersOut.putIfAbsent(titled, () => v);
         });
+        // R62：responseType=json 且解析成功时 body/data
+        // 回解析对象（页面预期）；其余情况 body 恒原文
+        // 字符串。text/content/responseText 恒原文，
+        // json/result 恒解析对象，别名兼容不破坏。
+        final bodyOut =
+            (responseType == 'json' && parsedJson != null)
+                ? parsedJson
+                : text;
         return <String, dynamic>{
           'ok': resp.statusCode >= 200 && resp.statusCode < 300,
           'status': resp.statusCode,
@@ -1205,8 +1238,8 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
           'code': resp.statusCode,
           'headers': headersOut,
           'header': headersOut,
-          'body': text,
-          'data': text,
+          'body': bodyOut,
+          'data': bodyOut,
           'text': text,
           'content': text,
           'responseText': text,
