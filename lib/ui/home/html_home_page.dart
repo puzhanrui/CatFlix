@@ -411,7 +411,7 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
       attempt = 20000;
     } else {
       if (t <= 120) t = t * 1000;
-      attempt = Math.max(15000, Math.min(60000, t));
+      attempt = Math.max(25000, Math.min(60000, t));
     }
     return attempt * 2 + 10000;
   }
@@ -891,8 +891,29 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
           e.key.toString(): e.value?.toString() ?? '',
       });
     }
-    final rawBody = options['body'] ?? options['data'] ?? options['json'];
+    // R61 请求体形态：body/data/json/form 四键分开认。
+    // FongMi 系页面常见传法：body=JSON 字符串、data=表单
+    // 对象、form=表单对象、json=JSON 对象。R60 把 data
+    // 对象一律 jsonEncode+application/json，盘搜后端按
+    // 表单解析即 400/空回（真机 400 bytes~253 实证）。
+    // 规则：form/data 对象且页面未给 Content-Type →
+    // application/x-www-form-urlencoded 编码；json/body
+    // 对象 → JSON；字符串 body 未给 Content-Type 时按
+    // 形态推断（{/[/ 开头→JSON，k=v& 形态→表单），
+    // 避免 http 包 body setter 默认 text/plain 把 JSON/
+    // 表单体打成服务端不认的形态。
+    final bodyKey = options.containsKey('body')
+        ? 'body'
+        : options.containsKey('data')
+            ? 'data'
+            : options.containsKey('form')
+                ? 'form'
+                : options.containsKey('json')
+                    ? 'json'
+                    : '';
+    final rawBody = bodyKey.isEmpty ? null : options[bodyKey];
     String? body;
+    var bodyKind = 'none';
     if (rawBody != null) {
       if ((method == 'GET' || method == 'HEAD') && rawBody is Map) {
         // GET 的 data 对象按 query 参数合并（部分 fm 实现
@@ -903,13 +924,55 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
             e.key.toString(): e.value?.toString() ?? '',
         };
         uri = uri.replace(queryParameters: query);
+        bodyKind = 'query-map';
+      } else if (rawBody is Map || rawBody is List) {
+        String? ct;
+        for (final e in headers.entries) {
+          if (e.key.toLowerCase() == 'content-type') {
+            ct = e.value.toLowerCase();
+            break;
+          }
+        }
+        final formLike = bodyKey == 'form' ||
+            bodyKey == 'data' ||
+            (ct != null && ct.contains('x-www-form-urlencoded'));
+        if (formLike && rawBody is Map) {
+          body = rawBody.entries
+              .map((e) =>
+                  '${Uri.encodeQueryComponent(e.key.toString())}='
+                  '${Uri.encodeQueryComponent(e.value?.toString() ?? '')}')
+              .join('&');
+          bodyKind = 'form-map';
+          if (!_hasHeader(headers, 'content-type')) {
+            headers['Content-Type'] =
+                'application/x-www-form-urlencoded; charset=utf-8';
+          }
+        } else {
+          body = jsonEncode(rawBody);
+          bodyKind = 'json-object';
+          if (!_hasHeader(headers, 'content-type')) {
+            headers['Content-Type'] = 'application/json; charset=utf-8';
+          }
+        }
       } else {
-        body = rawBody is String ? rawBody : jsonEncode(rawBody);
-        if (rawBody is! String && !_hasHeader(headers, 'content-type')) {
-          headers['Content-Type'] = 'application/json';
+        body = rawBody.toString();
+        bodyKind = 'string';
+        if (!_hasHeader(headers, 'content-type')) {
+          final t = body.trimLeft();
+          if (t.startsWith('{') || t.startsWith('[')) {
+            headers['Content-Type'] = 'application/json; charset=utf-8';
+            bodyKind = 'string-json';
+          } else if (RegExp(r'^[^=&\s]+=[^&]*(&[^=&\s]+=[^&]*)*$')
+              .hasMatch(body.trim())) {
+            headers['Content-Type'] =
+                'application/x-www-form-urlencoded; charset=utf-8';
+            bodyKind = 'string-form';
+          }
         }
       }
     }
+    final bodyBytesLen = body == null ? 0 : utf8.encode(body).length;
+    final ctPresent = _hasHeader(headers, 'content-type');
     // 浏览器 fetch 语义补头（页面显式给的优先，不覆盖）。
     if (!_hasHeader(headers, 'user-agent')) {
       headers['User-Agent'] = DoubanService.userAgent;
@@ -931,7 +994,15 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
       headers['Accept'] = '*/*';
     }
     final rawTimeout = options['timeout'];
-    final timeoutMs = _normalizeFmTimeoutMs(rawTimeout);
+    var timeoutMs = _normalizeFmTimeoutMs(rawTimeout);
+    // R61：盘搜 host 超时下限 25s（真机 18s 超时后重试
+    // 又 18s，页面「搜索中」转圈 36s+ 后判空）；盘搜
+    // POST 超时不再重试（见 catch），单次 25s 内必有
+    // 结论。JS 兜底下限同步 25s（attempt*2+10=60s），
+    // 不会先于 Dart 以 timeout resolve 吞结果。
+    if (_isPanSearchHost(uri.host) && timeoutMs < 25000) {
+      timeoutMs = 25000;
+    }
     final retryable = _fmReqRetryHosts.contains(uri.host) ||
         method == 'GET' ||
         method == 'HEAD';
@@ -975,7 +1046,9 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
           ..followRedirects = true
           ..maxRedirects = 5;
         if (body != null && method != 'GET' && method != 'HEAD') {
-          request.body = body;
+          // R61：用 bodyBytes 直发，避免 http 包 body
+          // setter 在无 Content-Type 时写入 text/plain。
+          request.bodyBytes = utf8.encode(body);
         }
         // 单 deadline 覆盖建连+响应头+body 全程（R57 是
         // 两段各一个 timeout，总时长可达 2 倍且语义含糊）。
@@ -985,7 +1058,17 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
         })()
             .timeout(Duration(milliseconds: timeoutMs));
         attemptWatch.stop();
-        var text = resp.body;
+        // R61：响应恒按 UTF-8 解码。http 包 resp.body 在
+        // Content-Type 无 charset 时按 latin1 解码，盘搜
+        // JSON 里的中文标题全变乱码，页面按片名过滤/
+        // 匹配后渲染 0 条（数据 200 回来却显示暂无资源
+        // 的头号嫌疑）。解码失败才回退 resp.body。
+        String text;
+        try {
+          text = utf8.decode(resp.bodyBytes);
+        } catch (_) {
+          text = utf8.decode(resp.bodyBytes, allowMalformed: true);
+        }
         var truncated = false;
         const maxBodyChars = 2000000;
         if (text.length > maxBodyChars) {
@@ -1012,6 +1095,26 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
                     : 'text';
         final isPan = _isPanSearchHost(uri.host);
         final reqStage = isPan ? 'html-fm-req-pan' : 'html-fm-req';
+        // R61 盘搜诊断加深：记接口 code 值与 data 形态
+        // （数组长度/对象键数/字符串长度，不记内容），
+        // 区分「接口真空回」与「有数据页面没渲染」。
+        var panDiag = '';
+        if (isPan && parsedJson is Map) {
+          final data = parsedJson['data'];
+          final dataDesc = data is List
+              ? 'dataList=${data.length}'
+              : data is Map
+                  ? 'dataKeys=${data.length}'
+                  : data is String
+                      ? 'dataStrLen=${data.length}'
+                      : 'dataType=${data.runtimeType}';
+          panDiag = ' apiCode=${parsedJson['code']} $dataDesc'
+              ' bodyKind=$bodyKind reqBodyBytes=$bodyBytesLen'
+              ' ctPresent=$ctPresent';
+        } else if (isPan) {
+          panDiag = ' bodyKind=$bodyKind reqBodyBytes=$bodyBytesLen'
+              ' ctPresent=$ctPresent';
+        }
         if (resp.statusCode >= 400) {
           // 失败行不采样：状态码+耗时+字节+形态+通道，
           // 页面拿到 body 自行处理，4xx/5xx 不重试。
@@ -1021,7 +1124,7 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
             'fm.req HTTP 失败[stage=$reqStage] host=${uri.host} '
             'method=$method status=${resp.statusCode} '
             'elapsedMs=${attemptWatch.elapsedMilliseconds} bytes=$respBytes '
-            'shape=$shape transport=$transport '
+            'shape=$shape transport=$transport$panDiag '
             'timeoutMs=$timeoutMs attempt=$attempt/$maxAttempts',
             screen: '媒体',
             operation: 'htmlSource',
@@ -1032,7 +1135,7 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
             'fm.req 盘搜响应[stage=html-fm-req-pan] host=${uri.host} '
             'method=$method status=${resp.statusCode} '
             'elapsedMs=${attemptWatch.elapsedMilliseconds} bytes=$respBytes '
-            'shape=$shape transport=$transport '
+            'shape=$shape transport=$transport$panDiag '
             'attempt=$attempt/$maxAttempts',
             screen: '媒体',
             operation: 'htmlSource',
@@ -1122,8 +1225,14 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
         final isNetwork = e is SocketException ||
             e is http.ClientException ||
             e is HandshakeException;
-        final willRetry =
-            attempt < maxAttempts && (isTimeout || isNetwork);
+        // R61：盘搜 POST 超时不重试（25s 单次结论，
+        // 避免 36s+ 转圈判空）；网络错误仍重试一次。
+        final willRetry = attempt < maxAttempts &&
+            (isNetwork ||
+                (isTimeout &&
+                    !(_isPanSearchHost(uri.host) &&
+                        method != 'GET' &&
+                        method != 'HEAD')));
         // 只记 host+状态+耗时+异常类型：http 异常文本含
         // 完整 URL（可能带签名），绝不记。R60：盘搜失败
         // 走 html-fm-req-pan stage 并记 transport；代理
