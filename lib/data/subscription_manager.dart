@@ -432,6 +432,41 @@ class SubscriptionManager extends ChangeNotifier {
     return true;
   }
 
+  /// R63：编辑条目（名称 + 地址）。返回 null = 成功，非 null =
+  /// 中文错误原因（不落盘）。地址与其它条目重复时拒绝，避免
+  /// 两张卡指向同一源后判重/激活口径混乱。地址真的变化时
+  /// 清掉旧地址的测速与站点计数缓存（卡片回「未检测/-」，
+  /// 由上层重新测速/换源回填），不拿旧数据冒充新地址的。
+  /// 本地源地址是合成标识，调用方不传新地址（传了也忽略，
+  /// 只改名），防把 local:// 入口改坏。
+  String? editEntry(String id, {required String name, String? address}) {
+    final idx = _entries.indexWhere((e) => e.id == id);
+    if (idx < 0) return '源不存在，可能已被删除';
+    final newName = name.trim();
+    if (newName.isEmpty) return '名称不能为空';
+    final entry = _entries[idx];
+    var newAddress = entry.address;
+    if (!entry.isLocal && address != null) {
+      newAddress = address.trim();
+      if (newAddress.isEmpty) return '地址不能为空';
+      if (_entries.any((e) => e.id != id && e.address == newAddress)) {
+        return '该地址已存在于源列表中';
+      }
+    }
+    final addressChanged = newAddress != entry.address;
+    entry.name = newName;
+    entry.address = newAddress;
+    if (addressChanged) {
+      entry.lastLatencyMs = null;
+      entry.latencyFailed = false;
+      entry.lastSiteCount = null;
+      entry.lastSearchableCount = null;
+    }
+    _persist();
+    notifyListeners();
+    return null;
+  }
+
   /// 更新地址。
   void updateAddress(String id, String address) {
     final idx = _entries.indexWhere((e) => e.id == id);

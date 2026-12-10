@@ -173,20 +173,25 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 跨页并发由 SourceManager.isSwapping 兜底）。
   /// R35修正：旧版 _swapTo 内部置 _swapping，抽链后改由本包装负责，
   /// 否则本页的锁与遮罩永远置不上。
-  Future<void> _startSwap(SubscriptionEntry entry) async {
-    if (_swapping) return;
+  /// R63：[force] = 编辑当前源地址后强制按新地址重新激活
+  /// （跳过下方「点当前源不做事」）；[switchToMedia] 编辑
+  /// 场景传 false，保存后停留在资源页看结果。返回是否换源
+  /// 成功，编辑失败回滚靠它。
+  Future<bool> _startSwap(SubscriptionEntry entry,
+      {bool force = false, bool switchToMedia = true}) async {
+    if (_swapping) return false;
     // R41：点当前源卡片不做事（与卡片「当前使用」标记同一真相源
     // Store.activeSourceId；旧版会重跑一次完整换源，白白转圈下载）。
     // R57 例外：当前源是 HTML 时点卡 = 回媒体页看网页整页，
     // 不是无反应。
     final storeActiveId = _store?.activeSourceId ?? '';
-    if (storeActiveId.isNotEmpty && entry.id == storeActiveId) {
+    if (!force && storeActiveId.isNotEmpty && entry.id == storeActiveId) {
       // HTML 条目须已登记整页态才算「正在看网页」；同址升级
       // 为 HTML 的当前源尚未登记，落到下方换源链登记，
       // 否则点卡只切 tab 却看不到网页。
       if (!entry.isHtml || _store?.activeHtmlEntry?.id == entry.id) {
         if (entry.isHtml) _store?.setSelectedTab('media');
-        return;
+        return true;
       }
     }
     setState(() {
@@ -197,7 +202,10 @@ class _SourcesPageState extends State<SourcesPage> {
       final ok = await _swapTo(entry);
       // R57：HTML 换源成功直接切到媒体页整页显示网页
       // （普通源保持停留在资源页的既有行为）。
-      if (ok && entry.isHtml) _store?.setSelectedTab('media');
+      if (ok && entry.isHtml && switchToMedia) {
+        _store?.setSelectedTab('media');
+      }
+      return ok;
     } finally {
       if (mounted) {
         setState(() {
@@ -713,6 +721,8 @@ class _SourcesPageState extends State<SourcesPage> {
         if (!entry.isLocal)
           const PopupMenuItem(value: 'probe', child: Text('测速')),
         const PopupMenuItem(value: 'rename', child: Text('重命名')),
+        // R63：编辑（名称 + 地址），与重命名并存不互删。
+        const PopupMenuItem(value: 'edit', child: Text('编辑')),
         PopupMenuItem(
             value: 'copy',
             child: Text(entry.isLocal ? '复制本地路径' : '复制地址')),
@@ -729,6 +739,9 @@ class _SourcesPageState extends State<SourcesPage> {
         break;
       case 'rename':
         _rename(entry);
+        break;
+      case 'edit':
+        _edit(entry);
         break;
       case 'copy':
         unawaited(_copyAddress(entry));
@@ -861,6 +874,213 @@ class _SourcesPageState extends State<SourcesPage> {
           ),
         ],
       ),
+    );
+  }
+
+  /// R63：按源类型校验编辑后的地址形态。返回 null = 通过，
+  /// 非 null = 中文错误。只拦明显形态错误（空/非 http(s)/
+  /// 后缀与类型对不上），不做网络可达性判断——那是测速与
+  /// 换源的事，离线时也应能先改好地址。
+  String? _validateEditedAddress(SubscriptionEntry entry, String address) {
+    final addr = address.trim();
+    if (addr.isEmpty) return '地址不能为空';
+    final uri = Uri.tryParse(addr);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty) {
+      return '地址不是有效的 http(s) 链接';
+    }
+    final classified = SubscriptionDescriptor.classify(addr).kind;
+    switch (entry.effectiveKind) {
+      case SubscriptionKind.md5:
+        // MD5 源地址有 .md5 与 index.js 两种登记形态，都认。
+        if (classified != SubscriptionKind.md5 &&
+            classified != SubscriptionKind.js) {
+          return 'MD5 源地址应以 .md5 或 .js 结尾';
+        }
+        break;
+      case SubscriptionKind.js:
+        if (classified != SubscriptionKind.js &&
+            classified != SubscriptionKind.md5) {
+          return 'JS 源地址应以 .js 结尾';
+        }
+        break;
+      case SubscriptionKind.py:
+        if (classified != SubscriptionKind.py) {
+          return 'PY 源地址应以 .py 结尾';
+        }
+        break;
+      case SubscriptionKind.json:
+        if (classified != SubscriptionKind.json) {
+          return 'JSON 源地址形态不对（不应是脚本/直播/网页地址）';
+        }
+        break;
+      case SubscriptionKind.live:
+        // 直播列表 .m3u/.txt；无后缀地址靠换源时内容嗅探，
+        // 与添加时口径一致放行，其余脚本形态拦下。
+        if (classified != SubscriptionKind.live &&
+            classified != SubscriptionKind.json) {
+          return '直播源地址应以 .m3u 或 .txt 结尾';
+        }
+        break;
+      case SubscriptionKind.html:
+        // HTML 网页源多为无后缀普通 URL，只拦明显是脚本/
+        // 直播文件的地址，防把类型改串。
+        if (classified == SubscriptionKind.py ||
+            classified == SubscriptionKind.md5 ||
+            classified == SubscriptionKind.js ||
+            classified == SubscriptionKind.live) {
+          return 'HTML 源地址不应是脚本/直播文件地址';
+        }
+        break;
+    }
+    return null;
+  }
+
+  /// R63：编辑源（卡片菜单「编辑」）。名称 + 地址同弹窗改，
+  /// 样式与重命名弹窗一致（暗色半透明黑 + 细亮边近似玻璃）。
+  /// 本地导入源地址是合成标识，置灰只改名并说明。保存后
+  /// 持久化 + 卡片刷新；地址变化清测速/计数缓存并重新测速；
+  /// 编辑的是当前源则提示后按新地址强制重新激活，失败回滚
+  /// 旧名称/旧地址并重新激活旧源，不留半新半旧状态。
+  /// 日志只记 host，不记完整地址（可能带签名参数）。
+  void _edit(SubscriptionEntry entry) {
+    final nameController = TextEditingController(text: entry.name);
+    final addressController = TextEditingController(text: entry.address);
+    final kindLabel =
+        SubscriptionDescriptor(kind: entry.effectiveKind).kindLabel;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+            ? Colors.black.withValues(alpha: 0.85)
+            : null,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(
+              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+        ),
+        title: Text('编辑源 · $kindLabel'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextField(
+                controller: nameController,
+                decoration: const InputDecoration(labelText: '名称'),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: addressController,
+                enabled: !entry.isLocal,
+                keyboardType: TextInputType.url,
+                autocorrect: false,
+                enableSuggestions: false,
+                maxLines: 3,
+                minLines: 1,
+                decoration: InputDecoration(
+                  labelText: '地址',
+                  helperText: entry.isLocal
+                      ? '本地导入源地址不可改，只能改名称；换文件请重新导入'
+                      : null,
+                  helperMaxLines: 2,
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          TextButton(
+            onPressed: () {
+              final newName = nameController.text.trim();
+              final newAddress = addressController.text.trim();
+              if (newName.isEmpty) {
+                showAppToast(ctx, '名称不能为空', isError: true);
+                return;
+              }
+              if (!entry.isLocal) {
+                final error = _validateEditedAddress(entry, newAddress);
+                if (error != null) {
+                  showAppToast(ctx, error, isError: true);
+                  return;
+                }
+              }
+              Navigator.pop(ctx);
+              unawaited(_applyEdit(entry, newName, newAddress));
+            },
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// R63：落盘编辑并处理当前源重新激活/失败回滚（见 [_edit]）。
+  Future<void> _applyEdit(
+      SubscriptionEntry entry, String newName, String newAddress) async {
+    final subs = _subscriptions;
+    if (subs == null) return;
+    final oldName = entry.name;
+    final oldAddress = entry.address;
+    final addressChanged = !entry.isLocal && newAddress != oldAddress;
+    // 只认运行时当前源（Store.activeSourceId，与卡片「当前
+    // 使用」同口径）；subs.activeId 冷启动默认首条，不能拿它
+    // 判断，否则编辑首条会被误当当前源强制换源。
+    final isActive = entry.id == _store?.activeSourceId;
+    final error = subs.editEntry(entry.id,
+        name: newName, address: entry.isLocal ? null : newAddress);
+    if (error != null) {
+      if (mounted) showAppToast(context, error, isError: true);
+      return;
+    }
+    AppLogger.instance.info(
+      '编辑源已保存[stage=source-edit] kind=${entry.effectiveKind.name} '
+      'host=${Uri.tryParse(entry.address)?.host ?? '-'} '
+      'addressChanged=$addressChanged active=$isActive local=${entry.isLocal}',
+      screen: '资源',
+      operation: 'editSource',
+    );
+    if (isActive) _store?.setActiveSourceName(entry.name);
+    if (mounted) setState(() {});
+    if (!addressChanged) {
+      if (mounted) showAppToast(context, '已保存');
+      return;
+    }
+    if (!isActive) {
+      if (mounted) showAppToast(context, '已保存，正在重新测速');
+      unawaited(_probeLatency(entry));
+      return;
+    }
+    // 当前源地址变了：按新地址重新激活，失败回滚旧源。
+    if (mounted) showAppToast(context, '当前源地址已更新，正在重新激活');
+    final ok = await _startSwap(entry, force: true, switchToMedia: false);
+    if (ok) {
+      if (mounted) showAppToast(context, '已按新地址重新激活');
+      return;
+    }
+    subs.editEntry(entry.id, name: oldName, address: oldAddress);
+    _store?.setActiveSourceName(oldName);
+    if (mounted) setState(() {});
+    AppLogger.instance.warn(
+      '编辑当前源重新激活失败，已回滚旧地址[stage=source-edit-rollback] '
+      'host=${Uri.tryParse(oldAddress)?.host ?? '-'}',
+      screen: '资源',
+      operation: 'editSource',
+    );
+    // 运行时可能已被失败的换源扰动，按旧地址再激活一次恢复；
+    // 这次再失败也不循环重试，toast 明示让用户点卡片换源。
+    final restored =
+        await _startSwap(entry, force: true, switchToMedia: false);
+    if (!mounted) return;
+    showAppToast(
+      context,
+      restored
+          ? '新地址激活失败，已恢复旧地址'
+          : '新地址激活失败，已恢复旧地址记录，请点卡片重新换源',
+      isError: true,
     );
   }
 
