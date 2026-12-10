@@ -68,6 +68,16 @@ class _StaleOpen implements Exception {
   const _StaleOpen();
 }
 
+/// R56：直播序列的一步（线路下标 + 内核 + 传输）。
+/// stepLabel 明示顺序：mpv-direct →（多线路逐条直连）→
+/// mpv-proxy → avplayer，日志 stage=live-transport 可查。
+typedef _LiveStep = ({
+  int lineIndex,
+  PlayKernel kernel,
+  _Transport transport,
+  String stepLabel,
+});
+
 /// 集数上下文里的一集（名称用于标题/选集面板/徽章解析，
 /// index 是线路内原始集序号，sessionKey 构造用它）。
 class EpisodeEntry {
@@ -246,6 +256,26 @@ class PlayerSession extends ChangeNotifier {
   int _urlGeneration = 0;
   _PendingFailure? _pendingFailure;
 
+  // ---- R56 直播序列状态（仅 isLive；点播梯子完全不读） ----
+  /// 同名多线路的全部线路（live_page 合并后传入）；单线路时
+  /// 只有一条。播放自动依次试，见 _runLiveSequence。
+  List<PlayResult> _liveLines = const <PlayResult>[];
+
+  /// 当前/最近成功线路下标，恢复序列从它开始直连遍。
+  int _liveLineIndex = 0;
+
+  /// 直播序列驱动代次：refresh/stop/start/手动切内核经
+  /// _invalidateRecovery 递增作废在途序列，旧序列 finally
+  /// 按 token 校验不误清新序列标志。
+  int _liveDriveGen = 0;
+  bool _liveDriving = false;
+
+  /// 首帧后很快又失败的连续次数（防「首帧→立刻断→重连」
+  /// 无限空转）：稳定播放 >30s 后失败清零，连续 >3 次直接
+  /// 给可读失败结论；手动刷新/重新点播清零。
+  int _liveFlapCount = 0;
+  DateTime? _liveFirstFrameAt;
+
   // ---- R44 首帧/停滞追踪 ----
   bool _firstFrameSeenThisOpen = false;
   Duration _progressBaseline = Duration.zero;
@@ -324,6 +354,9 @@ class PlayerSession extends ChangeNotifier {
   /// 其 finally 只在仍是当前代时才复位标志，不误清新状态。
   void _invalidateRecovery(String why) {
     _recoveryGen++;
+    // R56：手动操作同时作废在途直播序列（其 poll 按 token 退出）。
+    _liveDriveGen++;
+    _liveDriving = false;
     _recovering = false;
     _switchingKernel = false;
     _pendingFailure = null;
@@ -359,6 +392,7 @@ class PlayerSession extends ChangeNotifier {
     EpisodeContext? episodeContext,
     bool canDock = false,
     bool isLive = false,
+    List<PlayResult> liveLines = const <PlayResult>[],
     void Function(String reason)? onPlaybackFailed,
   }) {
     if (active) stop();
@@ -382,6 +416,13 @@ class PlayerSession extends ChangeNotifier {
     currentEpisodePos = episodeContext?.currentPos ?? -1;
     this.canDock = canDock;
     this.isLive = isLive;
+    // R56：直播多线路全量保存（首条即 line）；点播恒空。
+    _liveLines = isLive
+        ? (liveLines.isNotEmpty ? liveLines : <PlayResult>[line])
+        : const <PlayResult>[];
+    _liveLineIndex = 0;
+    _liveFlapCount = 0;
+    _liveFirstFrameAt = null;
     _onPlaybackFailed = onPlaybackFailed;
     final parts = sessionKey.split('::');
     ownerKey = parts.length >= 2 ? '${parts[0]}::${parts[1]}' : sessionKey;
@@ -539,6 +580,7 @@ class PlayerSession extends ChangeNotifier {
     if (_firstFrameSeenThisOpen || frameKernel != kernel) return;
     if (_armedAttemptSeq != _attemptSeq) return;
     _firstFrameSeenThisOpen = true;
+    if (isLive) _liveFirstFrameAt = DateTime.now();
     _progressBaseline = pos;
     _lastAdvancePos = pos;
     _lastAdvanceAt = DateTime.now();
@@ -628,6 +670,26 @@ class PlayerSession extends ChangeNotifier {
             PlaySettings.instance.kernel, '[stage=prepare-empty] 播放地址为空');
         return;
       }
+      // R56：直播走专用序列（MPV 直连优先→代理→AVPlayer，
+      // 多线路依次试，总预算 ~30s），不进点播 90s 恢复梯子；
+      // kernelOverride 仅手动切内核时有值，表示首步优先该内核。
+      if (isLive) {
+        await _runLiveSequence(why: 'open', preferredKernel: kernelOverride);
+        if (session != _sessionSeq || gen != _gen || !active) return;
+        // 序列成功收尾与本函数 finally 之间到达的失败会挂起
+        // 为 pending（_opening 仍 true），取走续跑恢复序列，
+        // 不让它无人处理。
+        if (error == null) {
+          final pending = _takePendingFailure(_attemptSeq);
+          if (pending != null) {
+            await _runRecovery(
+                reason: pending.reason,
+                pos: pending.pos,
+                failed: pending.kernel);
+          }
+        }
+        return;
+      }
       // R54：直播不读续播位置（重连/刷新回到直播边缘）。
       final resume = isLive
           ? Duration.zero
@@ -710,8 +772,12 @@ class PlayerSession extends ChangeNotifier {
     required bool forcePrepare,
     required int session,
     required int gen,
+    int? attemptSeq,
   }) async {
-    final seq = ++_attemptSeq;
+    // R56：直播序列预分配 seq（等待首帧/挂起失败都按它对齐，
+    // 步超时放弃本尝试后，迟到结果按 seq 被取代识别丢弃）；
+    // 点播不传，行为不变。
+    final seq = attemptSeq ?? ++_attemptSeq;
     final mpv = _mpv;
     final av = _av;
     final safety = _safety;
@@ -736,7 +802,9 @@ class PlayerSession extends ChangeNotifier {
       _bounded('mpv-stop', mpv.stop(), AppConfig.playKernelStopTimeout),
       _bounded('avplayer-stop', av.stop(), AppConfig.playKernelStopTimeout),
     ]);
-    if (stale()) throw const _StaleOpen();
+    // R56：seq 被取代 = 直播序列已放弃本步进入下一步，静默丢弃
+    // （点播尝试串行执行，seq 恒为当前，不受影响）。
+    if (stale() || seq != _attemptSeq) throw const _StaleOpen();
     final line = _line;
     if (line == null || line.url.isEmpty) {
       throw '[stage=prepare-empty] 播放地址为空';
@@ -748,14 +816,23 @@ class PlayerSession extends ChangeNotifier {
         _preparedPlay == null ||
         _preparedTransport != transport) {
       try {
+        final PreparedPlay result;
         if (transport == _Transport.file) {
-          _preparedPlay = PreparedPlay(url: line.url);
+          result = PreparedPlay(url: line.url);
         } else {
-          _preparedPlay = await CatBridge.instance
+          result = await CatBridge.instance
               .prepare(line.url, line.headers,
                   forceDirect: transport == _Transport.direct)
-              .timeout(const Duration(seconds: 10));
+              // R56：直播 prepare 上限 5s（计入单步预算，防一步
+              // 准备就吃掉大半总预算）；点播保持 10s。
+              .timeout(Duration(seconds: isLive ? 5 : 10));
         }
+        // R56：被取代的迟到 prepare 不得覆盖下一步的
+        // _preparedPlay（下一步打开读的是它）。
+        if (stale() || seq != _attemptSeq) throw const _StaleOpen();
+        _preparedPlay = result;
+      } on _StaleOpen {
+        rethrow;
       } catch (e) {
         throw '[stage=prepare] 播放地址准备失败 '
             'transport=${transport.label}：${_sanitizeReason(e.toString())}';
@@ -776,7 +853,7 @@ class PlayerSession extends ChangeNotifier {
             operation: 'playback');
       }
     }
-    if (stale()) throw const _StaleOpen();
+    if (stale() || seq != _attemptSeq) throw const _StaleOpen();
     final prepared = _preparedPlay!;
     final preparedUri = Uri.tryParse(prepared.url);
     AppLogger.instance.info(
@@ -812,6 +889,8 @@ class PlayerSession extends ChangeNotifier {
     required int session,
     required int gen,
   }) async {
+    // R56：已被直播序列下一步取代的尝试不再打开内核。
+    if (seq != _attemptSeq) throw const _StaleOpen();
     kernel = targetKernel;
     _currentStartAt = startAt;
     position = startAt;
@@ -877,6 +956,10 @@ class PlayerSession extends ChangeNotifier {
             'elapsed=${DateTime.now().difference(openStartedAt).inMilliseconds}ms '
             '未完成 open');
       });
+      // R56：本步已被直播序列放弃（seq 被取代）：下一步已接管
+      // 内核，迟到 open 只静默返回，绝不停内核/改状态——停的
+      // 会是下一步正在播的流。控制器自身 generation 亦已隔离。
+      if (seq != _attemptSeq) return;
       if (stale()) {
         await _bounded(
             'mpv-stop', mpv.stop(), AppConfig.playKernelStopTimeout);
@@ -899,6 +982,8 @@ class PlayerSession extends ChangeNotifier {
       // AVPlayer 看门狗在控制器内部 open 入口布防（先于释放旧
       // controller），预算基准同样传 kernel-open 时刻。
       await av.open(prepared, startAt: startAt, openStartedAt: openStartedAt);
+      // R56：同 MPV 分支，被取代的迟到 initialize 静默返回。
+      if (seq != _attemptSeq) return;
       if (stale()) {
         await _bounded(
             'avplayer-stop', av.stop(), AppConfig.playKernelStopTimeout);
@@ -946,7 +1031,13 @@ class PlayerSession extends ChangeNotifier {
     _switchingKernel = false;
     _pendingFailure = null;
     _prepared = false;
-    error = '播放失败：$clean';
+    // R56：直播错误层给可读归类 + 换频道/线路提示（原文
+    // stage/诊断词仍在上方日志；归类不了时 _classifyLiveError
+    // 带脱敏原文）。点播文案不变。
+    error = isLive
+        ? '直播播放失败：${_classifyLiveError(clean)}。'
+            '换个频道/线路试试，或点重试。'
+        : '播放失败：$clean';
     phase = PlayerPhase.error;
     notifyListeners();
     final mpv = _mpv;
@@ -999,6 +1090,364 @@ class PlayerSession extends ChangeNotifier {
     await _runRecovery(reason: reason, pos: pos, failed: failed);
   }
 
+  /// R56 直播专用播放序列（点播梯子不走这里）。
+  ///
+  /// 证据与诊断：R54 虎牙频道经本地 Swift 代理拉 ottiptv.cc
+  /// 多次 502 err=-1022/-1200，偶有首帧成功。Info.plist 已
+  /// NSAllowsArbitraryLoads=true，ATS 不是病因、改 ATS 修不
+  /// 了；-1200 是 TLS/证书类错误、-1022 是安全连接被拒，
+  /// 都发生在 URLSession 代理这一跳（代理上游拉流失败回
+  /// 502）。故直播优先 MPV 直连：mpv/ffmpeg 自有网络栈绕开
+  /// URLSession 代理，频道 headers 经 prepare(forceDirect)
+  /// 原样透传到 Media httpHeaders；直连失败再试 MPV 代理
+  /// （代理能注入头/改写分片，某些源只认它），最后 AVPlayer
+  /// 代理兜底。
+  ///
+  /// 顺序与预算（总 ~30s 给结论，不空转 90s 梯子）：
+  /// - 单线路：mpv-direct → mpv-proxy → avplayer，每步等
+  ///   首帧上限 ~10s（stop/prepare/open 耗时都计入）；
+  /// - 多线路：先逐条 mpv-direct（每条上限按 18s/条数收，
+  ///   3~8s），全失败再对当前/首条线路试 mpv-proxy、
+  ///   avplayer——不做线路×传输全组合，避免组合爆炸；
+  ///   一次序列最多试 6 条线路，超出日志明示跳过；
+  /// - 手动切内核（preferredKernel=avplayer）时 AV 步提前
+  ///   到首位，其余顺序不变，失败仍自动续试；
+  /// - rtmp/rtsp 只走 MPV 直连（代理/AV 不支持，跳过明示）；
+  ///   AV 格式判定不适合时跳过 AV 步（复用点播判定）。
+  /// 成功判据是首帧（位置真实推进），不是 open 返回；步
+  /// 超时放弃的尝试迟到结果按 seq 隔离丢弃。有限 duration
+  /// 的 MV 类频道首帧判据与直播一致，不因时长有限误判。
+  Future<void> _runLiveSequence({
+    required String why,
+    PlayKernel? preferredKernel,
+    String? initialReason,
+  }) async {
+    if (!active || error != null) return;
+    if (_liveDriving) {
+      AppLogger.instance.info(
+          '[stage=live-transport-busy] 直播序列进行中，忽略并发进入 why=$why',
+          screen: '播放',
+          operation: 'live');
+      return;
+    }
+    final session = _sessionSeq;
+    final gen = _gen;
+    final token = ++_liveDriveGen;
+    bool stale() =>
+        token != _liveDriveGen ||
+        session != _sessionSeq ||
+        gen != _gen ||
+        !active;
+    _liveDriving = true;
+    _recovering = true;
+    _switchingKernel = true;
+    final sequenceStart = DateTime.now();
+    const totalBudget = Duration(seconds: 30);
+    final deadline = sequenceStart.add(totalBudget);
+    // 借用恢复记账字段给 _finalizeFailure 日志（attempts/
+    // tried/windowElapsed 语义一致），首帧后推进 >5s 由
+    // _onPosition 既有逻辑清空。
+    _recoveryWindowStart = sequenceStart;
+    _recoveryAttempts = 0;
+    _recoveryTriedLabels.clear();
+    var lastReason = initialReason ?? '[stage=live] 无可用线路';
+    var lastKernel = kernel;
+    var toasted = false;
+    try {
+      final allLines = _liveLines.isNotEmpty
+          ? _liveLines
+          : (_line == null ? const <PlayResult>[] : <PlayResult>[_line!]);
+      if (allLines.isEmpty || allLines.every((l) => l.url.isEmpty)) {
+        _finalizeFailure(
+            PlayKernel.mpv, '[stage=prepare-empty] 播放地址为空');
+        return;
+      }
+      final lines = allLines.take(6).toList();
+      if (allLines.length > lines.length) {
+        AppLogger.instance.warn(
+            '[stage=live-transport] 线路共 ${allLines.length} 条，'
+            '本次序列只试前 ${lines.length} 条（总预算 ${totalBudget.inSeconds}s）',
+            screen: '播放',
+            operation: 'live');
+      }
+      final steps = _buildLiveSteps(lines, preferredKernel);
+      AppLogger.instance.info(
+          '[stage=live-transport] why=$why lines=${lines.length} '
+          'steps=${steps.map((s) => 'L${s.lineIndex + 1}:${s.stepLabel}').join('>')} '
+          'totalBudget=${totalBudget.inSeconds}s',
+          screen: '播放',
+          operation: 'live');
+      for (var stepPos = 0; stepPos < steps.length; stepPos++) {
+        if (stale() || error != null) return;
+        final step = steps[stepPos];
+        final line = lines[step.lineIndex];
+        final scheme = Uri.tryParse(line.url)?.scheme.toLowerCase() ?? '';
+        final isHttp = scheme == 'http' || scheme == 'https';
+        if (!isHttp && step.transport != _Transport.direct) {
+          AppLogger.instance.info(
+              '[stage=live-transport-skip] step=${step.stepLabel} '
+              'line=${step.lineIndex + 1}/${lines.length} scheme=$scheme '
+              '非 http(s)，代理/AV 不支持，跳过',
+              screen: '播放',
+              operation: 'live');
+          continue;
+        }
+        _line = line;
+        _liveLineIndex = step.lineIndex;
+        if (step.kernel == PlayKernel.avplayer &&
+            !_avSuitabilityAllows(PlayKernel.avplayer)) {
+          AppLogger.instance.info(
+              '[stage=live-transport-skip] step=avplayer '
+              'line=${step.lineIndex + 1}/${lines.length} 格式不适合 AVPlayer，跳过',
+              screen: '播放',
+              operation: 'live');
+          continue;
+        }
+        final remaining = deadline.difference(DateTime.now());
+        if (remaining <= Duration.zero) {
+          lastReason =
+              '[stage=live-deadline] 直播总预算 ${totalBudget.inSeconds}s 已用完';
+          break;
+        }
+        final cap = _liveStepCap(step, lines.length, remaining);
+        _recoveryAttempts++;
+        _recoveryTriedLabels
+            .add('L${step.lineIndex + 1}:${step.stepLabel}');
+        AppLogger.instance.info(
+            '[stage=live-transport] step=${step.stepLabel} '
+            'line=${step.lineIndex + 1}/${lines.length} '
+            'kernel=${step.kernel.label} transport=${step.transport.label} '
+            'host=${Uri.tryParse(line.url)?.host ?? '?'} '
+            'cap=${cap.inMilliseconds}ms '
+            'remaining=${remaining.inMilliseconds}ms '
+            'headerKeys=${line.headers.keys.join(',')}',
+            screen: '播放',
+            operation: 'live');
+        _preparedPlay = null;
+        _urlGeneration++;
+        _prepared = false;
+        phase = PlayerPhase.loading;
+        notifyListeners();
+        final seq = ++_attemptSeq;
+        final attemptStart = DateTime.now();
+        final attemptDeadline = attemptStart.add(cap);
+        Object? attemptError;
+        var stepDecided = false;
+        final attemptFuture = _attemptOpen(
+          target: step.kernel,
+          startAt: Duration.zero,
+          transport: step.transport,
+          forcePrepare: true,
+          session: session,
+          gen: gen,
+          attemptSeq: seq,
+        );
+        // 迟到结果必须有 handler 兜底，否则步超时放弃后
+        // open 的迟到抛错会成 unhandled async error。
+        unawaited(attemptFuture.then((_) {
+          if (stepDecided) {
+            AppLogger.instance.info(
+                '[stage=live-attempt-late] step=${step.stepLabel} '
+                'line=${step.lineIndex + 1} 迟到 open 返回，已丢弃',
+                screen: '播放',
+                operation: 'live');
+          }
+        }, onError: (Object e) {
+          attemptError = e;
+          if (stepDecided) {
+            AppLogger.instance.info(
+                '[stage=live-attempt-late] step=${step.stepLabel} '
+                'line=${step.lineIndex + 1} 迟到 open 失败，已丢弃：'
+                '${_sanitizeReason(e.toString())}',
+                screen: '播放',
+                operation: 'live');
+          }
+        }));
+        String? failure;
+        while (true) {
+          if (stale() || error != null) return;
+          final pending = _takePendingFailure(seq);
+          if (pending != null) {
+            failure = pending.reason;
+            lastKernel = pending.kernel;
+            break;
+          }
+          if (_firstFrameSeenThisOpen && _armedAttemptSeq == seq) {
+            break;
+          }
+          final err = attemptError;
+          if (err != null) {
+            if (err is _StaleOpen) return;
+            failure = err.toString();
+            lastKernel = step.kernel;
+            break;
+          }
+          if (!DateTime.now().isBefore(attemptDeadline)) {
+            failure = '[stage=live-step-timeout] step=${step.stepLabel} '
+                'line=${step.lineIndex + 1} ${cap.inSeconds}s 无首帧 '
+                'host=${Uri.tryParse(line.url)?.host ?? '?'}';
+            lastKernel = step.kernel;
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+        }
+        stepDecided = true;
+        if (failure == null) {
+          // 首帧已确认即视为打开成功：open future 可能迟于
+          // 首帧返回（甚至迟到超时抛错），不能让 _prepared/
+          // phase 卡在 loading；迟到结果由上方 handler 兜底。
+          _prepared = true;
+          if (error == null) phase = PlayerPhase.playing;
+          notifyListeners();
+          AppLogger.instance.info(
+              '[stage=live-transport-ok] step=${step.stepLabel} '
+              'line=${step.lineIndex + 1}/${lines.length} '
+              'elapsed=${DateTime.now().difference(sequenceStart).inMilliseconds}ms '
+              'duration=${duration.inMilliseconds}ms',
+              screen: '播放',
+              operation: 'live');
+          return;
+        }
+        lastReason = failure;
+        AppLogger.instance.warn(
+            '[stage=live-transport-failed] step=${step.stepLabel} '
+            'line=${step.lineIndex + 1}/${lines.length} '
+            'elapsed=${DateTime.now().difference(attemptStart).inMilliseconds}ms '
+            'classified=${_classifyLiveError(_sanitizeReason(failure))} '
+            'reason=${_sanitizeReason(failure)}',
+            screen: '播放',
+            operation: 'live');
+        if (!toasted && stepPos < steps.length - 1) {
+          toasted = true;
+          _toast(lines.length > 1 ? '直播连接失败，正在换线路…' : '直播连接失败，正在换传输方式…');
+        }
+      }
+      if (stale() || error != null) return;
+      _finalizeFailure(lastKernel, lastReason);
+    } finally {
+      if (token == _liveDriveGen) {
+        _liveDriving = false;
+        _recovering = false;
+        _switchingKernel = false;
+      }
+    }
+  }
+
+  /// R56：直播步序构建。直连遍从当前/最近成功线路开始，
+  /// 其余线路按原序；代理/AV 只试当前线路（防组合爆炸）。
+  List<_LiveStep> _buildLiveSteps(
+      List<PlayResult> lines, PlayKernel? preferredKernel) {
+    final current = _liveLineIndex.clamp(0, lines.length - 1).toInt();
+    final directOrder = <int>[
+      current,
+      for (var i = 0; i < lines.length; i++)
+        if (i != current) i,
+    ];
+    final directSteps = <_LiveStep>[
+      for (final i in directOrder)
+        (
+          lineIndex: i,
+          kernel: PlayKernel.mpv,
+          transport: _Transport.direct,
+          stepLabel: 'mpv-direct',
+        ),
+    ];
+    final proxyStep = (
+      lineIndex: current,
+      kernel: PlayKernel.mpv,
+      transport: _Transport.proxy,
+      stepLabel: 'mpv-proxy',
+    );
+    final avStep = (
+      lineIndex: current,
+      kernel: PlayKernel.avplayer,
+      transport: _Transport.proxy,
+      stepLabel: 'avplayer',
+    );
+    if (preferredKernel == PlayKernel.avplayer) {
+      return <_LiveStep>[avStep, ...directSteps, proxyStep];
+    }
+    return <_LiveStep>[...directSteps, proxyStep, avStep];
+  }
+
+  /// R56：单步等首帧上限。单线路每步 10s；多线路直连每条
+  /// 按 18s/条数收（3~8s）给代理/AV 留预算；直连步预留
+  /// 10s、代理步预留 5s 给后续步，剩余不足时吃预留也不
+  /// 跳步（总截止仍由序列 deadline 兜底）。
+  Duration _liveStepCap(_LiveStep step, int lineCount, Duration remaining) {
+    final int baseMs;
+    if (step.stepLabel == 'mpv-direct' && lineCount > 1) {
+      baseMs = (18000 ~/ lineCount).clamp(3000, 8000).toInt();
+    } else {
+      baseMs = 10000;
+    }
+    final reserveMs = switch (step.stepLabel) {
+      'mpv-direct' => 10000,
+      'mpv-proxy' => 5000,
+      _ => 0,
+    };
+    var capMs = baseMs;
+    final remainingMs = remaining.inMilliseconds;
+    if (capMs > remainingMs - reserveMs) capMs = remainingMs - reserveMs;
+    if (capMs < 2500) {
+      capMs = baseMs < remainingMs ? baseMs : remainingMs;
+    }
+    return Duration(milliseconds: capMs);
+  }
+
+  /// R56：直播失败原因归类为可读中文（输入须已脱敏）。
+  /// 归类不了诚实带原文，绝不编造原因。-1022/-1200 见
+  /// _runLiveSequence 诊断注释：ATS 已放行，不归因 ATS。
+  String _classifyLiveError(String reason) {
+    final text = reason.toLowerCase();
+    bool has(String pattern) => RegExp(pattern).hasMatch(text);
+    if (has(r'\b502\b') || text.contains('bad gateway')) {
+      return '源站网关错误（502），这条线路暂时拉不到流';
+    }
+    if (text.contains('-1200') ||
+        text.contains('ssl') ||
+        text.contains('certificate') ||
+        text.contains('tls')) {
+      return '证书/SSL 校验失败，源站安全连接异常';
+    }
+    if (text.contains('-1022')) {
+      return '安全连接被系统拒绝（-1022），源站可能要求 HTTPS 或证书异常';
+    }
+    if (has(r'\b403\b') || has(r'\b401\b')) {
+      return '源站拒绝访问（403/401），可能有防盗链或需要特定请求头';
+    }
+    if (has(r'\b404\b')) return '流地址不存在（404），频道地址可能已失效';
+    if (has(r'\b50[0-9]\b')) return '源站服务器错误（5xx），稍后再试';
+    if (text.contains('-1003') ||
+        text.contains('dns') ||
+        text.contains('host') && text.contains('not found')) {
+      return '域名解析失败，源站地址可能已失效';
+    }
+    if (text.contains('-1009') || text.contains('offline')) {
+      return '网络未连接';
+    }
+    if (text.contains('-1004') ||
+        text.contains('-1005') ||
+        text.contains('connection refused') ||
+        text.contains('connection reset')) {
+      return '连不上源站（连接被拒/被重置）';
+    }
+    if (text.contains('timeout') ||
+        text.contains('超时') ||
+        text.contains('-1001') ||
+        text.contains('无首帧')) {
+      return '连接超时，源站无响应或太慢';
+    }
+    if (text.contains('early-completed') || text.contains('stall')) {
+      return '直播流中断';
+    }
+    if (text.contains('failed to open')) {
+      return '打不开流地址（源站拒绝或地址失效）';
+    }
+    if (text.contains('prepare')) return '播放地址准备失败';
+    return '未能识别的错误：$reason';
+  }
+
   /// R44 有界自动恢复梯子。每集一个恢复窗口：自动尝试
   /// ≤[AppConfig.playRecoveryMaxAttempts]、总时长
   /// ≤[AppConfig.playRecoveryTotalTimeout]、退避首步 0.8s 其后
@@ -1023,6 +1472,29 @@ class PlayerSession extends ChangeNotifier {
           '${_sanitizeReason(reason)}',
           screen: '播放',
           operation: 'recovery');
+      return;
+    }
+    // R56：直播失败不进点播 90s 梯子，改跑直播序列
+    // （直连优先、多线路依次试、总 ~30s）。首帧后很快又
+    // 断的连续抖动有上限，防重连空转；稳定播 >30s 清零。
+    if (isLive) {
+      final firstFrameAt = _liveFirstFrameAt;
+      if (firstFrameAt != null &&
+          DateTime.now().difference(firstFrameAt) >
+              const Duration(seconds: 30)) {
+        _liveFlapCount = 0;
+      }
+      _liveFlapCount++;
+      AppLogger.instance.warn(
+          '[stage=live-recovery] flap=$_liveFlapCount/3 '
+          'reason=${_sanitizeReason(reason)}',
+          screen: '播放',
+          operation: 'live');
+      if (_liveFlapCount > 3) {
+        _finalizeFailure(failed, reason);
+        return;
+      }
+      await _runLiveSequence(why: 'recovery', initialReason: reason);
       return;
     }
     final session = _sessionSeq;
@@ -1342,19 +1814,30 @@ class PlayerSession extends ChangeNotifier {
     if (!active || error != null || _recovering || _opening) return;
     if (!_prepared || !_firstFrameSeenThisOpen || _userPaused) return;
     if (phase != PlayerPhase.playing || !buffering || _isFileLine) return;
+    // R56：有限 duration 的 MV 类直播频道接近结尾时缓冲
+    // 不是停滞故障，不触发恢复（播完走 completed 正常收尾）。
+    if (isLive &&
+        duration > Duration.zero &&
+        position >= duration - AppConfig.playEarlyCompletedMargin) {
+      return;
+    }
     final last = _lastAdvanceAt;
     if (last == null) return;
-    if (DateTime.now().difference(last) < AppConfig.playStallTimeout) return;
+    // R56：直播停滞判定缩到 10s（点播保持配置值），随后
+    // 进直播序列快速重连，不再 20s+90s 空转。
+    final stallTimeout =
+        isLive ? const Duration(seconds: 10) : AppConfig.playStallTimeout;
+    if (DateTime.now().difference(last) < stallTimeout) return;
     _lastAdvanceAt = DateTime.now();
     AppLogger.instance.warn(
         '[stage=stall-recover] kernel=${kernel.label} '
         'pos=${position.inSeconds}s duration=${duration.inSeconds}s '
         'buffered=${buffered.inSeconds}s buffering=$buffering '
-        'stall=${AppConfig.playStallTimeout.inSeconds}s',
+        'stall=${stallTimeout.inSeconds}s',
         screen: '播放',
         operation: 'recovery');
     unawaited(_handleKernelFailure(
-        '[stage=stall] 位置 ${AppConfig.playStallTimeout.inSeconds}s 不推进',
+        '[stage=stall] 位置 ${stallTimeout.inSeconds}s 不推进',
         position,
         failedKernel: kernel));
   }
@@ -1443,6 +1926,22 @@ class PlayerSession extends ChangeNotifier {
   void _onCompleted() {
     if (!active || _completedHandled || error != null) return;
     _completedHandled = true;
+    // R56：有限 duration 的 MV 类直播频道播到接近结尾是
+    // 正常播完（暂停收尾），绝不因时长有限误判失败/进恢复；
+    // 只有距结尾尚远的提前结束（下方 early）才算断流重连。
+    if (isLive &&
+        duration > Duration.zero &&
+        position >= duration - AppConfig.playEarlyCompletedMargin) {
+      AppLogger.instance.info(
+          '[stage=live-completed-finite] kernel=${kernel.label} '
+          'pos=${position.inSeconds}s duration=${duration.inSeconds}s '
+          '有限时长频道正常播完',
+          screen: '播放',
+          operation: 'playback');
+      phase = PlayerPhase.paused;
+      notifyListeners();
+      return;
+    }
     // R44 早期 EOF：时长已知且位置距结尾超过余量、且非片尾标记
     // 触发时，是流被截断（签名过期/代理断流），不切下一集，
     // 走自动恢复从 pos-2s 续播；接近结尾才正常下一集。
@@ -1584,6 +2083,13 @@ class PlayerSession extends ChangeNotifier {
         screen: '播放',
         operation: 'playback');
     _failedFired = false;
+    // R56：直播刷新 = 从直连首步重跑序列（不保位、不保
+    // 当前内核、无集数可重新解析），抖动计数清零。
+    if (isLive) {
+      _liveFlapCount = 0;
+      await _open(forcePrepare: true);
+      return;
+    }
     await _reResolveCurrent('refresh');
     if (!active) return;
     await _open(
@@ -1605,7 +2111,12 @@ class PlayerSession extends ChangeNotifier {
         screen: '播放',
         operation: 'kernel-switch');
     _failedFired = false;
-    await _open(startAtOverride: position, kernelOverride: target);
+    // R56：直播手动切内核 = 序列首步优先该内核（AV 步
+    // 提前），失败仍自动续试其余步；不保位。
+    if (isLive) _liveFlapCount = 0;
+    await _open(
+        startAtOverride: isLive ? Duration.zero : position,
+        kernelOverride: target);
   }
 
   /// 切换到集数上下文的第 pos 集。解析失败（resolver 已 toast）

@@ -995,9 +995,11 @@ class SourceSwapper {
   /// （biecuile 同样跑不了），旧版整源拒绝。但 sites[] 里可能混
   /// 有 iOS 可跑的部分，R54 起三路过滤启用：
   /// - PY 站（api 以 .py 结尾）：逐个下载+init 验活；
-  /// - 单站 JS（api 以 .js 结尾，秒看4K/红果短剧类）：形态嗅探
-  ///   后逐个部署额外 Worker 验活（猫源 bundle 形态可启用；
-  ///   drpy 规则无引擎计数过滤，见 subset_js_deployer）；
+  /// - 单站 JS（api 以 .js 结尾）：形态嗅探后逐个部署额外
+  ///   Worker 验活（猫源 bundle 形态可启用；drpy 规则无引擎
+  ///   计数过滤，见 subset_js_deployer）。秒看4K/红果短剧究竟
+  ///   是 PY/JS/jar 哪种未经真机日志证实，R56 起点名日志
+  ///   （stage=config-subset-watch）逐站定性，不预设形态；
   /// - 直播（lives[] + sites 直播条目）：登记直播构成，首页
   ///   直播胶囊进入频道列表；csp_ 直播 spider 计数过滤。
   /// csp_/jar 站、type 0/1 采集 API 站计数明示（无对应引擎，
@@ -1022,79 +1024,157 @@ class SourceSwapper {
           if (s is Map) Map<String, dynamic>.from(s),
     ];
     var jarCount = 0;
-    var jsCount = 0;
     var apiCount = 0;
     var otherCount = 0;
     var liveSiteCount = 0;
+    // R56：与 PY/JS 候选完全重复（同 key 同 api）的条目单独计数，
+    // 使 total = jar+live+py+js+api+other+dup 恒成立（旧口径
+    // 重复站会重复验活、重复启用，计数也对不上）。
+    var dupCount = 0;
     final pySites = <Site>[];
     final jsCandidates = <SubsetJsSite>[];
+    // R56：jar/api/other 只抽样站名进日志（107 站全列会刷屏）；
+    // 用户点名的站（秒看/红果）无论落哪一类都单独点名一行，
+    // 真机日志即可定性其形态，不靠猜。
+    final jarNames = <String>[];
+    final watchLines = <String>[];
+    final seenKeyApi = <String>{};
+    final seenKeys = <String>{};
     // R54：直播构成与站点分类同源提取（lives + sites 直播条目）。
     final liveExtract = extractLiveFromConfig(configJson,
         baseUrl: configUrl, localBaseDir: localBaseDir);
     for (final m in siteMaps) {
-      final api = (m['api'] ?? '').toString().trim();
+      final rawApi = (m['api'] ?? '').toString().trim();
       final type = int.tryParse((m['type'] ?? '').toString());
-      final lower = api.toLowerCase();
-      final pathPart = lower.split('?').first.split('#').first;
       final typeText = (m['type'] ?? '').toString().toLowerCase();
+      final site0 = Site.fromJson(m);
+      // R56：site api 也可能带 TVBox 的 `;md5;<hex>` 尾段
+      // （spider 字段同形态），旧版 pathPart 以 hex 结尾落
+      // other、整站漏掉；首段以 .py/.js 结尾时剥尾段再分类。
+      var api = rawApi;
+      final semi = rawApi.indexOf(';');
+      if (semi > 0) {
+        final head = rawApi.substring(0, semi).trim();
+        final headPath =
+            head.toLowerCase().split('?').first.split('#').first;
+        if (headPath.endsWith('.py') || headPath.endsWith('.js')) {
+          api = head;
+        }
+      }
+      final pathPart =
+          api.toLowerCase().split('?').first.split('#').first;
+      // 先定类再分发，点名日志与计数共用同一判定，杜绝两处漂移。
+      final String cls;
       if (api.startsWith('csp_') || pathPart.endsWith('.jar')) {
-        jarCount++;
+        cls = 'jar/csp';
       } else if (typeText.contains('live') || isLiveListUrl(api)) {
-        // 直播条目已进 liveExtract，这里只计数不重复登记站点。
-        liveSiteCount++;
+        cls = 'live';
       } else if (pathPart.endsWith('.py')) {
-        var resolved = api;
-        if (!api.startsWith('http://') && !api.startsWith('https://')) {
-          if (configUrl != null) {
-            resolved = Uri.parse(configUrl).resolve(api).toString();
-          } else if (localBaseDir != null) {
-            resolved = '$localBaseDir/${api.replaceAll('\\', '/')}';
-          }
-        }
-        final site = Site.fromJson(m);
-        pySites.add(Site(
-          key: site.key.isEmpty
-              ? 'py_${SubscriptionScriptCache.md5Hex(utf8.encode(resolved)).substring(0, 12)}'
-              : site.key,
-          name: site.name.isEmpty ? entry.name : site.name,
-          api: resolved,
-          searchable: site.searchable ?? 1,
-          type: 3,
-          ext: site.ext,
-          jar: site.jar,
-        ));
+        cls = 'py';
       } else if (pathPart.endsWith('.js')) {
-        jsCount++;
-        // R54：单站 JS 收集待部署验活（远程相对地址先 resolve，
-        // 本地相对路径留给部署器按 localBaseDir 读兄弟文件）。
-        var ref = api;
-        if (!api.startsWith('http://') &&
-            !api.startsWith('https://') &&
-            configUrl != null) {
-          ref = Uri.parse(configUrl).resolve(api).toString();
-        }
-        final site = Site.fromJson(m);
-        jsCandidates.add(SubsetJsSite(
-          site: Site(
-            key: site.key.isEmpty
-                ? 'js_${SubscriptionScriptCache.md5Hex(utf8.encode(ref)).substring(0, 12)}'
-                : site.key,
-            name: site.name.isEmpty ? entry.name : site.name,
-            api: ref,
-            searchable: site.searchable ?? 1,
-            type: 3,
-            ext: site.ext,
-            jar: site.jar,
-          ),
-          ref: ref,
-        ));
+        cls = 'js';
       } else if ((api.startsWith('http://') || api.startsWith('https://')) &&
           (type == 0 || type == 1)) {
-        apiCount++;
+        cls = 'api';
       } else {
-        otherCount++;
+        cls = 'other';
+      }
+      if (site0.name.contains('秒看') ||
+          site0.name.contains('红果') ||
+          site0.key.contains('秒看') ||
+          site0.key.contains('红果')) {
+        watchLines.add('name=${site0.name} key=${site0.key} class=$cls '
+            'type=${m['type']} apiForm=${_apiForm(api)} '
+            'ext=${site0.ext.isEmpty ? '无' : '有(${site0.ext.length}字符)'}');
+      }
+      switch (cls) {
+        case 'jar/csp':
+          jarCount++;
+          if (jarNames.length < 15) jarNames.add(site0.name);
+          break;
+        case 'live':
+          // 直播条目已进 liveExtract，这里只计数不重复登记站点。
+          liveSiteCount++;
+          break;
+        case 'py':
+          var resolved = api;
+          if (!api.startsWith('http://') && !api.startsWith('https://')) {
+            if (configUrl != null) {
+              resolved = Uri.parse(configUrl).resolve(api).toString();
+            } else if (localBaseDir != null) {
+              resolved = '$localBaseDir/${api.replaceAll('\\', '/')}';
+            }
+          }
+          var key = site0.key.isEmpty
+              ? 'py_${SubscriptionScriptCache.md5Hex(utf8.encode(resolved)).substring(0, 12)}'
+              : site0.key;
+          if (!seenKeyApi.add('$key|$resolved')) {
+            dupCount++;
+            break;
+          }
+          // 同 key 不同 api：runner 按 key 缓存实例，不改名会
+          // 串站（后 init 的覆盖先的）；加 md5 后缀保两站都可用。
+          if (!seenKeys.add(key)) {
+            key =
+                '${key}_${SubscriptionScriptCache.md5Hex(utf8.encode(resolved)).substring(0, 6)}';
+            seenKeys.add(key);
+          }
+          pySites.add(Site(
+            key: key,
+            name: site0.name.isEmpty ? entry.name : site0.name,
+            api: resolved,
+            searchable: site0.searchable ?? 1,
+            type: 3,
+            // R56：ext 相对路径（./x.json 等）按配置地址 resolve
+            // 后再透传 init；JSON/纯文本 ext 原样不动（见 helper）。
+            ext: _resolveSubsetExt(site0.ext,
+                configUrl: configUrl, localBaseDir: localBaseDir),
+            jar: site0.jar,
+          ));
+          break;
+        case 'js':
+          // R54：单站 JS 收集待部署验活（远程相对地址先 resolve，
+          // 本地相对路径留给部署器按 localBaseDir 读兄弟文件）。
+          var ref = api;
+          if (!api.startsWith('http://') &&
+              !api.startsWith('https://') &&
+              configUrl != null) {
+            ref = Uri.parse(configUrl).resolve(api).toString();
+          }
+          var jsKey = site0.key.isEmpty
+              ? 'js_${SubscriptionScriptCache.md5Hex(utf8.encode(ref)).substring(0, 12)}'
+              : site0.key;
+          if (!seenKeyApi.add('$jsKey|$ref')) {
+            dupCount++;
+            break;
+          }
+          if (!seenKeys.add(jsKey)) {
+            jsKey =
+                '${jsKey}_${SubscriptionScriptCache.md5Hex(utf8.encode(ref)).substring(0, 6)}';
+            seenKeys.add(jsKey);
+          }
+          jsCandidates.add(SubsetJsSite(
+            site: Site(
+              key: jsKey,
+              name: site0.name.isEmpty ? entry.name : site0.name,
+              api: ref,
+              searchable: site0.searchable ?? 1,
+              type: 3,
+              ext: _resolveSubsetExt(site0.ext,
+                  configUrl: configUrl, localBaseDir: localBaseDir),
+              jar: site0.jar,
+            ),
+            ref: ref,
+          ));
+          break;
+        case 'api':
+          apiCount++;
+          break;
+        default:
+          otherCount++;
       }
     }
+    final jsCount = jsCandidates.length;
     final total = siteMaps.length;
     // R55：统计日志补 entryId 与 PY/JS 候选站名（秒看4K/
     // 红果短剧是否在候选内一眼可确认）；启用结果看下方
@@ -1104,15 +1184,39 @@ class SourceSwapper {
       'entryId=${entry.id} $spiderDesc '
       'total=$total py=${pySites.length} jar/csp=$jarCount js=$jsCount '
       'api=$apiCount other=$otherCount liveSites=$liveSiteCount '
+      'dup=$dupCount '
       'liveSources=${liveExtract.sources.length} '
       'liveNames=${liveExtract.sources.map((s) => s.name).join('/')} '
       'jarLive=${liveExtract.jarLiveCount}'
       '${liveExtract.jarLiveNames.isEmpty ? '' : '(${liveExtract.jarLiveNames.join('/')})'} '
       'pyNames=${pySites.map((s) => s.name).join('/')} '
-      'jsNames=${jsCandidates.map((c) => c.site.name).join('/')}',
+      'jsNames=${jsCandidates.map((c) => c.site.name).join('/')} '
+      // R56：PY 逐站形态（站名|key|host/文件名|ext 有无），
+      // api 全文可能带签名 query，只记 host+文件名。
+      'pyDetail=[${pySites.map((s) => '${s.name}|${s.key}|${_apiForm(s.api)}|ext=${s.ext.isEmpty ? '无' : '${s.ext.length}字符'}').join('; ')}] '
+      'jarNamesSample=${jarNames.join('/')}'
+      '${jarCount > jarNames.length ? '…(共$jarCount)' : ''}',
       screen: '订阅',
       operation: 'swap',
     );
+    // R56：点名站逐行日志——秒看4K/红果短剧落 py/js/jar 哪类
+    // 一眼定性；配置里根本没有这两站时明说没有，不留悬念。
+    if (watchLines.isEmpty) {
+      AppLogger.instance.info(
+        '配置子集点名[stage=config-subset-watch] name=${entry.name} '
+        '未找到含「秒看/红果」的站点（sites 共 $total 站）',
+        screen: '订阅',
+        operation: 'swap',
+      );
+    } else {
+      for (final line in watchLines) {
+        AppLogger.instance.info(
+          '配置子集点名[stage=config-subset-watch] $line',
+          screen: '订阅',
+          operation: 'swap',
+        );
+      }
+    }
     // R55：验活（下载/init/部署 Worker）耗时较长，开始前先判
     // 一次用户是否已手动换源，省掉无谓工作；提交前再判一次。
     if (shouldAbort != null && shouldAbort()) {
@@ -1127,39 +1231,99 @@ class SourceSwapper {
     }
     final okSites = <Site>[];
     final failures = <String>[];
+    // R56：PY 失败单独计数（旧版 failures 混 PY 失败+JS drpy
+    // 过滤，出现 py=3、启用 2、验活失败 2 的对不上账）。
+    var pyFailedCount = 0;
     if (pySites.isNotEmpty) {
       setStage('python');
       final bridge = PythonBridge.instance;
       if (!await bridge.probe()) {
         // PY 运行时起不来只废 PY 一路，JS/直播照常尝试；
-        // 三路全无可用时在下方统一抛错明示。
+        // 三路全无可用时在下方统一抛错明示。失败计数按全部
+        // PY 站计（pyOk+pyFailed=py 恒成立），摘要只记一条。
+        pyFailedCount = pySites.length;
         failures.add('PY 运行时启动失败：${bridge.lastProbeDetail}');
+        AppLogger.instance.error(
+          'PY 子集验活跳过[stage=config-subset-py-failed] '
+          'category=运行时不可用 pyTotal=${pySites.length} '
+          'pyNames=${pySites.map((s) => s.name).join('/')} '
+          '${bridge.lastProbeDetail}',
+          screen: '订阅',
+          operation: 'swap',
+        );
       } else {
         final files = PyFileStore();
         try {
-      for (final site in pySites) {
-        try {
-          final path = await files.localPathForUrl(site.api);
-          final f = File(path);
-          if (!await f.exists() || await f.length() == 0) {
-            failures.add('${site.name}: 文件不存在或为空');
-            continue;
+          for (final site in pySites) {
+            // 分阶段验活，失败分类进日志：下载失败/形态不对/
+            // init超时/init抛错，真机一行定位，不再只有 $e。
+            var phase = '下载失败';
+            try {
+              final path = await files.localPathForUrl(site.api);
+              final f = File(path);
+              if (!await f.exists() || await f.length() == 0) {
+                phase = '形态不对';
+                // 空文件多半是下载落了坏缓存且永不重下；删掉
+                // pysources 缓存文件，下次换源重新下载。本地
+                // 导入文件（不在缓存目录）绝不删。
+                if (path.contains('/pysources/')) {
+                  try {
+                    await f.delete();
+                  } catch (_) {}
+                }
+                throw 'PY 文件不存在或为空（${_apiForm(site.api)}）';
+              }
+              // 200 返回 HTML（WAF/登录页）会被当 .py 缓存，
+              // init 必然语法错且永不重下；先嗅探形态并清缓存。
+              final head = await f.openRead(0, 1024).first;
+              final headText =
+                  String.fromCharCodes(head).trimLeft().toLowerCase();
+              if (headText.startsWith('<!doctype html') ||
+                  headText.startsWith('<html')) {
+                phase = '形态不对';
+                if (path.contains('/pysources/')) {
+                  try {
+                    await f.delete();
+                  } catch (_) {}
+                }
+                throw '下载到的不是 Python 源码而是 HTML 页'
+                    '（疑 WAF/登录拦截，${_apiForm(site.api)}）';
+              }
+              phase = 'init抛错';
+              try {
+                await bridge.releaseSpider(site.key);
+              } catch (_) {}
+              // ext 透传：Site.fromJson 已把字符串/JSON 对象 ext
+              // 统一成串，runner 以 init(ext) 调用蜘蛛（R28 起
+              // 即如此，R56 审计确认无丢失）。init 常联网，
+              // 桥默认 20s 对慢站偏紧，验活放宽到 40s。
+              await bridge.callSpider(
+                key: site.key,
+                path: path,
+                method: 'init',
+                ext: site.ext,
+                args: const <dynamic>[],
+                timeout: const Duration(seconds: 40),
+              );
+              okSites.add(site);
+            } catch (e) {
+              pyFailedCount++;
+              final category =
+                  (e is TimeoutException || '$e'.contains('timeout'))
+                      ? 'init超时'
+                      : phase;
+              failures.add('${site.name}: [$category] $e');
+              AppLogger.instance.error(
+                'PY 子集验活失败[stage=config-subset-py-failed] '
+                'name=${site.name} key=${site.key} '
+                'category=$category apiForm=${_apiForm(site.api)} '
+                'ext=${site.ext.isEmpty ? '无' : '${site.ext.length}字符'} '
+                '${_truncateLog('$e')}',
+                screen: '订阅',
+                operation: 'swap',
+              );
+            }
           }
-          try {
-            await bridge.releaseSpider(site.key);
-          } catch (_) {}
-          await bridge.callSpider(
-            key: site.key,
-            path: path,
-            method: 'init',
-            ext: site.ext,
-            args: const <dynamic>[],
-          );
-          okSites.add(site);
-        } catch (e) {
-          failures.add('${site.name}: $e');
-        }
-      }
         } finally {
           files.dispose();
         }
@@ -1226,15 +1390,24 @@ class SourceSwapper {
       extraWorkerIds: jsOutcome.workerIds,
       composition: composition,
     );
+    // R56 计数对账（日志字段自洽，逐项可验）：
+    // pyTotal=pyOk+pyFailed；jsTotal=jsOk+jsDrpy+jsFailed+jsSkipped；
+    // total=启用+liveSites+过滤。验活失败=pyFailed+jsFailed+jsDrpy
+    // （drpy 是形态过滤而非部署失败，单列 jsDrpy 不再混进
+    // failures 条数——旧版 py=3/启用2/验活失败2 即由此而来：
+    // 1 个 PY 真失败 + 1 个 drpy 被算成验活失败）。
     AppLogger.instance.info(
       '配置子集已启用[stage=config-subset-ok] name=${entry.name} '
-      'entryId=${entry.id} '
-      '启用=${okSites.length} pyOk=$pyOkCount '
-      'jsOk=${jsOutcome.enabled.length} jsDrpy=${jsOutcome.drpyCount} '
+      'entryId=${entry.id} total=$total '
+      '启用=${okSites.length} '
+      'pyTotal=${pySites.length} pyOk=$pyOkCount pyFailed=$pyFailedCount '
+      'jsTotal=$jsCount jsOk=${jsOutcome.enabled.length} '
+      'jsDrpy=${jsOutcome.drpyCount} '
       'jsFailed=${jsOutcome.failedCount} jsSkipped=${jsOutcome.skippedCount} '
-      'liveSources=${liveExtract.sources.length} '
-      'jarLive=${liveExtract.jarLiveCount} 过滤=$filtered '
-      '验活失败=${failures.length} '
+      'liveSources=${liveExtract.sources.length} liveSites=$liveSiteCount '
+      'jarLive=${liveExtract.jarLiveCount} dup=$dupCount 过滤=$filtered '
+      '验活失败=${pyFailedCount + jsOutcome.failedCount + jsOutcome.drpyCount} '
+      'pyOkNames=${okSites.where((s) => s.isPython).map((s) => s.name).join('/')} '
       'enabledNames=${composition.enabledNames.join('/')}',
       screen: '订阅',
       operation: 'swap',
@@ -1332,6 +1505,48 @@ class SourceSwapper {
   /// 截断只影响日志/缓存展示，不影响计数本身。
   static List<String> _capNames(Iterable<String> names) =>
       names.take(100).toList();
+
+  /// R56：api 形态摘要（日志用）：远程只记 host+文件名，
+  /// query 可能带签名绝不进日志；csp_ 类名原样；本地路径
+  /// 只记文件名。
+  static String _apiForm(String api) {
+    final a = api.trim();
+    if (a.startsWith('csp_')) return a;
+    final uri = Uri.tryParse(a);
+    if (uri != null && uri.host.isNotEmpty) {
+      final last = uri.pathSegments.isEmpty ? '' : uri.pathSegments.last;
+      return '${uri.host}/$last';
+    }
+    final parts = a.replaceAll('\\', '/').split('/');
+    return parts.isEmpty ? a : parts.last;
+  }
+
+  /// R56：子集站 ext 的相对路径 resolve。TVBox ext 形态多样：
+  /// JSON 对象串、纯文本 token、绝对 URL 都必须原样透传给
+  /// init(ext)；只有明确的相对路径引用（./ ../ / 开头）才按
+  /// 配置地址/本地目录 resolve，否则蜘蛛拿到相对路径无从
+  /// 定位。无参照（两者皆空）时原样返回。
+  static String _resolveSubsetExt(
+    String ext, {
+    String? configUrl,
+    String? localBaseDir,
+  }) {
+    final e = ext.trim();
+    if (!e.startsWith('./') && !e.startsWith('../') && !e.startsWith('/')) {
+      return ext;
+    }
+    if (configUrl != null) {
+      return Uri.parse(configUrl).resolve(e).toString();
+    }
+    if (localBaseDir != null && !e.startsWith('/')) {
+      return '$localBaseDir/${e.replaceAll('\\', '/')}';
+    }
+    return ext;
+  }
+
+  /// R56：日志长文本截断（init traceback 可能数 KB）。
+  static String _truncateLog(String s, [int max = 300]) =>
+      s.length <= max ? s : '${s.substring(0, max)}…';
 
   /// R31：把一份站点清单的计数（总数 / 可搜索数，与站点总览同
   /// 口径）记回订阅条目并持久化，供卡片在非激活态显示上次已知值。

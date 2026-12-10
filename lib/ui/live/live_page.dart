@@ -23,6 +23,8 @@ import '../player/player_page.dart';
 /// B站/YY轮播等，来自 LiveRegistry 当前构成）→ 搜索框（频道名
 /// 过滤）→ 按分组（group-title / #genre#）分节的频道行。
 /// 点频道以直链 + headers 进现有播放器（isLive 适配控件）。
+/// R56：同组同名频道合并为一行并显示线路数，全部线路交给
+/// 会话自动依次试（搜索/分组计数按合并后）。
 /// 空/失败状态诚实呈现并给重试；jar 直播被过滤时在页脚明示。
 class LivePage extends StatefulWidget {
   const LivePage({super.key, required this.store});
@@ -136,25 +138,38 @@ class _LivePageState extends State<LivePage> {
     }
   }
 
-  void _play(LiveChannel channel) {
+  /// R56：点合并频道——全部线路一并交给会话，播放时自动依次
+  /// 试（MPV 直连优先，见 PlayerSession 直播序列），坏线路
+  /// 不再需要用户返回手动点下一条。每条线路 headers = 源级
+  /// 请求头为底、频道级覆盖。
+  void _play(MergedLiveChannel channel) {
     final source = _currentSource;
-    final headers = <String, String>{
-      if (source != null) ...source.requestHeaders,
-      ...channel.headers,
-    };
+    final lines = <PlayResult>[
+      for (final line in channel.lines)
+        PlayResult(
+          url: line.url,
+          headers: <String, String>{
+            if (source != null) ...source.requestHeaders,
+            ...line.headers,
+          },
+          flag: '直播',
+        ),
+    ];
     AppLogger.instance.info(
       '直播点播[stage=live-play] source=${source?.name ?? ''} '
       'channel=${channel.name} group=${channel.group} '
-      'host=${Uri.tryParse(channel.url)?.host ?? '?'} '
-      'headerKeys=${headers.keys.join(',')}',
+      'lines=${lines.length} '
+      'hosts=${lines.map((l) => Uri.tryParse(l.url)?.host ?? '?').join(',')} '
+      'headerKeys=${lines.first.headers.keys.join(',')}',
       screen: '直播',
       operation: 'play',
     );
     final session = PlayerSession.instance;
     session.start(
-      line: PlayResult(url: channel.url, headers: headers, flag: '直播'),
+      line: lines.first,
+      liveLines: lines,
       sessionKey:
-          'live::${source?.name ?? ''}::${channel.name}::${channel.url.hashCode}',
+          'live::${source?.name ?? ''}::${channel.group}::${channel.name}',
       store: widget.store,
       title: channel.name,
       episodeName: source?.name,
@@ -365,10 +380,13 @@ class _LivePageState extends State<LivePage> {
         onAction: () => unawaited(_load(force: true)),
       );
     }
+    // R56：搜索/分组计数都按同名多线路合并后的频道算，
+    // 同一频道多条线路只占一行（行内显示线路数）。
+    final merged = mergeLiveChannels(_channels);
     final query = _query.toLowerCase();
     final filtered = query.isEmpty
-        ? _channels
-        : _channels
+        ? merged
+        : merged
             .where((c) => c.name.toLowerCase().contains(query))
             .toList();
     if (filtered.isEmpty) {
@@ -379,10 +397,10 @@ class _LivePageState extends State<LivePage> {
       );
     }
     // 按分组保序分节；无分组归「全部频道」。
-    final groups = <String, List<LiveChannel>>{};
+    final groups = <String, List<MergedLiveChannel>>{};
     for (final channel in filtered) {
       final key = channel.group.isEmpty ? '全部频道' : channel.group;
-      groups.putIfAbsent(key, () => <LiveChannel>[]).add(channel);
+      groups.putIfAbsent(key, () => <MergedLiveChannel>[]).add(channel);
     }
     final rows = <Widget>[];
     for (final entry in groups.entries) {
@@ -415,7 +433,7 @@ class _LivePageState extends State<LivePage> {
     );
   }
 
-  Widget _channelRow(LiveChannel channel) {
+  Widget _channelRow(MergedLiveChannel channel) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 3, 16, 3),
       child: GestureDetector(
@@ -437,6 +455,15 @@ class _LivePageState extends State<LivePage> {
                       const TextStyle(color: Colors.white, fontSize: 15),
                 ),
               ),
+              // R56：多线路明示条数（播放自动依次试，见 _play）。
+              if (channel.lineCount > 1) ...[
+                Text(
+                  '${channel.lineCount} 条线路',
+                  style:
+                      const TextStyle(color: Colors.white38, fontSize: 12),
+                ),
+                const SizedBox(width: 8),
+              ],
               const Icon(Icons.play_circle_fill,
                   color: AppTheme.pink, size: 24),
             ],
@@ -446,7 +473,7 @@ class _LivePageState extends State<LivePage> {
     );
   }
 
-  Widget _logo(LiveChannel channel) {
+  Widget _logo(MergedLiveChannel channel) {
     const fallback = Icon(Icons.live_tv, color: Colors.white54, size: 20);
     if (channel.logo.isEmpty ||
         !(channel.logo.startsWith('http://') ||

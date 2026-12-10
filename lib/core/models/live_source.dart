@@ -101,6 +101,68 @@ class LiveChannel {
   final Map<String, String> headers;
 }
 
+/// R56：同组同名频道合并后的一条（多线路）。
+///
+/// 直播列表里同一频道常以同名多行出现（不同 CDN/清晰度线路），
+/// 旧版逐行展示、点哪条播哪条，坏线路只能手动返回再点下一条。
+/// 合并后 UI 一条一行并显示线路数，播放时由 PlayerSession 按
+/// [lines] 顺序自动依次试（见 player_session 直播序列）。
+class MergedLiveChannel {
+  const MergedLiveChannel({
+    required this.name,
+    required this.group,
+    required this.logo,
+    required this.lines,
+  });
+
+  final String name;
+  final String group;
+
+  /// 首个非空 logo（各线路 logo 可能不一致，取先到且非空者）。
+  final String logo;
+
+  /// 去重后的线路（完全相同 URL 只留首条），顺序即列表原序。
+  final List<LiveChannel> lines;
+
+  int get lineCount => lines.length;
+  LiveChannel get first => lines.first;
+}
+
+/// R56：按「分组 + 频道名」合并多线路，保序（首次出现位置）。
+///
+/// 名称归一只做保守处理：首尾空白、连续空白折叠、大小写不敏感
+/// （英文台名 CCTV5/cctv5 同名）；不做繁简/别名猜测，不同写法
+/// 仍是不同频道，绝不误并。分组不同不合并（同名台在不同分组
+/// 语义不同）。完全相同 URL 去重（保留首条的 headers/logo）。
+List<MergedLiveChannel> mergeLiveChannels(List<LiveChannel> channels) {
+  String normalizeName(String raw) =>
+      raw.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
+  final order = <String>[];
+  final byKey = <String, List<LiveChannel>>{};
+  final seenUrls = <String, Set<String>>{};
+  for (final channel in channels) {
+    final key = '${channel.group}\u0000${normalizeName(channel.name)}';
+    final lines = byKey.putIfAbsent(key, () {
+      order.add(key);
+      return <LiveChannel>[];
+    });
+    final urls = seenUrls.putIfAbsent(key, () => <String>{});
+    if (!urls.add(channel.url)) continue;
+    lines.add(channel);
+  }
+  return <MergedLiveChannel>[
+    for (final key in order)
+      MergedLiveChannel(
+        name: byKey[key]!.first.name,
+        group: byKey[key]!.first.group,
+        logo: byKey[key]!
+            .map((c) => c.logo)
+            .firstWhere((logo) => logo.isNotEmpty, orElse: () => ''),
+        lines: List<LiveChannel>.unmodifiable(byKey[key]!),
+      ),
+  ];
+}
+
 /// 一份配置里提取出的直播构成（可用源 + 被过滤的 jar 直播计数）。
 class LiveExtract {
   const LiveExtract({
