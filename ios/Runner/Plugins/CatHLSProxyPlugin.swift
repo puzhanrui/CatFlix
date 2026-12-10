@@ -131,10 +131,14 @@ final class CatHLSProxyServer {
 
     // 旧版全局 headers 快照（无 token 时的兼容回退）。
     private var globalHeaders: [String: String] = [:]
-    // prepare 会话：token → headers，FIFO 淘汰，上限 32 个会话。
+    // prepare 会话：token → headers，LRU 淘汰。R60：fm.res
+    // 资源（图片等）也走本代理注册会话，一页可达上百次，
+    // 上限 32 会把尚未加载的资源会话与播放会话互相淘汰
+    // （淘汰后回退全局快照 = 带错 headers）；headers 本身
+    // 很小，上限抬到 256 并对相同 headers 去重共用 token。
     private var sessions: [String: [String: String]] = [:]
     private var sessionOrder: [String] = []
-    private let maxSessions = 32
+    private let maxSessions = 256
 
     // 代理日志事件 sink（Flutter EventChannel，见插件入口）。
     private var eventSink: ((String) -> Void)?
@@ -194,9 +198,21 @@ final class CatHLSProxyServer {
     }
 
     /// 为一次 prepare 注册 headers 会话，返回不透明 token。
+    /// R60 去重：相同 headers 已有会话则共用并刷新 LRU
+    /// 顺序（fm.res 同页上百次多为同一组 Referer/UA，
+    /// 不去重会瞬间占满会话表）。空 headers 也注册空会话，
+    /// 避免无 token 时回退到播放的全局快照带错 Cookie。
     private func registerSession(headers: [String: String]) -> String {
-        let token = UUID().uuidString.lowercased()
         stateLock.lock()
+        for (existing, value) in sessions where value == headers {
+            if let idx = sessionOrder.firstIndex(of: existing) {
+                sessionOrder.remove(at: idx)
+                sessionOrder.append(existing)
+            }
+            stateLock.unlock()
+            return existing
+        }
+        let token = UUID().uuidString.lowercased()
         sessions[token] = headers
         sessionOrder.append(token)
         while sessionOrder.count > maxSessions {
@@ -335,6 +351,37 @@ final class CatHLSProxyServer {
                 "transport": "proxy", "reason": "ok"]
     }
 
+    /// R60 fm.res 本地网关入口：与 prepare 同一代理承载任意
+    /// http(s) 资源 URL + headers（GET/HEAD、Range/重定向/
+    /// Content-Type 透传、trust-all），返回 127.0.0.1 代理
+    /// 地址供 WebView img/fetch 使用。差异（刻意）：
+    /// - 不刷新全局 headers 快照：fm.res 一页上百次，刷新
+    ///   会污染播放链无 token 旧 URL 的回退 headers；
+    /// - 不逐次 emitLog：Dart 侧按 host 5 秒采样记
+    ///   stage=html-fm-res，失败 reason 由 Dart 点名，
+    ///   避免 R59 的 106 行刷屏换个 stage 重演。
+    /// 失败原样返回真实 URL + reason，Dart 回退直连。
+    func proxyResource(url: String, headers: [String: String]) -> [String: Any] {
+        func direct(_ reason: String) -> [String: Any] {
+            return ["url": url, "headers": headers, "proxied": false,
+                    "transport": "direct", "reason": reason]
+        }
+        guard let real = URL(string: url), real.host != nil else {
+            return direct("invalidURL")
+        }
+        guard ["http", "https"].contains(real.scheme?.lowercased() ?? "") else {
+            return direct("unsupportedScheme")
+        }
+        startIfNeeded()
+        guard isReady else { return direct("proxyNotReady") }
+        let token = registerSession(headers: headers)
+        guard let proxied = proxyURL(for: real, token: token) else {
+            return direct("proxyNotReady")
+        }
+        return ["url": proxied.absoluteString, "headers": headers, "proxied": true,
+                "transport": "proxy", "reason": "ok"]
+    }
+
     // MARK: 监听
 
     func startIfNeeded() {
@@ -402,6 +449,22 @@ final class CatHLSProxyServer {
         let lines = text.components(separatedBy: "\r\n")
         let parts = (lines.first ?? "").split(separator: " ")
         let method = parts.first.map(String.init) ?? "-"
+        // R60 CORS 预检：WebView 里 fetch 代理 URL 且带自定义
+        // 头时先发 OPTIONS；本地网关直接应答，不打上游。
+        if method == "OPTIONS" {
+            let reqHeaders = Self.parseClientHeaders(lines)
+            var extra = ["Access-Control-Allow-Origin": "*",
+                         "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                         "Access-Control-Max-Age": "86400"]
+            if let want = reqHeaders["access-control-request-headers"] {
+                extra["Access-Control-Allow-Headers"] =
+                    Self.sanitizeHeaderValue(want)
+            } else {
+                extra["Access-Control-Allow-Headers"] = "*"
+            }
+            respondSimple(connection, status: 204, body: "", extraHeaders: extra)
+            return
+        }
         guard parts.count >= 2, method == "GET" || method == "HEAD" else {
             respondSimple(connection, status: 405, body: "method not allowed",
                           extraHeaders: ["Allow": "GET, HEAD"])
@@ -422,13 +485,25 @@ final class CatHLSProxyServer {
         var req = URLRequest(url: target.real)
         req.httpMethod = method
         req.timeoutInterval = 20   // 空闲超时，与 session 配置一致
-        // 客户端请求头先行（条件请求/协商类），蜘蛛 headers 覆盖同名
-        // （Cookie/Referer/UA 以蜘蛛为准）；Range/If-Range 是播放器
+        // 客户端请求头先行，蜘蛛 headers 覆盖同名（Cookie/
+        // Referer/UA 以蜘蛛为准）；Range/If-Range 是播放器
         // 的 seek 语义，最后原样转发、不截断、不被蜘蛛覆盖。
-        for name in ["Accept", "Accept-Language", "If-Modified-Since", "If-None-Match", "User-Agent"] {
-            if let v = clientHeaders[name.lowercased()] {
-                req.setValue(v, forHTTPHeaderField: name)
-            }
+        // R60：转发范围由固定五头扩为「除逐跳/代理专用头外
+        // 全部」——fm.res 资源在 WebView 里以 img/fetch 加载
+        // 代理 URL 时，WebKit 带的 Referer/Origin/UA 及页面
+        // fetch 自定义头需到达上游才等价于直连；播放器
+        // （AVPlayer/MPV）多带的头同理无害。Host/Connection/
+        // Content-Length/Accept-Encoding（下方强制 identity）/
+        // Range/If-Range（下方单独处理）/Access-Control-*
+        // （预检专用）不转发。
+        let skipClientHeaders: Set<String> = [
+            "host", "connection", "content-length", "accept-encoding",
+            "range", "if-range", "proxy-connection",
+        ]
+        for (name, v) in clientHeaders {
+            if skipClientHeaders.contains(name)
+                || name.hasPrefix("access-control-") { continue }
+            req.setValue(v, forHTTPHeaderField: name)
         }
         for (k, v) in spiderHeaders {
             let lower = k.lowercased()
@@ -661,6 +736,11 @@ final class CatHLSProxyServer {
         if let v = up["content-disposition"] { head += "Content-Disposition: \(v)\r\n" }
         if (300..<400).contains(ctx.status), let v = up["location"] { head += "Location: \(v)\r\n" }
         if ctx.status == 401, let v = up["www-authenticate"] { head += "WWW-Authenticate: \(v)\r\n" }
+        // R60 CORS：fm.res 代理 URL 在 WebView 里被 fetch/XHR
+        // 跨源读取时需要 ACAO（img 不需要但无害）；Expose 让
+        // 页面 JS 能读到长度/区间头。播放器忽略未知头。
+        head += "Access-Control-Allow-Origin: *\r\n"
+        head += "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type\r\n"
         head += "Cache-Control: no-store\r\n"
         if let len = playlistLength {
             head += "Content-Length: \(len)\r\n"
@@ -912,6 +992,11 @@ final class CatHLSProxyServer {
         var head = "HTTP/1.1 \(status) \(Self.reason(status))\r\n"
         for (k, v) in extraHeaders { head += "\(k): \(v)\r\n" }
         let bodyData = Data(body.utf8)
+        // R60：简单响应（400/404/405/OPTIONS 预检）也带 ACAO，
+        // 否则 WebView fetch 只能看到不透明的 CORS 失败。
+        if extraHeaders["Access-Control-Allow-Origin"] == nil {
+            head += "Access-Control-Allow-Origin: *\r\n"
+        }
         head += "Content-Type: text/plain\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n"
         var payload = Data(head.utf8); payload.append(bodyData)
         connection.send(content: payload, completion: .contentProcessed { _ in connection.cancel() })
@@ -919,6 +1004,7 @@ final class CatHLSProxyServer {
 
     private static func simpleResponse(status: Int, body: Data) -> Data {
         var head = "HTTP/1.1 \(status) \(reason(status))\r\n"
+        head += "Access-Control-Allow-Origin: *\r\n"
         head += "Content-Type: text/plain\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         var payload = Data(head.utf8); payload.append(body)
         return payload
@@ -987,6 +1073,10 @@ final class CatHLSProxyPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
             let forceDirect = args["forceDirect"] as? Bool ?? false
             result(CatHLSProxyServer.shared.prepare(url: url, headers: headers,
                                                     forceDirect: forceDirect))
+        case "proxyResource":
+            // R60 fm.res 本地网关（见 proxyResource 注释）。
+            let url = args["url"] as? String ?? ""
+            result(CatHLSProxyServer.shared.proxyResource(url: url, headers: headers))
         case "setPlaybackHeaders":
             CatHLSProxyServer.shared.setHeaders(headers)
             result(true)

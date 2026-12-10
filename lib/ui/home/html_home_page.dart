@@ -9,6 +9,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../api/douban_service.dart';
 import '../../core/app_toast.dart';
+import '../../core/channels/cat_bridge.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/models/play_result.dart';
 import '../../core/models/video_item.dart';
@@ -79,6 +80,39 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
   final Map<String, int> _fmReqWindowCounts = <String, int>{};
   final Map<String, Timer> _fmReqWindowTimers = <String, Timer>{};
 
+  /// R60 日志降噪：fm.res 同 host+结果 5 秒合并计数
+  /// （R59 一页 106 条「无本地网关」+ 130 条 window.fm
+  /// 调用行刷屏）。首条记结果（proxied/回退 reason），
+  /// 窗口结束总数 >1 记一行汇总；window.fm 通用调用行
+  /// 对 res 不再逐条记，与本行合并为一条。
+  final Map<String, int> _fmResWindowCounts = <String, int>{};
+  final Map<String, Timer> _fmResWindowTimers = <String, Timer>{};
+
+  void _noteFmRes(String host, String outcome) {
+    final key = '$host|$outcome';
+    final count = (_fmResWindowCounts[key] ?? 0) + 1;
+    _fmResWindowCounts[key] = count;
+    if (count > 1) return;
+    AppLogger.instance.info(
+      'fm.res[stage=html-fm-res] host=$host outcome=$outcome'
+      '（同 host 同结果 5 秒内后续合并计数）',
+      screen: '媒体',
+      operation: 'htmlSource',
+    );
+    _fmResWindowTimers[key] = Timer(const Duration(seconds: 5), () {
+      _fmResWindowTimers.remove(key);
+      final total = _fmResWindowCounts.remove(key) ?? 1;
+      if (total > 1) {
+        AppLogger.instance.info(
+          'fm.res 高频合并[stage=html-fm-res] host=$host outcome=$outcome '
+          'window=5s count=$total（首条已记，其余 ${total - 1} 条合并）',
+          screen: '媒体',
+          operation: 'htmlSource',
+        );
+      }
+    });
+  }
+
   @override
   void dispose() {
     for (final timer in _fmReqWindowTimers.values) {
@@ -96,6 +130,21 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
       }
     }
     _fmReqWindowCounts.clear();
+    for (final timer in _fmResWindowTimers.values) {
+      timer.cancel();
+    }
+    _fmResWindowTimers.clear();
+    for (final entry in _fmResWindowCounts.entries) {
+      if (entry.value > 1) {
+        AppLogger.instance.info(
+          'fm.res 高频合并[stage=html-fm-res] key=${entry.key} '
+          'window=5s count=${entry.value}（首条已记，其余合并；页面销毁时汇总）',
+          screen: '媒体',
+          operation: 'htmlSource',
+        );
+      }
+    }
+    _fmResWindowCounts.clear();
     super.dispose();
   }
 
@@ -374,7 +423,7 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
       setTimeout(function () {
         if (pending[id]) {
           delete pending[id];
-          resolve({ ok: false, status: 0, statusCode: 0, code: 0, headers: {}, header: {}, body: '', data: '', text: '', content: '', json: null, error: 'timeout' });
+          resolve({ ok: false, status: 0, statusCode: 0, code: 0, headers: {}, header: {}, body: '', data: '', text: '', content: '', responseText: '', json: null, result: '', statusText: '', error: 'timeout' });
         }
       }, callTimeoutMs(options));
     });
@@ -479,6 +528,9 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
     //（nostr 等轮询曾刷屏），其余方法逐条记。
     if (method == 'req') {
       _noteFmReqCall(_fmReqHost(args));
+    } else if (method == 'res') {
+      // R60：res 不记通用调用行，由 _fmRes 的采样结果行
+      // （host+outcome，5 秒合并）承载，避免双行刷屏。
     } else {
       AppLogger.instance.info(
         'window.fm 调用[stage=html-fm] method=$method '
@@ -516,7 +568,7 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
         await _resolveFm(id, result);
         break;
       case 'res':
-        await _resolveFm(id, _fmRes(args));
+        await _resolveFm(id, await _fmRes(args));
         break;
       case 'cacheSet':
         if (args.length >= 2) {
@@ -734,13 +786,24 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
   /// 采样一条（status+bytes），失败/慢成功恒记（既有）。
   static bool _isPanSearchHost(String host) {
     final h = host.toLowerCase();
+    // R60 补 woggpan/wogg 类（R59 真机盘搜后端
+    // woggpan.888484.xyz / woggpan.xxooo.cf 未被覆盖，
+    // html-fm-req-pan 零行、403 只进了通用失败行）。
     return h == 'so.252035.xyz' ||
         h.startsWith('so.') ||
         h.contains('pansou') ||
-        h.contains('pansearch');
+        h.contains('pansearch') ||
+        h.contains('woggpan') ||
+        h.startsWith('wogg.');
   }
 
   final Map<String, DateTime> _fmReqSuccessLogAt = <String, DateTime>{};
+
+  /// R60 慢成功采样：同 host 5 秒内只记首条，被省略的
+  /// 条数在下一条慢成功行里以 suppressed= 汇总（R59
+  /// s.chigua.media 慢成功 48 行逐条刷屏）。
+  final Map<String, DateTime> _fmReqSlowLogAt = <String, DateTime>{};
+  final Map<String, int> _fmReqSlowSuppressed = <String, int>{};
 
   /// JSON 顶层形态摘要（只 keys/长度，不记值）：Map 列前
   /// 12 个 key；List 记长度；其余记 non-json/empty。
@@ -784,7 +847,10 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
           'data': '',
           'text': '',
           'content': '',
+          'responseText': '',
           'json': null,
+          'result': '',
+          'statusText': '',
           'url': '',
           'error': error,
           'elapsedMs': elapsedMs,
@@ -870,13 +936,41 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
         method == 'GET' ||
         method == 'HEAD';
     final maxAttempts = retryable ? 2 : 1;
+    // R60 盘搜传输：盘搜类 GET/HEAD 先经本地网关转发
+    // （原生 URLSession + trust-all），再由 Dart http 读
+    // 127.0.0.1 响应。R59 证据：woggpan 类 Dart 直连
+    // 403（5128B）/HandshakeException，而网站直搜与
+    // 其他 APP（原生网络栈）正常——假设 Dart TLS/指纹
+    // 被盘搜后端/CDN 拒，换原生栈验证；日志 transport=
+    // 点名实际通道。网关拿不到则直连；代理通道异常时
+    // 下一次尝试切回直连（见 catch）。非盘搜 host 不
+    // 改道（s.chigua.media 等直连已证成功，只慢）。
+    // 代价：响应头只剩代理透传子集（Content-Type 等），
+    // 盘搜 JSON 不依赖 Set-Cookie 等头，可接受并明示。
+    var requestUri = uri;
+    var transport = 'direct';
+    if (_isPanSearchHost(uri.host) &&
+        (method == 'GET' || method == 'HEAD')) {
+      try {
+        final prepared = await CatBridge.instance
+            .proxyResource(uri.toString(), headers)
+            .timeout(const Duration(seconds: 3));
+        final proxyUri = Uri.tryParse(prepared.url);
+        if (prepared.proxied && proxyUri != null) {
+          requestUri = proxyUri;
+          transport = 'proxy';
+        }
+      } catch (_) {
+        // 网关不可用：保持直连，失败行 transport=direct 点名。
+      }
+    }
     final totalWatch = Stopwatch()..start();
     Object? lastError;
     for (var attempt = 1; attempt <= maxAttempts; attempt++) {
       final attemptWatch = Stopwatch()..start();
       final client = http.Client();
       try {
-        final request = http.Request(method, uri)
+        final request = http.Request(method, requestUri)
           ..headers.addAll(headers)
           ..followRedirects = true
           ..maxRedirects = 5;
@@ -899,36 +993,73 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
           truncated = true;
         }
         final respBytes = resp.bodyBytes.length;
+        // R59/R60 响应形态：body 恒为原始字符串（不双重
+        // 编码；_resolveFm 对整个结果 jsonEncode 一次、
+        // JS JSON.parse 一次，body 字段即原文）。parsedJson
+        // 为解析后对象供 r.json/r.result 读取。日志 shape=
+        // 只记形态（keys/长度/类型），不记内容。
+        Object? parsedJson;
+        try {
+          final decoded = jsonDecode(text);
+          if (decoded is Map || decoded is List) parsedJson = decoded;
+        } catch (_) {}
+        final shape = parsedJson is Map
+            ? 'json-map ${_jsonShape(text)}'
+            : parsedJson is List
+                ? 'json-list len=${parsedJson.length}'
+                : text.trim().isEmpty
+                    ? 'empty'
+                    : 'text';
+        final isPan = _isPanSearchHost(uri.host);
+        final reqStage = isPan ? 'html-fm-req-pan' : 'html-fm-req';
         if (resp.statusCode >= 400) {
-          // 失败行不采样：状态码+耗时，页面拿到 body 自行
-          // 处理，4xx/5xx 不重试。
+          // 失败行不采样：状态码+耗时+字节+形态+通道，
+          // 页面拿到 body 自行处理，4xx/5xx 不重试。
+          // R60：盘搜 host 失败也走 html-fm-req-pan stage
+          // （R59 woggpan 403 只进通用行，盘搜链断点难认）。
           AppLogger.instance.warn(
-            'fm.req HTTP 失败[stage=html-fm-req] host=${uri.host} '
+            'fm.req HTTP 失败[stage=$reqStage] host=${uri.host} '
             'method=$method status=${resp.statusCode} '
             'elapsedMs=${attemptWatch.elapsedMilliseconds} bytes=$respBytes '
+            'shape=$shape transport=$transport '
             'timeoutMs=$timeoutMs attempt=$attempt/$maxAttempts',
             screen: '媒体',
             operation: 'htmlSource',
           );
-        } else if (_isPanSearchHost(uri.host)) {
+        } else if (isPan) {
           // R59：盘搜成功逐条诊断（0 条定位用，只记形态）。
           AppLogger.instance.info(
             'fm.req 盘搜响应[stage=html-fm-req-pan] host=${uri.host} '
             'method=$method status=${resp.statusCode} '
             'elapsedMs=${attemptWatch.elapsedMilliseconds} bytes=$respBytes '
-            '${_jsonShape(text)} attempt=$attempt/$maxAttempts',
+            'shape=$shape transport=$transport '
+            'attempt=$attempt/$maxAttempts',
             screen: '媒体',
             operation: 'htmlSource',
           );
         } else if (attemptWatch.elapsedMilliseconds >= 5000) {
-          AppLogger.instance.info(
-            'fm.req 慢成功[stage=html-fm-req] host=${uri.host} '
-            'method=$method status=${resp.statusCode} '
-            'elapsedMs=${attemptWatch.elapsedMilliseconds} bytes=$respBytes '
-            'timeoutMs=$timeoutMs attempt=$attempt/$maxAttempts',
-            screen: '媒体',
-            operation: 'htmlSource',
-          );
+          // R60 慢成功采样：同 host 5 秒首条记行，其余计数
+          // 并在下一条以 suppressed= 汇总（字段形态摘要
+          // shape= 随采样行记，不逐条刷）。
+          final now = DateTime.now();
+          final last = _fmReqSlowLogAt[uri.host];
+          if (last == null || now.difference(last).inSeconds >= 5) {
+            _fmReqSlowLogAt[uri.host] = now;
+            final suppressed = _fmReqSlowSuppressed.remove(uri.host) ?? 0;
+            AppLogger.instance.info(
+              'fm.req 慢成功[stage=html-fm-req] host=${uri.host} '
+              'method=$method status=${resp.statusCode} '
+              'elapsedMs=${attemptWatch.elapsedMilliseconds} bytes=$respBytes '
+              'shape=$shape suppressed=$suppressed '
+              'timeoutMs=$timeoutMs attempt=$attempt/$maxAttempts'
+              '（同 host 5 秒内后续慢成功采样合并）',
+              screen: '媒体',
+              operation: 'htmlSource',
+            );
+          } else {
+            _fmReqSlowSuppressed[uri.host] =
+                (_fmReqSlowSuppressed[uri.host] ?? 0) + 1;
+          }
         } else {
           // R59：普通成功按 host 5 秒采样一条 status+bytes。
           final now = DateTime.now();
@@ -938,23 +1069,22 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
             AppLogger.instance.info(
               'fm.req 成功[stage=html-fm-req] host=${uri.host} '
               'method=$method status=${resp.statusCode} '
-              'elapsedMs=${attemptWatch.elapsedMilliseconds} bytes=$respBytes'
+              'elapsedMs=${attemptWatch.elapsedMilliseconds} bytes=$respBytes '
+              'shape=$shape fields=ok,status,statusCode,code,headers,header,'
+              'body,data,text,content,responseText,json,result,statusText,url'
               '（同 host 5 秒内后续成功采样省略）',
               screen: '媒体',
               operation: 'htmlSource',
             );
           }
         }
-        // R59 响应别名补齐：code/text/content 与既有
-        // status/body/data 同值；json 为解析后的 JSON
-        // （Map/List，解析不了为 null），兼容读 r.json 的
-        // 页面；headers 补首字母大写键名副本（http 包键名
-        // 全小写，读 headers['Content-Type'] 的页面取不到）。
-        Object? parsedJson;
-        try {
-          final decoded = jsonDecode(text);
-          if (decoded is Map || decoded is List) parsedJson = decoded;
-        } catch (_) {}
+        // R59/R60 响应别名补齐（不破坏既有字段）：body/
+        // data/text/content/responseText 同为原始字符串；
+        // json/result 为解析后对象（result 解析不了回退
+        // 原文，兼容读 r.result.list 的页面）；status/
+        // statusCode/code 同值；statusText 为原因短语；
+        // headers 补首字母大写键名副本（http 包键名全
+        // 小写，读 headers['Content-Type'] 的页面取不到）。
         final headersOut = <String, String>{...resp.headers};
         resp.headers.forEach((k, v) {
           final titled = k
@@ -976,7 +1106,10 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
           'data': text,
           'text': text,
           'content': text,
+          'responseText': text,
           'json': parsedJson,
+          'result': parsedJson ?? text,
+          'statusText': resp.reasonPhrase ?? '',
           'url': uri.toString(),
           'error': '',
           'elapsedMs': totalWatch.elapsedMilliseconds,
@@ -992,16 +1125,25 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
         final willRetry =
             attempt < maxAttempts && (isTimeout || isNetwork);
         // 只记 host+状态+耗时+异常类型：http 异常文本含
-        // 完整 URL（可能带签名），绝不记。
+        // 完整 URL（可能带签名），绝不记。R60：盘搜失败
+        // 走 html-fm-req-pan stage 并记 transport；代理
+        // 通道异常且将重试时切回直连，避免网关故障把
+        // 本可直连的盘搜也拖死。
         AppLogger.instance.warn(
-          'fm.req 失败[stage=html-fm-req] host=${uri.host} '
+          'fm.req 失败[stage=${_isPanSearchHost(uri.host) ? 'html-fm-req-pan' : 'html-fm-req'}] '
+          'host=${uri.host} '
           'method=$method error=${e.runtimeType} '
           'elapsedMs=${attemptWatch.elapsedMilliseconds} '
+          'transport=$transport '
           'timeoutMs=$timeoutMs requestedTimeout=${rawTimeout ?? 'none'} '
           'attempt=$attempt/$maxAttempts${willRetry ? ' 将重试一次' : ''}',
           screen: '媒体',
           operation: 'htmlSource',
         );
+        if (willRetry && transport == 'proxy') {
+          requestUri = uri;
+          transport = 'direct-after-proxy-fail';
+        }
         if (!willRetry) break;
       } finally {
         client.close();
@@ -1011,10 +1153,22 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
         elapsedMs: totalWatch.elapsedMilliseconds);
   }
 
-  /// fm.res(url, options)：CatFlix 无本地网关/代理改写层，
-  /// 原样返回 URL（带 headers 时播放链无法经此通道带头，
-  /// 日志明示限制，不假装已代理）。
-  Map<String, dynamic> _fmRes(List<dynamic> args) {
+  /// fm.res(url, options)：R60 本地网关做实。复用播放链
+  /// CatHLSProxyServer（审计结论：本就能承载任意 URL +
+  /// token 映射 headers、Range/重定向/Content-Type 透传、
+  /// trust-all），经 CatBridge.proxyResource 拿到
+  /// http://127.0.0.1:<随机端口>/__proxy__?u=<全编码>&t=<token>
+  /// 返回页面，WebView 以 img/fetch 加载时原生带 headers
+  /// 转发上游并回 CORS 头。headers 不进 URL（token 映射，
+  /// 防 URL 过长/特殊字符/日志泄露签名与 Cookie）。
+  /// 无 headers 也代理：iOS 15.3 旧根证书 + 跨源 fetch
+  /// 都靠网关。非 http(s)（data:/blob: 等）原样返回；
+  /// 相对 URL 先按当前页解析。网关未就绪/通道失败/超时
+  /// 回退原样 URL 并以采样行点名 reason，不假装已代理。
+  /// 生命周期：代理是进程级单例（播放链共用），随首次
+  /// prepare/proxyResource 启动、进程内复用，不随 HTML
+  /// 页销毁（页面已拿到的代理 URL 在切 tab 后仍可用）。
+  Future<Map<String, dynamic>> _fmRes(List<dynamic> args) async {
     var url = '';
     var options = <String, dynamic>{};
     if (args.isNotEmpty) {
@@ -1033,17 +1187,51 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
       };
       if (url.isEmpty) url = (options['url'] ?? '').toString().trim();
     }
-    final hasHeaders =
-        _headersFrom(options['headers'] ?? options['header']).isNotEmpty;
-    if (hasHeaders) {
-      AppLogger.instance.warn(
-        'fm.res 带 headers 无本地网关承载[stage=html-fm-res] '
-        'host=${Uri.tryParse(url)?.host ?? ''}，已原样返回 URL',
-        screen: '媒体',
-        operation: 'htmlSource',
-      );
+    final headers = _headersFrom(options['headers'] ?? options['header']);
+    var uri = Uri.tryParse(url);
+    if (uri != null && uri.host.isEmpty && !url.contains(':')) {
+      // 相对路径：按当前页地址解析后再代理。
+      final base = Uri.tryParse(_currentUrl);
+      if (base != null && base.host.isNotEmpty) {
+        uri = base.resolve(url);
+        url = uri.toString();
+      }
     }
-    return <String, dynamic>{'ok': url.isNotEmpty, 'url': url, 'error': ''};
+    final host = uri?.host ?? '';
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        host.isEmpty) {
+      _noteFmRes(host.isEmpty ? '-' : host, 'passthrough-nonhttp');
+      return <String, dynamic>{
+        'ok': url.isNotEmpty,
+        'url': url,
+        'error': '',
+        'proxied': false,
+      };
+    }
+    try {
+      final prepared = await CatBridge.instance
+          .proxyResource(url, headers)
+          .timeout(const Duration(seconds: 3));
+      if (prepared.proxied) {
+        _noteFmRes(host, 'proxied headers=${headers.length}');
+        return <String, dynamic>{
+          'ok': true,
+          'url': prepared.url,
+          'error': '',
+          'proxied': true,
+        };
+      }
+      _noteFmRes(host, 'fallback-direct reason=${prepared.reason}');
+    } catch (e) {
+      _noteFmRes(host, 'fallback-direct reason=${e.runtimeType}');
+    }
+    return <String, dynamic>{
+      'ok': url.isNotEmpty,
+      'url': url,
+      'error': '',
+      'proxied': false,
+    };
   }
 
   Map<String, String> _headersFrom(Object? raw) {

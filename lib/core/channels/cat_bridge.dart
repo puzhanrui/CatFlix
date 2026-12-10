@@ -211,6 +211,52 @@ class CatBridge {
     }
   }
 
+  /// play/proxyResource：R60 fm.res 本地网关。与 [prepare]
+  /// 同一原生代理（127.0.0.1 随机端口、token 映射 headers、
+  /// Range/重定向/Content-Type/CORS 透传），但不刷新播放
+  /// 全局 headers 快照、原生不逐次打日志（调用方采样）。
+  /// 失败返回 proxied=false + reason + 原 URL，调用方回退
+  /// 直连并点名，不静默。
+  Future<PreparedPlay> proxyResource(
+    String url,
+    Map<String, String> headers,
+  ) async {
+    try {
+      final r = await _play
+          .invokeMethod<Map<dynamic, dynamic>>('proxyResource', <String, dynamic>{
+        'url': url,
+        'headers': headers,
+      });
+      if (r == null) {
+        return PreparedPlay(
+          url: url,
+          headers: headers,
+          proxied: false,
+          transport: 'direct',
+          reason: 'emptyResult',
+        );
+      }
+      final outHeaders = <String, String>{};
+      (r['headers'] as Map?)?.forEach((k, v) => outHeaders[k.toString()] = v.toString());
+      final proxied = r['proxied'] == true;
+      return PreparedPlay(
+        url: (r['url'] ?? url).toString(),
+        headers: outHeaders.isEmpty ? headers : outHeaders,
+        proxied: proxied,
+        transport: (r['transport'] ?? (proxied ? 'proxy' : 'direct')).toString(),
+        reason: (r['reason'] ?? '').toString(),
+      );
+    } on PlatformException catch (_) {
+      return PreparedPlay(
+        url: url,
+        headers: headers,
+        proxied: false,
+        transport: 'direct',
+        reason: 'platformError',
+      );
+    }
+  }
+
   /// play/openNativeFallback：MPV 失败 → Swift AVPlayer + SecureHLSLoader。
   Future<bool> openNativeFallback(String url, Map<String, String> headers, int positionSec) async {
     try {
