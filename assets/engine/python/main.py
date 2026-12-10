@@ -12,6 +12,11 @@ def _startup_status(value):
     try:
         with open(path, 'w', encoding='utf-8') as output:
             output.write(value)
+            # R52：flush+fsync 落盘。旧版只 write 就 close，状态推进
+            # （尤其「已注册」一档）可能滞留在缓冲/页缓存里，Dart 侧
+            # 读到的状态停在上一档，误判卡点。失败仍不抛。
+            output.flush()
+            os.fsync(output.fileno())
     except Exception:  # noqa: BLE001
         pass
 
@@ -31,12 +36,26 @@ except BaseException:  # noqa: B902
 
 _startup_status('dart_bridge 已导入，注册中')
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# R52：这一段旧版无 try 保护、失败不写状态——真机状态恰好停在上一档
+# 「dart_bridge 已导入，注册中」，无法区分是卡死在这里还是更后面。
+# 现在异常写状态 traceback 后 re-raise；__file__ 未定义（嵌入式宿主
+# 不保证注入）时用 sys.argv[0]/cwd 兜底，不因 NameError 崩。
+try:
+    _script = globals().get('__file__') or (sys.argv[0] if sys.argv else '')
+    _script_dir = (os.path.dirname(os.path.abspath(_script))
+                   if _script else os.getcwd())
+    sys.path.insert(0, _script_dir)
 
-_home = os.environ.get('BCL_PY_HOME')
-if _home:
-    os.makedirs(_home, exist_ok=True)
-    os.chdir(_home)
+    _home = os.environ.get('BCL_PY_HOME')
+    if _home:
+        os.makedirs(_home, exist_ok=True)
+        os.chdir(_home)
+except BaseException:  # noqa: B902
+    _startup_status('sys.path/chdir 失败:\n' + traceback.format_exc())
+    raise
+
+_startup_status('sys.path/chdir 完成 script_dir=%s cwd=%s'
+                % (_script_dir, os.getcwd()))
 
 _runner_module = None
 _runner_lock = threading.Lock()
@@ -99,6 +118,10 @@ except BaseException:  # noqa: B902 环境变量未注入时把原因写进状�
     _startup_status('BCL_PY_BRIDGE_PORT 读取失败:\n' + traceback.format_exc())
     raise
 
+# R52：写实际 port 值，与 Dart 日志的 bridge.port 对照——两边不一致
+# 即环境变量注入/转发出了问题（重复 run 只转发已知变量名等）。
+_startup_status('port=%d' % _bridge_port)
+
 
 def _reply(message):
     data = json.dumps(message, ensure_ascii=False).encode('utf-8')
@@ -125,8 +148,13 @@ def _receive(payload):
 
 
 def main():
+    # R52：注册调用前后各写一档。官方 C 源码里 set_enqueue_handler_func
+    # 只插链表、返回 None、无锁不阻塞——若状态停在「调用注册」不推进，
+    # 说明卡在 native 调用本身（与官方语义矛盾，指向二进制/链接问题）；
+    # 推进到「已注册」而 Dart send 仍 false，则指向两半注册表分裂。
+    _startup_status('调用注册 port=%d' % _bridge_port)
     dart_bridge.set_enqueue_handler_func(_bridge_port, _receive)
-    _startup_status('Dart bridge 已注册 port=%d python=%s'
+    _startup_status('已注册 port=%d python=%s'
                     % (_bridge_port, sys.version.split()[0]))
     threading.Event().wait()
 

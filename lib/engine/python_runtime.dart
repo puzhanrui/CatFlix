@@ -29,14 +29,18 @@ class PythonRuntime {
 
   static final PythonRuntime instance = PythonRuntime._();
 
-  sp.PythonBridge? _bridge;
+  /// R52：bridge 改为单例构造时即建、全程同一实例不重建不 close，
+  /// 对齐官方典型用法（先构造 PythonBridge、listen messages、再
+  /// SeriousPython.run）。旧版懒建于 _start 拼 env 时，且 messages
+  /// 监听在 ensureStarted 之后才建，与官方顺序相反。构造本身不启动
+  /// 解释器（只开 ReceivePort），单例首次被访问才构造，首屏零开销。
+  final sp.PythonBridge _bridge = sp.PythonBridge();
   bool _started = false;
   Future<bool>? _starting;
   String? _statusPath;
   String _lastStartError = '';
 
-  /// bridge 懒建：ReceivePort 在首次访问时才打开，构造本身不启动解释器。
-  sp.PythonBridge get bridge => _bridge ??= sp.PythonBridge();
+  sp.PythonBridge get bridge => _bridge;
 
   /// 双向通道号（main.py 经 BCL_PY_BRIDGE_PORT 读到的就是这个值）。
   int get port => bridge.port;
@@ -96,6 +100,13 @@ class PythonRuntime {
       // R50 未 await 且丢弃返回值，两种失败都被吞，表面只剩 probe 轮询
       // send 恒 false 20 秒。await 后 probe 的 20 秒只覆盖 handler 注册，
       // 不再被首次落地耗时吃掉。
+      // R52：run 前记录 bridge.port 实际值，与 main.py 状态文件的
+      // port=… 对照（两边不一致 = 环境变量注入/转发问题）。
+      AppLogger.instance.info(
+        'Python 解释器 spawn 前[stage=python-run] bridge port=${bridge.port}',
+        screen: '源管理',
+        operation: 'pythonRuntime',
+      );
       final sw = Stopwatch()..start();
       final runError = await SeriousPython.run(
         appFileName: 'main.py',

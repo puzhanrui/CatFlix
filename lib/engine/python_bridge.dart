@@ -84,6 +84,13 @@ class PythonBridge {
   void _ensureListening() {
     if (_listening) return;
     _listening = true;
+    // R52：监听建立时记录 bridge.port，与 main.py 状态文件 port 对照。
+    AppLogger.instance.info(
+      'PY bridge messages 监听已建立[stage=python-probe] '
+      'bridge port=${PythonRuntime.instance.port}',
+      screen: '源管理',
+      operation: 'pythonBridge',
+    );
     PythonRuntime.instance.messages.listen((data) {
       try {
         final text = utf8.decode(data);
@@ -262,6 +269,10 @@ class PythonBridge {
   ///    与 R28 的超时语义保持一致。
   Future<String?> _invoke(String payload, {Duration? timeout}) async {
     final runtime = PythonRuntime.instance;
+    // R52：对齐官方顺序——先建 bridge + listen messages，再 run。
+    // 旧版监听在 ensureStarted（即 SeriousPython.run）之后才建；
+    // 现在提前到 run 之前，全程同一 bridge 实例、长驻订阅不重建。
+    _ensureListening();
     if (!await runtime.ensureStarted()) {
       _lastProbeDetail = '解释器启动失败：${runtime.lastStartError}；'
           '状态文件=${await runtime.readStatus() ?? '不存在（main.py 未启动）'}';
@@ -274,7 +285,6 @@ class PythonBridge {
     } catch (_) {
       // payload 由本类 encode* 生成，解析失败只会来自外部直调 call() 的畸形输入。
     }
-    _ensureListening();
     final completer = Completer<String>();
     _pending[id] = completer;
     try {
@@ -296,6 +306,7 @@ class PythonBridge {
             AppLogger.instance.info(
               'PY 等待 handler 注册[stage=python-probe] '
               'elapsed=${sw.elapsedMilliseconds}ms attempts=$attempts '
+              'bridge port=${runtime.port} '
               'status=${await runtime.readStatus() ?? '不存在（main.py 未启动）'}',
               screen: '源管理',
               operation: 'pythonBridge',
@@ -306,7 +317,8 @@ class PythonBridge {
       }
       if (!sent) {
         _lastProbeDetail = 'send 恒 false（handler 未注册）'
-            'attempts=$attempts elapsed=${sw.elapsedMilliseconds}ms；'
+            'attempts=$attempts elapsed=${sw.elapsedMilliseconds}ms '
+            'Dart bridge port=${runtime.port}；'
             '状态文件=${await runtime.readStatus() ?? '不存在（main.py 未启动）'}';
         AppLogger.instance.error(
           'PY 桥发送失败[stage=python-probe] $_lastProbeDetail',
