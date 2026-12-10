@@ -27,13 +27,19 @@ import 'source_switch_sheet.dart';
 /// 的 window.fm 接口，页面里的「交给原生播放」用本应用
 /// 播放器）。
 ///
-/// 桥注入时序（诚实边界）：webview_flutter 没有 document
-/// start 用户脚本入口（原生 CatConfigWebViewPlugin 只是
-/// canOpen 空壳，无 WKUserScript 通道），故在
-/// onPageStarted 注入、onPageFinished 再注入一次（已装则
-/// 只重发 fmsdk 就绪事件）。页面若在自身脚本最早期同步读
-/// window.fm 可能读不到，应监听 fmsdk 事件或在用户交互时
-/// 调用——这是 WebHome 系网页源的通行写法。
+/// 桥注入时序（诚实边界，R58 复核）：webview_flutter
+/// 4.13 没有 document-start 用户脚本入口（无
+/// WKUserScript / injectionTime 通道；原生
+/// CatConfigWebViewPlugin 只是 canOpen 空壳），无法做到
+/// atDocumentStart。最早可行注入是 onPageStarted（导航
+/// 已提交、页面脚本可能已部分执行），onPageFinished 再
+/// 注入一次（已装则只重发 fmsdk 就绪事件）。兜底：桥
+/// 装好后会重放页面预先排队的 window.__fmEarlyCalls
+/// （[[method, args], ...] 约定）；页面若在自身脚本最
+/// 早期同步读 window.fm 仍可能读不到，应监听 fmsdk
+/// 事件或在用户交互时调用——这是 WebHome 系网页源的
+/// 通行写法。JS 通道 CatFlixFm 本身由插件在文档创建时
+/// 注册，fm 一旦定义即可用，无额外就绪等待。
 ///
 /// 保活：MainShell 在当前源为 HTML 时以 Offstage 保持媒体
 /// 页挂载，切 tab 回来不重载网页（见 main_shell.dart）。
@@ -63,6 +69,58 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
   Map<String, dynamic> _fmCache = <String, dynamic>{};
 
   String get _cacheKey => 'html.fm.cache.${widget.entry.id}';
+
+  /// R58 日志降噪：fm.req 同 host 高频调用合并计数。
+  /// 每 host 一个 5 秒窗口：窗口首条立即记一行，其余只
+  /// 计数，窗口结束（或页面销毁）时若总数 >1 再记一行
+  /// 汇总。失败行（超时/网络/HTTP>=400）不走采样，恒记。
+  final Map<String, int> _fmReqWindowCounts = <String, int>{};
+  final Map<String, Timer> _fmReqWindowTimers = <String, Timer>{};
+
+  @override
+  void dispose() {
+    for (final timer in _fmReqWindowTimers.values) {
+      timer.cancel();
+    }
+    _fmReqWindowTimers.clear();
+    for (final entry in _fmReqWindowCounts.entries) {
+      if (entry.value > 1) {
+        AppLogger.instance.info(
+          'fm.req 高频合并[stage=html-fm-req] host=${entry.key} '
+          'window=5s count=${entry.value}（首条已记，其余合并；页面销毁时汇总）',
+          screen: '媒体',
+          operation: 'htmlSource',
+        );
+      }
+    }
+    _fmReqWindowCounts.clear();
+    super.dispose();
+  }
+
+  /// 记录一次 fm.req 调用（采样）：首条记行，后续计数。
+  void _noteFmReqCall(String host) {
+    final count = (_fmReqWindowCounts[host] ?? 0) + 1;
+    _fmReqWindowCounts[host] = count;
+    if (count > 1) return;
+    AppLogger.instance.info(
+      'window.fm 调用[stage=html-fm] method=req host=$host'
+      '（同 host 5 秒内后续调用合并计数，失败行不采样）',
+      screen: '媒体',
+      operation: 'htmlSource',
+    );
+    _fmReqWindowTimers[host] = Timer(const Duration(seconds: 5), () {
+      _fmReqWindowTimers.remove(host);
+      final total = _fmReqWindowCounts.remove(host) ?? 1;
+      if (total > 1) {
+        AppLogger.instance.info(
+          'fm.req 高频合并[stage=html-fm-req] host=$host '
+          'window=5s count=$total（首条已记，其余 ${total - 1} 条合并）',
+          screen: '媒体',
+          operation: 'htmlSource',
+        );
+      }
+    });
+  }
 
   @override
   void initState() {
@@ -262,6 +320,13 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
   /// 桥脚本：与 WebHome/FongMi 系 window.fm 兼容的子集，
   /// 签名宽容（位置参数或对象参数都原样转发 Dart 解析）。
   /// fm.req/fm.res 返回 Promise；fm.cache.get 同步读镜像。
+  ///
+  /// R58：req 的 JS 侧兜底超时按 Dart 侧实际预算计算
+  ///（页面 timeout 归一化：<=120 视为秒；单次尝试下限
+  /// 15s、上限 60s；超时/网络错误可能重试一次），JS
+  /// 兜底 = 单次预算×2+10s，避免 Dart 还在重试、JS 已
+  /// 先以 timeout  resolve 把盘搜结果吞掉。装桥后重放
+  /// window.__fmEarlyCalls 早期调用队列（兜底约定）。
   static const String _bridgeScript = r'''
 (function () {
   if (window.__catflixFmInstalled) {
@@ -280,7 +345,18 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
       CatFlixFm.postMessage(JSON.stringify({ method: method, args: args || [], id: id || null }));
     } catch (e) {}
   }
-  function call(method, args) {
+  function callTimeoutMs(options) {
+    var t = options ? Number(options.timeout) : NaN;
+    var attempt;
+    if (!isFinite(t) || t <= 0) {
+      attempt = 20000;
+    } else {
+      if (t <= 120) t = t * 1000;
+      attempt = Math.max(15000, Math.min(60000, t));
+    }
+    return attempt * 2 + 10000;
+  }
+  function call(method, args, options) {
     return new Promise(function (resolve) {
       var id = 'fm' + (++seq) + '_' + Date.now();
       pending[id] = resolve;
@@ -288,9 +364,9 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
       setTimeout(function () {
         if (pending[id]) {
           delete pending[id];
-          resolve({ ok: false, status: 0, headers: {}, body: '', error: 'timeout' });
+          resolve({ ok: false, status: 0, statusCode: 0, headers: {}, header: {}, body: '', data: '', error: 'timeout' });
         }
-      }, 65000);
+      }, callTimeoutMs(options));
     });
   }
   window.__catflixFmResolve = function (id, json) {
@@ -299,17 +375,39 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
     delete pending[id];
     try { resolve(JSON.parse(json)); } catch (e) { resolve({ ok: false, error: String(e) }); }
   };
+  function normUrlOptions(url, options) {
+    if (url && typeof url === 'object') {
+      var merged = {};
+      for (var k in url) merged[k] = url[k];
+      if (options && typeof options === 'object') {
+        for (var k2 in options) merged[k2] = options[k2];
+      }
+      return [merged.url || '', merged];
+    }
+    return [url, options || {}];
+  }
   var fm = {
+    version: '1.0',
+    platform: 'ios',
     play: function () { send('play', Array.prototype.slice.call(arguments)); return Promise.resolve(true); },
     search: function () { send('search', Array.prototype.slice.call(arguments)); return Promise.resolve(true); },
     vod: function () { send('vod', Array.prototype.slice.call(arguments)); return Promise.resolve(true); },
-    req: function (url, options) { return call('req', [url, options || {}]); },
+    req: function (url, options) {
+      var pair = normUrlOptions(url, options);
+      return call('req', pair, pair[1]);
+    },
     res: function (url, options) {
-      return call('res', [url, options || {}]).then(function (r) {
-        return (r && r.url) ? r.url : url;
+      var pair = normUrlOptions(url, options);
+      return call('res', pair, pair[1]).then(function (r) {
+        return (r && r.url) ? r.url : pair[0];
       });
     },
-    toast: function (msg) { send('toast', [String(msg == null ? '' : msg)]); },
+    toast: function (msg) {
+      if (msg && typeof msg === 'object') {
+        msg = msg.msg || msg.message || msg.text || '';
+      }
+      send('toast', [String(msg == null ? '' : msg)]);
+    },
     cache: {
       get: function (key) { return cacheMirror[key]; },
       set: function (key, value) {
@@ -321,13 +419,32 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
         delete cacheMirror[key];
         send('cacheRemove', [key]);
         return Promise.resolve(true);
+      },
+      clear: function () {
+        cacheMirror = {};
+        send('cacheClear', []);
+        return Promise.resolve(true);
       }
     }
   };
+  fm.cache.delete = fm.cache.remove;
   fm.getCache = fm.cache.get;
   fm.setCache = fm.cache.set;
+  fm.removeCache = fm.cache.remove;
   window.fm = fm;
   window.fmsdk = { version: '1.0', platform: 'ios', ready: true };
+  try {
+    var early = window.__fmEarlyCalls;
+    if (early && early.length) {
+      window.__fmEarlyCalls = [];
+      for (var i = 0; i < early.length; i++) {
+        var item = early[i];
+        if (item && typeof fm[item[0]] === 'function') {
+          fm[item[0]].apply(null, item[1] || []);
+        }
+      }
+    }
+  } catch (e) {}
   try {
     window.dispatchEvent(new CustomEvent('fmsdk', { detail: window.fmsdk }));
     document.dispatchEvent(new CustomEvent('fmsdk', { detail: window.fmsdk }));
@@ -347,14 +464,19 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
     final method = (map['method'] ?? '').toString();
     final id = map['id']?.toString();
     final args = map['args'] is List ? map['args'] as List : const <dynamic>[];
-    // 日志只记方法 + 当前页 host，绝不记完整 URL/参数
-    //（可能带签名）。
-    AppLogger.instance.info(
-      'window.fm 调用[stage=html-fm] method=$method '
-      'host=${Uri.tryParse(_currentUrl)?.host ?? ''}',
-      screen: '媒体',
-      operation: 'htmlSource',
-    );
+    // 日志只记方法 + host，绝不记完整 URL/参数（可能带
+    // 签名）。R58：req 高频调用按目标 host 采样合并
+    //（nostr 等轮询曾刷屏），其余方法逐条记。
+    if (method == 'req') {
+      _noteFmReqCall(_fmReqHost(args));
+    } else {
+      AppLogger.instance.info(
+        'window.fm 调用[stage=html-fm] method=$method '
+        'host=${Uri.tryParse(_currentUrl)?.host ?? ''}',
+        screen: '媒体',
+        operation: 'htmlSource',
+      );
+    }
     switch (method) {
       case 'play':
         _fmPlay(args);
@@ -366,7 +488,17 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
         _fmVod(args);
         break;
       case 'toast':
-        final msg = args.isNotEmpty ? args.first.toString() : '';
+        var msg = '';
+        if (args.isNotEmpty) {
+          final first = args.first;
+          if (first is Map) {
+            final map = first.cast<String, dynamic>();
+            msg = (map['msg'] ?? map['message'] ?? map['text'] ?? '')
+                .toString();
+          } else {
+            msg = first.toString();
+          }
+        }
         if (mounted && msg.isNotEmpty) showAppToast(context, msg);
         break;
       case 'req':
@@ -387,6 +519,10 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
           _fmCache.remove(args[0].toString());
           await _persistFmCache();
         }
+        break;
+      case 'cacheClear':
+        _fmCache = <String, dynamic>{};
+        await _persistFmCache();
         break;
       default:
         AppLogger.instance.warn(
@@ -536,91 +672,262 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
     ));
   }
 
+  /// fm.req 目标 host（采样日志用）：位置参数或对象参数
+  /// 两种形态都认；解析不出回退当前页 host。
+  String _fmReqHost(List<dynamic> args) {
+    if (args.isNotEmpty) {
+      final first = args[0];
+      final url = first is Map
+          ? (first.cast<String, dynamic>()['url'] ?? '').toString()
+          : first.toString();
+      final host = Uri.tryParse(url.trim())?.host ?? '';
+      if (host.isNotEmpty) return host;
+    }
+    return Uri.tryParse(_currentUrl)?.host ?? '';
+  }
+
+  /// R58 fm.req 超时归一化。
+  ///
+  /// R57 真机证据：api.tmdb.org / so.252035.xyz（盘搜）
+  /// 约 1 秒即 TimeoutException。代码审计：默认超时本是
+  /// 20s，但页面传 timeout 时 `clamp(1000, 60000)` 把
+  /// 下限压到 1s——页面传了短 timeout（或以秒为单位的
+  /// 小数值被当毫秒）即被原样执行，慢接口必超时。
+  /// 归一化：未传/无效 → 20s；<=120 视为秒（×1000）；
+  /// 其余视为毫秒；最终钳制 [15s, 60s]，页面值只在
+  /// 该区间内被尊重，短于 15s 一律抬到 15s。
+  static int _normalizeFmTimeoutMs(Object? raw) {
+    if (raw is num && raw > 0) {
+      final ms = raw <= 120 ? raw.toDouble() * 1000 : raw.toDouble();
+      return ms.round().clamp(15000, 60000).toInt();
+    }
+    return 20000;
+  }
+
+  /// 超时/网络错误重试一次的 host（R57 盘搜与 TMDB 实证
+  /// 超时）；其余 host 仅 GET/HEAD（幂等）重试。收到
+  /// HTTP 响应（4xx/5xx）一律不重试。
+  static const Set<String> _fmReqRetryHosts = <String>{
+    'api.tmdb.org',
+    'so.252035.xyz',
+  };
+
+  static bool _hasHeader(Map<String, String> headers, String name) {
+    final lower = name.toLowerCase();
+    return headers.keys.any((k) => k.toLowerCase() == lower);
+  }
+
   /// fm.req(url, options)：Dart 侧 http 请求（只 http/https），
-  /// 返回 {ok,status,headers,body,error}。options 宽容：
-  /// method/headers/body|data/timeout(ms)。
+  /// 返回 {ok,status,statusCode,headers,header,body,data,
+  /// url,error}（别名字段兼容不同页面预期）。options 宽容：
+  /// method/headers|header/body|data/timeout；url 亦可为
+  /// 对象 {url, ...options}。重定向跟随（最多 5 跳）。
+  /// 页面未给的头按浏览器 fetch 语义补：User-Agent（iPhone
+  /// Safari 串）、Referer（当前页）、POST 的 Origin、
+  /// Accept。页面给的 UA/Referer/Cookie 等原样透传。
+  /// WebView 会话 Cookie 不自动携带（插件无 cookie 读取
+  /// 通道，且跨域自动带 cookie 有泄露风险）；页面需带
+  /// cookie 时应在 headers 里显式传 Cookie。
   Future<Map<String, dynamic>> _fmReq(List<dynamic> args) async {
-    Map<String, dynamic> fail(String error) => <String, dynamic>{
+    Map<String, dynamic> fail(String error, {int elapsedMs = 0}) =>
+        <String, dynamic>{
           'ok': false,
           'status': 0,
+          'statusCode': 0,
           'headers': <String, String>{},
+          'header': <String, String>{},
           'body': '',
+          'data': '',
+          'url': '',
           'error': error,
+          'elapsedMs': elapsedMs,
         };
     if (args.isEmpty) return fail('missing url');
-    final url = args[0].toString().trim();
-    final uri = Uri.tryParse(url);
+    var url = '';
+    var options = <String, dynamic>{};
+    final first = args[0];
+    if (first is Map) {
+      options = first.cast<String, dynamic>();
+      url = (options['url'] ?? '').toString().trim();
+    } else {
+      url = first.toString().trim();
+    }
+    if (args.length >= 2 && args[1] is Map) {
+      options = <String, dynamic>{
+        ...options,
+        ...(args[1] as Map).cast<String, dynamic>(),
+      };
+      if (url.isEmpty) url = (options['url'] ?? '').toString().trim();
+    }
+    var uri = Uri.tryParse(url);
     if (uri == null ||
         (uri.scheme != 'http' && uri.scheme != 'https') ||
         uri.host.isEmpty) {
       return fail('only http/https allowed');
     }
-    var method = 'GET';
-    var headers = <String, String>{};
+    final method =
+        (options['method'] ?? 'GET').toString().trim().toUpperCase();
+    final headers = _headersFrom(options['headers'] ?? options['header']);
+    final rawBody = options['body'] ?? options['data'];
     String? body;
-    var timeoutMs = 20000;
-    if (args.length >= 2 && args[1] is Map) {
-      final options = (args[1] as Map).cast<String, dynamic>();
-      method = (options['method'] ?? 'GET').toString().toUpperCase();
-      headers = _headersFrom(options['headers'] ?? options['header']);
-      final rawBody = options['body'] ?? options['data'];
-      if (rawBody != null) {
+    if (rawBody != null) {
+      if ((method == 'GET' || method == 'HEAD') && rawBody is Map) {
+        // GET 的 data 对象按 query 参数合并（部分 fm 实现
+        // 如此传参），不拼 body。
+        final query = <String, String>{
+          ...uri.queryParameters,
+          for (final e in rawBody.entries)
+            e.key.toString(): e.value?.toString() ?? '',
+        };
+        uri = uri.replace(queryParameters: query);
+      } else {
         body = rawBody is String ? rawBody : jsonEncode(rawBody);
-      }
-      final rawTimeout = options['timeout'];
-      if (rawTimeout is num) {
-        timeoutMs = rawTimeout.toInt().clamp(1000, 60000).toInt();
+        if (rawBody is! String && !_hasHeader(headers, 'content-type')) {
+          headers['Content-Type'] = 'application/json';
+        }
       }
     }
-    final client = http.Client();
-    try {
-      final request = http.Request(method, uri)..headers.addAll(headers);
-      if (body != null && method != 'GET' && method != 'HEAD') {
-        request.body = body;
-      }
-      final streamed =
-          await client.send(request).timeout(Duration(milliseconds: timeoutMs));
-      final resp = await http.Response.fromStream(streamed)
-          .timeout(Duration(milliseconds: timeoutMs));
-      var text = resp.body;
-      var truncated = false;
-      const maxBodyChars = 2000000;
-      if (text.length > maxBodyChars) {
-        text = text.substring(0, maxBodyChars);
-        truncated = true;
-      }
-      return <String, dynamic>{
-        'ok': resp.statusCode >= 200 && resp.statusCode < 300,
-        'status': resp.statusCode,
-        'headers': resp.headers,
-        'body': text,
-        'error': '',
-        if (truncated) 'truncated': true,
-      };
-    } catch (e) {
-      // 只记异常类型：http 异常文本含完整 URL（可能带签名）。
-      AppLogger.instance.warn(
-        'fm.req 失败[stage=html-fm-req] host=${uri.host} ${e.runtimeType}',
-        screen: '媒体',
-        operation: 'htmlSource',
-      );
-      return fail('request failed: ${e.runtimeType}');
-    } finally {
-      client.close();
+    // 浏览器 fetch 语义补头（页面显式给的优先，不覆盖）。
+    if (!_hasHeader(headers, 'user-agent')) {
+      headers['User-Agent'] = DoubanService.userAgent;
     }
+    final pageUri = Uri.tryParse(_currentUrl);
+    if (pageUri != null &&
+        (pageUri.scheme == 'http' || pageUri.scheme == 'https')) {
+      if (!_hasHeader(headers, 'referer')) {
+        headers['Referer'] = _currentUrl;
+      }
+      if (method != 'GET' &&
+          method != 'HEAD' &&
+          !_hasHeader(headers, 'origin')) {
+        headers['Origin'] = '${pageUri.scheme}://${pageUri.host}'
+            '${pageUri.hasPort ? ':${pageUri.port}' : ''}';
+      }
+    }
+    if (!_hasHeader(headers, 'accept')) {
+      headers['Accept'] = '*/*';
+    }
+    final rawTimeout = options['timeout'];
+    final timeoutMs = _normalizeFmTimeoutMs(rawTimeout);
+    final retryable = _fmReqRetryHosts.contains(uri.host) ||
+        method == 'GET' ||
+        method == 'HEAD';
+    final maxAttempts = retryable ? 2 : 1;
+    final totalWatch = Stopwatch()..start();
+    Object? lastError;
+    for (var attempt = 1; attempt <= maxAttempts; attempt++) {
+      final attemptWatch = Stopwatch()..start();
+      final client = http.Client();
+      try {
+        final request = http.Request(method, uri)
+          ..headers.addAll(headers)
+          ..followRedirects = true
+          ..maxRedirects = 5;
+        if (body != null && method != 'GET' && method != 'HEAD') {
+          request.body = body;
+        }
+        // 单 deadline 覆盖建连+响应头+body 全程（R57 是
+        // 两段各一个 timeout，总时长可达 2 倍且语义含糊）。
+        final resp = await (() async {
+          final streamed = await client.send(request);
+          return http.Response.fromStream(streamed);
+        })()
+            .timeout(Duration(milliseconds: timeoutMs));
+        attemptWatch.stop();
+        var text = resp.body;
+        var truncated = false;
+        const maxBodyChars = 2000000;
+        if (text.length > maxBodyChars) {
+          text = text.substring(0, maxBodyChars);
+          truncated = true;
+        }
+        if (resp.statusCode >= 400) {
+          // 失败行不采样：状态码+耗时，页面拿到 body 自行
+          // 处理，4xx/5xx 不重试。
+          AppLogger.instance.warn(
+            'fm.req HTTP 失败[stage=html-fm-req] host=${uri.host} '
+            'method=$method status=${resp.statusCode} '
+            'elapsedMs=${attemptWatch.elapsedMilliseconds} '
+            'timeoutMs=$timeoutMs attempt=$attempt/$maxAttempts',
+            screen: '媒体',
+            operation: 'htmlSource',
+          );
+        } else if (attemptWatch.elapsedMilliseconds >= 5000) {
+          AppLogger.instance.info(
+            'fm.req 慢成功[stage=html-fm-req] host=${uri.host} '
+            'method=$method status=${resp.statusCode} '
+            'elapsedMs=${attemptWatch.elapsedMilliseconds} '
+            'timeoutMs=$timeoutMs attempt=$attempt/$maxAttempts',
+            screen: '媒体',
+            operation: 'htmlSource',
+          );
+        }
+        return <String, dynamic>{
+          'ok': resp.statusCode >= 200 && resp.statusCode < 300,
+          'status': resp.statusCode,
+          'statusCode': resp.statusCode,
+          'headers': resp.headers,
+          'header': resp.headers,
+          'body': text,
+          'data': text,
+          'url': uri.toString(),
+          'error': '',
+          'elapsedMs': totalWatch.elapsedMilliseconds,
+          if (truncated) 'truncated': true,
+        };
+      } catch (e) {
+        attemptWatch.stop();
+        lastError = e;
+        final isTimeout = e is TimeoutException;
+        final isNetwork = e is SocketException ||
+            e is http.ClientException ||
+            e is HandshakeException;
+        final willRetry =
+            attempt < maxAttempts && (isTimeout || isNetwork);
+        // 只记 host+状态+耗时+异常类型：http 异常文本含
+        // 完整 URL（可能带签名），绝不记。
+        AppLogger.instance.warn(
+          'fm.req 失败[stage=html-fm-req] host=${uri.host} '
+          'method=$method error=${e.runtimeType} '
+          'elapsedMs=${attemptWatch.elapsedMilliseconds} '
+          'timeoutMs=$timeoutMs requestedTimeout=${rawTimeout ?? 'none'} '
+          'attempt=$attempt/$maxAttempts${willRetry ? ' 将重试一次' : ''}',
+          screen: '媒体',
+          operation: 'htmlSource',
+        );
+        if (!willRetry) break;
+      } finally {
+        client.close();
+      }
+    }
+    return fail('request failed: ${lastError?.runtimeType ?? 'unknown'}',
+        elapsedMs: totalWatch.elapsedMilliseconds);
   }
 
   /// fm.res(url, options)：CatFlix 无本地网关/代理改写层，
   /// 原样返回 URL（带 headers 时播放链无法经此通道带头，
   /// 日志明示限制，不假装已代理）。
   Map<String, dynamic> _fmRes(List<dynamic> args) {
-    final url = args.isNotEmpty ? args[0].toString().trim() : '';
-    var hasHeaders = false;
-    if (args.length >= 2 && args[1] is Map) {
-      final options = (args[1] as Map).cast<String, dynamic>();
-      hasHeaders =
-          _headersFrom(options['headers'] ?? options['header']).isNotEmpty;
+    var url = '';
+    var options = <String, dynamic>{};
+    if (args.isNotEmpty) {
+      final first = args[0];
+      if (first is Map) {
+        options = first.cast<String, dynamic>();
+        url = (options['url'] ?? '').toString().trim();
+      } else {
+        url = first.toString().trim();
+      }
     }
+    if (args.length >= 2 && args[1] is Map) {
+      options = <String, dynamic>{
+        ...options,
+        ...(args[1] as Map).cast<String, dynamic>(),
+      };
+      if (url.isEmpty) url = (options['url'] ?? '').toString().trim();
+    }
+    final hasHeaders =
+        _headersFrom(options['headers'] ?? options['header']).isNotEmpty;
     if (hasHeaders) {
       AppLogger.instance.warn(
         'fm.res 带 headers 无本地网关承载[stage=html-fm-res] '

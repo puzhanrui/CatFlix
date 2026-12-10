@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import '../channels/cat_bridge.dart';
 import 'log_reporter.dart';
+import 'log_timestamp.dart';
 
 /// 日志级别，与原生 CatLogPlugin 对齐。
 enum LogLevel { debug, info, warn, error }
@@ -85,7 +86,8 @@ class AppLogger {
 
   void log(LogLevel level, String message, {String screen = '', String operation = ''}) {
     final safe = redact(message);
-    final ts = DateTime.now().toUtc().toIso8601String();
+    // R58：本地时区带偏移（如 +08:00），不再是 UTC 的 Z。
+    final ts = localLogTimestampNow();
     final line = '[$ts][${level.name.toUpperCase()}]${screen.isEmpty ? '' : '[$screen]'}${operation.isEmpty ? '' : '[$operation]'} $safe';
     _memory.add(line);
     if (_memory.length > _maxMemoryLines) {
@@ -125,6 +127,8 @@ class AppLogger {
   Future<String> exportAll() async {
     final native = await CatBridge.instance.exportLog();
     final buffer = StringBuffer()
+      ..writeln('=== exported at ${localLogTimestampNow()} '
+          '(device local time with UTC offset) ===')
       ..writeln('=== Dart memory log ===')
       ..writeln(_memory.join('\n'))
       ..writeln('=== Native log ===')

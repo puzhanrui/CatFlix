@@ -9,6 +9,7 @@ import 'package:uuid/uuid.dart';
 
 import '../channels/cat_bridge.dart';
 import 'log_redactor.dart';
+import 'log_timestamp.dart';
 
 /// 日志上报主端点（自有域名，大陆可达性通常优于 workers.dev）。
 const String kLogIngestEndpoint = 'https://logs.susuya.eu.org/ingest';
@@ -213,7 +214,8 @@ class LogReporter {
     }
     enqueue(
       'error',
-      ts: DateTime.now().toUtc().toIso8601String(),
+      // R58：与运行日志统一，本地时区带偏移（原 UTC Z）。
+      ts: localLogTimestampNow(),
       screen: '启动',
       operation: 'boot',
       message: '$marker: $error',
@@ -230,7 +232,8 @@ class LogReporter {
       if (_prefs?.getString(_kPrefCrashMarker) == snapshot) return;
       enqueue(
         'error',
-        ts: DateTime.now().toUtc().toIso8601String(),
+        // R58：本地时区带偏移（原 UTC Z）。
+        ts: localLogTimestampNow(),
         screen: '崩溃',
         operation: 'crash',
         message: '上次运行崩溃快照',

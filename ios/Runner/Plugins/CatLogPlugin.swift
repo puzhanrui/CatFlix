@@ -21,6 +21,17 @@ private func catLogRedact(_ input: String) -> String {
     return out
 }
 
+/// R58：日志时间戳用设备本地时区带偏移（如 +08:00）。
+/// ISO8601DateFormatter 默认 GMT（尾缀 Z），与 Dart 侧
+/// log_timestamp.dart 统一为本地时间；文件级函数供崩溃
+/// 处理器（C 函数指针闭包不能捕获）直接调用。
+private func catLogIsoNow() -> String {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    f.timeZone = TimeZone.current
+    return f.string(from: Date())
+}
+
 /// 崩溃/日志共享存储（崩溃处理器无 registrar，故用静态单例）。
 private final class CatLogStore {
     static let shared = CatLogStore()
@@ -64,7 +75,7 @@ final class CatLogPlugin: NSObject, FlutterPlugin {
             let message = args["message"] as? String ?? ""
             let screen = args["screen"] as? String ?? ""
             let op = args["operation"] as? String ?? ""
-            CatLogStore.shared.append("[\(Self.isoNow())][\(level.uppercased())][\(screen)][\(op)] \(Self.redact(message))")
+            CatLogStore.shared.append("[\(catLogIsoNow())][\(level.uppercased())][\(screen)][\(op)] \(Self.redact(message))")
             result(true)
         case "crashSnapshot":
             result(CatLogStore.shared.snapshot().crash)
@@ -81,7 +92,8 @@ final class CatLogPlugin: NSObject, FlutterPlugin {
         NSSetUncaughtExceptionHandler { exception in
             let reason = exception.reason ?? ""
             let stack = exception.callStackSymbols.joined(separator: "\n")
-            let text = "NSException: \(exception.name.rawValue) \(reason)\n\(stack)"
+            // R58：崩溃快照带本地时区时间戳（此前无时间）。
+            let text = "[\(catLogIsoNow())] NSException: \(exception.name.rawValue) \(reason)\n\(stack)"
             CatLogStore.shared.setCrash(catLogRedact(text))
         }
     }
@@ -89,11 +101,5 @@ final class CatLogPlugin: NSObject, FlutterPlugin {
     /// 敏感值脱敏：token/apikey/cookie/Bearer（与 Dart 侧 AppLogger.redact 双保险）。
     static func redact(_ input: String) -> String {
         return catLogRedact(input)
-    }
-
-    private static func isoNow() -> String {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.string(from: Date())
     }
 }

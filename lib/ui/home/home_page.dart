@@ -35,7 +35,7 @@ import 'source_switch_sheet.dart';
 /// R55：子集/JSON/live 冷启动恢复（联网重建构成）+ 构成缓存
 /// 胶囊保底 + sheet 未激活行可重试 + hero 空时 pill 行保底。
 /// R57：HTML 网页源（整页 WebView + window.fm 桥 + 嗅探）。
-const String kDiagVersion = 'v64-R57';
+const String kDiagVersion = 'v64-R58';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。

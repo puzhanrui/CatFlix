@@ -218,7 +218,13 @@ final class CatNodeRuntimePlugin: NSObject, FlutterPlugin {
 
     private func diag(_ message: String) {
         diagLock.lock(); defer { diagLock.unlock() }
-        let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)"
+        // R58：引擎诊断时间戳改设备本地时区带偏移（此前
+        // ISO8601DateFormatter 默认 GMT，尾缀 Z），与运行
+        // 日志统一；node stdout 原样透传，其内部时间不在此列。
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        f.timeZone = TimeZone.current
+        let line = "[\(f.string(from: Date()))] \(message)"
         diagnosticLines.append(line)
         if diagnosticLines.count > 500 { diagnosticLines.removeFirst(diagnosticLines.count - 500) }
         NSLog("[CatNodeRuntime] \(line)")
