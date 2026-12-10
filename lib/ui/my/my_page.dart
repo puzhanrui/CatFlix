@@ -8,6 +8,7 @@ import '../../services/trakt/trakt_models.dart';
 import '../../services/trakt/trakt_service.dart';
 import '../detail/video_detail_page.dart';
 import '../home/home_page.dart' show picHeadersFor;
+import '../search/search_page.dart';
 import '../trakt/trakt_settings_page.dart';
 
 /// R48：「我的」页照 biecuile 录像逐帧重排（帧 295×640 录屏按
@@ -1253,7 +1254,8 @@ class _MyPageState extends State<MyPage> {
     final String time =
         '${local.hour.toString().padLeft(2, '0')}:${local.minute.toString().padLeft(2, '0')}';
     // 按 traktId / 标题匹配本地追剧条目拿海报与详情入口；匹配不到
-    // 就只展示 Trakt 信息，不编海报、点了给诚实提示。
+    // 就只展示 Trakt 信息、不编海报；R53 起点按带片名进搜索页
+    // 自动搜（原为 toast 死胡同），无片名时才给诚实提示。
     _MyEntry? matched;
     for (final e in _following) {
       if (e.traktId != null && e.traktId == airing.traktId) {
@@ -1300,8 +1302,24 @@ class _MyPageState extends State<MyPage> {
           onTap: () {
             if (entry != null) {
               _openDetail(entry);
+            } else if (airing.title.trim().isNotEmpty) {
+              // R53：本地追剧无此条目（无猫源 id 不能直达详情），
+              // 但 Trakt 给了真片名——带片名进搜索页自动搜，
+              // 结果点按进详情，与首页封面点击同一写法。
+              Navigator.of(context).push(MaterialPageRoute<void>(
+                builder: (searchCtx) => SearchPage(
+                  store: widget.store,
+                  initialKeyword: airing.title.trim(),
+                  onTapItem: (VideoItem result) {
+                    Navigator.of(searchCtx).push(MaterialPageRoute<void>(
+                      builder: (_) => VideoDetailPage(
+                          store: widget.store, target: result),
+                    ));
+                  },
+                ),
+              ));
             } else {
-              showAppToast(context, '未在本地追剧中匹配到《${airing.title}》');
+              showAppToast(context, '未在本地追剧中匹配到该剧集');
             }
           },
           child: Container(

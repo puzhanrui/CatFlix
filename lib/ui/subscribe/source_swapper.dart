@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
+import '../../api/python_spider_client.dart';
 import '../../core/app_toast.dart';
 import '../../core/config/app_config.dart';
 import '../../core/logging/app_logger.dart';
@@ -217,11 +218,13 @@ class SourceSwapper {
     }
     final spiderRaw = (decoded['spider'] ?? '').toString().trim();
     if (spiderRaw.isEmpty) {
-      throw '配置 JSON 中没有 spider 字段，无法部署其 JS 源；'
-          '请改用该配置指向的 .js / .md5 地址添加';
+      // R53：无 spider 时不再直接拒绝，先看 sites[] 有无可用子集。
+      return await _activateConfigSubset(context, entry, subscriptions,
+          setStage,
+          configJson: decoded, configUrl: configUrl, spiderDesc: '无 spider');
     }
     return await _deploySpider(context, entry, subscriptions, setStage,
-        spiderRaw: spiderRaw, configUrl: configUrl);
+        spiderRaw: spiderRaw, configUrl: configUrl, configJson: decoded);
   }
 
   /// R47：spider 部署段（远程 JSON 配置与本地 JSON 配置共用，
@@ -238,6 +241,7 @@ class SourceSwapper {
     required String spiderRaw,
     String? configUrl,
     String? localBaseDir,
+    Map<String, dynamic>? configJson,
   }) async {
     final segments = spiderRaw
         .split(';')
@@ -258,7 +262,8 @@ class SourceSwapper {
       return await _deployLocalSpider(context, entry, subscriptions, setStage,
           spiderRef: first,
           localBaseDir: localBaseDir,
-          expectedMd5: expectedMd5);
+          expectedMd5: expectedMd5,
+          configJson: configJson);
     }
     final resolved = configUrl != null
         ? Uri.parse(configUrl).resolve(first).toString()
@@ -270,7 +275,16 @@ class SourceSwapper {
     }
     if (spiderDesc.kind != SubscriptionKind.js &&
         spiderDesc.kind != SubscriptionKind.md5) {
-      throw '配置 spider 不是 JS 地址（$resolved），暂不支持（jar 等形态）';
+      // R53：spider 是 jar 等形态时不再整源拒绝，过滤 sites[]
+      // 里 iOS 可跑的 PY 站启用，其余计数明示。
+      if (configJson != null) {
+        return await _activateConfigSubset(context, entry, subscriptions,
+            setStage,
+            configJson: configJson,
+            configUrl: configUrl,
+            spiderDesc: 'spider 为 jar 等形态');
+      }
+      throw '配置 spider 不是 JS 地址，暂不支持（jar 等形态）';
     }
     setStage('download');
     final jsUrl = spiderDesc.jsUrl ?? resolved;
@@ -373,10 +387,16 @@ class SourceSwapper {
         }
         final spiderRaw = (decoded['spider'] ?? '').toString().trim();
         if (spiderRaw.isEmpty) {
-          throw '本地配置 JSON 中没有 spider 字段，无法部署其 JS 源';
+          return await _activateConfigSubset(context, entry, subscriptions,
+              setStage,
+              configJson: decoded,
+              localBaseDir: file.parent.path,
+              spiderDesc: '无 spider');
         }
         return await _deploySpider(context, entry, subscriptions, setStage,
-            spiderRaw: spiderRaw, localBaseDir: file.parent.path);
+            spiderRaw: spiderRaw,
+            localBaseDir: file.parent.path,
+            configJson: decoded);
       default:
         throw '本地源类型未知（${entry.localKind}），请删除后重新导入';
     }
@@ -393,6 +413,7 @@ class SourceSwapper {
     required String spiderRef,
     required String localBaseDir,
     String? expectedMd5,
+    Map<String, dynamic>? configJson,
   }) async {
     setStage('local');
     var rel = spiderRef.replaceAll('\\', '/');
@@ -420,6 +441,13 @@ class SourceSwapper {
     }
     if (descriptor.kind != SubscriptionKind.js &&
         descriptor.kind != SubscriptionKind.md5) {
+      if (configJson != null) {
+        return await _activateConfigSubset(context, entry, subscriptions,
+            setStage,
+            configJson: configJson,
+            localBaseDir: localBaseDir,
+            spiderDesc: 'spider 为 jar 等形态');
+      }
       throw '本地配置 spider 不是 JS 文件（$rel），暂不支持（jar 等形态）';
     }
     final jsPath = descriptor.kind == SubscriptionKind.md5
@@ -732,6 +760,147 @@ class SourceSwapper {
     // 换源已经成功，页面中途被关只跳过提示，不再像旧版那样
     // 站点已切换却返回 false 让调用方以为失败。
     if (context.mounted) showSourceSwitchedToast(context, entry.name);
+    return true;
+  }
+
+  /// R53：jar spider / 无 spider 的 TVBox 配置可用子集激活。
+  ///
+  /// 这类配置的 spider 是 Android jar（Java 插件），iOS 跑不了
+  /// （biecuile 同样跑不了），旧版整源拒绝。但 sites[] 里可能混
+  /// 有 iOS 可跑的 PY 站（api 以 .py 结尾）：过滤启用这部分，
+  /// csp_/jar 站、单站 JS 规则、type 0/1 采集 API 站计数明示
+  /// （CatFlix 无对应引擎，不假装可用）。无可用站时抛带构成
+  /// 数字的明确错误。PY 站逐个下载+init 验活，成功几个启用
+  /// 几个；全失败保持当前源。
+  Future<bool> _activateConfigSubset(
+    BuildContext context,
+    SubscriptionEntry entry,
+    SubscriptionManager subscriptions,
+    void Function(String) setStage, {
+    required Map<String, dynamic> configJson,
+    String? configUrl,
+    String? localBaseDir,
+    required String spiderDesc,
+  }) async {
+    setStage('config');
+    final rawSites = configJson['sites'];
+    final siteMaps = <Map<String, dynamic>>[
+      if (rawSites is List)
+        for (final s in rawSites)
+          if (s is Map) Map<String, dynamic>.from(s),
+    ];
+    var jarCount = 0;
+    var jsCount = 0;
+    var apiCount = 0;
+    var otherCount = 0;
+    final pySites = <Site>[];
+    for (final m in siteMaps) {
+      final api = (m['api'] ?? '').toString().trim();
+      final type = int.tryParse((m['type'] ?? '').toString());
+      final lower = api.toLowerCase();
+      final pathPart = lower.split('?').first.split('#').first;
+      if (api.startsWith('csp_') || pathPart.endsWith('.jar')) {
+        jarCount++;
+      } else if (pathPart.endsWith('.py')) {
+        var resolved = api;
+        if (!api.startsWith('http://') && !api.startsWith('https://')) {
+          if (configUrl != null) {
+            resolved = Uri.parse(configUrl).resolve(api).toString();
+          } else if (localBaseDir != null) {
+            resolved = '$localBaseDir/${api.replaceAll('\\', '/')}';
+          }
+        }
+        final site = Site.fromJson(m);
+        pySites.add(Site(
+          key: site.key.isEmpty
+              ? 'py_${SubscriptionScriptCache.md5Hex(utf8.encode(resolved)).substring(0, 12)}'
+              : site.key,
+          name: site.name.isEmpty ? entry.name : site.name,
+          api: resolved,
+          searchable: site.searchable ?? 1,
+          type: 3,
+          ext: site.ext,
+          jar: site.jar,
+        ));
+      } else if (pathPart.endsWith('.js')) {
+        jsCount++;
+      } else if ((api.startsWith('http://') || api.startsWith('https://')) &&
+          (type == 0 || type == 1)) {
+        apiCount++;
+      } else {
+        otherCount++;
+      }
+    }
+    final total = siteMaps.length;
+    final filtered = total - pySites.length;
+    AppLogger.instance.info(
+      '配置子集统计[stage=config-subset] name=${entry.name} $spiderDesc '
+      'total=$total py=${pySites.length} jar/csp=$jarCount js=$jsCount '
+      'api=$apiCount other=$otherCount',
+      screen: '订阅',
+      operation: 'swap',
+    );
+    if (pySites.isEmpty) {
+      throw '该配置 $spiderDesc：jar 是 Android Java 插件，iOS 跑不了'
+          '（biecuile 同样不支持）。配置内共 $total 站'
+          '（jar/csp $jarCount、JS $jsCount、采集API $apiCount、'
+          '其它 $otherCount），没有可在 iOS 启用的 PY 站';
+    }
+    setStage('python');
+    final bridge = PythonBridge.instance;
+    if (!await bridge.probe()) {
+      throw 'PY 运行时启动失败：${bridge.lastProbeDetail}';
+    }
+    final files = PyFileStore();
+    final okSites = <Site>[];
+    final failures = <String>[];
+    try {
+      for (final site in pySites) {
+        try {
+          final path = await files.localPathForUrl(site.api);
+          final f = File(path);
+          if (!await f.exists() || await f.length() == 0) {
+            failures.add('${site.name}: 文件不存在或为空');
+            continue;
+          }
+          try {
+            await bridge.releaseSpider(site.key);
+          } catch (_) {}
+          await bridge.callSpider(
+            key: site.key,
+            path: path,
+            method: 'init',
+            ext: site.ext,
+            args: const <dynamic>[],
+          );
+          okSites.add(site);
+        } catch (e) {
+          failures.add('${site.name}: $e');
+        }
+      }
+    } finally {
+      files.dispose();
+    }
+    if (okSites.isEmpty) {
+      throw '配置内 ${pySites.length} 个 PY 站全部验活失败：'
+          '${failures.take(3).join('；')}';
+    }
+    AppRuntime.instance.store.setSites(okSites);
+    AppRuntime.instance.store.setActiveSource(entry.id);
+    AppRuntime.instance.store.setActiveSourceName(entry.name);
+    subscriptions.setActive(entry.id);
+    _recordSiteCounts(subscriptions, entry.id, okSites);
+    AppLogger.instance.info(
+      '配置子集已启用[stage=config-subset-ok] name=${entry.name} '
+      '启用=${okSites.length} 过滤=$filtered 验活失败=${failures.length}',
+      screen: '订阅',
+      operation: 'swap',
+    );
+    if (context.mounted) {
+      showAppToast(
+          context, '已切换到 ${entry.name}（启用 ${okSites.length} 个 PY 站，'
+          '过滤 $filtered 个不支持站）');
+    }
     return true;
   }
 

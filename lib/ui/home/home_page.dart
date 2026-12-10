@@ -10,6 +10,8 @@ import '../../data/cache_store.dart' show CacheStore;
 import '../../data/store.dart';
 import '../../widgets/glass_surface.dart';
 import '../../core/models/video_item.dart';
+import '../detail/video_detail_page.dart';
+import '../search/search_page.dart';
 import 'carousel.dart';
 import 'home_model.dart';
 import 'source_switch_sheet.dart';
@@ -27,7 +29,7 @@ import 'source_switch_sheet.dart';
 /// R38：合并 R34/R35/R36 到用户 R37 树 + 四项修复（搜索安全区、Trakt 行、
 /// 换源提速、首页海报 UA）；换源链见 source_swapper.dart（O1/O2/O6）。
 /// R33：首页无 AppBar，kDiagVersion 不再显示于首页，仍由设置页引用；协调方统一 bump。
-const String kDiagVersion = 'v64-R52';
+const String kDiagVersion = 'v64-R53';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -159,6 +161,29 @@ class _HomePageState extends State<HomePage> {
     _loadAll();
   }
 
+  /// R53：封面点击（hero 大图 + 各栏目海报卡共用）——带片名 push
+  /// 搜索页并自动搜（SearchPage.initialKeyword），搜索结果点按进
+  /// 详情，与底栏搜索按钮 / 详情页搜索图标同一写法。首页条目来自
+  /// 豆瓣/TMDB，只有片名/海报、没有猫源 siteKey+id，不能直达详情，
+  /// 故按片名全源搜索是真目标。无片名（数据缺失）诚实不跳：
+  /// 不崩、不拿空词假搜。
+  void _onCoverTap(VideoItem item) {
+    final title = item.title.trim();
+    if (title.isEmpty) return;
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (searchCtx) => SearchPage(
+        store: widget.store,
+        initialKeyword: title,
+        onTapItem: (VideoItem result) {
+          Navigator.of(searchCtx).push(MaterialPageRoute<void>(
+            builder: (_) =>
+                VideoDetailPage(store: widget.store, target: result),
+          ));
+        },
+      ),
+    ));
+  }
+
   @override
   void dispose() {
     _tmdb.dispose();
@@ -232,6 +257,10 @@ class _HomePageState extends State<HomePage> {
                 items: heroItems,
                 resetKey: '${_model.source}.${_model.category}',
                 autoScroll: appSettings.carouselAutoScroll,
+                // R53：hero 封面点击 → 带片名进搜索页自动搜。此前
+                // HeroCarousel 有 onTap 参数、卡片也接了 GestureDetector，
+                // 但这里从未传 onTap，回调恒 null，点封面毫无反应。
+                onTap: _onCoverTap,
                 onPageChanged: (i) {
                   if (mounted && i != _heroIndex) setState(() => _heroIndex = i);
                 },
@@ -250,8 +279,15 @@ class _HomePageState extends State<HomePage> {
                   left: 16,
                   right: 16,
                   bottom: 14,
-                  child: _heroBottomOverlay(
-                      current, heroItems.length, heroIndex),
+                  // R53：底部标题/评分/dots 纯展示、无交互，包
+                  // IgnorePointer 让点按穿透到 hero 封面（否则标题
+                  // 文字与 chips/dots 的色块会吞掉底部中央的点击）。
+                  // 左上 pill 行有真按钮，不包，照常可点；pill 之间
+                  // 的空白不命中 Row 子项，同样穿透到封面。
+                  child: IgnorePointer(
+                    child: _heroBottomOverlay(
+                        current, heroItems.length, heroIndex),
+                  ),
                 ),
             ],
           ),
@@ -592,67 +628,75 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _poster(VideoItem item) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4),
-      child: SizedBox(
-        width: 124,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SizedBox(
-              width: 124,
-              height: 186,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(14),
-                child: Container(
-                  color: const Color(0xFF1C1C22),
-                  child: item.pic.isNotEmpty
-                      ? Image.network(item.pic, fit: BoxFit.cover,
-                          headers: picHeadersFor(item.pic),
-                          loadingBuilder: (_, child, progress) => progress == null
-                              ? child
-                              : const Center(
+    // R53：栏目海报卡（每周趋势/今日热门/热门剧集/电影榜等全部
+    // 栏目共用本卡）此前无任何手势层，点封面/标题毫无反应。
+    // 现整卡可点 → 带片名进搜索页自动搜（见 _onCoverTap）；
+    // 横滑列表的拖动手势与点按由手势竞技场区分，不冲突。
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => _onCoverTap(item),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: SizedBox(
+          width: 124,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: 124,
+                height: 186,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: Container(
+                    color: const Color(0xFF1C1C22),
+                    child: item.pic.isNotEmpty
+                        ? Image.network(item.pic, fit: BoxFit.cover,
+                            headers: picHeadersFor(item.pic),
+                            loadingBuilder: (_, child, progress) => progress == null
+                                ? child
+                                : const Center(
+                                    child: Icon(Icons.movie_rounded,
+                                        color: Colors.white24, size: 28)),
+                            // R38 F4：失败只记 host + 错误对象（不记完整 URL，
+                            // 避免把带参地址写进日志）；可见兜底不变，仍是灰图标。
+                            // R40 P4：显式记 statusCode（NetworkImageLoadException
+                            // 自带），下次失败一行即分得出是 UA/Referer 问题
+                            //（403/418）还是别的码。
+                            errorBuilder: (_, Object e, __) {
+                              final statusCode = e is NetworkImageLoadException
+                                  ? e.statusCode
+                                  : null;
+                              AppLogger.instance.error(
+                                '[douban-poster] 首页栏目卡片加载失败 host=${Uri.tryParse(item.pic)?.host ?? '?'} statusCode=${statusCode ?? '?'} error=$e',
+                                screen: '首页',
+                                operation: 'poster',
+                              );
+                              return const Center(
                                   child: Icon(Icons.movie_rounded,
-                                      color: Colors.white24, size: 28)),
-                          // R38 F4：失败只记 host + 错误对象（不记完整 URL，
-                          // 避免把带参地址写进日志）；可见兜底不变，仍是灰图标。
-                          // R40 P4：显式记 statusCode（NetworkImageLoadException
-                          // 自带），下次失败一行即分得出是 UA/Referer 问题
-                          //（403/418）还是别的码。
-                          errorBuilder: (_, Object e, __) {
-                            final statusCode = e is NetworkImageLoadException
-                                ? e.statusCode
-                                : null;
-                            AppLogger.instance.error(
-                              '[douban-poster] 首页栏目卡片加载失败 host=${Uri.tryParse(item.pic)?.host ?? '?'} statusCode=${statusCode ?? '?'} error=$e',
-                              screen: '首页',
-                              operation: 'poster',
-                            );
-                            return const Center(
-                                child: Icon(Icons.movie_rounded,
-                                    color: Colors.white24, size: 28));
-                          })
-                      : const Center(
-                          child: Icon(Icons.movie_rounded,
-                              color: Colors.white24, size: 28)),
+                                      color: Colors.white24, size: 28));
+                            })
+                        : const Center(
+                            child: Icon(Icons.movie_rounded,
+                                color: Colors.white24, size: 28)),
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(height: 6),
-            Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: Colors.white, fontSize: 13)),
-            // R34 §九.2：年份行——TMDB 条目有真实年份（release_date /
-            // first_air_date），显示在标题下方；豆瓣/缓存无年份时不渲染。
-            if (item.year.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 2),
-                child: Text(item.year,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                        color: Colors.white.withOpacity(0.5), fontSize: 12)),
-              ),
-          ],
+              const SizedBox(height: 6),
+              Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white, fontSize: 13)),
+              // R34 §九.2：年份行——TMDB 条目有真实年份（release_date /
+              // first_air_date），显示在标题下方；豆瓣/缓存无年份时不渲染。
+              if (item.year.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text(item.year,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          color: Colors.white.withOpacity(0.5), fontSize: 12)),
+                ),
+            ],
+          ),
         ),
       ),
     );

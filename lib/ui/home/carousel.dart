@@ -251,6 +251,10 @@ class _HeroCarouselState extends State<HeroCarousel> {
 
   Widget _card(VideoItem item) {
     return GestureDetector(
+      // R53：opaque 让整张 hero（含海报加载中/失败的占位区）都
+      // 命中点按，不依赖子项（图片/渐变层）各自的 hit test。
+      // onTap 由 home_page 传入（带片名跳搜索）；未传时仍为无操作。
+      behavior: HitTestBehavior.opaque,
       onTap: () => widget.onTap?.call(item),
       child: Stack(
         fit: StackFit.expand,

@@ -16,10 +16,20 @@ import 'source_category_rail.dart';
 
 /// 搜索页（猫源 fan-out，S01-S08）。代次保护 searchSerial 挡旧词迟到回调（S08）。
 class SearchPage extends StatefulWidget {
-  const SearchPage({super.key, required this.store, this.onTapItem});
+  const SearchPage({
+    super.key,
+    required this.store,
+    this.onTapItem,
+    this.initialKeyword,
+  });
 
   final Store store;
   final void Function(VideoItem item)? onTapItem;
+
+  /// R53：初始关键词（首页封面点击带片名进来）。非空时进页即填入
+  /// 搜索框并自动执行一次搜索；为空/不传时行为与旧版完全一致
+  ///（落地页 = 搜索历史，不自动搜）。
+  final String? initialKeyword;
 
   @override
   State<SearchPage> createState() => _SearchPageState();
@@ -56,6 +66,17 @@ class _SearchPageState extends State<SearchPage> {
     _client = NodeCatClient(manager: _managerForSearch());
     widget.store.addListener(_onStoreChanged);
     _loadHistory();
+    // R53：带片名进来（首页封面点击）——填入搜索框，首帧后自动搜。
+    // 推迟到 post-frame：_submit 内部 setState + 记历史，不在
+    // initState 里同步触发；页面已被销毁（极端时序）则不搜。
+    // 不 autofocus：自动搜索时不弹键盘遮住结果（与旧入口一致）。
+    final initial = widget.initialKeyword?.trim() ?? '';
+    if (initial.isNotEmpty) {
+      _controller.text = initial;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _submit(initial);
+      });
+    }
   }
 
   Future<void> _loadHistory() async {
