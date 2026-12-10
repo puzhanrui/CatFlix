@@ -327,6 +327,8 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
         return 'JSON';
       case SubscriptionKind.py:
         return 'PY';
+      case SubscriptionKind.live:
+        return '直播';
     }
   }
 
@@ -343,6 +345,8 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
         return '${prefix}JSON 配置';
       case SubscriptionKind.py:
         return '${prefix}PY 源';
+      case SubscriptionKind.live:
+        return '${prefix}直播列表';
     }
   }
 

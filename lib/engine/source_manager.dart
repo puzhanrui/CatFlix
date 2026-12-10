@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import '../core/channels/cat_bridge.dart';
 import '../core/config/app_config.dart';
 import '../core/logging/app_logger.dart';
+import '../core/models/live_source.dart';
 import '../core/models/site.dart';
 import 'node_host_client.dart';
 import 'source_probe.dart';
@@ -32,11 +33,15 @@ class SourceSnapshot {
   final List<Site> sites;
   final int generation;
 
+  /// R54：该源 /config 提取的直播构成（随快照同步到 LiveRegistry）。
+  final LiveExtract liveExtract;
+
   const SourceSnapshot({
     required this.activeId,
     required this.activePort,
     required this.sites,
     required this.generation,
+    this.liveExtract = const LiveExtract(),
   });
 }
 
@@ -76,6 +81,10 @@ class SourceManager {
 
   List<Site> _sites = <Site>[];
   List<Site> get sites => List.unmodifiable(_sites);
+
+  /// R54：当前源直播构成（与 _sites 同步提交/回滚）。
+  LiveExtract _liveExtract = const LiveExtract();
+  LiveExtract get liveExtract => _liveExtract;
 
   final StreamController<SourceSnapshot> _changed =
       StreamController<SourceSnapshot>.broadcast();
@@ -167,6 +176,7 @@ class SourceManager {
         activePort: _activePort,
         sites: _sites,
         generation: _generation,
+        liveExtract: _liveExtract,
       ));
       AppLogger.instance.info(
         '换源 no-op：已是当前源，已重新同步站点清单 sites=${_sites.length}',
@@ -230,11 +240,13 @@ class SourceManager {
     var siteMaps = diagnosis.sites;
     var sitesRaw = diagnosis.rawSiteCount;
     var sitesParsed = diagnosis.parsedSiteCount;
+    var liveExtract = diagnosis.liveExtract;
     if (siteMaps.isEmpty) {
       final fetch = await _probe.fetchSites(newPort);
       siteMaps = fetch.sites;
       sitesRaw = fetch.rawCount;
       sitesParsed = fetch.parsedCount;
+      liveExtract = fetch.liveExtract;
     }
     final newSites = siteMaps
         .map(Site.fromJson)
@@ -260,6 +272,7 @@ class SourceManager {
     _activeId = id;
     _activePort = newPort;
     _sites = newSites;
+    _liveExtract = liveExtract;
     _generation++;
 
     // 5) 验活成功后 unload 旧源（100ms 内），保证失败时旧源一直活着。
@@ -277,6 +290,7 @@ class SourceManager {
       activePort: _activePort,
       sites: _sites,
       generation: _generation,
+      liveExtract: _liveExtract,
     ));
     unawaited(_probe.detectConfigPath(newPort));
     AppLogger.instance.info(
@@ -284,6 +298,66 @@ class SourceManager {
       screen: '源管理', operation: 'swap',
     );
     return SwapResult(ok: true, oldId: oldId, newId: id, newPort: newPort);
+  }
+
+  /// R54：部署一个「额外」Worker（子集单站 JS，见
+  /// subset_js_deployer），不触碰当前 active 源/站点清单/快照：
+  /// 同一 cat_host 可并行跑多个 Worker（各自独立端口），额外站
+  /// 以绝对 api（http://127.0.0.1:<port>/spider/<key>/3）派发，
+  /// NodeCatClient._spiderUri 对绝对 api 原样使用。返回端口，
+  /// 失败返回 0 并记 stage 日志。调用方负责在换源替换构成时
+  /// 经 [unloadExtraWorker] 卸载，防 worker 泄漏。
+  /// 前置：引擎已 ensureReady（tmpDir 已设、宿主已 listen）。
+  Future<int> deployExtraWorker(String id, Uint8List bytes) async {
+    if (_tmpDir.isEmpty) {
+      AppLogger.instance.error(
+        '额外 Worker 部署失败[stage=js-subset-deploy] id=$id 引擎未就绪',
+        screen: '源管理',
+        operation: 'deployExtraWorker',
+      );
+      return 0;
+    }
+    final dir = await _bridge.deploySource(id, bytes, tmpDir: _tmpDir);
+    if (dir == null || dir.isEmpty) {
+      AppLogger.instance.error(
+        '额外 Worker 部署失败[stage=js-subset-deploy] id=$id '
+        'deploySource 未返回目录',
+        screen: '源管理',
+        operation: 'deployExtraWorker',
+      );
+      return 0;
+    }
+    final loaded = await _host.load(id, dir);
+    if (loaded.isFail) {
+      AppLogger.instance.error(
+        '额外 Worker 启动失败[stage=js-subset-load] id=$id ${loaded.error}',
+        screen: '源管理',
+        operation: 'deployExtraWorker',
+      );
+      await _bridge.deleteSourceDir(id, tmpDir: _tmpDir);
+      return 0;
+    }
+    final port = loaded.valueOr(0);
+    AppLogger.instance.info(
+      '额外 Worker 已部署[stage=js-subset-load] id=$id port=$port',
+      screen: '源管理',
+      operation: 'deployExtraWorker',
+    );
+    return port;
+  }
+
+  /// R54：卸载额外 Worker 并清理其部署目录（换源替换构成时调用；
+  /// 卸载失败只记日志，不阻塞换源成功路径）。
+  Future<void> unloadExtraWorker(String id) async {
+    final ok = await _host.unload(id);
+    if (_tmpDir.isNotEmpty) {
+      await _bridge.deleteSourceDir(id, tmpDir: _tmpDir);
+    }
+    AppLogger.instance.info(
+      '额外 Worker 已卸载[stage=js-subset-unload] id=$id ok=$ok',
+      screen: '源管理',
+      operation: 'unloadExtraWorker',
+    );
   }
 
   /// 显式回滚入口：加载旧源字节并 swap 回去（阶段 C 增强；首版靠 swap 失败自动保留旧源）。

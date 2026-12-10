@@ -234,6 +234,8 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
         return '已识别为 PY 源';
       case SubscriptionKind.json:
         return '已识别为 TVBox 配置（JSON）';
+      case SubscriptionKind.live:
+        return '已识别为直播列表（m3u/txt）';
     }
   }
 
@@ -242,7 +244,8 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
   /// 检测目标与换源第一个请求一致（md5 测 .md5、js 测脚本等）。
   Future<int?> _probeStatus(String address) async {
     final d = SubscriptionDescriptor.classify(address);
-    final url = d.md5Url ?? d.jsUrl ?? d.pyUrl ?? d.jsonUrl ?? address;
+    final url =
+        d.md5Url ?? d.jsUrl ?? d.pyUrl ?? d.liveUrl ?? d.jsonUrl ?? address;
     final client = http.Client();
     try {
       final resp = await client
@@ -319,9 +322,9 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
     final items = <(String?, String)>[];
     var unsupported = 0;
 
-    // 站点 api 是否可部署：http(s) 且后缀 .js/.md5/.py
+    // 站点 api 是否可部署：http(s) 且后缀 .js/.md5/.py/.m3u/.txt
     // （classify 的 json 分支 = 配置地址/接口地址，站点 api 落
-    // 进去说明不是脚本直链，如 csp_xxx、…/api.php）。
+    // 进去说明不是脚本/直播列表直链，如 csp_xxx、…/api.php）。
     bool deployable(String api) =>
         (api.startsWith('http://') || api.startsWith('https://')) &&
         SubscriptionDescriptor.classify(api).kind != SubscriptionKind.json;
@@ -352,7 +355,9 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
       final list = decoded is List ? decoded : [decoded];
       for (final item in list) {
         if (item is! Map) continue;
-        if (item.containsKey('sites') || item.containsKey('spider')) {
+        if (item.containsKey('sites') ||
+            item.containsKey('spider') ||
+            item.containsKey('lives')) {
           // 整份配置：spider 形如 <url> 或 <url>;md5;<hex>，取首段；
           // 相对 spider 无原配置地址可参照，不可部署。
           final spider =
@@ -365,6 +370,24 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
           if (sites is List) {
             for (final site in sites) {
               if (site is Map) collectSite(site);
+            }
+          }
+          // R54：整份配置的 lives[] 一并登记为直播源条目
+          // （url 为 m3u/txt 列表才可部署，csp_ 计入跳过）。
+          final lives = item['lives'];
+          if (lives is List) {
+            for (final live in lives) {
+              if (live is! Map) continue;
+              final url = (live['url'] ?? live['api'] ?? '')
+                  .toString()
+                  .trim();
+              final name = live['name']?.toString().trim();
+              if (deployable(url)) {
+                items.add(
+                    (name == null || name.isEmpty ? null : name, url));
+              } else {
+                unsupported++;
+              }
             }
           }
           continue;
@@ -566,7 +589,7 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
           onSubmitted: (_) => unawaited(_submitAddress()),
           decoration: _fieldDecoration(
             icon: Icons.link,
-            hint: '配置地址（.md5 / .js / .py / JSON）',
+            hint: '配置地址（.md5 / .js / .py / JSON / 直播 .m3u .txt）',
             suffix: IconButton(
               icon: const Icon(Icons.content_paste, size: 20, color: Colors.grey),
               tooltip: '从剪贴板粘贴',

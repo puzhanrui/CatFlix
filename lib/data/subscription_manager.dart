@@ -70,6 +70,9 @@ class SubscriptionEntry {
       if (last.endsWith('.js')) last = last.substring(0, last.length - 3);
       // R28：PY 源地址同样去后缀派生名称。
       if (last.endsWith('.py')) last = last.substring(0, last.length - 3);
+      // R54：直播列表地址同样去后缀派生名称。
+      if (last.endsWith('.m3u')) last = last.substring(0, last.length - 4);
+      if (last.endsWith('.txt')) last = last.substring(0, last.length - 4);
       return last.isEmpty ? uri.host : last;
     } catch (_) {
       return address;
@@ -109,7 +112,8 @@ class SubscriptionEntry {
 }
 
 /// 订阅地址形态（照 v63 SubscriptionDescriptor；R28 新增 py）。
-enum SubscriptionKind { md5, js, json, py }
+/// R54 新增 live：m3u/txt 直播列表地址直加为直播源。
+enum SubscriptionKind { md5, js, json, py, live }
 
 class SubscriptionDescriptor {
   final SubscriptionKind kind;
@@ -120,12 +124,16 @@ class SubscriptionDescriptor {
   /// R28：PY 源直链（.py 蜘蛛文件地址）。
   final String? pyUrl;
 
+  /// R54：直播列表直链（.m3u/.txt 频道列表地址）。
+  final String? liveUrl;
+
   const SubscriptionDescriptor({
     required this.kind,
     this.md5Url,
     this.jsUrl,
     this.jsonUrl,
     this.pyUrl,
+    this.liveUrl,
   });
 
   /// 列表角标文案（R28：对齐 biecuile 资源页的类型标识）。
@@ -139,6 +147,8 @@ class SubscriptionDescriptor {
         return 'JSON';
       case SubscriptionKind.py:
         return 'PY';
+      case SubscriptionKind.live:
+        return '直播';
     }
   }
 
@@ -171,6 +181,9 @@ class SubscriptionDescriptor {
       if (lower.endsWith('.js')) {
         return SubscriptionDescriptor(kind: SubscriptionKind.js, jsUrl: trimmed);
       }
+      if (lower.endsWith('.m3u') || lower.endsWith('.txt')) {
+        return SubscriptionDescriptor(kind: SubscriptionKind.live, liveUrl: trimmed);
+      }
       return SubscriptionDescriptor(kind: SubscriptionKind.json, jsonUrl: trimmed);
     }
     var pathEnd = trimmed.length;
@@ -198,6 +211,11 @@ class SubscriptionDescriptor {
         jsUrl: trimmed,
         md5Url: '$pathPart.md5$suffix',
       );
+    }
+    // R54：.m3u/.txt 直播列表（.m3u8 单流不在此列，仍落 json 分支
+    // 由换源时内容嗅探兜底判错并明示）。
+    if (lowered.endsWith('.m3u') || lowered.endsWith('.txt')) {
+      return SubscriptionDescriptor(kind: SubscriptionKind.live, liveUrl: trimmed);
     }
     return SubscriptionDescriptor(kind: SubscriptionKind.json, jsonUrl: trimmed);
   }

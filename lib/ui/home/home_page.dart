@@ -7,10 +7,12 @@ import '../../api/tmdb_service.dart';
 import '../../core/app_settings.dart';
 import '../../core/logging/app_logger.dart';
 import '../../data/cache_store.dart' show CacheStore;
+import '../../data/live_registry.dart';
 import '../../data/store.dart';
 import '../../widgets/glass_surface.dart';
 import '../../core/models/video_item.dart';
 import '../detail/video_detail_page.dart';
+import '../live/live_page.dart';
 import '../search/search_page.dart';
 import 'carousel.dart';
 import 'home_model.dart';
@@ -29,7 +31,7 @@ import 'source_switch_sheet.dart';
 /// R38：合并 R34/R35/R36 到用户 R37 树 + 四项修复（搜索安全区、Trakt 行、
 /// 换源提速、首页海报 UA）；换源链见 source_swapper.dart（O1/O2/O6）。
 /// R33：首页无 AppBar，kDiagVersion 不再显示于首页，仍由设置页引用；协调方统一 bump。
-const String kDiagVersion = 'v64-R53';
+const String kDiagVersion = 'v64-R54';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -199,8 +201,8 @@ class _HomePageState extends State<HomePage> {
     // R46：再并入 AppSettings——设置页改首页轮播/自动滚动后回首页
     // 即时生效（AnimatedBuilder 随任一 listenable 通知重建）。
     return AnimatedBuilder(
-      animation:
-          Listenable.merge([_model, widget.store, AppSettings.instance]),
+      animation: Listenable.merge(
+          [_model, widget.store, AppSettings.instance, LiveRegistry.instance]),
       builder: (context, _) {
         // R33：main_shell 在外层包了 SafeArea(top)，会把页面顶出状态栏高度；
         // 全幅 hero 要求海报顶到屏幕上缘，故把 body 上移被 SafeArea 吃掉的那部分。
@@ -301,11 +303,18 @@ class _HomePageState extends State<HomePage> {
   Widget _pillRow(bool isTmdb) {
     return Row(
       children: [
-        _sourcePill(),
+        // 源名过长时收缩省略，给直播/TMDB pill 留位（414pt 宽）。
+        Flexible(child: _sourcePill()),
         // R35：TMDB pill 常驻（豆瓣态也显示，否则切不回 TMDB），
         // 点按切换豆瓣/TMDB 数据源（见 _tmdbPill）。
         const SizedBox(width: 10),
         _tmdbPill(isTmdb),
+        // R54：当前源含直播时才出现直播入口（无直播不画假入口）；
+        // 构成随换源/冷启动恢复由 LiveRegistry 同步。
+        if (LiveRegistry.instance.hasLive) ...[
+          const SizedBox(width: 10),
+          _livePill(),
+        ],
         const Spacer(),
         // 分类只在 TMDB 态起作用（豆瓣 fetch 忽略 category），
         // 豆瓣态不渲染，避免点按无反应的死按钮。
@@ -366,10 +375,35 @@ class _HomePageState extends State<HomePage> {
             child: const Icon(Icons.movie, color: Colors.white, size: 15),
           ),
           const SizedBox(width: 8),
-          Text(label,
-              style: const TextStyle(
+          Flexible(
+            child: Text(label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// R54 直播 pill：点按进直播频道列表页（源胶囊/分组/搜索）。
+  Widget _livePill() {
+    return _pill(
+      onTap: (ctx) => Navigator.of(ctx).push(MaterialPageRoute<void>(
+        builder: (_) => LivePage(store: widget.store),
+      )),
+      child: const Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.live_tv, color: Colors.white, size: 18),
+          SizedBox(width: 6),
+          Text('直播',
+              style: TextStyle(
                   color: Colors.white,
-                  fontSize: 16,
+                  fontSize: 15,
                   fontWeight: FontWeight.bold)),
         ],
       ),

@@ -1545,7 +1545,8 @@ class _PlayerPageState extends State<PlayerPage>
                     },
               onDoubleTapDown:
                   _locked ? null : (d) => _doubleTapPos = d.localPosition,
-              onDoubleTap: _locked
+              // R54：直播双击不 seek（无进度语义）。
+              onDoubleTap: (_locked || _session.isLive)
                   ? null
                   : () {
                       final width = MediaQuery.sizeOf(context).width;
@@ -1990,20 +1991,24 @@ class _PlayerPageState extends State<PlayerPage>
                                   _session.kernel == PlayKernel.mpv,
                               dimmed: _session.kernel != PlayKernel.mpv,
                               onPressed: () => unawaited(_toggleHwdec())),
-                          _textButton('片头',
-                              selected:
-                                  settings.introEndFor(_session.ownerKey) !=
-                                      null,
-                              onPressed: () => unawaited(_markIntro()),
-                              onLongPress: () => unawaited(_clearIntro())),
-                          _textButton('跳过',
-                              onPressed: () => unawaited(_skipIntro())),
-                          _textButton('片尾',
-                              selected:
-                                  settings.outroStartFor(_session.ownerKey) !=
-                                      null,
-                              onPressed: () => unawaited(_markOutro()),
-                              onLongPress: () => unawaited(_clearOutro())),
+                          // R54：直播无片头/片尾语义，隐藏三钮
+                          // （刷新/内核/硬解保留，刷新即重连）。
+                          if (!_session.isLive) ...[
+                            _textButton('片头',
+                                selected:
+                                    settings.introEndFor(_session.ownerKey) !=
+                                        null,
+                                onPressed: () => unawaited(_markIntro()),
+                                onLongPress: () => unawaited(_clearIntro())),
+                            _textButton('跳过',
+                                onPressed: () => unawaited(_skipIntro())),
+                            _textButton('片尾',
+                                selected:
+                                    settings.outroStartFor(_session.ownerKey) !=
+                                        null,
+                                onPressed: () => unawaited(_markOutro()),
+                                onLongPress: () => unawaited(_clearOutro())),
+                          ],
                           ],
                       ),
                     ),
@@ -2132,6 +2137,36 @@ class _PlayerPageState extends State<PlayerPage>
                     // 95，文字在列下方（y≈298-316 vs 列底
                     // 277）不重叠。小时级时长文字变宽时 track
                     // 自动缩短，不裁切。
+                    // R54：直播无可拖进度，进度行换直播指示
+                    // （红点 + 直播中 + 已播时长），高度与进度行
+                    // 一致（28），下方按钮行位置不动。
+                    if (_session.isLive)
+                      SizedBox(
+                        height: 28,
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 8,
+                              height: 8,
+                              decoration: const BoxDecoration(
+                                color: Color(0xFFFF3B30),
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            const Text('直播中',
+                                style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.bold)),
+                            const SizedBox(width: 12),
+                            Text(_fmtClock(_session.position),
+                                style: const TextStyle(
+                                    color: Colors.white70, fontSize: 14)),
+                          ],
+                        ),
+                      )
+                    else
                     Row(
                       children: [
                         Text(_fmtClock(_session.position),
@@ -2209,7 +2244,9 @@ class _PlayerPageState extends State<PlayerPage>
                                       _session.currentEpisodePos - 1));
                                 },
                               ),
-                            _circleButton(
+                            // R54：直播隐藏 ±10s（无可 seek 进度）。
+                            if (!_session.isLive)
+                              _circleButton(
                               icon: Icons.replay_10,
                               tooltip: '后退 10 秒',
                               size: MediaQuery.sizeOf(context).width < 500
@@ -2257,7 +2294,8 @@ class _PlayerPageState extends State<PlayerPage>
                                 width: MediaQuery.sizeOf(context).width < 500
                                     ? 2
                                     : 6),
-                            _circleButton(
+                            if (!_session.isLive)
+                              _circleButton(
                               icon: Icons.forward_10,
                               tooltip: '前进 10 秒',
                               size: MediaQuery.sizeOf(context).width < 500
@@ -2306,7 +2344,9 @@ class _PlayerPageState extends State<PlayerPage>
                         mainAxisSize: MainAxisSize.min,
                         mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        _textButton(
+                        // R54：直播锁定 1.0，隐藏倍速钮。
+                        if (!_session.isLive)
+                          _textButton(
                           _session.rate == 1.0
                               ? '倍速'
                               : '倍速 ${_fmtRate(_session.rate)}x',

@@ -18,6 +18,7 @@ import 'core/logging/app_logger.dart';
 import 'core/logging/log_reporter.dart';
 import 'data/cache_store.dart';
 import 'data/download_manager.dart';
+import 'data/live_registry.dart';
 import 'data/local_source_store.dart';
 import 'data/store.dart';
 import 'data/subscription_manager.dart';
@@ -361,6 +362,26 @@ Future<void> main() async {
     m.onSourceChanged.listen((snapshot) {
       s.setSites(snapshot.sites);
       s.setActiveSource(snapshot.activeId);
+      // R54：直播构成随快照同步（冷启动 loadFirst 路径靠它；
+      // 手动换源时 SourceSwapper 随后以配置提取结果整体替换，
+      // 这里只在构成所属条目不同时补位，避免覆盖合并结果）。
+      if (LiveRegistry.instance.entryId != snapshot.activeId) {
+        unawaited(() async {
+          var name = s.activeSourceName;
+          try {
+            final prefs = await SharedPreferences.getInstance();
+            for (final e in SubscriptionManager(prefs).entries) {
+              if (e.id == snapshot.activeId) name = e.name;
+            }
+          } catch (_) {}
+          if (LiveRegistry.instance.entryId == snapshot.activeId) return;
+          await LiveRegistry.instance.replaceForEntry(
+            entryId: snapshot.activeId,
+            entryName: name,
+            extract: snapshot.liveExtract,
+          );
+        }());
+      }
     });
   });
 
@@ -413,6 +434,9 @@ Future<void> main() async {
   // 不假装还在下载）；load() 内部 try/catch，不阻塞启动。
   await guard.run(
       'DownloadManager.load', () => DownloadManager.instance.load());
+  // R54：直播构成（SharedPreferences）在首帧前恢复，首页直播
+  // 胶囊冷启动立即可见，不等源恢复；load() 内部 try/catch。
+  await guard.run('LiveRegistry.load', () => LiveRegistry.instance.load());
 
   // R41：首页磁盘快照缓存——SharedPreferences 适配器在启动期构造一次，
   // 经 CatFlixApp → MainShell → HomePage 注入。之前 HomePage 用

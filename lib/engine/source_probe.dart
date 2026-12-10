@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 
 import '../core/config/app_config.dart';
 import '../core/logging/app_logger.dart';
+import '../core/models/live_source.dart';
 
 /// 单次 /config 尝试的判据（R35 诊断用）。
 ///
@@ -81,6 +82,7 @@ class ConfigProbeDiagnosis {
     this.otherBuckets = const <String, int>{},
     this.shapeDetail,
     this.error,
+    this.liveExtract = const LiveExtract(),
   });
 
   final bool ready;
@@ -123,6 +125,9 @@ class ConfigProbeDiagnosis {
 
   /// 连接/超时类错误的简短描述（已脱敏，不含地址）。
   final String? error;
+
+  /// R54：本次 /config 提取的直播构成（lives/video.lives/直播站）。
+  final LiveExtract liveExtract;
 
   String get _elapsedSecs =>
       (elapsed.inMilliseconds / 1000).toStringAsFixed(1);
@@ -186,6 +191,7 @@ class FetchSitesResult {
     required this.parsedCount,
     required this.lastOutcome,
     required this.attempts,
+    this.liveExtract = const LiveExtract(),
   });
 
   /// 解析出的 Map 条目（调用方再经 Site.fromJson 转换）。
@@ -194,6 +200,9 @@ class FetchSitesResult {
   final int parsedCount;
   final ConfigProbeOutcome lastOutcome;
   final int attempts;
+
+  /// R54：本次 /config 提取的直播构成。
+  final LiveExtract liveExtract;
 }
 
 /// 单次尝试的内部记录（不直接对外，只由 configReady/fetchSites 汇总）。
@@ -211,6 +220,7 @@ class _ConfigAttempt {
     this.otherBuckets = const <String, int>{},
     this.shapeDetail,
     this.error,
+    this.liveExtract = const LiveExtract(),
   });
 
   final ConfigProbeOutcome outcome;
@@ -225,6 +235,7 @@ class _ConfigAttempt {
   final Map<String, int> otherBuckets;
   final String? shapeDetail;
   final String? error;
+  final LiveExtract liveExtract;
 }
 
 /// video.sites 的形状提取结果（_hasSites 的 R35 替代品：同时给计数）。
@@ -421,6 +432,9 @@ class SourceProbe {
         parsedSites: shape.parsed,
         otherBuckets: shape.otherBuckets,
         shapeDetail: shape.shapeDetail,
+        // R54：直播构成与站点清单同源提取（相对列表地址无参照
+        // 时丢弃，绝对地址照常登记）。
+        liveExtract: extractLiveFromConfig(decoded),
       );
     } on TimeoutException {
       // 回环上超时 = TCP 已建立、源服务器已监听，只是 /config 处理器
@@ -553,6 +567,7 @@ class SourceProbe {
       otherBuckets: last.otherBuckets,
       shapeDetail: last.shapeDetail,
       error: last.error,
+      liveExtract: last.liveExtract,
     );
     // R37 诊断意图：最近一次观测摘要（供 lastDiag 排障入口）。
     _lastDiag = d.logDetail;
@@ -597,6 +612,7 @@ class SourceProbe {
           parsedCount: a.parsedSiteCount,
           lastOutcome: a.outcome,
           attempts: attempts,
+          liveExtract: a.liveExtract,
         );
       }
       if (a.outcome.isDefinitiveInvalid) break;

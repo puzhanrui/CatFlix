@@ -136,6 +136,11 @@ class PlayerSession extends ChangeNotifier {
   /// 全屏页不画小窗按钮、下拉不触发停靠）。
   bool canDock = false;
 
+  /// R54：直播会话。无进度/选集/片头片尾/续播语义：控件层据此
+  /// 隐藏进度拖动、±10s、片头/跳过/片尾、倍速；会话层不读
+  /// 续播位置、不写进度/历史、不触发片头片尾标记。
+  bool isLive = false;
+
   DockState dockState = DockState.closed;
 
   /// 全屏视图是否已挂载。停靠窗只在 docked 且全屏已卸载后才
@@ -353,6 +358,7 @@ class PlayerSession extends ChangeNotifier {
     String? episodeName,
     EpisodeContext? episodeContext,
     bool canDock = false,
+    bool isLive = false,
     void Function(String reason)? onPlaybackFailed,
   }) {
     if (active) stop();
@@ -375,6 +381,7 @@ class PlayerSession extends ChangeNotifier {
     this.episodeContext = episodeContext;
     currentEpisodePos = episodeContext?.currentPos ?? -1;
     this.canDock = canDock;
+    this.isLive = isLive;
     _onPlaybackFailed = onPlaybackFailed;
     final parts = sessionKey.split('::');
     ownerKey = parts.length >= 2 ? '${parts[0]}::${parts[1]}' : sessionKey;
@@ -384,7 +391,8 @@ class PlayerSession extends ChangeNotifier {
     // R46：新会话倍速取设置 → 播放 → 默认倍速（默认 1.0 不变）；
     // _open 两内核分支均在 rate!=1.0 时下发（mpv setRate /
     // AVPlayer setPlaybackSpeed），换集沿用本会话 rate 不重置。
-    rate = PlaySettings.instance.defaultRate;
+    // R54：直播锁定 1.0 倍速（默认倍速只对点播生效）。
+    rate = isLive ? 1.0 : PlaySettings.instance.defaultRate;
     position = Duration.zero;
     duration = Duration.zero;
     buffered = Duration.zero;
@@ -620,8 +628,12 @@ class PlayerSession extends ChangeNotifier {
             PlaySettings.instance.kernel, '[stage=prepare-empty] 播放地址为空');
         return;
       }
-      final resume = startAtOverride ??
-          Duration(seconds: (_store?.resumePosition(sessionKey) ?? 0).toInt());
+      // R54：直播不读续播位置（重连/刷新回到直播边缘）。
+      final resume = isLive
+          ? Duration.zero
+          : startAtOverride ??
+              Duration(
+                  seconds: (_store?.resumePosition(sessionKey) ?? 0).toInt());
       final targetKernel = kernelOverride ?? PlaySettings.instance.kernel;
       final transport = _isFileLine ? _Transport.file : _Transport.proxy;
       try {
@@ -657,7 +669,7 @@ class PlayerSession extends ChangeNotifier {
       }
       // R43 片头自动跳过：断点在片头结束点之前才跳；已看过片头
       // （断点在标记之后）不回跳。只在新集打开时执行一次。
-      if (applyIntroSkip) {
+      if (applyIntroSkip && !isLive) {
         final intro = PlaySettings.instance.introEndFor(_libraryKey);
         if (intro != null && intro > 1 && resume.inSeconds < intro - 1) {
           AppLogger.instance.info(
@@ -1369,18 +1381,22 @@ class PlayerSession extends ChangeNotifier {
           operation: 'recovery');
       _resetRecoveryBudget('progress', silent: true);
     }
-    _store?.updateProgress(sessionKey, pos.inSeconds.toDouble());
+    // R54：直播不写续播进度/历史断点（无集数语义）。
+    if (!isLive) {
+      _store?.updateProgress(sessionKey, pos.inSeconds.toDouble());
+    }
     _lastPositionSeconds = pos.inSeconds.toDouble();
     final now = DateTime.now();
-    if (_lastLibrarySync == null ||
-        now.difference(_lastLibrarySync!).inSeconds >= 10) {
+    if (!isLive &&
+        (_lastLibrarySync == null ||
+            now.difference(_lastLibrarySync!).inSeconds >= 10)) {
       _lastLibrarySync = now;
       unawaited(
           UserLibrary.instance.updatePosition(_libraryKey, _lastPositionSeconds));
     }
     // R43 片尾自动下一集：到达标记点且标记确实在时长之内才触发
     // （标记超出本集时长时交给 completed 处理）；每集只触发一次。
-    if (!_outroTriggered && error == null) {
+    if (!isLive && !_outroTriggered && error == null) {
       final outro = PlaySettings.instance.outroStartFor(_libraryKey);
       if (outro != null &&
           duration.inSeconds > outro &&
@@ -1788,8 +1804,8 @@ class PlayerSession extends ChangeNotifier {
     _opening = false;
     _switchingEpisode = false;
     active = false;
-    // 退出时补一次最终进度（节流窗口内没写到的部分）。
-    if (_lastPositionSeconds > 0) {
+    // 退出时补一次最终进度（节流窗口内没写到的部分）；直播不写。
+    if (!isLive && _lastPositionSeconds > 0) {
       unawaited(
           UserLibrary.instance.updatePosition(_libraryKey, _lastPositionSeconds));
     }

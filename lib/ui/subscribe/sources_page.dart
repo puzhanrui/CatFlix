@@ -232,6 +232,8 @@ class _SourcesPageState extends State<SourcesPage> {
         return d.pyUrl ?? entry.address;
       case SubscriptionKind.json:
         return d.jsonUrl ?? entry.address;
+      case SubscriptionKind.live:
+        return d.liveUrl ?? entry.address;
     }
   }
 
@@ -316,7 +318,7 @@ class _SourcesPageState extends State<SourcesPage> {
                       icon: Icons.layers,
                       color: const Color(0xFF2E7CF6),
                       title: 'TVBox 影视源',
-                      subtitle: '填配置地址，聚合多个点播平台（.md5 / .js / .py）',
+                      subtitle: '填配置地址，聚合多个点播平台（.md5 / .js / .py / 直播 .m3u .txt）',
                       onTap: () {
                         Navigator.pop(ctx);
                         unawaited(_openAdd(pasteMode: false));
@@ -988,6 +990,8 @@ class _SourcesPageState extends State<SourcesPage> {
         return 'JSON';
       case SubscriptionKind.py:
         return 'PY';
+      case SubscriptionKind.live:
+        return '直播';
     }
   }
 
@@ -1567,6 +1571,9 @@ class _SourcesPageState extends State<SourcesPage> {
         break;
       case SubscriptionKind.py:
         icon = Icons.code;
+        break;
+      case SubscriptionKind.live:
+        icon = Icons.live_tv;
         break;
     }
     return Container(

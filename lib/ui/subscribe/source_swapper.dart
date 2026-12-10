@@ -10,7 +10,9 @@ import '../../api/python_spider_client.dart';
 import '../../core/app_toast.dart';
 import '../../core/config/app_config.dart';
 import '../../core/logging/app_logger.dart';
+import '../../core/models/live_source.dart';
 import '../../core/models/site.dart';
+import '../../data/live_registry.dart';
 import '../../data/local_source_store.dart';
 import '../../data/match_collector.dart';
 import '../../data/store.dart';
@@ -19,6 +21,7 @@ import '../../data/subscription_script_cache.dart';
 import '../../engine/python_bridge.dart';
 import '../../engine/python_source_activation.dart';
 import '../../engine/runtime.dart';
+import '../../engine/subset_js_deployer.dart';
 
 /// 切源成功提示（对标 biecuile 资源页底部的黑药丸「已切换到 唐三」）。
 /// R41 版是 floating SnackBar + 左右各 24pt margin，真机上几乎通栏
@@ -101,6 +104,11 @@ class SourceSwapper {
       if (descriptor.kind == SubscriptionKind.py) {
         stage = 'python';
         return await _swapToPython(context, entry, descriptor, subscriptions);
+      }
+      // R54：m3u/txt 直播列表直加源，换源即登记为直播源。
+      if (descriptor.kind == SubscriptionKind.live) {
+        stage = 'live';
+        return await _swapToLive(context, entry, subscriptions);
       }
       if (descriptor.kind == SubscriptionKind.json) {
         stage = 'config';
@@ -211,6 +219,13 @@ class SourceSwapper {
     try {
       decoded = jsonDecode(resp.body);
     } catch (_) {
+      // R54 内容嗅探：无 .m3u/.txt 后缀的直播列表地址添加时落
+      // json 分支，内容确为频道列表则按直播源登记，不误报。
+      if (looksLikeLivePlaylist(resp.body)) {
+        setStage('live');
+        return await _swapToLive(context, entry, subscriptions,
+            prefetchedText: resp.body);
+      }
       throw '配置内容不是合法 JSON';
     }
     if (decoded is! Map<String, dynamic>) {
@@ -271,7 +286,10 @@ class SourceSwapper {
     final spiderDesc = SubscriptionDescriptor.classify(resolved);
     if (spiderDesc.kind == SubscriptionKind.py) {
       setStage('python');
-      return await _swapToPython(context, entry, spiderDesc, subscriptions);
+      return await _swapToPython(context, entry, spiderDesc, subscriptions,
+          liveExtract: configJson == null
+              ? null
+              : extractLiveFromConfig(configJson, baseUrl: configUrl));
     }
     if (spiderDesc.kind != SubscriptionKind.js &&
         spiderDesc.kind != SubscriptionKind.md5) {
@@ -320,7 +338,13 @@ class SourceSwapper {
     // 伴生 config 全程 fail-soft（见 _tryFetchSourceConfig），永不抛错。
     final configBytes = await configFuture;
     return await _finishSwap(context, entry, bytes, subscriptions,
-        expectedMd5: expectedMd5, configBytes: configBytes, setStage: setStage);
+        expectedMd5: expectedMd5,
+        configBytes: configBytes,
+        setStage: setStage,
+        // R54：TVBox 配置里的 lives 随 spider 部署一并登记。
+        configLiveExtract: configJson == null
+            ? null
+            : extractLiveFromConfig(configJson, baseUrl: configUrl));
   }
 
   /// R47：本地导入源换源。读主副本（localsources/<id>/）部署，
@@ -437,6 +461,9 @@ class SourceSwapper {
         entry,
         SubscriptionDescriptor(kind: SubscriptionKind.py, pyUrl: absPath),
         subscriptions,
+        liveExtract: configJson == null
+            ? null
+            : extractLiveFromConfig(configJson, localBaseDir: localBaseDir),
       );
     }
     if (descriptor.kind != SubscriptionKind.js &&
@@ -465,7 +492,10 @@ class SourceSwapper {
     return await _finishSwap(context, entry, bytes, subscriptions,
         expectedMd5: expectedMd5,
         configBytes: configBytes,
-        setStage: setStage);
+        setStage: setStage,
+        configLiveExtract: configJson == null
+            ? null
+            : extractLiveFromConfig(configJson, localBaseDir: localBaseDir));
   }
 
   /// R47：读本地 JS 的 .md5 校验文件（<js>.md5，或 index.js 的
@@ -529,6 +559,7 @@ class SourceSwapper {
     String? expectedMd5,
     Uint8List? configBytes,
     void Function(String)? setStage,
+    LiveExtract? configLiveExtract,
     // R41：cacheHit 参数已删——成功提示不再区分缓存命中与否（统一黑药丸
     // 「已切换到 X」）；缓存命中只留日志（见 _tryCachedSwap 的
     // stage=cache-hit 日志）。
@@ -566,6 +597,13 @@ class SourceSwapper {
       // R31：把本次部署成功的站点计数记回条目（manager.sites 在
       // swap 返回前已同步更新），卡片可显示站点数 / 可搜索数。
       _recordSiteCounts(subscriptions, entry.id, manager.sites);
+      // R54：直播构成整体替换——TVBox 配置提取优先，JS /config
+      // 提取兜底；两者皆无则清空，绝不残留上一个源的直播入口。
+      await LiveRegistry.instance.replaceForEntry(
+        entryId: entry.id,
+        entryName: entry.name,
+        extract: _mergeLiveExtract(configLiveExtract, manager.liveExtract),
+      );
       // R41：成功提示改成 biecuile 黑药丸（见 showSourceSwitchedToast）；
       // 缓存命中只留日志（_tryCachedSwap 的 stage=cache-hit 日志不动）。
       showSourceSwitchedToast(context, entry.name);
@@ -744,11 +782,18 @@ class SourceSwapper {
     BuildContext context,
     SubscriptionEntry entry,
     SubscriptionDescriptor descriptor,
-    SubscriptionManager subscriptions,
-  ) async {
+    SubscriptionManager subscriptions, {
+    LiveExtract? liveExtract,
+  }) async {
     final pyRef = descriptor.pyUrl ?? entry.address;
     final site = await activatePythonSource(entry: entry, pyRef: pyRef);
     subscriptions.setActive(entry.id);
+    // R54：直播构成整体替换（配置提取或清空，见 _finishSwap 同口径）。
+    await LiveRegistry.instance.replaceForEntry(
+      entryId: entry.id,
+      entryName: entry.name,
+      extract: liveExtract ?? const LiveExtract(),
+    );
     // R31：PY 源同样记站点计数（单站点），与 JS 路径一致。
     _recordSiteCounts(subscriptions, entry.id, <Site>[site]);
     // R41：Python 版本只留日志，不进 UI 文案；成功提示走黑药丸。
@@ -763,15 +808,78 @@ class SourceSwapper {
     return true;
   }
 
+  /// R54：直播构成合并——TVBox 配置提取（lives/sites 直播条目）
+  /// 有可用源或 jar 计数时优先，否则用 JS /config 提取结果。
+  LiveExtract _mergeLiveExtract(LiveExtract? config, LiveExtract fromEngine) {
+    if (config != null && !config.isEmpty) return config;
+    return fromEngine;
+  }
+
+  /// R54：直加直播列表源（.m3u/.txt 地址或内容嗅探命中）换源。
+  /// 先拉列表验活（解析出频道才算成功，失败保持当前源），成功后
+  /// 登记为当前源：无点播站点（sites 清空诚实呈现），直播构成
+  /// 为该单一列表源，首页直播胶囊随即出现。
+  Future<bool> _swapToLive(
+    BuildContext context,
+    SubscriptionEntry entry,
+    SubscriptionManager subscriptions, {
+    String? prefetchedText,
+  }) async {
+    final source = LiveSourceEntry(
+      name: entry.name,
+      url: entry.address,
+      origin: 'direct',
+    );
+    final int channelCount;
+    if (prefetchedText != null) {
+      channelCount = parseLivePlaylist(prefetchedText).length;
+      if (channelCount == 0) {
+        throw '直播列表没有解析出频道[stage=live-parse]';
+      }
+    } else {
+      // 经注册表拉取验活；验活失败抛错，此时尚未替换构成，
+      // 当前源直播入口不变。
+      final channels =
+          await LiveRegistry.instance.fetchChannels(source, force: true);
+      channelCount = channels.length;
+    }
+    AppRuntime.instance.store.setSites(const <Site>[]);
+    AppRuntime.instance.store.setActiveSource(entry.id);
+    AppRuntime.instance.store.setActiveSourceName(entry.name);
+    subscriptions.setActive(entry.id);
+    _recordSiteCounts(subscriptions, entry.id, const <Site>[]);
+    await LiveRegistry.instance.replaceForEntry(
+      entryId: entry.id,
+      entryName: entry.name,
+      extract: LiveExtract(sources: <LiveSourceEntry>[source]),
+    );
+    AppLogger.instance.info(
+      '直播源已启用[stage=live-ok] name=${entry.name} '
+      'channels=$channelCount',
+      screen: '订阅',
+      operation: 'swap',
+    );
+    if (context.mounted) {
+      showAppToast(
+          context, '已切换到 ${entry.name}（直播 $channelCount 个频道）');
+    }
+    return true;
+  }
+
   /// R53：jar spider / 无 spider 的 TVBox 配置可用子集激活。
   ///
   /// 这类配置的 spider 是 Android jar（Java 插件），iOS 跑不了
   /// （biecuile 同样跑不了），旧版整源拒绝。但 sites[] 里可能混
-  /// 有 iOS 可跑的 PY 站（api 以 .py 结尾）：过滤启用这部分，
-  /// csp_/jar 站、单站 JS 规则、type 0/1 采集 API 站计数明示
-  /// （CatFlix 无对应引擎，不假装可用）。无可用站时抛带构成
-  /// 数字的明确错误。PY 站逐个下载+init 验活，成功几个启用
-  /// 几个；全失败保持当前源。
+  /// 有 iOS 可跑的部分，R54 起三路过滤启用：
+  /// - PY 站（api 以 .py 结尾）：逐个下载+init 验活；
+  /// - 单站 JS（api 以 .js 结尾，秒看4K/红果短剧类）：形态嗅探
+  ///   后逐个部署额外 Worker 验活（猫源 bundle 形态可启用；
+  ///   drpy 规则无引擎计数过滤，见 subset_js_deployer）；
+  /// - 直播（lives[] + sites 直播条目）：登记直播构成，首页
+  ///   直播胶囊进入频道列表；csp_ 直播 spider 计数过滤。
+  /// csp_/jar 站、type 0/1 采集 API 站计数明示（无对应引擎，
+  /// 不假装可用）。三路皆无可用时抛带构成数字的明确错误并
+  /// 保持当前源；任一路有可用即切换成功，toast 明示构成。
   Future<bool> _activateConfigSubset(
     BuildContext context,
     SubscriptionEntry entry,
@@ -793,14 +901,23 @@ class SourceSwapper {
     var jsCount = 0;
     var apiCount = 0;
     var otherCount = 0;
+    var liveSiteCount = 0;
     final pySites = <Site>[];
+    final jsCandidates = <SubsetJsSite>[];
+    // R54：直播构成与站点分类同源提取（lives + sites 直播条目）。
+    final liveExtract = extractLiveFromConfig(configJson,
+        baseUrl: configUrl, localBaseDir: localBaseDir);
     for (final m in siteMaps) {
       final api = (m['api'] ?? '').toString().trim();
       final type = int.tryParse((m['type'] ?? '').toString());
       final lower = api.toLowerCase();
       final pathPart = lower.split('?').first.split('#').first;
+      final typeText = (m['type'] ?? '').toString().toLowerCase();
       if (api.startsWith('csp_') || pathPart.endsWith('.jar')) {
         jarCount++;
+      } else if (typeText.contains('live') || isLiveListUrl(api)) {
+        // 直播条目已进 liveExtract，这里只计数不重复登记站点。
+        liveSiteCount++;
       } else if (pathPart.endsWith('.py')) {
         var resolved = api;
         if (!api.startsWith('http://') && !api.startsWith('https://')) {
@@ -824,6 +941,29 @@ class SourceSwapper {
         ));
       } else if (pathPart.endsWith('.js')) {
         jsCount++;
+        // R54：单站 JS 收集待部署验活（远程相对地址先 resolve，
+        // 本地相对路径留给部署器按 localBaseDir 读兄弟文件）。
+        var ref = api;
+        if (!api.startsWith('http://') &&
+            !api.startsWith('https://') &&
+            configUrl != null) {
+          ref = Uri.parse(configUrl).resolve(api).toString();
+        }
+        final site = Site.fromJson(m);
+        jsCandidates.add(SubsetJsSite(
+          site: Site(
+            key: site.key.isEmpty
+                ? 'js_${SubscriptionScriptCache.md5Hex(utf8.encode(ref)).substring(0, 12)}'
+                : site.key,
+            name: site.name.isEmpty ? entry.name : site.name,
+            api: ref,
+            searchable: site.searchable ?? 1,
+            type: 3,
+            ext: site.ext,
+            jar: site.jar,
+          ),
+          ref: ref,
+        ));
       } else if ((api.startsWith('http://') || api.startsWith('https://')) &&
           (type == 0 || type == 1)) {
         apiCount++;
@@ -832,29 +972,36 @@ class SourceSwapper {
       }
     }
     final total = siteMaps.length;
-    final filtered = total - pySites.length;
     AppLogger.instance.info(
       '配置子集统计[stage=config-subset] name=${entry.name} $spiderDesc '
       'total=$total py=${pySites.length} jar/csp=$jarCount js=$jsCount '
-      'api=$apiCount other=$otherCount',
+      'api=$apiCount other=$otherCount liveSites=$liveSiteCount '
+      'liveSources=${liveExtract.sources.length} '
+      'liveNames=${liveExtract.sources.map((s) => s.name).join('/')} '
+      'jarLive=${liveExtract.jarLiveCount}'
+      '${liveExtract.jarLiveNames.isEmpty ? '' : '(${liveExtract.jarLiveNames.join('/')})'}',
       screen: '订阅',
       operation: 'swap',
     );
-    if (pySites.isEmpty) {
+    if (pySites.isEmpty && jsCandidates.isEmpty && !liveExtract.hasLive) {
       throw '该配置 $spiderDesc：jar 是 Android Java 插件，iOS 跑不了'
           '（biecuile 同样不支持）。配置内共 $total 站'
           '（jar/csp $jarCount、JS $jsCount、采集API $apiCount、'
-          '其它 $otherCount），没有可在 iOS 启用的 PY 站';
+          '其它 $otherCount、jar直播 ${liveExtract.jarLiveCount}），'
+          '没有可在 iOS 启用的 PY/JS 站或直播源';
     }
-    setStage('python');
-    final bridge = PythonBridge.instance;
-    if (!await bridge.probe()) {
-      throw 'PY 运行时启动失败：${bridge.lastProbeDetail}';
-    }
-    final files = PyFileStore();
     final okSites = <Site>[];
     final failures = <String>[];
-    try {
+    if (pySites.isNotEmpty) {
+      setStage('python');
+      final bridge = PythonBridge.instance;
+      if (!await bridge.probe()) {
+        // PY 运行时起不来只废 PY 一路，JS/直播照常尝试；
+        // 三路全无可用时在下方统一抛错明示。
+        failures.add('PY 运行时启动失败：${bridge.lastProbeDetail}');
+      } else {
+        final files = PyFileStore();
+        try {
       for (final site in pySites) {
         try {
           final path = await files.localPathForUrl(site.api);
@@ -878,28 +1025,73 @@ class SourceSwapper {
           failures.add('${site.name}: $e');
         }
       }
-    } finally {
-      files.dispose();
+        } finally {
+          files.dispose();
+        }
+      }
     }
-    if (okSites.isEmpty) {
-      throw '配置内 ${pySites.length} 个 PY 站全部验活失败：'
+    final pyOkCount = okSites.length;
+    // R54 JS 一路：逐个部署验活，drpy/失败/超限分别计数。
+    var jsOutcome = const SubsetJsOutcome(
+      enabled: <Site>[],
+      workerIds: <String>[],
+      drpyCount: 0,
+      failedCount: 0,
+      skippedCount: 0,
+      failures: <String>[],
+    );
+    if (jsCandidates.isNotEmpty) {
+      setStage('js-subset');
+      jsOutcome = await deploySubsetJsSites(
+        entryId: entry.id,
+        candidates: jsCandidates,
+        localBaseDir: localBaseDir,
+      );
+      okSites.addAll(jsOutcome.enabled);
+      failures.addAll(jsOutcome.failures);
+    }
+    if (okSites.isEmpty && !liveExtract.hasLive) {
+      throw '配置内可用子集全部启用失败（PY ${pySites.length} 站、'
+          'JS $jsCount 站、jar直播 ${liveExtract.jarLiveCount} 个）：'
           '${failures.take(3).join('；')}';
     }
+    final filtered = total - okSites.length - liveSiteCount;
     AppRuntime.instance.store.setSites(okSites);
     AppRuntime.instance.store.setActiveSource(entry.id);
     AppRuntime.instance.store.setActiveSourceName(entry.name);
     subscriptions.setActive(entry.id);
     _recordSiteCounts(subscriptions, entry.id, okSites);
+    await LiveRegistry.instance.replaceForEntry(
+      entryId: entry.id,
+      entryName: entry.name,
+      extract: liveExtract,
+      extraWorkerIds: jsOutcome.workerIds,
+    );
     AppLogger.instance.info(
       '配置子集已启用[stage=config-subset-ok] name=${entry.name} '
-      '启用=${okSites.length} 过滤=$filtered 验活失败=${failures.length}',
+      '启用=${okSites.length} pyOk=$pyOkCount '
+      'jsOk=${jsOutcome.enabled.length} jsDrpy=${jsOutcome.drpyCount} '
+      'jsFailed=${jsOutcome.failedCount} jsSkipped=${jsOutcome.skippedCount} '
+      'liveSources=${liveExtract.sources.length} '
+      'jarLive=${liveExtract.jarLiveCount} 过滤=$filtered '
+      '验活失败=${failures.length}',
       screen: '订阅',
       operation: 'swap',
     );
     if (context.mounted) {
+      final parts = <String>[
+        if (pyOkCount > 0) '$pyOkCount 个 PY 站',
+        if (jsOutcome.enabled.isNotEmpty)
+          '${jsOutcome.enabled.length} 个 JS 站',
+        if (liveExtract.hasLive) '${liveExtract.sources.length} 个直播源',
+        if (jsOutcome.drpyCount > 0)
+          '${jsOutcome.drpyCount} 个 drpy 站不支持',
+        if (liveExtract.jarLiveCount > 0)
+          '${liveExtract.jarLiveCount} 个 jar 直播不支持',
+        '过滤 $filtered 个不支持站',
+      ];
       showAppToast(
-          context, '已切换到 ${entry.name}（启用 ${okSites.length} 个 PY 站，'
-          '过滤 $filtered 个不支持站）');
+          context, '已切换到 ${entry.name}（启用 ${parts.join('，')}）');
     }
     return true;
   }
