@@ -830,6 +830,23 @@ Future<void> main() async {
       await LiveRegistry.instance.invalidateIfMismatch(activeId);
     }
   });
+  // R65：retained 猫源池冷启动恢复（SharedPreferences，见
+  // store.dart）——杀进程后直接进 HTML 源，点盘搜结果仍有
+  // 候选解析站。只恢复池子不恢复 sites（搜索池仍为空），
+  // load() 内部已 try/catch，读不到只留空，绝不阻塞启动。
+  await guard.run('Store.restoreLastCatSites', () async {
+    final s = store;
+    if (s == null) return;
+    final count = await s.restoreLastCatSites();
+    if (count > 0) {
+      AppLogger.instance.info(
+        'retained 猫源池已恢复[stage=store-restore] sites=$count '
+        'srcId=${s.lastCatSourceId}',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+    }
+  });
 
   // R41：首页磁盘快照缓存——SharedPreferences 适配器在启动期构造一次，
   // 经 CatFlixApp → MainShell → HomePage 注入。之前 HomePage 用

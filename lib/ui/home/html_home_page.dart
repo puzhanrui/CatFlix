@@ -632,11 +632,19 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
   /// 宽容解析 fm.play：(url, title?, options?) 或单对象
   /// {url, title, headers, pic, wallPic}；options 亦可含
   /// title/headers/pic/wallPic。
+  /// R65：vvee 页 fm.pan.play({diskType, url, password,
+  /// title})——password 是独立字段（见桥内 fm.pan 注释），
+  /// 此前 absorbOptions 不读，白白丢了提取码；现读出并经
+  /// _playUrl → PushPlaySheet.show → 各站 detail 透传。
+  /// 只记 hasPwd（是否带提取码），绝不记提取码本身。
+  /// 若某页把提取码拼在 URL 里，不在此拆 URL（原样透传）。
   void _fmPlay(List<dynamic> args) {
     var url = '';
     var title = '';
     var headers = <String, String>{};
     var hasPic = false;
+    var password = '';
+    var diskType = '';
     void absorbOptions(Object? raw) {
       if (raw is! Map) return;
       final map = raw.cast<String, dynamic>();
@@ -648,6 +656,14 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
       if ((map['pic'] ?? '').toString().isNotEmpty ||
           (map['wallPic'] ?? '').toString().isNotEmpty) {
         hasPic = true;
+      }
+      if (password.isEmpty) {
+        password =
+            (map['password'] ?? map['pwd'] ?? '').toString().trim();
+      }
+      if (diskType.isEmpty) {
+        diskType =
+            (map['diskType'] ?? map['disk_type'] ?? '').toString().trim();
       }
     }
 
@@ -670,11 +686,12 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
     if (args.length >= 3) absorbOptions(args[2]);
     AppLogger.instance.info(
       'fm.play[stage=html-fm-play] host=${Uri.tryParse(url)?.host ?? ''} '
-      'headers=${headers.keys.join(',')} hasPic=$hasPic',
+      'headers=${headers.keys.join(',')} hasPic=$hasPic '
+      'hasPwd=${password.isNotEmpty} diskType=$diskType',
       screen: '媒体',
       operation: 'htmlSource',
     );
-    _playUrl(url, title, headers);
+    _playUrl(url, title, headers, password: password);
   }
 
   void _fmSearch(List<dynamic> args) {
@@ -1451,7 +1468,8 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
     return _mediaSuffixes.any(query.contains);
   }
 
-  void _playUrl(String url, String title, Map<String, String> headers) {
+  void _playUrl(String url, String title, Map<String, String> headers,
+      {String password = ''}) {
     final trimmed = url.trim();
     // fm.play 是页面明确「交给原生播放」的信号：签名直链常
     // 无媒体后缀（路径即 token），不能按后缀拒绝；只按
@@ -1471,7 +1489,11 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
         operation: 'htmlSource',
       );
       unawaited(PushPlaySheet.show(context,
-          store: widget.store, url: trimmed, title: title, headers: headers));
+          store: widget.store,
+          url: trimmed,
+          title: title,
+          headers: headers,
+          password: password));
       return;
     }
     if (!check.ok) {

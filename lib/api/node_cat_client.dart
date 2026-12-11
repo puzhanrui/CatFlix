@@ -281,19 +281,26 @@ class NodeCatClient {
   /// 详情：POST /spider/{key}/{type}/detail {id}。
   /// R42：[timeout] 由详情页分步传入（首试/重试不同预算）；PY 路径同样
   /// 受此上限约束，旧版 PY detail 无超时、只靠外层 9s 截断。
+  /// R65：[password] 为 fm.pan.play 带来的分享提取码（页面独立
+  /// 字段，非 URL 一部分）；非空时以 `pwd` 字段随 body 发给蜘蛛，
+  /// 蜘蛛不认该字段时忽略——不猜 id 拼接形态（蜘蛛约定未知，
+  /// 见 R65 审计 P1）。PY 路径 detailContent 只取 [id] 一个
+  /// 位置参数，无 pwd 通道，故 PY 站不传。
   Future<Map<String, dynamic>?> detail(Site site, String id,
-      {Duration? timeout}) async {
+      {Duration? timeout, String password = ''}) async {
     final budget = timeout ?? AppConfig.detailTimeout;
     // R28：PY 源走 Python 桥。
     if (site.isPython) return _python.detail(site, id).timeout(budget);
-    final data = await post(site, 'detail', {'id': id}, timeout: budget);
+    final body = <String, dynamic>{'id': id};
+    if (password.isNotEmpty) body['pwd'] = password;
+    final data = await post(site, 'detail', body, timeout: budget);
     return data is Map<String, dynamic> ? data : null;
   }
 
   /// 一次 detail 同时产出元信息 + 线路（R14 详情页，避免元信息与线路各请求一次）。
   Future<VideoDetailInfo?> fetchDetailInfo(Site site, String id,
-      {Duration? timeout}) async {
-    final data = await detail(site, id, timeout: timeout);
+      {Duration? timeout, String password = ''}) async {
+    final data = await detail(site, id, timeout: timeout, password: password);
     if (data == null) return null;
     return parseDetailInfo(data);
   }

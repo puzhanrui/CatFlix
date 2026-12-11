@@ -1,4 +1,8 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/models/site.dart';
 import 'subscription_manager.dart';
@@ -16,8 +20,76 @@ class Store extends ChangeNotifier {
   /// detail→play；搜索池仍只读 [sites]，HTML 源下保持为空，
   /// 不假装可搜。冷启动直接进 HTML 源时为空（引擎未加载
   /// 任何猫源），push 解析诚实提示先切一次猫源。
+  ///
+  /// R65：该清单持久化到 SharedPreferences（见
+  /// [_lastCatSitesKey]），冷启动恢复（[restoreLastCatSites]）
+  /// 后 HTML 源下点盘搜结果仍有候选解析站。只恢复池子，
+  /// 不恢复 [sites]——搜索池仍为空，语义不变。恢复的池子
+  /// 是否还属于当前已加载 worker 由 push-site 日志的
+  /// activeId/srcId 对照 + 失败分流（Route not found →
+  /// 站点不支持）明示，不在此假装校验。
   List<Site> _lastCatSites = <Site>[];
   List<Site> get lastCatSites => List.unmodifiable(_lastCatSites);
+
+  /// R65：[_lastCatSites] 所属订阅条目 id（换源时由
+  /// [setActiveSource] 同步；持久化时一并保存，供 push-site
+  /// 日志对照池—worker 是否同源）。
+  String _lastCatSourceId = '';
+  String get lastCatSourceId => _lastCatSourceId;
+
+  /// R65：retained 猫源池持久化键（SharedPreferences，与
+  /// subscriptions.entries 同一存储口径；JSON 字符串）。
+  static const String _lastCatSitesKey = 'store.lastCatSites';
+
+  /// R65：把当前 [_lastCatSites] 写盘（非空时由 [setSites] /
+  /// [setActiveSource] 触发，fire-and-forget，失败静默——
+  /// 内存池仍可用，下次换源再写）。
+  Future<void> _persistLastCatSites() async {
+    if (_lastCatSites.isEmpty) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _lastCatSitesKey,
+        jsonEncode(<String, dynamic>{
+          'sourceId': _lastCatSourceId,
+          'savedAt': DateTime.now().millisecondsSinceEpoch,
+          'sites': _lastCatSites.map((s) => s.toJson()).toList(),
+        }),
+      );
+    } catch (_) {}
+  }
+
+  /// R65：冷启动恢复 retained 猫源池。返回恢复的站点数
+  /// （0 = 无保存/解析失败）。已含内存池时不覆盖；只恢复
+  /// key/api 齐全的站（Site.fromJson 容错，坏条目跳过）。
+  /// 内部 try/catch，读不到只留空，绝不阻塞启动。
+  Future<int> restoreLastCatSites() async {
+    if (_lastCatSites.isNotEmpty) return _lastCatSites.length;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_lastCatSitesKey);
+      if (raw == null || raw.isEmpty) return 0;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return 0;
+      final list = decoded['sites'];
+      if (list is! List) return 0;
+      final sites = <Site>[];
+      for (final item in list) {
+        if (item is! Map) continue;
+        try {
+          final site = Site.fromJson(item.cast<String, dynamic>());
+          if (site.key.isNotEmpty && site.api.isNotEmpty) sites.add(site);
+        } catch (_) {}
+      }
+      if (sites.isEmpty) return 0;
+      _lastCatSites = sites;
+      _lastCatSourceId = (decoded['sourceId'] ?? '').toString();
+      notifyListeners();
+      return sites.length;
+    } catch (_) {
+      return 0;
+    }
+  }
 
   /// key = sessionID（片名+站点+id 归一），value = 已播秒数。
   final Map<String, double> _progress = <String, double>{};
@@ -60,12 +132,26 @@ class Store extends ChangeNotifier {
     _sites = sites;
     // R59：非空清单即当前猫源构成，同步留存供 push 解析；
     // 清空（HTML/直播/删除回退）不抹留存，理由见 lastCatSites。
-    if (sites.isNotEmpty) _lastCatSites = List<Site>.of(sites);
+    // R65：留存同时写盘（冷启动恢复用）。
+    if (sites.isNotEmpty) {
+      _lastCatSites = List<Site>.of(sites);
+      unawaited(_persistLastCatSites());
+    }
     notifyListeners();
   }
 
   void setActiveSource(String id) {
     _activeSourceId = id;
+    // R65：留存池的所属订阅 id 与运行时 active 对齐——
+    // setSites 常先于 setActiveSource 调用（main 的
+    // sourceChanged 监听），写盘时若还是旧 id 会记错源；
+    // 这里 id 一变就补写一次，push-site 日志才能对照。
+    if (id.isNotEmpty &&
+        _lastCatSites.isNotEmpty &&
+        _lastCatSourceId != id) {
+      _lastCatSourceId = id;
+      unawaited(_persistLastCatSites());
+    }
     // R57：切到任何非该 HTML 条目的源（JS/PY/子集/直播/
     // 删除回退的空 id）都清掉 HTML 整页态——各既有换源路径
     // 只调 setActiveSource 即可自动退出网页首页，不必逐处

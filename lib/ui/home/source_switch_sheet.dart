@@ -34,7 +34,11 @@ import '../subscribe/source_swapper.dart';
 ///   唯一可映射的是「全部测速」，但本弹层行内不显示延迟，测速
 ///   没有任何可见效果，放上来就是死按钮。测速仍在「资源」页
 ///   工具栏（那里每卡都显示延迟值）。见 R35 说明。
-Future<void> showSourceSwitchSheet(BuildContext context, Store store) async {
+/// R65：[hint] 为可选副标题（如 push 解析无候选站时
+/// 「选个猫源来解析这条夸克网盘分享」），只说明此次打开的
+/// 用途，不改换源行为；不传时弹层与原来完全一致。
+Future<void> showSourceSwitchSheet(BuildContext context, Store store,
+    {String? hint}) async {
   await showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
@@ -47,16 +51,17 @@ Future<void> showSourceSwitchSheet(BuildContext context, Store store) async {
         borderRadius:
             const BorderRadius.vertical(top: Radius.circular(20)),
         tintOpacity: 0.42,
-        child: _SourceSwitchSheet(store: store),
+        child: _SourceSwitchSheet(store: store, hint: hint),
       ),
     ),
   );
 }
 
 class _SourceSwitchSheet extends StatefulWidget {
-  const _SourceSwitchSheet({required this.store});
+  const _SourceSwitchSheet({required this.store, this.hint});
 
   final Store store;
+  final String? hint;
 
   @override
   State<_SourceSwitchSheet> createState() => _SourceSwitchSheetState();
@@ -195,6 +200,14 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
             ),
           ),
           _buildHeader(),
+          if (widget.hint != null && widget.hint!.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 4),
+              child: Text(
+                widget.hint!,
+                style: const TextStyle(color: Colors.white70, fontSize: 13),
+              ),
+            ),
           if (_searchOpen) _buildSearchField(),
           if (subs != null) _buildCapsules(subs),
           Expanded(
