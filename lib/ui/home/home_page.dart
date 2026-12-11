@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../api/douban_service.dart';
 import '../../api/tmdb_config.dart';
@@ -55,7 +56,12 @@ import 'source_switch_sheet.dart';
 /// 显示首页数据源标签（TMDB/豆瓣|首页），点按开 _showPlatformSheet。
 /// 另：视频里两枚胶囊都是半透明黑底白字，无一枚是实心浅灰，
 /// R66 的 0xFF9A9AA0 实底选中态与帧不符，本轮去掉（见 _pillRow）。
-const String kDiagVersion = 'v64-R69';
+/// R70：hero 底部改视频1 f001 形态——年份独占一行，下方评分行
+/// [TMDB pill] vote_average +（有豆瓣分时）[粉 ✓] 豆瓣分并排；
+/// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
+/// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
+/// 排布偏好持久化）。
+const String kDiagVersion = 'v64-R70';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -676,27 +682,23 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// Hero 底部叠加层（R57 逐帧校准 biecuile TMDB 展示视频；R64 改
-  /// 用横幅 backdrop 后复核）：
+  /// 用横幅 backdrop 后复核；R70 按视频1 f001/f040 重排）：
   /// hero 图为 TMDB backdrop w780 横幅（无 backdrop 回落 poster，
   /// 见 tmdb_service.dart），美术字即标题，不再叠文字标题。底部居中：
-  /// TMDB 态「年份 · TMDB 评分」一行（对标帧 b001「2026 • 0.0」）；
-  /// 豆瓣态评分芯片行；双评分俱在时第二行粉色 ✓+豆瓣分
-  /// （对标帧图第二行，无数据不渲染、不编造）→ dots。
-  /// R64 核查：TMDB 项 remarks 为 'movie'/'tv'（非数字），故
-  /// doubanRate 恒 null，第二评分行在 TMDB 态恒不画——TMDB 只给
-  /// 一个 vote_average，无第二评分来源，不编造；帧 b001 的「✓ 7.2」
-  /// 是 biecuile 自有第二评分源，CatFlix 无此数据，诚实只画一行。
+  /// 第一行只有年份（如「2026」）；第二行是评分行（见 _scoresRow）：
+  /// [TMDB pill] vote_average，豆瓣分存在时同一行再并排 [粉 ✓]
+  /// 豆瓣分（f001 沙丘3：5.4 / 7.7；复联5：8.3 / 7.3）→ dots。
+  /// 诚实规则：TMDB 分用 vote_average；豆瓣分只有豆瓣态/豆瓣
+  /// feed 给出（remarks 为数字）时才画——TMDB 态 remarks 为
+  /// 'movie'/'tv'（非数字），第二分恒不画，不编造、不画占位；
+  /// 两分俱无时评分行整行不渲染、不留间距。
   Widget _heroBottomOverlay(VideoItem item, int dotCount, int dotIndex) {
     final doubanRate = double.tryParse(item.remarks.trim());
     final tmdbScore = item.tmdbScore;
-    final metaLine = [
-      if (item.year.isNotEmpty) item.year,
-      if (tmdbScore != null && doubanRate == null)
-        tmdbScore.toStringAsFixed(1),
-    ].join(' · ');
     const textShadow = <Shadow>[
       Shadow(color: Color(0x99000000), blurRadius: 10, offset: Offset(0, 1)),
     ];
+    final hasScores = tmdbScore != null || doubanRate != null;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -706,8 +708,8 @@ class _HomePageState extends State<HomePage> {
             key: ValueKey<String>('hero-${item.id}-${item.title}'),
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (metaLine.isNotEmpty)
-                Text(metaLine,
+              if (item.year.isNotEmpty)
+                Text(item.year,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     textAlign: TextAlign.center,
@@ -717,36 +719,9 @@ class _HomePageState extends State<HomePage> {
                         fontWeight: FontWeight.w600,
                         letterSpacing: 0.5,
                         shadows: textShadow)),
-              if (doubanRate != null) ...[
-                if (metaLine.isNotEmpty) const SizedBox(height: 7),
-                if (tmdbScore != null)
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Container(
-                        width: 20,
-                        height: 20,
-                        decoration: const BoxDecoration(
-                          gradient: LinearGradient(colors: [
-                            Color(0xFFD6336C),
-                            Color(0xFF9B5DE5),
-                          ]),
-                          shape: BoxShape.circle,
-                        ),
-                        child: const Icon(Icons.check,
-                            color: Colors.white, size: 13),
-                      ),
-                      const SizedBox(width: 6),
-                      Text(doubanRate.toStringAsFixed(1),
-                          style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 16,
-                              fontWeight: FontWeight.w600,
-                              shadows: textShadow)),
-                    ],
-                  )
-                else
-                  _ratingChips(item),
+              if (hasScores) ...[
+                if (item.year.isNotEmpty) const SizedBox(height: 7),
+                _scoresRow(tmdbScore, doubanRate),
               ],
             ],
           ),
@@ -759,65 +734,71 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// 评分行：只渲染真实存在的分数。R34 §九.2：TMDB 态显示 TMDB 评分芯片
-  ///（vote_average，TmdbService 现保留该字段）；豆瓣态 remarks 为数字
-  /// 时渲染绿色「豆」芯片。粉色 ✓ 第二评分全工程不存在，不渲染。
+  /// 评分行（R70，对标视频1 f001）：居中一行，只渲染真实存在
+  /// 的分数。TMDB 分：青绿渐变「TMDB」pill + 值（vote_average）；
+  /// 豆瓣分：粉色渐变 ✓ 圆 + 值（remarks 数字，豆瓣态/豆瓣 feed
+  /// 给出时才有）。两分俱在时同一行并排、间距 18pt；只其一时
+  /// 只画其一；俱无时调用方不渲染本行（本函数亦返回空盒）。
   /// R35：改为裸 Row（无外层 Padding），只供 _heroBottomOverlay 叠于
   /// 海报底部；无任何分数时返回 SizedBox，上层不留间距。
-  Widget _ratingChips(VideoItem item) {
-    final doubanRate = double.tryParse(item.remarks.trim());
-    final tmdbScore = item.tmdbScore;
-    if (doubanRate == null && tmdbScore == null) return const SizedBox();
+  Widget _scoresRow(double? tmdbScore, double? doubanRate) {
+    if (tmdbScore == null && doubanRate == null) return const SizedBox();
+    const textShadow = <Shadow>[
+      Shadow(color: Color(0x99000000), blurRadius: 10, offset: Offset(0, 1)),
+    ];
     return Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          if (tmdbScore != null) ...[
-            // R57：对标 biecuile 参考图——TMDB 芯片为青绿渐变
-            // （旧版深灰底与海报黑底糊在一起）；分数加大到 17pt。
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-              decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  colors: [Color(0xFF01B4E4), Color(0xFF90CEA1)],
-                ),
-                borderRadius: BorderRadius.circular(5),
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        if (tmdbScore != null) ...[
+          // R57：对标 biecuile 参考图——TMDB 芯片为青绿渐变
+          // （旧版深灰底与海报黑底糊在一起）；分数加大到 17pt。
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+            decoration: BoxDecoration(
+              gradient: const LinearGradient(
+                colors: [Color(0xFF01B4E4), Color(0xFF90CEA1)],
               ),
-              child: const Text('TMDB',
-                  style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold)),
+              borderRadius: BorderRadius.circular(5),
             ),
-            const SizedBox(width: 7),
-            Text(tmdbScore.toStringAsFixed(1),
-                style: const TextStyle(
+            child: const Text('TMDB',
+                style: TextStyle(
                     color: Colors.white,
-                    fontSize: 17,
+                    fontSize: 12,
                     fontWeight: FontWeight.bold)),
-          ],
-          if (doubanRate != null) ...[
-            if (tmdbScore != null) const SizedBox(width: 18),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-              decoration: BoxDecoration(
-                color: const Color(0xFF07C160),
-                borderRadius: BorderRadius.circular(5),
-              ),
-              child: const Text('豆',
-                  style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold)),
-            ),
-            const SizedBox(width: 7),
-            Text(doubanRate.toStringAsFixed(1),
-                style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 17,
-                    fontWeight: FontWeight.bold)),
-          ],
+          ),
+          const SizedBox(width: 7),
+          Text(tmdbScore.toStringAsFixed(1),
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 17,
+                  fontWeight: FontWeight.bold,
+                  shadows: textShadow)),
         ],
-      );
+        if (doubanRate != null) ...[
+          if (tmdbScore != null) const SizedBox(width: 18),
+          Container(
+            width: 20,
+            height: 20,
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(colors: [
+                Color(0xFFD6336C),
+                Color(0xFF9B5DE5),
+              ]),
+              shape: BoxShape.circle,
+            ),
+            child:
+                const Icon(Icons.check, color: Colors.white, size: 13),
+          ),
+          const SizedBox(width: 6),
+          Text(doubanRate.toStringAsFixed(1),
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  shadows: textShadow)),
+        ],
+      ],
+    );
   }
 
   /// 轮播 dots：当前页为白色拉长胶囊，其余灰圆点（对标截图）。
@@ -984,8 +965,10 @@ class _HomePageState extends State<HomePage> {
 ///
 /// 诚实映射（CatFlix 无对应物的不造假）：
 /// - 「自定义组件」卡片省略：CatFlix 没有组件首页功能，放上来
-///   就是死卡片。标题旁的 ⇄ / ◎ 图标省略：帧里功能未知，见
-///   source_switch_sheet.dart 头注释同一口径（不放死按钮）。
+///   就是死卡片。标题旁的 ◎ 图标省略：帧里功能未知，见
+///   source_switch_sheet.dart 头注释同一口径（不放死按钮）；
+///   ⇄ 在 R70 起用作进「切换资源」的圆钮（与既有列表图标同一
+///   入口，只换图标、避免与九宫格切换的列表图标重样）。
 /// - 「配置中心」行省略：biecuile 点开是扫码配置页（QR +
 ///   http://127.0.0.1:9988/），CatFlix 没有扫码配网后端。
 /// - 「我的网盘」行省略：CatFlix 没有网盘浏览/播放后端。
@@ -1005,6 +988,16 @@ class _HomePageState extends State<HomePage> {
 ///   不拿「已切到该站」假装直达。
 /// - 无站点时行内明示原因（HTML 源：无站点清单；其余：未部署），
 ///   不留白、不编造站点。
+/// R70：列表/九宫格切换（视频1 f040：标题栏 ▦ 图标粉底激活态，
+/// 弹内 TMDB 分组卡 + 两列站点卡片）。九宫格卡片 = 当前源真实
+/// 站点（Store.sites，源内顺序，与列表同序），只画真实存在的站：
+/// 视频里的 日期:20261208 / 配置|中心 / 我的|网盘只是源内站点名，
+/// 有则以站点卡片出现（点按进搜索，与其它站点卡同款），无则不画；
+/// 绝不把它们画成功能入口（配置中心扫码页、网盘浏览在 CatFlix
+/// 仍无后端）。「自定义组件」卡片与 ⇄ / ◎ 图标仍省略（无后端/
+/// 功能未知）。豆瓣|首页格点按切豆瓣首页源（TMDB 分组头点按切
+/// TMDB），其余格点按进搜索。排布偏好 SharedPreferences 持久化
+/// （键 r70_platform_sheet_grid，默认列表）。
 class _PlatformSheet extends StatefulWidget {
   const _PlatformSheet({
     required this.store,
@@ -1035,10 +1028,40 @@ class _PlatformSheetState extends State<_PlatformSheet> {
   bool _searchOpen = false;
   final TextEditingController _searchController = TextEditingController();
 
+  /// R70：列表/九宫格排布偏好（SharedPreferences 持久化，
+  /// 默认列表 = R69 既有形态；切九宫格后下次打开仍是九宫格）。
+  static const String _kGridLayoutKey = 'r70_platform_sheet_grid';
+  bool _grid = false;
+
+  @override
+  void initState() {
+    super.initState();
+    SharedPreferences.getInstance().then((prefs) {
+      if (!mounted) return;
+      final saved = prefs.getBool(_kGridLayoutKey);
+      if (saved != null && saved != _grid) {
+        setState(() => _grid = saved);
+      }
+    });
+  }
+
   @override
   void dispose() {
     _searchController.dispose();
     super.dispose();
+  }
+
+  /// R70：切换排布并持久化（stage 日志记切换结果，不记站点名）。
+  Future<void> _toggleLayout() async {
+    final next = !_grid;
+    setState(() => _grid = next);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kGridLayoutKey, next);
+    AppLogger.instance.info(
+      '[stage=home-platform-layout] grid=$next',
+      screen: '首页',
+      operation: 'home-platform-sheet',
+    );
   }
 
   List<Site> get _visibleSites {
@@ -1071,14 +1094,16 @@ class _PlatformSheetState extends State<_PlatformSheet> {
         ),
         _buildHeader(),
         if (_searchOpen) _buildSearchField(),
-        Expanded(child: _buildList()),
+        Expanded(child: _grid ? _buildGrid() : _buildList()),
       ],
     );
   }
 
-  /// 标题行：大标题「切换平台」+ 列表圆钮（进切换资源）+
-  /// 搜索圆钮（按名称筛站点）+ X 圆钮（对标帧；⇄ / ◎ 省略，
-  /// 原因见本文件头注释）。
+  /// 标题行：大标题「切换平台」+ 切换圆钮（进切换资源，⇄ 图标，
+  /// 对标视频 f040 标题栏首枚图标）+
+  /// R70 九宫格切换圆钮（九宫格态粉底白字，对标视频 f040 的 ▦
+  /// 激活态；列表态与其它圆钮同款）+ 搜索圆钮（按名称筛站点）
+  /// + X 圆钮（对标帧；◎ 省略，原因见本文件头注释）。
   Widget _buildHeader() {
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 8, 16, 4),
@@ -1088,10 +1113,18 @@ class _PlatformSheetState extends State<_PlatformSheet> {
               style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
           const Spacer(),
           _headerCircleButton(
-            icon: Icons.format_list_bulleted,
+            icon: Icons.swap_horiz,
             iconColor: AppTheme.pink,
             tooltip: '切换资源',
             onTap: widget.onOpenSourceSwitch,
+          ),
+          const SizedBox(width: 10),
+          _headerCircleButton(
+            icon: _grid ? Icons.grid_view : Icons.format_list_bulleted,
+            iconColor: _grid ? Colors.white : AppTheme.pink,
+            active: _grid,
+            tooltip: '列表/九宫格切换',
+            onTap: _toggleLayout,
           ),
           const SizedBox(width: 10),
           _headerCircleButton(
@@ -1125,6 +1158,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
     required Color iconColor,
     required String tooltip,
     required VoidCallback onTap,
+    bool active = false,
   }) {
     return GestureDetector(
       onTap: onTap,
@@ -1132,10 +1166,181 @@ class _PlatformSheetState extends State<_PlatformSheet> {
         width: 36,
         height: 36,
         decoration: BoxDecoration(
-          color: Colors.white.withOpacity(0.1),
+          color:
+              active ? AppTheme.pink : Colors.white.withOpacity(0.1),
           shape: BoxShape.circle,
         ),
         child: Icon(icon, size: 20, color: iconColor),
+      ),
+    );
+  }
+
+  /// R70 九宫格（对标视频1 f040）：外层一块圆角深色面板；
+  /// 顶部 TMDB 分组头（副文案「趋势、电影与剧集推荐」，当前
+  /// 首页源是 TMDB 时右侧粉色 ✓，点按切 TMDB）；下方两列
+  /// 站点卡片（源内顺序，与列表同序；卡片只画当前源真实存在
+  /// 的站，见本文件头 R70 注释）。豆瓣|首页格点按切豆瓣首页源
+  /// （当前是豆瓣时右侧粉色 ✓）；其余格点按进搜索页（与列表
+  /// 站点行同款回调）。搜索过滤时卡片同步过滤；当前源无站点
+  /// 时与列表同一句诚实空态。
+  Widget _buildGrid() {
+    final sites = _visibleSites;
+    final allSites = widget.store.sites;
+    // 当前源没有「豆瓣|首页」站点时，首格仍给豆瓣首页源入口
+    // （它是真实的首页数据源选项，与 TMDB 分组头同类，不是
+    // 编造的站点；搜索过滤时按名匹配才出现）。
+    final hasDoubanSite =
+        sites.any((s) => s.displayName == '豆瓣|首页');
+    final showDoubanCell = !hasDoubanSite &&
+        (_nameQuery.isEmpty ||
+            '豆瓣|首页'.toLowerCase().contains(_nameQuery.toLowerCase()));
+    final itemCount = sites.length + (showDoubanCell ? 1 : 0);
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+      decoration: BoxDecoration(
+        color: AppTheme.darkSurface,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(20),
+        child: allSites.isEmpty
+            ? _buildNoSitesRow()
+            : sites.isEmpty && !showDoubanCell
+                ? const Padding(
+                    padding:
+                        EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                    child: Text('没有符合条件的站点',
+                        style: TextStyle(color: Colors.grey, fontSize: 14)),
+                  )
+                : ListView(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                    children: [
+                      _buildGridGroupHeader(),
+                      const SizedBox(height: 12),
+                      GridView.builder(
+                        shrinkWrap: true,
+                        physics: const NeverScrollableScrollPhysics(),
+                        gridDelegate:
+                            const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 2,
+                          mainAxisSpacing: 10,
+                          crossAxisSpacing: 10,
+                          // 对标 f040 卡片：约 170×52pt。
+                          childAspectRatio: 3.3,
+                        ),
+                        itemCount: itemCount,
+                        itemBuilder: (_, i) {
+                          if (showDoubanCell && i == 0) {
+                            return _buildGridDoubanCell();
+                          }
+                          final site =
+                              sites[i - (showDoubanCell ? 1 : 0)];
+                          if (site.displayName == '豆瓣|首页') {
+                            return _buildGridDoubanCell();
+                          }
+                          return _buildGridSiteCell(site);
+                        },
+                      ),
+                    ],
+                  ),
+      ),
+    );
+  }
+
+  /// 九宫格 TMDB 分组头：TMDB + 副文案 + 当前源 ✓；点按切 TMDB。
+  Widget _buildGridGroupHeader() {
+    final active = widget.homeSource == 'tmdb';
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => widget.onSelectHomeSource('tmdb'),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Row(
+            children: [
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('TMDB',
+                        style: TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.bold),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                    SizedBox(height: 3),
+                    Text('趋势、电影与剧集推荐',
+                        style: TextStyle(fontSize: 13, color: Colors.grey),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                  ],
+                ),
+              ),
+              if (active)
+                const Icon(Icons.check, size: 24, color: AppTheme.pink),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 九宫格站点卡：深色圆角卡 + 站名（源内真实站点才有卡）。
+  Widget _buildGridSiteCell(Site site) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => widget.onSelectSite(site),
+        child: Container(
+          alignment: Alignment.centerLeft,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          decoration: BoxDecoration(
+            color: AppTheme.darkChip,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Text(
+            site.displayName,
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 九宫格豆瓣|首页格：点按切豆瓣首页源；当前是豆瓣时右侧粉色 ✓。
+  Widget _buildGridDoubanCell() {
+    final active = widget.homeSource == 'douban';
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => widget.onSelectHomeSource('douban'),
+        child: Container(
+          alignment: Alignment.centerLeft,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          decoration: BoxDecoration(
+            color: AppTheme.darkChip,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  '豆瓣|首页',
+                  style: TextStyle(
+                      fontSize: 15, fontWeight: FontWeight.bold),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (active)
+                const Icon(Icons.check, size: 20, color: AppTheme.pink),
+            ],
+          ),
+        ),
       ),
     );
   }

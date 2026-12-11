@@ -290,18 +290,22 @@ class PushPlaySheet {
 }
 
 /// 一条可点播文件（线路 flag + 集 token + 展示名）。
+/// R70：带 [size]（detail 资源卡片的 "[大小]" 前缀解析值，如
+/// "11.7GB"；线路集无大小字段时为空，列表不画占位）。
 class _PushEpisode {
   const _PushEpisode({
     required this.site,
     required this.flag,
     required this.token,
     required this.name,
+    this.size = '',
   });
 
   final Site site;
   final String flag;
   final String token;
   final String name;
+  final String size;
 }
 
 /// R65 P3：push 解析失败原因分流（纯展示启发式，不碰解析逻辑）。
@@ -355,6 +359,14 @@ _PushFailKind _classifyPushError(Object e) {
         m.contains('已删除') ||
         m.contains('已取消')) {
       return _PushFailKind.expired;
+    }
+    // R70：蜘蛛明说「不支持的我的盘 / 不支持该网盘」是站点
+    // 不支持（此前落入 unknown，文案只剩笼统「解析失败」；
+    // 2026-12-11 日志：无提取码分享 nodejs_mypan 报 HTTP 500
+    // 「不支持的我的盘」）。放最后：提取码/登录/失效等更具体
+    // 的信号优先，纯「不支持」才归此类。
+    if (m.contains('不支持')) {
+      return _PushFailKind.unsupported;
     }
     return _PushFailKind.unknown;
   }
@@ -502,7 +514,10 @@ class _PushResolveSheetState extends State<_PushResolveSheet> {
                   site: site,
                   flag: card.flag,
                   token: card.token,
-                  name: card.fileName.isEmpty ? card.name : card.fileName));
+                  name: card.fileName.isEmpty ? card.name : card.fileName,
+                  // R70：文件列表带大小（蜘蛛给 "[大小]" 前缀时才有，
+                  // 无则为空，见 ResourceCard.size）。
+                  size: card.size));
             }
           }
         }
@@ -610,6 +625,14 @@ class _PushResolveSheetState extends State<_PushResolveSheet> {
         failures.map((f) => '${f.siteName}：${f.short}').join('；');
     var msg = '暂不支持该网盘解析：已试 $tried。';
     if (fallbackFailure != null) msg += '直接解析也失败（$fallbackFailure）。';
+    // R70：无提取码单独点名——日志实证：无提取码分享
+    // nodejs_push 回 0 集、mypan 报「不支持的我的盘」；文案把
+    // 「分享未带提取码」与「蜘蛛不支持」两条事实都写出来，不
+    // 再笼统报错。不断言无提取码就是 0 集的原因（蜘蛛侧限制
+    // 也可能单独导致 0 集），只陈述事实 + 下一步。
+    if (widget.password.isEmpty) {
+      msg += '该分享未带提取码。';
+    }
     final kinds = <_PushFailKind>{};
     for (final f in failures) kinds.add(f.kind);
     if (kinds.length == 1) {
@@ -783,8 +806,12 @@ class _PushResolveSheetState extends State<_PushResolveSheet> {
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(color: Colors.white, fontSize: 14),
                       ),
+                      // R70：有大小时副标题「大小 · 线路」（如「11.7GB ·
+                      // 夸克极速」），无大小时只画线路，不画占位。
                       subtitle: Text(
-                        episode.flag,
+                        episode.size.isEmpty
+                            ? episode.flag
+                            : '${episode.size} · ${episode.flag}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style:

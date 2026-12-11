@@ -30,6 +30,7 @@ import 'engine/runtime.dart';
 import 'engine/source_manager.dart';
 import 'player/media_badge.dart';
 import 'player/play_settings.dart';
+import 'player/proxy_segment_monitor.dart';
 import 'services/trakt/trakt_service.dart';
 import 'ui/subscribe/source_swapper.dart';
 
@@ -771,8 +772,12 @@ Future<void> main() async {
   guard.runSync('CatBridge.initEventStream', () {
     // R44：Swift 流式代理的脱敏日志（stage=proxy*）进 Dart
     // 日志页；回调注入避开 app_logger <-> cat_bridge 循环 import。
-    CatBridge.instance.onPlayLog = (line) =>
-        AppLogger.instance.info(line, screen: '播放', operation: 'proxy');
+    // R70：先过分片 404 熔断计数（读原行，AppLogger 限频之前），
+    // 再记日志（见 proxy_segment_monitor.dart）。
+    CatBridge.instance.onPlayLog = (line) {
+      ProxySegmentMonitor.noteProxyLine(line);
+      AppLogger.instance.info(line, screen: '播放', operation: 'proxy');
+    };
     CatBridge.instance.initEventStream();
   });
 

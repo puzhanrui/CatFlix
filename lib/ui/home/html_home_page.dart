@@ -791,6 +791,13 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
   /// 归一化：未传/无效 → 20s；<=120 视为秒（×1000）；
   /// 其余视为毫秒；最终钳制 [15s, 60s]，页面值只在
   /// 该区间内被尊重，短于 15s 一律抬到 15s。
+  /// R70：R61 的盘搜 25s floor 已删——页面显式 timeout
+  /// 18s 时 floor 强行拉到 25s，反而多等 7s 才报超时
+  /// （2026-12-11 日志：requestedTimeout=18 timeoutMs=25000
+  /// 两次 25s 超时）；页面值在 [15s, 60s] 内即按页面值执行，
+  /// 超时后立即给页面可读失败，不等满 floor。JS 侧兜底
+  /// callTimeoutMs 的 floor（25s→fallback 60s）不用动：
+  /// 它只决定 JS 兜底 resolve 时刻，恒晚于 Dart 单次预算。
   static int _normalizeFmTimeoutMs(Object? raw) {
     if (raw is num && raw > 0) {
       final ms = raw <= 120 ? raw.toDouble() * 1000 : raw.toDouble();
@@ -1036,15 +1043,12 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
       headers['Accept'] = '*/*';
     }
     final rawTimeout = options['timeout'];
-    var timeoutMs = _normalizeFmTimeoutMs(rawTimeout);
-    // R61：盘搜 host 超时下限 25s（真机 18s 超时后重试
-    // 又 18s，页面「搜索中」转圈 36s+ 后判空）；盘搜
-    // POST 超时不再重试（见 catch），单次 25s 内必有
-    // 结论。JS 兜底下限同步 25s（attempt*2+10=60s），
-    // 不会先于 Dart 以 timeout resolve 吞结果。
-    if (_isPanSearchHost(uri.host) && timeoutMs < 25000) {
-      timeoutMs = 25000;
-    }
+    // R70：页面显式 timeout 在 [15s, 60s] 内按页面值执行
+    // （18s 即 18s）；R61 的盘搜 25s floor 已删（见
+    // _normalizeFmTimeoutMs 注释：18s 被拉到 25s 多等 7s）。
+    // 其余 host 归一化不变（只改 pan 这一路的 floor，不动
+    // 其他 host 的超时语义）。
+    final timeoutMs = _normalizeFmTimeoutMs(rawTimeout);
     final retryable = _fmReqRetryHosts.contains(uri.host) ||
         method == 'GET' ||
         method == 'HEAD';
@@ -1275,8 +1279,9 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
         final isNetwork = e is SocketException ||
             e is http.ClientException ||
             e is HandshakeException;
-        // R61：盘搜 POST 超时不重试（25s 单次结论，
-        // 避免 36s+ 转圈判空）；网络错误仍重试一次。
+        // R61：盘搜 POST 超时不重试（单次预算内必有结论，
+        // 避免 36s+ 转圈判空）；网络错误仍重试一次。R70：
+        // 单次预算即页面 timeout（18s 即 18s，floor 已删）。
         final willRetry = attempt < maxAttempts &&
             (isNetwork ||
                 (isTimeout &&

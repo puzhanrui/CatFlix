@@ -13,6 +13,7 @@ import '../player/play_settings_page.dart';
 import '../settings/account_management_page.dart';
 import '../settings/general_settings_pages.dart';
 import '../settings/media_badge_settings_page.dart';
+import '../settings/pan_login_status_page.dart';
 import 'data_storage_page.dart';
 import 'user_agreement_page.dart';
 
@@ -218,6 +219,21 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
                     builder: (_) => const ConfigPage()),
+              ),
+            )
+          : null,
+      // R70：网盘登录状态页（对标 biecuile 配置中心「网盘登录」：
+      // 夸克/百度 Cookie 状态）。CatFlix 今天没有网盘登录存储，
+      // 两卡如实显示「未配置」，登录仍在源配置页内完成，见子页注释。
+      _matches('网盘登录 夸克 百度 Cookie 未配置', '夸克 / 百度登录状态：未配置时请在源配置页登录')
+          ? _buildRow(
+              color: const Color(0xFF32ADE6),
+              icon: Icons.cloud_outlined,
+              title: '网盘登录',
+              subtitle: '夸克 / 百度登录状态：未配置时请在源配置页登录',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                    builder: (_) => const PanLoginStatusPage()),
               ),
             )
           : null,

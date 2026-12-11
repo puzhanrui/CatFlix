@@ -69,6 +69,9 @@ private final class CatProxyContext {
     let token: String?
     let rangeStart: Int64        // 日志用：Range 起点，无 Range = -1
     let hasClientRange: Bool     // 含后缀区间（rangeStart=-1 但有 Range）
+    let rangeOpenEndedFromZero: Bool  // R70：Range 恰为 bytes=0-（mpv 拉
+    // playlist 的写法，从头开始的开放区间，语义等价于整取；这类请求
+    // 仍可嗅探改写，其它区间保持流式透传，见 isPlaylistCandidate）
     let startedAt = Date()
 
     var task: URLSessionTask?
@@ -91,13 +94,15 @@ private final class CatProxyContext {
     var closeErrCode = 0                         // final send 完成时日志 err 码
 
     init(connection: NWConnection, method: String, realURL: URL,
-         token: String?, rangeStart: Int64, hasClientRange: Bool) {
+         token: String?, rangeStart: Int64, hasClientRange: Bool,
+         rangeOpenEndedFromZero: Bool = false) {
         self.connection = connection
         self.method = method
         self.realURL = realURL
         self.token = token
         self.rangeStart = rangeStart
         self.hasClientRange = hasClientRange
+        self.rangeOpenEndedFromZero = rangeOpenEndedFromZero
         self.finalURL = realURL
     }
 }
@@ -120,6 +125,18 @@ private final class CatProxyContext {
 /// - headers 按 prepare 会话隔离：代理 URL 带不透明 token（UUID，
 ///   不含 cookie 本身）映射 headers，playlist 子资源继承 token；
 ///   无 token 的旧 URL 兼容全局快照。
+///
+/// R70 分片 404 根因（2026-12-11 日志 14:19:13 第二次播放）：
+/// mpv 拉 playlist 带 `Range: bytes=0-`，旧 isPlaylistCandidate
+/// 见 Range 即判「非 playlist」原样流式回 mpv（两次 353160B
+/// 取流都是 range=0、playlist=0）；mpv 再把列表里相对分片按
+/// 代理 URL（http://127.0.0.1:<port>/__proxy__?u=…）解析成
+/// 本机裸路径 /media-*.ts，654 次 bad_target 404、90s 空转。
+/// 修法：bytes=0-（开放区间、等价整取）仍嗅探改写（改写在代理
+/// 返回前完成）；另记最近一次 playlist 基地址，裸分片路径到
+/// 达时补全（fallbackTarget，[stage=proxy-segment] 只记 host）。
+/// 分片连续 404 的熔断在 Dart 侧（ProxySegmentMonitor，5 次即
+/// 停恢复梯子），见 lib/player/proxy_segment_monitor.dart。
 final class CatHLSProxyServer {
     static let shared = CatHLSProxyServer()
 
@@ -139,6 +156,11 @@ final class CatHLSProxyServer {
     private var sessions: [String: [String: String]] = [:]
     private var sessionOrder: [String] = []
     private let maxSessions = 256
+
+    // R70：最近一次改写 playlist 的基地址（最终 URL）+ token。
+    // mpv 拿到未改写列表时会把相对分片解析到代理本机裸路径
+    // （/media-*.ts），见 fallbackTarget；只记基地址，不记签名。
+    private var lastPlaylistBase: (base: URL, token: String?)?
 
     // 代理日志事件 sink（Flutter EventChannel，见插件入口）。
     private var eventSink: ((String) -> Void)?
@@ -471,13 +493,27 @@ final class CatHLSProxyServer {
             emitLog("[stage=proxy] method=\(method) range=-1 host=- status=405 ttfbMs=-1 bytes=0 durMs=0 err=bad_method")
             return
         }
-        guard let target = Self.parseTarget(String(parts[1])) else {
+        let rawTarget = String(parts[1])
+        // R70：先认 __proxy__ 目标；认不出且是裸 HLS 子资源路径时，
+        // 用最近一次 playlist 的基地址补全（mpv 把未改写列表里的
+        // 相对分片解析到代理本机所致，见 fallbackTarget）；两者都
+        // 不认才 404 bad_target（原行为不变）。
+        var parsed = Self.parseTarget(rawTarget)
+        var viaFallback = false
+        if parsed == nil, let fb = self.fallbackTarget(rawTarget) {
+            parsed = fb
+            viaFallback = true
+        }
+        guard let target = parsed else {
             respondSimple(connection, status: 404, body: "not found")
             // R59：补 path 形态（去 query、字符白名单、截断）
             // 定位播放器到底在请求什么路径；query 可能含签名
             // 的 u=，绝不记。
-            emitLog("[stage=proxy] method=\(method) range=-1 host=- status=404 ttfbMs=-1 bytes=0 durMs=0 err=bad_target path=\(Self.sanitizedPathHead(String(parts[1])))")
+            emitLog("[stage=proxy] method=\(method) range=-1 host=- status=404 ttfbMs=-1 bytes=0 durMs=0 err=bad_target path=\(Self.sanitizedPathHead(rawTarget))")
             return
+        }
+        if viaFallback {
+            emitLog("[stage=proxy-segment] via=last-playlist-base host=\(target.real.host ?? "-") path=\(Self.sanitizedPathHead(rawTarget))")
         }
         let clientHeaders = Self.parseClientHeaders(lines)
         let spiderHeaders = headers(forToken: target.token)
@@ -529,7 +565,8 @@ final class CatHLSProxyServer {
         let ctx = CatProxyContext(connection: connection, method: method,
                                   realURL: target.real, token: target.token,
                                   rangeStart: Self.rangeStart(clientHeaders["range"]),
-                                  hasClientRange: clientHeaders["range"] != nil)
+                                  hasClientRange: clientHeaders["range"] != nil,
+                                  rangeOpenEndedFromZero: Self.isOpenEndedZeroRange(clientHeaders["range"]))
         let task = session.dataTask(with: req)
         ctx.task = task
         contexts[task.taskIdentifier] = ctx
@@ -689,8 +726,18 @@ final class CatHLSProxyServer {
     /// 原始字节语义透传，改写会破坏区间），且 MIME 是 m3u8 类或
     /// URL 以 .m3u8 结尾或类型未知（octet-stream/text/plain 等常见
     /// 误标）。明确的媒体 MIME 直接流式，不嗅探。
+    /// R70 例外（根因，见本文件头注释）：mpv 拉 playlist 常带
+    /// `Range: bytes=0-`（14:19:13 日志：两次 353160B 取流都是
+    /// range=0、playlist=0——playlist 被当媒体原样流式回 mpv，
+    /// 未改写；mpv 再把相对分片按代理 URL 解析成 127.0.0.1 裸
+    /// 路径，654 个 bad_target 404）。bytes=0- 是从头开始的开放
+    /// 区间、语义等价于整取，改写后仍回完整文档，故放行嗅探；
+    /// 上游对它回 206 时 body 同样是完整列表，也放行（sendPlaylist
+    /// 里把下游状态归一为 200）。后缀/中段区间仍排除。
     private static func isPlaylistCandidate(ctx: CatProxyContext) -> Bool {
-        guard ctx.status == 200, !ctx.hasClientRange else { return false }
+        guard ctx.status == 200
+                || (ctx.status == 206 && ctx.rangeOpenEndedFromZero),
+              !ctx.hasClientRange || ctx.rangeOpenEndedFromZero else { return false }
         let mime = (ctx.upstreamHeaders["content-type"] ?? "").lowercased()
         if mime.contains("mpegurl") { return true }
         if ctx.finalURL.path.lowercased().hasSuffix(".m3u8")
@@ -785,6 +832,15 @@ final class CatHLSProxyServer {
     /// playlist 改写后一次发送（头 + body），base 用最终 URL，
     /// 子资源继承同一 token（headers 会话隔离不串）。
     private func sendPlaylist(_ ctx: CatProxyContext) {
+        // R70：bytes=0- 的 playlist 改写后回的是完整文档，下游
+        // 状态归一为 200（不带 Content-Range 的 206 会让播放器
+        // 按区间语义误读长度）。记下本次基地址供裸分片兜底用，
+        // 并记一行改写确认（只记 host，不记签名）。
+        if ctx.rangeOpenEndedFromZero { ctx.status = 200 }
+        stateLock.lock()
+        lastPlaylistBase = (base: ctx.finalURL, token: ctx.token)
+        stateLock.unlock()
+        emitLog("[stage=proxy-segment] playlist rewritten baseHost=\(ctx.finalURL.host ?? "-")")
         let payload = Self.rewritePlaylist(ctx.playlistBuffer, base: ctx.finalURL,
                                            token: ctx.token)
         ctx.playlistBuffer = Data()
@@ -1037,6 +1093,41 @@ final class CatHLSProxyServer {
         let spec = value.dropFirst("bytes=".count)
         let first = spec.split(separator: "-", omittingEmptySubsequences: false).first ?? ""
         return Int64(first.trimmingCharacters(in: .whitespaces)) ?? -1
+    }
+
+    /// R70：Range 是否恰为从头开始的开放区间 `bytes=0-`
+    ///（mpv 拉 playlist 的写法；见 isPlaylistCandidate）。
+    private static func isOpenEndedZeroRange(_ range: String?) -> Bool {
+        guard let range = range else { return false }
+        return range.trimmingCharacters(in: .whitespaces).lowercased() == "bytes=0-"
+    }
+
+    /// R70 裸分片路径兜底：mpv 拿到未改写 m3u8 时，相对分片按
+    /// playlist 的代理 URL 解析成 127.0.0.1 裸路径（/media-*.ts），
+    /// parseTarget 认不出。此时用最近一次 playlist 的基地址补全：
+    /// 只救 .ts/.m3u8/.key 三种 HLS 子资源形态，其它裸路径仍
+    /// 404；无基地址也不臆造 host。调用方另记 [stage=proxy-segment]
+    ///（只记 host，不记签名/完整 URL）。
+    private func fallbackTarget(_ target: String) -> (real: URL, token: String?)? {
+        var pathAndQuery = target
+        if target.hasPrefix("http://") || target.hasPrefix("https://") {
+            guard let c = URLComponents(string: target) else { return nil }
+            pathAndQuery = c.percentEncodedPath
+            if let q = c.percentEncodedQuery { pathAndQuery += "?" + q }
+        }
+        var path = pathAndQuery
+        if let q = path.firstIndex(of: "?") { path = String(path[..<q]) }
+        let lower = path.lowercased()
+        guard path.hasPrefix("/"),
+              lower.hasSuffix(".ts") || lower.hasSuffix(".m3u8") || lower.hasSuffix(".key") else { return nil }
+        stateLock.lock()
+        let remembered = lastPlaylistBase
+        stateLock.unlock()
+        guard let remembered = remembered,
+              let resolved = URL(string: path, relativeTo: remembered.base)?.absoluteURL,
+              ["http", "https"].contains(resolved.scheme?.lowercased() ?? ""),
+              resolved.host != nil else { return nil }
+        return (resolved, remembered.token)
     }
 
     /// 上游响应头值去 CR/LF，防响应头注入串行。

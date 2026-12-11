@@ -20,6 +20,7 @@ import 'mpv_props.dart';
 import 'native_hls_safety.dart';
 import 'play_settings.dart';
 import 'play_url_guard.dart';
+import 'proxy_segment_monitor.dart';
 
 /// R43：播放会话阶段（控件层据此显隐转圈/错误页/播放按钮）。
 enum PlayerPhase { idle, loading, playing, paused, error }
@@ -129,7 +130,11 @@ class EpisodeContext {
 /// 详情页销毁时若会话属于本标题则 stop（防音频泄漏与回调指向
 /// 已销毁页面，取舍见详情页 dispose 注释）。
 class PlayerSession extends ChangeNotifier {
-  PlayerSession._();
+  PlayerSession._() {
+    // R70：分片 404 熔断：代理连续 5 次 bad_target 即停恢复梯子
+    // （见 _onProxySegmentBreaker；计数枢纽见 proxy_segment_monitor）。
+    ProxySegmentMonitor.onThresholdReached = _onProxySegmentBreaker;
+  }
 
   static final PlayerSession instance = PlayerSession._();
 
@@ -581,6 +586,8 @@ class PlayerSession extends ChangeNotifier {
     if (_firstFrameSeenThisOpen || frameKernel != kernel) return;
     if (_armedAttemptSeq != _attemptSeq) return;
     _firstFrameSeenThisOpen = true;
+    // R70：首帧已到，分片 404 计数清零（本集已能播，旧计数作废）。
+    ProxySegmentMonitor.reset();
     if (isLive) _liveFirstFrameAt = DateTime.now();
     _progressBaseline = pos;
     _lastAdvancePos = pos;
@@ -779,6 +786,9 @@ class PlayerSession extends ChangeNotifier {
     // 步超时放弃本尝试后，迟到结果按 seq 被取代识别丢弃）；
     // 点播不传，行为不变。
     final seq = attemptSeq ?? ++_attemptSeq;
+    // R70：新尝试清零分片 404 计数（上一集的计数不带到下一集；
+    // 首帧时 _markFirstFrame 也清零）。
+    ProxySegmentMonitor.reset();
     final mpv = _mpv;
     final av = _av;
     final safety = _safety;
@@ -1072,6 +1082,31 @@ class PlayerSession extends ChangeNotifier {
       _bounded(
           'avplayer-stop', av?.stop(), AppConfig.playKernelStopTimeout),
     ]));
+  }
+
+  /// R70：分片 404 熔断（ProxySegmentMonitor 连续 5 次 bad_target
+  /// 时回调）。只在当前打开尚未首帧时生效（加载/缓冲期分片拉不
+  /// 到 = 本集播不出，继续重试只会空转 90s）；已首帧正常播放时
+  /// 不误杀（中途零星分片失败走既有看门狗/恢复梯子）；直播不
+  /// 走本熔断（直播序列另有总预算与换线逻辑）。
+  /// 与 mpv-format-error 同款终端路径：停恢复梯子 + 可读失败，
+  /// 不进 _runRecovery。
+  void _onProxySegmentBreaker() {
+    if (!active || isLive || error != null || _firstFrameSeenThisOpen) {
+      return;
+    }
+    if (phase != PlayerPhase.loading && phase != PlayerPhase.playing) {
+      return;
+    }
+    AppLogger.instance.warn(
+        '[stage=proxy-segment-breaker] consecutiveBadTarget='
+        '${ProxySegmentMonitor.consecutiveBadTarget} '
+        'attemptSeq=$_attemptSeq，停恢复梯子',
+        screen: '播放',
+        operation: 'recovery');
+    _invalidateRecovery('proxy-segment-breaker');
+    _toast('分片拉取失败，请换个结果或重新解析', isError: true);
+    _finalizeFailure(kernel, '分片拉取失败，请换个结果或重新解析');
   }
 
   /// 内核失败事件入口（看门狗/错误流/早期 EOF/停滞）。
