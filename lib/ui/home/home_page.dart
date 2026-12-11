@@ -46,7 +46,16 @@ import 'source_switch_sheet.dart';
 /// 从 R64 取回 _PlatformSheet 实现恢复到底弹形态；双 pill 外观
 /// 与选中态沿用 R66，点按改为开弹层，不再直接切换。选中态持久化
 /// 见 AppSettings.homeSource；stage 日志见 _switchSource。
-const String kDiagVersion = 'v64-R68';
+/// R69：再纠错——R68 两枚胶囊都接同一个「切换平台」底弹，是错的。
+/// biecuile 原视频逐帧实证：左胶囊是当前源名（唐三/小白/豆儿），
+/// 点开「切换资源」底弹；右胶囊是当前首页平台（TMDB/豆瓣|首页/
+/// 我的|网盘），点开「切换平台」底弹。两个功能、两个入口、两个
+/// 底弹。本轮拆开：左胶囊显示 Store.activeSourceName（无源时沿用
+/// 既有默认「豆儿」），点按开既有 showSourceSwitchSheet；右胶囊
+/// 显示首页数据源标签（TMDB/豆瓣|首页），点按开 _showPlatformSheet。
+/// 另：视频里两枚胶囊都是半透明黑底白字，无一枚是实心浅灰，
+/// R66 的 0xFF9A9AA0 实底选中态与帧不符，本轮去掉（见 _pillRow）。
+const String kDiagVersion = 'v64-R69';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -299,7 +308,7 @@ class _HomePageState extends State<HomePage> {
       padding: const EdgeInsets.only(bottom: 24),
       children: [
         // R46：设置 → 首页与导航 → 首页轮播海报关时不渲染海报区
-        // （hero 底部 overlay 随之不渲染），但豆儿/TMDB 双 pill 行
+        // （hero 底部 overlay 随之不渲染），但源/平台双 pill 行
         // 保留为单独一行，顶部留状态栏高度（本页已被
         // build 的 Transform 上移 shift，故与轮播开时 pill 的
         // statusBarHeight + 12 同口径）。
@@ -442,28 +451,43 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// R67：hero 左上双 pill 行：「豆儿」+「TMDB」两个胶囊，点按
-  /// 均开「切换平台」底弹（见 _showPlatformSheet），不直接切换
-  /// ——R66 的直接切换是错的，见包内 R67-修改说明.md；胶囊选中
-  /// 态（实底高亮 / 半透明）沿用 R66，与视频一致。
+  /// R69：hero 左上双胶囊拆开——左胶囊是当前源、右胶囊是当前
+  /// 首页平台，两个功能、两个入口、两个底弹（R68 的错误：两枚
+  /// 都接同一个「切换平台」底弹；见包内 R69-修改说明.md）：
+  /// - 左胶囊：Store.activeSourceName（换源链 SourceSwapper 与
+  ///   main() 的 _wireActiveSourceName 同步，setActiveSourceName
+  ///   会 notifyListeners，本页 AnimatedBuilder 监听 Store，
+  ///   换源成功即刷新为新源名）；无源时沿用既有默认「豆儿」。
+  ///   点按开既有「切换资源」底弹（showSourceSwitchSheet，
+  ///   与资源 Tab 同一条 SourceSwapper 链，不另造）。
+  /// - 右胶囊：当前首页数据源标签——TMDB / 豆瓣|首页
+  ///   （AppSettings.homeSource 只认 'tmdb'/'douban'，见
+  ///   app_settings.dart 的 _normalizeHomeSource；视频里的
+  ///   「我的|网盘」在 CatFlix 没有首页后端，不画假标签）。
+  ///   点按开 R67 恢复的「切换平台」底弹（_showPlatformSheet），
+  ///   选行走既有 _switchSource。
+  /// - 两枚胶囊同一样式：半透明黑底白字（对标视频 f001/f006/
+  ///   f007：两枚都是半透明，无一枚是实心浅灰；R66/R67 的
+  ///   0xFF9A9AA0 实底选中态与帧不符，本轮去掉，不再分选中/
+  ///   未选中底色）。
   /// （有直播时）再跟直播 pill。R57 已移除右上角「全部」分类
   /// 下拉，行内左对齐收紧。R46 抽出共用：轮播开时叠在海报左上，
   /// 轮播关时单独成行保留。
   Widget _pillRow(bool isTmdb) {
+    final sourceName = widget.store.activeSourceName;
     return Row(
       children: [
         _homeSourcePill(
-          label: '豆儿',
-          active: !isTmdb,
+          label: sourceName.isNotEmpty ? sourceName : '豆儿',
           icon: _doubanPillIcon(),
-          onTap: () => _showPlatformSheet(context),
+          onTap: () => _showSourceSheet(context),
         ),
         const SizedBox(width: 8),
         _homeSourcePill(
-          label: 'TMDB',
-          active: isTmdb,
-          icon: Icon(Icons.layers,
-              color: isTmdb ? Colors.white : Colors.white70, size: 18),
+          label: isTmdb ? 'TMDB' : '豆瓣|首页',
+          icon: isTmdb
+              ? const Icon(Icons.layers, color: Colors.white, size: 18)
+              : _doubanPillIcon(),
           onTap: () => _showPlatformSheet(context),
         ),
         // R54：当前源含直播时才出现直播入口（无直播不画假入口）；
@@ -478,15 +502,12 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// R66：首页数据源胶囊（双 pill 共用）：高 36pt、圆角 18，
-  /// 左上悬于 hero（414pt 宽内两枚共约 200pt，直播 pill 另计）。
-  /// 选中实底高亮（不透明中灰 + 白字 + 亮边）、未选中半透明
-  /// （黑 0.38 透出海报 + 85% 白字），对标视频 f001/f004 的
-  /// 两枚胶囊（选中底色更实更亮）。点按开「切换平台」底弹
-  /// （见 _pillRow），不直接切换。
+  /// R69：首页胶囊（左：当前源；右：首页平台，共用）：高 36pt、
+  /// 圆角 18，半透明黑底（0.38）+ 85% 白字 + 细白边，对标视频
+  /// f001/f006/f007 的两枚胶囊；两枚同一样式，不再分选中/
+  /// 未选中（R66 的实底浅灰选中态与帧不符，见 _pillRow 注释）。
   Widget _homeSourcePill({
     required String label,
-    required bool active,
     required Widget icon,
     required VoidCallback onTap,
   }) {
@@ -496,14 +517,10 @@ class _HomePageState extends State<HomePage> {
         height: 36,
         padding: const EdgeInsets.symmetric(horizontal: 12),
         decoration: BoxDecoration(
-          color: active
-              ? const Color(0xFF9A9AA0)
-              : Colors.black.withOpacity(0.38),
+          color: Colors.black.withOpacity(0.38),
           borderRadius: BorderRadius.circular(18),
           border: Border.all(
-            color: active
-                ? Colors.white.withOpacity(0.65)
-                : Colors.white.withOpacity(0.25),
+            color: Colors.white.withOpacity(0.25),
           ),
         ),
         child: Row(
@@ -513,9 +530,7 @@ class _HomePageState extends State<HomePage> {
             const SizedBox(width: 8),
             Text(label,
                 style: TextStyle(
-                    color: active
-                        ? Colors.white
-                        : Colors.white.withOpacity(0.85),
+                    color: Colors.white.withOpacity(0.85),
                     fontSize: 16,
                     fontWeight: FontWeight.bold)),
           ],
@@ -524,9 +539,9 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// R66：豆儿 pill 图标——沿用视频 f004 帧内样式：黑底圆角
-  /// 方块（24pt）+ 白色场记板图标；选中/未选中不换图标，
-  /// 只换胶囊底色（见 _homeSourcePill）。
+  /// R69：胶囊内黑底圆角方块 + 白色场记板图标（沿用视频 f004
+  /// 帧内样式）：左胶囊（当前源）与右胶囊豆瓣态共用；右胶囊
+  /// TMDB 态用 layers 图标（见 _pillRow）。
   Widget _doubanPillIcon() {
     return Container(
       width: 24,
@@ -539,9 +554,27 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  /// R69：打开既有「切换资源」底弹（showSourceSwitchSheet，
+  /// 见 source_switch_sheet.dart：标题「切换资源」+ 类型筛选
+  /// 胶囊 + 源行，点行走与资源 Tab 完全相同的 SourceSwapper
+  /// 全链；成功关弹层，失败留在弹层内并弹出 [stage] 报错）。
+  /// 入口是左胶囊（当前源）。换源成功后 Store.setActiveSource /
+  /// setActiveSourceName 发通知，本页 AnimatedBuilder 监听
+  /// Store，左胶囊文字与 hero/栏目同步刷新为新源，不需手动
+  /// setState。stage 日志见下。
+  void _showSourceSheet(BuildContext context) {
+    AppLogger.instance.info(
+      '[stage=home-source-sheet] open source=${widget.store.activeSourceName}',
+      screen: '首页',
+      operation: 'home-source-sheet',
+    );
+    unawaited(showSourceSwitchSheet(context, widget.store));
+  }
+
   /// R67：打开「切换平台」底弹（见文件末 [_PlatformSheet]，对标
-  /// biecuile 视频：点顶部任一胶囊开弹，弹内点行才切换；R66 的
-  /// 胶囊点按直接切换是错的，见包内 R67-修改说明.md）。弹层壳与
+  /// biecuile 视频：点右胶囊（首页平台）开弹，弹内点行才切换；
+  /// 左胶囊（当前源）开「切换资源」，见 [_showSourceSheet]——
+  /// R68 两枚都接本弹是错的，见包内 R69-修改说明.md）。弹层壳与
   /// 既有「切换资源」同款（0.72 屏高毛玻璃、顶部圆角 20），hero
   /// 仍露在弹层上方。首页源行点按走既有 [_switchSource]；站点行
   /// 点按进搜索页（站内选站，见 _PlatformSheet 注释——搜索页无
@@ -933,14 +966,18 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
-/// R67：「切换平台」底弹（点顶部任一胶囊开，对标 biecuile 视频
+/// R67：「切换平台」底弹（点右胶囊（首页平台：TMDB / 豆瓣|首页）
+/// 开，对标 biecuile 视频
 /// ~/workspace/catflix-r64/video/biecuile-tmdb.mp4 与拼图
 /// ~/workspace/catflix-r66/biecuile-contact.jpg；实现从 R64 取回）。
+/// 左胶囊（当前源）开「切换资源」，不进本弹（R69 拆分，R68 两枚
+/// 同入口是错的，见包内 R69-修改说明.md）。
 ///
 /// 帧核对：
-/// - 入口是顶部胶囊（豆儿 / TMDB 任一），点开后 hero 仍露在弹层
-///   上方，弹层黑底、上圆角、顶部拖拽把手；R66 把点按改成直接
-///   切换、删掉本弹层是错的，本轮恢复。
+/// - 入口是右胶囊（首页平台：TMDB / 豆瓣|首页），点开后 hero 仍露
+///   在弹层上方，弹层黑底、上圆角、顶部拖拽把手；R66 把点按改成
+///   直接切换、删掉本弹层是错的，R67 恢复；R68 又把左胶囊也接进
+///   本弹是错的，R69 拆回（左胶囊开「切换资源」）。
 /// - 标题「切换平台」+ 右侧一排圆形图标钮 + X；行 = 平台名，
 ///   当前平台右侧粉色 ✓；TMDB 行带副文案「趋势、电影与剧集推荐」；
 ///   列表可滚动。点行即切换并关弹层。
