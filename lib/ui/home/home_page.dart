@@ -8,20 +8,18 @@ import '../../api/tmdb_config.dart';
 import '../../api/tmdb_service.dart';
 import '../../core/app_settings.dart';
 import '../../core/logging/app_logger.dart';
-import '../../core/models/site.dart';
 import '../../core/models/video_item.dart';
 import '../../data/cache_store.dart' show CacheStore;
 import '../../data/live_registry.dart';
 import '../../data/store.dart';
 import '../../widgets/glass_surface.dart';
-import '../../widgets/theme.dart';
 import '../detail/video_detail_page.dart';
 import '../live/live_page.dart';
 import '../search/search_page.dart';
+import '../tmdb/tmdb_settings_page.dart';
 import 'carousel.dart';
 import 'html_home_page.dart';
 import 'home_model.dart';
-import 'source_switch_sheet.dart';
 
 /// 诊断版标识：让真机用户从首页标题一眼读出所装包名（v64-R2 = 回退到 416378d 可用基线）。
 /// R35：修复 cat_host.js 升级不覆盖——R34 的多端口探测引擎真机从未生效，
@@ -39,7 +37,12 @@ import 'source_switch_sheet.dart';
 /// R55：子集/JSON/live 冷启动恢复（联网重建构成）+ 构成缓存
 /// 胶囊保底 + sheet 未激活行可重试 + hero 空时 pill 行保底。
 /// R57：HTML 网页源（整页 WebView + window.fm 桥 + 嗅探）。
-const String kDiagVersion = 'v64-R65';
+/// R66：hero 左上双 pill（豆儿/TMDB）点按直接切换首页数据源
+/// （对标视频 f001–f020）；R64「切换平台」底弹的 pill 入口
+/// 随之移除（无独立入口，不留两个打架的入口），弹层整段删除，
+/// 恢复办法见包内 R66-修改说明.md；选中态持久化见
+/// AppSettings.homeSource；stage 日志见 _switchSource。
+const String kDiagVersion = 'v64-R66';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -83,7 +86,9 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   late final HomeModel _model;
-  late final TmdbService _tmdb;
+  // R66：去 final——设置页填 key 后返回首页，_loadAll 开头按
+  // 当前 TmdbConfig 重建一次（旧实例仍持建页时的空 key）。
+  late TmdbService _tmdb;
   late final DoubanService _douban;
 
   static const List<String> _sections = <String>[
@@ -92,12 +97,6 @@ class _HomePageState extends State<HomePage> {
     TmdbService.sectionHotTv,
     TmdbService.sectionTopMovie,
   ];
-
-  /// 首页数据源下拉同款名称（源 pill 文案即取自这里）。
-  static const Map<String, String> _sourceLabels = <String, String>{
-    'douban': '豆瓣首页',
-    'tmdb': 'TMDB 首页',
-  };
 
   /// 当前 hero 页（驱动评分行与 dots）。
   int _heroIndex = 0;
@@ -112,10 +111,13 @@ class _HomePageState extends State<HomePage> {
     _loadAll();
   }
 
-  /// R41：默认首页源——TMDB 开关开着且已填 Key 时走 TMDB，否则走豆瓣。
-  /// Key 为空时开关无效（TmdbService 没 Key 必返回空列表，首页会变
-  /// 空白骨架），见 TMDB 设置页的同一约束。
+  /// R66：默认首页源——上次 pill 选择优先（AppSettings.homeSource，
+  /// main() 启动期已预读）；从未选过时沿用 R41 规则（TMDB 开关
+  /// 开 + 已填 Key → TMDB，否则豆瓣）。TMDB Key 之后被清除也不
+  /// 回退——TMDB 态给诚实空态 + 去设置入口，不悄悄跳源。
   String _defaultHomeSource() {
+    final saved = AppSettings.instance.homeSource;
+    if (saved == 'tmdb' || saved == 'douban') return saved;
     final config = TmdbConfig.instance;
     return config.homeEnabled && config.apiKey.isNotEmpty ? 'tmdb' : 'douban';
   }
@@ -127,6 +129,15 @@ class _HomePageState extends State<HomePage> {
   /// 守卫后销毁只影响当次正在跑的那一栏（被 refreshSection 兜住、
   /// 保留旧数据），不再级联杀死后面几栏。
   Future<void> _loadAll() async {
+    // R66：设置页填 key 后返回首页，旧 _tmdb 仍持建页时的 key——
+    // 每次加载前按当前 TmdbConfig 对齐一次（key 未变不重建，
+    // 进行中的旧请求不受影响；重建后本次即用新 key 拉取）。
+    if (_model.source == 'tmdb' &&
+        _tmdb.apiKey != TmdbConfig.instance.apiKey) {
+      final fresh = TmdbService.fromConfig(TmdbConfig.instance);
+      _tmdb.dispose();
+      _tmdb = fresh;
+    }
     for (final section in _sections) {
       if (!mounted) return;
       await _model.refreshSection(section, () => _fetch(section));
@@ -147,16 +158,45 @@ class _HomePageState extends State<HomePage> {
     return _tmdb.fetch(section, category: 'all');
   }
 
+  /// R66：双 pill 直接切换（对标视频 f001–f020）：点按即走既有
+  /// 全链——状态（switchContext）→ 缓存秒显（restoreFromCache，
+  /// 键已按源分开）→ 网络刷新（_loadAll）→ hero/栏目重渲染，
+  /// 不弹菜单、不重启。已是当前源时不做任何事（不重载、不写盘、
+  /// 不记日志）。日志只记源名与条数，不记 key/URL/敏感值。
   void _switchSource(String? value) {
-    if (value == null) return;
+    if (value == null || value == _model.source) return;
+    final from = _model.source;
+    AppLogger.instance.info(
+      '[stage=home-source-switch] tap from=$from to=$value',
+      screen: '首页',
+      operation: 'home-source-switch',
+    );
+    // R66：选中态持久化（AppSettings.homeSource；main() 启动期
+    // 已预读，冷启动恢复上次选择）。
+    unawaited(AppSettings.instance.setHomeSource(value));
     setState(() {
       _heroIndex = 0;
       _model.switchContext(newSource: value);
       _model.restoreFromCache(_sections);
     });
-    _loadAll();
+    AppLogger.instance.info(
+      '[stage=home-source-switch] cache-restored source=$value '
+      'hero=${_model.section(_sections[0]).length} '
+      'sections=${_sections.map((s) => _model.section(s).length).join('/')}',
+      screen: '首页',
+      operation: 'home-source-switch',
+    );
+    unawaited(_loadAll().then((_) {
+      if (!mounted) return;
+      AppLogger.instance.info(
+        '[stage=home-source-switch] loaded source=$value '
+        'sections=${_sections.map((s) => _model.section(s).length).join('/')} '
+        'hasError=${_model.error != null}',
+        screen: '首页',
+        operation: 'home-source-switch',
+      );
+    }));
   }
-
 
   /// R53：封面点击（hero 大图 + 各栏目海报卡共用）——带片名 push
   /// 搜索页并自动搜（SearchPage.initialKeyword），搜索结果点按进
@@ -190,9 +230,11 @@ class _HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
-    // R41：同时监听 Store——首页药丸读 store.activeSourceName，旧版
-    // 只监听 _model，药丸全靠 MainShell 重建父级兜底；父级一旦不重建
-    // 药丸就读不到新值。直接监听 Store 后切源成功即刷新，不依赖兜底。
+    // R41：同时监听 Store——旧版只监听 _model，首页状态全靠
+    // MainShell 重建父级兜底；父级一旦不重建就读不到新值。直接
+    // 监听 Store 后切源成功即刷新，不依赖兜底。
+    // R66：双 pill 选中态经 AppSettings 持久化，setHomeSource
+    // 的 notifyListeners 同样经此 AnimatedBuilder 触发重建。
     // R46：再并入 AppSettings——设置页改首页轮播/自动滚动后回首页
     // 即时生效（AnimatedBuilder 随任一 listenable 通知重建）。
     return AnimatedBuilder(
@@ -253,8 +295,8 @@ class _HomePageState extends State<HomePage> {
       padding: const EdgeInsets.only(bottom: 24),
       children: [
         // R46：设置 → 首页与导航 → 首页轮播海报关时不渲染海报区
-        // （hero 底部 overlay 随之不渲染），但源 pill / TMDB pill /
-        // 分类 pill 行保留为单独一行，顶部留状态栏高度（本页已被
+        // （hero 底部 overlay 随之不渲染），但豆儿/TMDB 双 pill 行
+        // 保留为单独一行，顶部留状态栏高度（本页已被
         // build 的 Transform 上移 shift，故与轮播开时 pill 的
         // statusBarHeight + 12 同口径）。
         // R55：轮播开但 hero 数据为空时同样保底渲染 pill 行——
@@ -342,6 +384,10 @@ class _HomePageState extends State<HomePage> {
         // R57：诚实空态——已加载完但所有栏目皆空（无 TMDB Key、
         // 网络失败或接口无数据）时明说原因并给重试入口，不再只剩
         // pill 行 + 整页黑底让人猜。豆瓣态不提 TMDB Key。
+        // R66：无 Key 的 TMDB 态单独分支——标题/说明只讲缺 Key，
+        // 不与网络失败混在一起，并给「去设置填写 TMDB Key」入口；
+        // 填 key 返回后点重新加载即用新 key（_loadAll 开头重建
+        // _tmdb，见该方法注释）。
         if (_sections.every((s) => _model.section(s).isEmpty))
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 48, 16, 0),
@@ -350,21 +396,36 @@ class _HomePageState extends State<HomePage> {
                 const Icon(Icons.movie_rounded,
                     color: Colors.white24, size: 40),
                 const SizedBox(height: 12),
-                const Text('暂无首页数据',
-                    style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 17,
-                        fontWeight: FontWeight.bold)),
+                Text(
+                  isTmdb && !TmdbConfig.instance.hasApiKey
+                      ? '未填写 TMDB API Key'
+                      : '暂无首页数据',
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 17,
+                      fontWeight: FontWeight.bold),
+                ),
                 const SizedBox(height: 6),
                 Text(
-                  isTmdb
-                      ? '请检查网络，或确认已在设置中填写 TMDB API Key'
-                      : '请检查网络后重试',
+                  isTmdb && !TmdbConfig.instance.hasApiKey
+                      ? 'TMDB 首页需要 API Key，请在设置中填写后重新加载'
+                      : isTmdb
+                          ? '请检查网络，或确认已在设置中填写 TMDB API Key'
+                          : '请检查网络后重试',
                   textAlign: TextAlign.center,
                   style: TextStyle(
                       color: Colors.white.withOpacity(0.55), fontSize: 14),
                 ),
                 const SizedBox(height: 14),
+                if (isTmdb && !TmdbConfig.instance.hasApiKey)
+                  TextButton(
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => const TmdbSettingsPage(),
+                      ),
+                    ),
+                    child: const Text('去设置填写 TMDB Key'),
+                  ),
                 TextButton(
                   onPressed: () => _loadAll(),
                   child: const Text('重新加载'),
@@ -377,17 +438,28 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// hero 左上 pill 行：源 pill + TMDB pill +（有直播时）直播 pill。R57 移除右上角「全部」分类下拉，行内左对齐收紧。
-  /// R46 抽出共用：轮播开时叠在海报左上，轮播关时单独成行保留。
+  /// R66：hero 左上双 pill 行（对标视频 f001–f020）：「豆儿」
+  /// +「TMDB」两个胶囊，点按直接切换首页数据源，不弹菜单；
+  /// （有直播时）再跟直播 pill。R57 已移除右上角「全部」分类
+  /// 下拉，行内左对齐收紧。R46 抽出共用：轮播开时叠在海报左上，
+  /// 轮播关时单独成行保留。
   Widget _pillRow(bool isTmdb) {
     return Row(
       children: [
-        // 源名过长时收缩省略，给直播/TMDB pill 留位（414pt 宽）。
-        Flexible(child: _sourcePill()),
-        // R35：TMDB pill 常驻（豆瓣态也显示，否则切不回 TMDB），
-        // 点按切换豆瓣/TMDB 数据源（见 _tmdbPill）。
+        _homeSourcePill(
+          label: '豆儿',
+          active: !isTmdb,
+          icon: _doubanPillIcon(),
+          onTap: () => _switchSource('douban'),
+        ),
         const SizedBox(width: 8),
-        _tmdbPill(isTmdb),
+        _homeSourcePill(
+          label: 'TMDB',
+          active: isTmdb,
+          icon: Icon(Icons.layers,
+              color: isTmdb ? Colors.white : Colors.white70, size: 18),
+          onTap: () => _switchSource('tmdb'),
+        ),
         // R54：当前源含直播时才出现直播入口（无直播不画假入口）；
         // 构成随换源/冷启动恢复由 LiveRegistry 同步。
         // R55：showLivePill 含构成缓存保底——sources 暂时为空
@@ -400,8 +472,68 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// 毛玻璃圆角 pill（对标截图左上两 pill）：白字，细白边。
-  /// R35：borderColor 供 TMDB pill 的未激活态用淡边。
+  /// R66：首页数据源胶囊（双 pill 共用）：高 36pt、圆角 18，
+  /// 左上悬于 hero（414pt 宽内两枚共约 200pt，直播 pill 另计）。
+  /// 选中实底高亮（不透明中灰 + 白字 + 亮边）、未选中半透明
+  /// （黑 0.38 透出海报 + 85% 白字），对标视频 f001/f004 的
+  /// 两枚胶囊（选中底色更实更亮）。点按只做直接切换。
+  Widget _homeSourcePill({
+    required String label,
+    required bool active,
+    required Widget icon,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        height: 36,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        decoration: BoxDecoration(
+          color: active
+              ? const Color(0xFF9A9AA0)
+              : Colors.black.withOpacity(0.38),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+            color: active
+                ? Colors.white.withOpacity(0.65)
+                : Colors.white.withOpacity(0.25),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            icon,
+            const SizedBox(width: 8),
+            Text(label,
+                style: TextStyle(
+                    color: active
+                        ? Colors.white
+                        : Colors.white.withOpacity(0.85),
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// R66：豆儿 pill 图标——沿用视频 f004 帧内样式：黑底圆角
+  /// 方块（24pt）+ 白色场记板图标；选中/未选中不换图标，
+  /// 只换胶囊底色（见 _homeSourcePill）。
+  Widget _doubanPillIcon() {
+    return Container(
+      width: 24,
+      height: 24,
+      decoration: BoxDecoration(
+        color: Colors.black.withOpacity(0.65),
+        borderRadius: BorderRadius.circular(7),
+      ),
+      child: const Icon(Icons.movie, color: Colors.white, size: 16),
+    );
+  }
+
+  /// 毛玻璃圆角 pill（R66 起仅直播 pill 用；双数据源 pill 见
+  /// _homeSourcePill，不走毛玻璃）：白字，细白边。
   /// R46：原黑 0.45 实心半透明无模糊，悬于 hero 海报之上改
   /// GlassSurface 真毛玻璃；同屏最多 3 枚，模糊面积小。
   Widget _pill(
@@ -424,103 +556,6 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// 源 pill：R34 §九.1——有当前猫源订阅时显示订阅名（如「唐三」，
-  /// 由 main() 经 Store.activeSourceName 同步）；无订阅时回退显示
-  /// 首页数据源名（豆瓣首页 / TMDB 首页）。
-  /// R35修正：点按打开首页「切换资源」弹层（见 source_switch_sheet.dart），
-  /// 在首页上直接选源换源，hero 仍露在弹层上方——对标用户 2026-12-07
-  /// 21:57 发来的 biecuile 截图（bb3e51cf…png）。R35 初版点按跳
-  /// 「资源」Tab 是错的，已改掉；「资源」Tab 本身仍在，负责完整
-  /// 管理（添加/重命名/删除/测速/站点总览）。数据源切换仍由 TMDB
-  /// pill 承担（见 _tmdbPill），与源 pill 不再混用。
-  /// R64：入口改为「切换平台」弹层（见文件末 _PlatformSheet）——
-  /// biecuile 帧 b002–b005：点左上源胶囊（唐三）开的就是切换平台，
-  /// 列 TMDB/豆瓣首页 + 当前订阅内全部站点，当前平台打粉色 ✓；
-  /// 弹层内列表图标再进「切换资源」（订阅级换源，沿用既有
-  /// showSourceSwitchSheet）。TMDB pill 的直接切换行为不变。
-  Widget _sourcePill() {
-    final label = widget.store.activeSourceName.isNotEmpty
-        ? widget.store.activeSourceName
-        : (_sourceLabels[_model.source] ?? _model.source);
-    return _pill(
-      onTap: (ctx) => _showPlatformSheet(ctx),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 24,
-            height: 24,
-            decoration: BoxDecoration(
-              color: Colors.black.withOpacity(0.65),
-              borderRadius: BorderRadius.circular(7),
-            ),
-            child: const Icon(Icons.movie, color: Colors.white, size: 16),
-          ),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Text(label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold)),
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// R64：打开「切换平台」底弹（见文件末 [_PlatformSheet]，对标
-  /// biecuile 帧 b002–b005）。弹层壳与既有「切换资源」同款
-  /// （0.72 屏高毛玻璃、顶部圆角 20），hero 仍露在弹层上方。
-  /// 首页源行点按走既有 [_switchSource]；站点行点按进搜索页
-  /// （站内选站，见 _PlatformSheet 注释——搜索页无初始站点
-  /// 入参，单站直达需另行改 search_page.dart，不在本轮文件内）。
-  void _showPlatformSheet(BuildContext context) {
-    final homeSource = _model.source;
-    unawaited(showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (sheetCtx) => SizedBox(
-        height: MediaQuery.of(sheetCtx).size.height * 0.72,
-        child: GlassSurface(
-          borderRadius:
-              const BorderRadius.vertical(top: Radius.circular(20)),
-          tintOpacity: 0.42,
-          child: _PlatformSheet(
-            store: widget.store,
-            homeSource: homeSource,
-            onSelectHomeSource: (value) {
-              Navigator.pop(sheetCtx);
-              if (value != homeSource) _switchSource(value);
-            },
-            onOpenSourceSwitch: () {
-              Navigator.pop(sheetCtx);
-              unawaited(showSourceSwitchSheet(context, widget.store));
-            },
-            onSelectSite: (_) {
-              Navigator.pop(sheetCtx);
-              // 与底栏搜索按钮同一写法：结果点按进详情。
-              Navigator.of(context).push(MaterialPageRoute<void>(
-                builder: (_) => SearchPage(
-                  store: widget.store,
-                  onTapItem: (VideoItem item) {
-                    Navigator.of(context).push(MaterialPageRoute<void>(
-                      builder: (_) => VideoDetailPage(
-                          store: widget.store, target: item),
-                    ));
-                  },
-                ),
-              ));
-            },
-          ),
-        ),
-      ),
-    ));
-  }
-
   /// R54 直播 pill：点按进直播频道列表页（源胶囊/分组/搜索）。
   Widget _livePill() {
     return _pill(
@@ -535,33 +570,6 @@ class _HomePageState extends State<HomePage> {
           Text('直播',
               style: TextStyle(
                   color: Colors.white,
-                  fontSize: 15,
-                  fontWeight: FontWeight.bold)),
-        ],
-      ),
-    );
-  }
-
-  /// TMDB pill：R35 起常驻（豆瓣态也显示，否则切不回 TMDB），点按在
-  /// 豆瓣/TMDB 首页数据源之间切换——接管了 R33/R34 源 pill 下拉菜单的
-  /// 全部功能（两项切换等价于 toggle，菜单随之移除）。
-  /// TMDB 态为激活态（白字/白边）；豆瓣态为未激活态（灰字/淡边）。
-  /// hero 数据来自 TMDB 当且仅当 _model.source == 'tmdb'（见 _content）。
-  Widget _tmdbPill(bool active) {
-    final color = active ? Colors.white : Colors.white54;
-    return _pill(
-      onTap: (_) => _switchSource(active ? 'douban' : 'tmdb'),
-      borderColor: active
-          ? Colors.white.withOpacity(0.35)
-          : Colors.white.withOpacity(0.18),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.layers, color: color, size: 18),
-          const SizedBox(width: 6),
-          Text('TMDB',
-              style: TextStyle(
-                  color: color,
                   fontSize: 15,
                   fontWeight: FontWeight.bold)),
         ],
@@ -860,332 +868,3 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
-/// R64：「切换平台」底弹（点源胶囊开，对标 biecuile 帧 b002–b005、
-/// b007–b008、b012、b021）。
-///
-/// 帧核对：
-/// - 入口是左上源胶囊（唐三/豆儿），不是 TMDB pill、不是 hero；
-///   点开后 hero 仍露在弹层上方，弹层黑底、上圆角、顶部拖拽把手。
-/// - 标题「切换平台」+ 右侧一排圆形图标钮 + X；行 = 平台名，
-///   当前平台右侧粉色 ✓；TMDB 行带副文案「趋势、电影与剧集推荐」；
-///   列表可滚动（b003/b004 下滑露出更多平台）。
-/// - 点行即切换并关弹层（b005→b006：点「豆瓣|首页」后弹层关闭，
-///   第二 pill 变「豆瓣|首页」，hero 换成豆瓣首页内容）。
-///
-/// 诚实映射（CatFlix 无对应物的不造假）：
-/// - 「自定义组件」卡片省略：CatFlix 没有组件首页功能，放上来
-///   就是死卡片。标题旁的 ⇄ / ◎ 图标省略：帧里功能未知，见
-///   source_switch_sheet.dart 头注释同一口径（不放死按钮）。
-/// - 平台行 = 首页数据源（TMDB / 豆瓣|首页）+ 当前订阅内站点
-///   （Store.sites，真清单）。站点名按 biecuile b021 样式带
-///   「X」分类角标（如「盘」玩偶）+ 右侧 PY/JS 类型角标。
-/// - ✓ 只打在当前首页数据源行：CatFlix 没有「当前激活站点」
-///   这一状态（站点只是搜索池，见 Store.sites），不在站点行
-///   伪造激活态。点 TMDB/豆瓣行走既有 _switchSource 全链。
-/// - 站点行点按进搜索页（站内左栏即本站点清单，点站名可筛
-///   该站结果）：SearchPage 无初始站点入参（_selectedKey 内部
-///   态默认 'all'），点站后不能一步直达单站筛选——这是缺口，
-///   不是本弹层能修的：需给 SearchPage 加 initialSiteKey，
-///   改 search_page.dart，不在本轮文件范围内，需另行授权。
-///   不拿「已切到该站」假装直达。
-/// - 无站点时行内明示原因（HTML 源：无站点清单；其余：未部署），
-///   不留白、不编造站点。
-class _PlatformSheet extends StatefulWidget {
-  const _PlatformSheet({
-    required this.store,
-    required this.homeSource,
-    required this.onSelectHomeSource,
-    required this.onOpenSourceSwitch,
-    required this.onSelectSite,
-  });
-
-  final Store store;
-
-  /// 当前首页数据源（'tmdb' / 'douban'），✓ 的唯一依据。
-  final String homeSource;
-  final void Function(String value) onSelectHomeSource;
-
-  /// 标题栏列表图标：进订阅级「切换资源」弹层（既有实现）。
-  final VoidCallback onOpenSourceSwitch;
-
-  /// 站点行点按：进搜索页（站内选站，缺口见本文件头注释）。
-  final void Function(Site site) onSelectSite;
-
-  @override
-  State<_PlatformSheet> createState() => _PlatformSheetState();
-}
-
-class _PlatformSheetState extends State<_PlatformSheet> {
-  String _nameQuery = '';
-  bool _searchOpen = false;
-  final TextEditingController _searchController = TextEditingController();
-
-  @override
-  void dispose() {
-    _searchController.dispose();
-    super.dispose();
-  }
-
-  List<Site> get _visibleSites {
-    final sites = widget.store.sites;
-    if (_nameQuery.isEmpty) return sites;
-    final q = _nameQuery.toLowerCase();
-    return sites
-        .where((s) =>
-            s.name.toLowerCase().contains(q) ||
-            s.displayName.toLowerCase().contains(q))
-        .toList();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        // 拖拽把手（对标帧弹层顶部）。
-        Center(
-          child: Container(
-            margin: const EdgeInsets.only(top: 10, bottom: 6),
-            width: 40,
-            height: 4,
-            decoration: BoxDecoration(
-              color: Colors.white.withOpacity(0.3),
-              borderRadius: BorderRadius.circular(2),
-            ),
-          ),
-        ),
-        _buildHeader(),
-        if (_searchOpen) _buildSearchField(),
-        Expanded(child: _buildList()),
-      ],
-    );
-  }
-
-  /// 标题行：大标题「切换平台」+ 列表圆钮（进切换资源）+
-  /// 搜索圆钮（按名称筛站点）+ X 圆钮（对标帧；⇄ / ◎ 省略，
-  /// 原因见本文件头注释）。
-  Widget _buildHeader() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 8, 16, 4),
-      child: Row(
-        children: [
-          const Text('切换平台',
-              style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
-          const Spacer(),
-          _headerCircleButton(
-            icon: Icons.format_list_bulleted,
-            iconColor: AppTheme.pink,
-            tooltip: '切换资源',
-            onTap: widget.onOpenSourceSwitch,
-          ),
-          const SizedBox(width: 10),
-          _headerCircleButton(
-            icon: Icons.search,
-            iconColor: AppTheme.pink,
-            tooltip: '按名称筛选站点',
-            onTap: () {
-              setState(() {
-                _searchOpen = !_searchOpen;
-                if (!_searchOpen) {
-                  _nameQuery = '';
-                  _searchController.clear();
-                }
-              });
-            },
-          ),
-          const SizedBox(width: 10),
-          _headerCircleButton(
-            icon: Icons.close,
-            iconColor: Colors.white,
-            tooltip: '关闭',
-            onTap: () => Navigator.pop(context),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _headerCircleButton({
-    required IconData icon,
-    required Color iconColor,
-    required String tooltip,
-    required VoidCallback onTap,
-  }) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        width: 36,
-        height: 36,
-        decoration: BoxDecoration(
-          color: Colors.white.withOpacity(0.1),
-          shape: BoxShape.circle,
-        ),
-        child: Icon(icon, size: 20, color: iconColor),
-      ),
-    );
-  }
-
-  Widget _buildSearchField() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
-      child: TextField(
-        controller: _searchController,
-        autofocus: true,
-        decoration: InputDecoration(
-          hintText: '按名称筛选站点',
-          prefixIcon: const Icon(Icons.search, size: 20),
-          isDense: true,
-          filled: true,
-          fillColor: AppTheme.darkChip,
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(20),
-            borderSide: BorderSide.none,
-          ),
-        ),
-        onChanged: (v) => setState(() => _nameQuery = v.trim()),
-      ),
-    );
-  }
-
-  /// 内层列表卡（对标帧：标题下一块圆角深色面板装全部行，可滚动）。
-  Widget _buildList() {
-    final sites = _visibleSites;
-    final allSites = widget.store.sites;
-    // 行 = TMDB + 豆瓣|首页 + 站点行（无站点/筛后无结果时各 1 行说明）。
-    final siteRows =
-        allSites.isEmpty ? 1 : (sites.isEmpty ? 1 : sites.length);
-    final rowCount = 2 + siteRows;
-    return Container(
-      margin: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-      decoration: BoxDecoration(
-        color: AppTheme.darkSurface,
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(20),
-        child: ListView.separated(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          itemCount: rowCount,
-          separatorBuilder: (_, __) => Divider(
-            height: 1,
-            thickness: 1,
-            color: Colors.white.withOpacity(0.06),
-            indent: 16,
-            endIndent: 16,
-          ),
-          itemBuilder: (_, i) {
-            if (i == 0) return _buildHomeSourceRow('tmdb');
-            if (i == 1) return _buildHomeSourceRow('douban');
-            if (allSites.isEmpty) return _buildNoSitesRow();
-            if (sites.isEmpty) {
-              return const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-                child: Text('没有符合条件的站点',
-                    style: TextStyle(color: Colors.grey, fontSize: 14)),
-              );
-            }
-            return _buildSiteRow(sites[i - 2]);
-          },
-        ),
-      ),
-    );
-  }
-
-  /// 首页数据源行（对标帧）：TMDB 带副文案，豆瓣|首页无副文案；
-  /// 当前数据源右侧粉色 ✓；点按走 _switchSource（已是当前源
-  /// 时只关弹层，不重载）。
-  Widget _buildHomeSourceRow(String source) {
-    final isTmdb = source == 'tmdb';
-    final active = widget.homeSource == source;
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: () => widget.onSelectHomeSource(source),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(isTmdb ? 'TMDB' : '豆瓣|首页',
-                        style: const TextStyle(
-                            fontSize: 16, fontWeight: FontWeight.bold),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis),
-                    if (isTmdb) ...[
-                      const SizedBox(height: 3),
-                      const Text('趋势、电影与剧集推荐',
-                          style: TextStyle(fontSize: 13, color: Colors.grey),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis),
-                    ],
-                  ],
-                ),
-              ),
-              if (active)
-                const Icon(Icons.check, size: 24, color: AppTheme.pink),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  /// 无站点说明行（诚实空态）：HTML 源无站点清单；其余源未部署。
-  Widget _buildNoSitesRow() {
-    final isHtml = widget.store.activeHtmlEntry != null &&
-        widget.store.activeHtmlEntry!.id == widget.store.activeSourceId;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      child: Text(
-        isHtml
-            ? '当前源为 HTML 网页，无站点清单'
-            : '暂无站点清单：先添加源并点卡片换源，部署成功后这里会显示站点。',
-        style: const TextStyle(color: Colors.grey, fontSize: 14),
-      ),
-    );
-  }
-
-  /// 站点行（对标帧 b021）：名含「X」分类角标（如「盘」玩偶），
-  /// 右侧 PY/JS 类型角标；无激活态，不画 ✓（见本文件头注释）。
-  Widget _buildSiteRow(Site site) {
-    final prefix = site.categoryPrefix;
-    final name =
-        prefix.isEmpty ? site.displayName : '「$prefix」${site.displayName}';
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: () => widget.onSelectSite(site),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(name,
-                    style: const TextStyle(
-                        fontSize: 16, fontWeight: FontWeight.bold),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis),
-              ),
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: AppTheme.darkChip,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Text(site.kindLabel,
-                    style: const TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.white70)),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}

@@ -26,6 +26,11 @@ class AppSettings extends ChangeNotifier {
   static const String _kHomeCarousel = 'app.home_carousel.v1';
   static const String _kCarouselAutoScroll = 'app.carousel_auto_scroll.v1';
   static const String _kRecordSearchHistory = 'app.record_search_history.v1';
+  static const String _kHomeSource = 'app.home_source.v1';
+
+  /// R66：首页数据源上次选择（'tmdb' / 'douban'，'' = 从未选过，
+  /// 走 _defaultHomeSource 的旧默认规则）。pill 点按即写盘，
+  /// 冷启动恢复上次选择，不再按 TMDB 开关重算。
 
   /// 字号缩放允许范围（设置页滑杆 85%–130%）。
   static const double minTextScale = 0.85;
@@ -49,6 +54,9 @@ class AppSettings extends ChangeNotifier {
   /// 记录搜索历史：默认开；关后新搜索不再写入 search_history_v1。
   bool recordSearchHistory = true;
 
+  /// R66：首页数据源上次选择（见 _kHomeSource 注释）。
+  String homeSource = '';
+
   /// 当前外观模式的中文名（设置行右侧显示用）。
   String get themeModeLabel => switch (themeMode) {
         'light' => '浅色',
@@ -62,6 +70,10 @@ class AppSettings extends ChangeNotifier {
   static double _clampTextScale(double value) =>
       value.clamp(minTextScale, maxTextScale).toDouble();
 
+  /// R66：只认 'tmdb' / 'douban'，其余（含旧脏值）一律归 ''。
+  static String _normalizeHomeSource(String? value) =>
+      (value == 'tmdb' || value == 'douban') ? value! : '';
+
   /// 启动期预读（main() 调用）；读不到只留默认值，绝不抛错。
   Future<void> load() async {
     try {
@@ -72,6 +84,7 @@ class AppSettings extends ChangeNotifier {
       homeCarousel = prefs.getBool(_kHomeCarousel) ?? true;
       carouselAutoScroll = prefs.getBool(_kCarouselAutoScroll) ?? true;
       recordSearchHistory = prefs.getBool(_kRecordSearchHistory) ?? true;
+      homeSource = _normalizeHomeSource(prefs.getString(_kHomeSource));
       notifyListeners();
     } catch (_) {}
   }
@@ -123,6 +136,17 @@ class AppSettings extends ChangeNotifier {
     recordSearchHistory = value;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kRecordSearchHistory, value);
+    notifyListeners();
+  }
+
+  /// R66：首页双 pill 点按即调（先改内存、写盘、再通知，与本
+  /// 文件其余 setter 同一写法；值非法时归 ''，不写脏值）。
+  Future<void> setHomeSource(String value) async {
+    final normalized = _normalizeHomeSource(value);
+    if (homeSource == normalized) return;
+    homeSource = normalized;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kHomeSource, normalized);
     notifyListeners();
   }
 }
