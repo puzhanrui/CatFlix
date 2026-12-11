@@ -11,6 +11,7 @@ import '../home/home_page.dart' show kDiagVersion;
 import '../log/log_sessions_page.dart';
 import '../player/play_settings_page.dart';
 import '../settings/account_management_page.dart';
+import '../settings/config_center_page.dart';
 import '../settings/general_settings_pages.dart';
 import '../settings/media_badge_settings_page.dart';
 import '../settings/pan_login_status_page.dart';
@@ -201,6 +202,21 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
           : null,
     ];
     final accountRows = <Widget?>[
+      // R71：配置中心（网盘登录 / 站源设置 / 综合设置 / 备份数据），
+      // 与首页「切换平台」底弹「配置中心」行进同一页。
+      _matches('配置中心 网盘登录 站源设置 综合设置 备份数据', '网盘登录 · 站源设置 · 综合设置 · 备份数据')
+          ? _buildRow(
+              color: const Color(0xFF5856D6),
+              icon: Icons.settings_rounded,
+              title: '配置中心',
+              subtitle: '网盘登录 · 站源设置 · 综合设置 · 备份数据',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                    builder: (_) =>
+                        ConfigCenterPage(store: widget.store)),
+              ),
+            )
+          : null,
       _matches('资源（订阅与源）', '添加 / 切换猫源与 PY 源、查看当前源站点')
           ? _buildRow(
               color: const Color(0xFF4A90E2),

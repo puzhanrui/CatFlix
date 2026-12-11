@@ -16,6 +16,7 @@ import '../../player/play_url_guard.dart';
 import '../../player/player_session.dart';
 import '../../widgets/theme.dart';
 import '../home/source_switch_sheet.dart';
+import '../settings/config_center_page.dart';
 import 'player_page.dart';
 
 /// R59：push:// 网盘分享链接的统一解析入口（HTML 源 fm.play、
@@ -39,6 +40,11 @@ import 'player_page.dart';
 /// episodes==0 时补记原始 JSON 形态；提取码经 detail body 的
 /// `pwd` 透传；无候选站时弹选源底弹、选后自动重试；失败文案
 /// 按原因分流（未登录/需提取码/分享失效/站点不支持/网络失败）。
+///
+/// R71：配置中心做实后，失败不再只有「复制链接」：失败底弹多一枚
+/// 「去配置中心登录${网盘}」按钮，直达配置中心 → 网盘登录页；
+/// 未登录分流的下一步文案同步改指配置中心（此前写「源配置页」，
+/// 用户在平台底弹点「配置」进的是空页，无处可登——见 R71 说明）。
 class PushPlaySheet {
   PushPlaySheet._();
 
@@ -396,8 +402,7 @@ String _shortForKind(_PushFailKind kind, Object? e) {
 String _nextStepFor(_PushFailKind kind, PanKind pan) {
   switch (kind) {
     case _PushFailKind.login:
-      return '下一步：请先在源配置页登录${pan.label}'
-          '（资源页 → 对应猫源 → 配置），再回来重试。';
+      return '下一步：请先去配置中心登录${pan.label}，再回来重试。';
     case _PushFailKind.needPassword:
       return '下一步：这条分享可能需要提取码；请确认提取码后重试，'
           '或复制链接到其他应用打开。';
@@ -409,7 +414,7 @@ String _nextStepFor(_PushFailKind kind, PanKind pan) {
     case _PushFailKind.network:
       return '下一步：请检查网络与引擎状态后重试。';
     case _PushFailKind.unknown:
-      return '常见原因：该网盘未在源配置页登录、分享已失效/需提取码、'
+      return '常见原因：该网盘未在配置中心登录、分享已失效/需提取码、'
           '或当前源的网盘站不支持${pan.label}。可复制链接到其他应用打开。';
   }
 }
@@ -638,7 +643,7 @@ class _PushResolveSheetState extends State<_PushResolveSheet> {
     if (kinds.length == 1) {
       msg += _nextStepFor(kinds.single, widget.pan);
     } else {
-      msg += '常见原因：该网盘未在源配置页登录、分享已失效/需提取码、'
+      msg += '常见原因：该网盘未在配置中心登录、分享已失效/需提取码、'
           '或当前源的网盘站不支持${widget.pan.label}。可复制链接到其他应用打开。';
     }
     return msg;
@@ -825,14 +830,50 @@ class _PushResolveSheetState extends State<_PushResolveSheet> {
             if (!_loading)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-                child: OutlinedButton.icon(
-                  onPressed: () {
-                    unawaited(
-                        Clipboard.setData(ClipboardData(text: widget.shareUrl)));
-                    showAppToast(context, '分享链接已复制');
-                  },
-                  icon: const Icon(Icons.copy, size: 16),
-                  label: const Text('复制分享链接'),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // R71：解析失败时给「去配置中心登录网盘」直达按钮
+                    // （配置中心 → 网盘登录页），不再只有复制链接。
+                    if (_failure != null) ...[
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: AppTheme.pink,
+                          foregroundColor: Colors.white,
+                        ),
+                        onPressed: () {
+                          AppLogger.instance.info(
+                            'push 失败去配置中心[stage=push-config-center] '
+                            'pan=${widget.pan.type}',
+                            screen: '播放',
+                            operation: 'push',
+                          );
+                          final navigator = Navigator.of(context);
+                          navigator.pop();
+                          Navigator.of(navigator.context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => ConfigCenterPage(
+                                store: widget.store,
+                                initialTab: 0,
+                              ),
+                            ),
+                          );
+                        },
+                        icon: const Icon(Icons.settings_rounded, size: 18),
+                        label: Text('去配置中心登录${widget.pan.label}'),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        unawaited(Clipboard.setData(
+                            ClipboardData(text: widget.shareUrl)));
+                        showAppToast(context, '分享链接已复制');
+                      },
+                      icon: const Icon(Icons.copy, size: 16),
+                      label: const Text('复制分享链接'),
+                    ),
+                  ],
                 ),
               ),
           ],

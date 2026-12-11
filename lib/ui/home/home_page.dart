@@ -19,6 +19,7 @@ import '../../widgets/theme.dart';
 import '../detail/video_detail_page.dart';
 import '../live/live_page.dart';
 import '../search/search_page.dart';
+import '../settings/config_center_page.dart';
 import '../tmdb/tmdb_settings_page.dart';
 import 'carousel.dart';
 import 'html_home_page.dart';
@@ -61,7 +62,7 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R70';
+const String kDiagVersion = 'v64-R71';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -614,8 +615,28 @@ class _HomePageState extends State<HomePage> {
               Navigator.pop(sheetCtx);
               unawaited(showSourceSwitchSheet(context, widget.store));
             },
-            onSelectSite: (_) {
+            onOpenConfigCenter: () {
               Navigator.pop(sheetCtx);
+              Navigator.of(context).push(MaterialPageRoute<void>(
+                builder: (_) => ConfigCenterPage(store: widget.store),
+              ));
+            },
+            onSelectSite: (site) {
+              Navigator.pop(sheetCtx);
+              // R71：源站点清单里自带「配置 [设置]」这类站点名时，
+              // 点按开配置中心，不进空搜索页（用户视频 our-config.mp4
+              // 的问题）；其它站点仍进搜索页（既有行为）。
+              if (ConfigCenterPage.isConfigSite(site)) {
+                AppLogger.instance.info(
+                  '[stage=home-platform-config-site] site=${site.key}',
+                  screen: '首页',
+                  operation: 'home-platform-sheet',
+                );
+                Navigator.of(context).push(MaterialPageRoute<void>(
+                  builder: (_) => ConfigCenterPage(store: widget.store),
+                ));
+                return;
+              }
               // 与底栏搜索按钮同一写法：结果点按进详情。
               Navigator.of(context).push(MaterialPageRoute<void>(
                 builder: (_) => SearchPage(
@@ -969,8 +990,14 @@ class _HomePageState extends State<HomePage> {
 ///   source_switch_sheet.dart 头注释同一口径（不放死按钮）；
 ///   ⇄ 在 R70 起用作进「切换资源」的圆钮（与既有列表图标同一
 ///   入口，只换图标、避免与九宫格切换的列表图标重样）。
-/// - 「配置中心」行省略：biecuile 点开是扫码配置页（QR +
-///   http://127.0.0.1:9988/），CatFlix 没有扫码配网后端。
+/// - 「配置中心」行：R70 省略（biecuile 点开是扫码配置页 QR +
+///   http://127.0.0.1:9988/，CatFlix 没有扫码配网后端）；R71 起
+///   做实为真功能行：进配置中心页（网盘登录 / 站源设置 / 综合设置 /
+///   备份数据，见 ui/settings/config_center_page.dart），扫码页与
+///   通用配置页（弹幕服务 / Apple Music）仍无后端、不画。
+///   源站点清单里自带「配置 [设置]」这类站点名时，点按也改开
+///   配置中心（见 _showPlatformSheet 的 onSelectSite 拦截），
+///   不再进空搜索页。
 /// - 「我的网盘」行省略：CatFlix 没有网盘浏览/播放后端。
 /// - 「日期:20261208」行省略：biecuile 内含义不明的日期行，
 ///   CatFlix 无对应物，不画假行。
@@ -993,17 +1020,19 @@ class _HomePageState extends State<HomePage> {
 /// 站点（Store.sites，源内顺序，与列表同序），只画真实存在的站：
 /// 视频里的 日期:20261208 / 配置|中心 / 我的|网盘只是源内站点名，
 /// 有则以站点卡片出现（点按进搜索，与其它站点卡同款），无则不画；
-/// 绝不把它们画成功能入口（配置中心扫码页、网盘浏览在 CatFlix
-/// 仍无后端）。「自定义组件」卡片与 ⇄ / ◎ 图标仍省略（无后端/
-/// 功能未知）。豆瓣|首页格点按切豆瓣首页源（TMDB 分组头点按切
-/// TMDB），其余格点按进搜索。排布偏好 SharedPreferences 持久化
-/// （键 r70_platform_sheet_grid，默认列表）。
+/// 绝不把它们画成功能入口（网盘浏览在 CatFlix 仍无后端）。
+/// 例外是「配置」站点：R71 起点按开配置中心（见上条），因为它
+/// 在 biecuile 里就是配置中心入口，不是片源。「自定义组件」卡片
+/// 与 ⇄ / ◎ 图标仍省略（无后端/功能未知）。豆瓣|首页格点按切豆瓣
+/// 首页源（TMDB 分组头点按切 TMDB），其余格点按进搜索。排布偏好
+/// SharedPreferences 持久化（键 r70_platform_sheet_grid，默认列表）。
 class _PlatformSheet extends StatefulWidget {
   const _PlatformSheet({
     required this.store,
     required this.homeSource,
     required this.onSelectHomeSource,
     required this.onOpenSourceSwitch,
+    required this.onOpenConfigCenter,
     required this.onSelectSite,
   });
 
@@ -1015,6 +1044,10 @@ class _PlatformSheet extends StatefulWidget {
 
   /// 标题栏列表图标：进订阅级「切换资源」弹层（既有实现）。
   final VoidCallback onOpenSourceSwitch;
+
+  /// R71：常驻「配置中心」行：进配置中心页（网盘登录 / 站源设置 /
+  /// 综合设置 / 备份数据）。
+  final VoidCallback onOpenConfigCenter;
 
   /// 站点行点按：进搜索页（站内选站，缺口见本文件头注释）。
   final void Function(Site site) onSelectSite;
@@ -1074,6 +1107,11 @@ class _PlatformSheetState extends State<_PlatformSheet> {
             s.displayName.toLowerCase().contains(q))
         .toList();
   }
+
+  /// R71：常驻「配置中心」行是否显示：与站点同受名称筛选（搜
+  /// 「配置」才出现；无查询时常驻）。
+  bool get _showConfigRow =>
+      _nameQuery.isEmpty || '配置中心'.contains(_nameQuery);
 
   @override
   Widget build(BuildContext context) {
@@ -1215,6 +1253,11 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                 : ListView(
                     padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
                     children: [
+                      // R71：九宫格顶部同样常驻「配置中心」行（与列表同款）。
+                      if (_showConfigRow) ...[
+                        _buildConfigCenterRow(),
+                        const SizedBox(height: 12),
+                      ],
                       _buildGridGroupHeader(),
                       const SizedBox(height: 12),
                       GridView.builder(
@@ -1368,13 +1411,15 @@ class _PlatformSheetState extends State<_PlatformSheet> {
   }
 
   /// 内层列表卡（对标帧：标题下一块圆角深色面板装全部行，可滚动）。
+  /// R71：行 = TMDB + 豆瓣|首页 + 配置中心（常驻功能行）+ 站点行。
   Widget _buildList() {
     final sites = _visibleSites;
     final allSites = widget.store.sites;
     // 行 = TMDB + 豆瓣|首页 + 站点行（无站点/筛后无结果时各 1 行说明）。
     final siteRows =
         allSites.isEmpty ? 1 : (sites.isEmpty ? 1 : sites.length);
-    final rowCount = 2 + siteRows;
+    final configOffset = _showConfigRow ? 1 : 0;
+    final rowCount = 2 + configOffset + siteRows;
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 8, 16, 16),
       decoration: BoxDecoration(
@@ -1396,6 +1441,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
           itemBuilder: (_, i) {
             if (i == 0) return _buildHomeSourceRow('tmdb');
             if (i == 1) return _buildHomeSourceRow('douban');
+            if (configOffset == 1 && i == 2) return _buildConfigCenterRow();
             if (allSites.isEmpty) return _buildNoSitesRow();
             if (sites.isEmpty) {
               return const Padding(
@@ -1404,8 +1450,62 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                     style: TextStyle(color: Colors.grey, fontSize: 14)),
               );
             }
-            return _buildSiteRow(sites[i - 2]);
+            return _buildSiteRow(sites[i - 2 - configOffset]);
           },
+        ),
+      ),
+    );
+  }
+
+  /// R71：常驻「配置中心」行（列表与九宫格共用）：设置图标 +
+  /// 「配置中心」+ 副文案「网盘登录 · 站源设置 · 综合设置 · 备份数据」
+  /// + 右箭头；点按进配置中心页。深色芯片底，与站点行区分开。
+  Widget _buildConfigCenterRow() {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: widget.onOpenConfigCenter,
+        child: Container(
+          margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          padding:
+              const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          decoration: BoxDecoration(
+            color: AppTheme.darkChip,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: AppTheme.pink,
+                  borderRadius: BorderRadius.circular(9),
+                ),
+                child: const Icon(Icons.settings_rounded,
+                    color: Colors.white, size: 19),
+              ),
+              const SizedBox(width: 12),
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('配置中心',
+                        style: TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.bold),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                    SizedBox(height: 3),
+                    Text('网盘登录 · 站源设置 · 综合设置 · 备份数据',
+                        style: TextStyle(fontSize: 13, color: Colors.grey),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                  ],
+                ),
+              ),
+              const Icon(Icons.chevron_right, color: Colors.grey),
+            ],
+          ),
         ),
       ),
     );
