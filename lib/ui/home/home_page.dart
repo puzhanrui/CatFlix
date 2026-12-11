@@ -46,7 +46,7 @@ import 'source_switch_sheet.dart';
 /// 从 R64 取回 _PlatformSheet 实现恢复到底弹形态；双 pill 外观
 /// 与选中态沿用 R66，点按改为开弹层，不再直接切换。选中态持久化
 /// 见 AppSettings.homeSource；stage 日志见 _switchSource。
-const String kDiagVersion = 'v64-R67';
+const String kDiagVersion = 'v64-R68';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。

@@ -1,5 +1,6 @@
 import 'dart:async';
-import 'dart:io' show ClientException, HandshakeException, SocketException;
+import 'dart:io' show HandshakeException, SocketException;
+import 'package:http/http.dart' as http;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -323,7 +324,7 @@ _PushFailKind _classifyPushError(Object e) {
   if (e is TimeoutException) return _PushFailKind.network;
   if (e is StateError ||
       e is SocketException ||
-      e is ClientException ||
+      e is http.ClientException ||
       e is HandshakeException) {
     return _PushFailKind.network;
   }
