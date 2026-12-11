@@ -8,6 +8,7 @@ import '../../services/trakt/trakt_service.dart';
 import '../../widgets/theme.dart';
 import '../config/config_page.dart';
 import '../home/home_page.dart' show kDiagVersion;
+import '../log/log_sessions_page.dart';
 import '../player/play_settings_page.dart';
 import '../settings/account_management_page.dart';
 import '../settings/general_settings_pages.dart';
@@ -292,6 +293,20 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
               title: '日志中心',
               subtitle: '运行日志 / 引擎诊断 / 崩溃快照，可复制导出',
               onTap: () => Navigator.of(context).pushNamed('/logs'),
+            )
+          : null,
+      // R64：运行日志（按启动会话落盘）：会话列表查看、导出某次、
+      // 删除某次、清空全部；超 20 次自动删旧。
+      _matches('运行日志 会话', '按每次启动会话查看、导出、删除日志')
+          ? _buildRow(
+              color: const Color(0xFF30B0C7),
+              icon: Icons.history_rounded,
+              title: '运行日志',
+              subtitle: '按每次启动会话查看、导出、删除日志',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                    builder: (_) => const LogSessionsPage()),
+              ),
             )
           : null,
       _matches('数据与存储', '备份恢复、下载管理、缓存与观看历史')

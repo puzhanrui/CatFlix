@@ -24,6 +24,12 @@ class VideoItem {
   /// 猫源条目无此字段，为 null 时不渲染 TMDB 芯片）。
   final double? tmdbScore;
 
+  /// R64：hero 大图（TMDB 用 backdrop_path w780 横幅；无 backdrop
+  /// 时回落 poster）。栏目卡片仍用 [pic]（竖版海报），hero 与卡片
+  /// 共用同一 VideoItem 时靠本字段区分，不改 pic 语义。空 = 未提供，
+  /// 轮播回落 pic。
+  final String heroPic;
+
   const VideoItem({
     required this.id,
     required this.title,
@@ -35,6 +41,7 @@ class VideoItem {
     this.allSources = const <VideoItem>[],
     this.year = '',
     this.tmdbScore,
+    this.heroPic = '',
   }) : groupKey = groupKey ?? title;
 
   factory VideoItem.fromJson(Map<String, dynamic> json, {String siteKey = '', String categoryPrefix = ''}) {
@@ -48,6 +55,8 @@ class VideoItem {
       categoryPrefix: categoryPrefix,
       year: (json['year'] ?? '').toString(),
       tmdbScore: (json['tmdbScore'] as num?)?.toDouble(),
+      // R64：老缓存无此键即空，轮播回落 pic，不影响旧数据读取。
+      heroPic: (json['heroPic'] ?? '').toString(),
     );
   }
 
@@ -58,6 +67,7 @@ class VideoItem {
     List<VideoItem>? allSources,
     String? year,
     double? tmdbScore,
+    String? heroPic,
   }) => VideoItem(
         id: id,
         title: title,
@@ -69,6 +79,7 @@ class VideoItem {
         allSources: allSources ?? this.allSources,
         year: year ?? this.year,
         tmdbScore: tmdbScore ?? this.tmdbScore,
+        heroPic: heroPic ?? this.heroPic,
       );
 
   @override

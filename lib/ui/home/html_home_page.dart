@@ -1461,6 +1461,15 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
     // 转统一网盘解析，不再拒绝。
     final check = checkPlayUrl(trimmed);
     if (check.isPush) {
+      // R64：裸网盘分享链接也进此分支（checkPlayUrl 判 push）；
+      // 只记网盘类型 + host，绝不记完整分享链接。
+      final pan = classifyPan(trimmed);
+      AppLogger.instance.info(
+        'fm.play 网盘分享链接转解析[stage=html-fm-play-pan] '
+        'pan=${pan.type} host=${check.host}',
+        screen: '媒体',
+        operation: 'htmlSource',
+      );
       unawaited(PushPlaySheet.show(context,
           store: widget.store, url: trimmed, title: title, headers: headers));
       return;

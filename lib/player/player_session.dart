@@ -1091,6 +1091,29 @@ class PlayerSession extends ChangeNotifier {
           operation: 'recovery');
       return;
     }
+    // R64：mpv 格式识别失败是确定性错误（vvee 盘搜实证：代理
+    // 只拉回 2732 字节分享页 HTML，mpv 报 Failed to recognize
+    // file format）——重试同一份 HTML 永远播不出，不进 90s
+    // 恢复窗口无限缓冲，立即 finalize：_invalidateRecovery +
+    // _finalizeFailure（内含停看门狗：dispose _safety、停双内核、
+    // 取消恢复截止计时），phase 置 error、可读提示。只认这一
+    // 类错误；正常卡顿/超时仍走恢复梯子。直播不改（直播序列
+    // 另有总预算与换线逻辑）。
+    if (!isLive &&
+        reason.toLowerCase().contains('failed to recognize file format')) {
+      AppLogger.instance.warn(
+          '[stage=mpv-format-error] kernel=${failed.label} '
+          'reason=${_sanitizeReason(reason)}，确定性格式错误，'
+          '跳过恢复梯子直接失败',
+          screen: '播放',
+          operation: 'recovery');
+      _invalidateRecovery('mpv-format-error');
+      _toast('网盘解析出的链接不是可播放文件，请换个结果或重新解析',
+          isError: true);
+      _finalizeFailure(
+          failed, '网盘解析出的链接不是可播放文件，请换个结果或重新解析');
+      return;
+    }
     if (_recovering || _opening) {
       // 新尝试尚未布防（stop/prepare 阶段）时到达的错误属于旧
       // 尝试，忽略之，否则新打开成功后会被误触发一轮恢复。

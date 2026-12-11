@@ -91,10 +91,40 @@ String? parsePushInner(String url) {
 
 bool isPushUrl(String url) => parsePushInner(url) != null;
 
+/// 媒体直链判据（与 HTML 嗅探 _mediaSuffixes / push 内层直链
+/// 判据一致）：路径或 query 带媒体后缀即当直链。签名直链常把
+/// 真实后缀埋在 query（如 ?file=x.m3u8&sign=…），故 query 也查。
+bool _looksLikeDirectMedia(String url) {
+  final uri = Uri.tryParse(url);
+  if (uri == null) return false;
+  const suffixes = <String>[
+    '.m3u8',
+    '.mp4',
+    '.mkv',
+    '.mov',
+    '.flv',
+    '.ts',
+    '.avi',
+    '.webm',
+    '.mp3',
+    '.m4a',
+    '.aac',
+  ];
+  final path = uri.path.toLowerCase();
+  if (suffixes.any(path.endsWith)) return true;
+  final query = uri.query.toLowerCase();
+  return suffixes.any(query.contains);
+}
+
 /// 校验一条即将进播放器的 URL。push 单独标记（调用方转网盘
 /// 解析）；其余非法 scheme / 缺 host 立即给可读原因，调用方
 /// 应停恢复阶梯、不喂内核（R58 proxy bad_target 刷屏的一类
 /// 入口即非法目标被反复打开）。
+///
+/// R64：裸网盘分享链接也当 push（见下方分支）：vvee 盘搜实证
+/// fm.play 传裸 pan.quark.cn 链接、无 push:// 包裹，旧版判
+/// ok 直接喂播放器，代理只拉回分享页 HTML，mpv 报 Failed to
+/// recognize file format。分享页不是直链，须走猫源解析。
 PlayUrlCheck checkPlayUrl(String url) {
   final trimmed = url.trim();
   if (trimmed.isEmpty) {
@@ -149,6 +179,21 @@ PlayUrlCheck checkPlayUrl(String url) {
   if (host.isEmpty) {
     return PlayUrlCheck(
         ok: false, scheme: scheme, host: host, reason: '播放地址缺少主机名，无法播放');
+  }
+  // R64：裸网盘分享链接（无 push:// 包裹，如 pan.quark.cn /
+  // drive.uc.cn / pan.baidu.com 的分享页）不是直链，当 push
+  // 交给 PushPlaySheet 走猫源解析；真正的媒体直链（路径或
+  // query 带媒体后缀，如该 host 下的 .mp4/.m3u8）仍放行。
+  final pan = classifyPan(trimmed);
+  if (pan.type != 'unknown' && !_looksLikeDirectMedia(trimmed)) {
+    return PlayUrlCheck(
+      ok: false,
+      scheme: scheme,
+      host: host,
+      isPush: true,
+      pushInner: trimmed,
+      reason: '这是${pan.label}分享链接，需先解析出文件直链才能播放',
+    );
   }
   return PlayUrlCheck(ok: true, scheme: scheme, host: host);
 }

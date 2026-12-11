@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -6,11 +8,13 @@ import '../../api/tmdb_config.dart';
 import '../../api/tmdb_service.dart';
 import '../../core/app_settings.dart';
 import '../../core/logging/app_logger.dart';
+import '../../core/models/site.dart';
+import '../../core/models/video_item.dart';
 import '../../data/cache_store.dart' show CacheStore;
 import '../../data/live_registry.dart';
 import '../../data/store.dart';
 import '../../widgets/glass_surface.dart';
-import '../../core/models/video_item.dart';
+import '../../widgets/theme.dart';
 import '../detail/video_detail_page.dart';
 import '../live/live_page.dart';
 import '../search/search_page.dart';
@@ -35,7 +39,7 @@ import 'source_switch_sheet.dart';
 /// R55：子集/JSON/live 冷启动恢复（联网重建构成）+ 构成缓存
 /// 胶囊保底 + sheet 未激活行可重试 + hero 空时 pill 行保底。
 /// R57：HTML 网页源（整页 WebView + window.fm 桥 + 嗅探）。
-const String kDiagVersion = 'v64-R63';
+const String kDiagVersion = 'v64-R64';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -429,12 +433,17 @@ class _HomePageState extends State<HomePage> {
   /// 「资源」Tab 是错的，已改掉；「资源」Tab 本身仍在，负责完整
   /// 管理（添加/重命名/删除/测速/站点总览）。数据源切换仍由 TMDB
   /// pill 承担（见 _tmdbPill），与源 pill 不再混用。
+  /// R64：入口改为「切换平台」弹层（见文件末 _PlatformSheet）——
+  /// biecuile 帧 b002–b005：点左上源胶囊（唐三）开的就是切换平台，
+  /// 列 TMDB/豆瓣首页 + 当前订阅内全部站点，当前平台打粉色 ✓；
+  /// 弹层内列表图标再进「切换资源」（订阅级换源，沿用既有
+  /// showSourceSwitchSheet）。TMDB pill 的直接切换行为不变。
   Widget _sourcePill() {
     final label = widget.store.activeSourceName.isNotEmpty
         ? widget.store.activeSourceName
         : (_sourceLabels[_model.source] ?? _model.source);
     return _pill(
-      onTap: (ctx) => showSourceSwitchSheet(ctx, widget.store),
+      onTap: (ctx) => _showPlatformSheet(ctx),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -460,6 +469,56 @@ class _HomePageState extends State<HomePage> {
         ],
       ),
     );
+  }
+
+  /// R64：打开「切换平台」底弹（见文件末 [_PlatformSheet]，对标
+  /// biecuile 帧 b002–b005）。弹层壳与既有「切换资源」同款
+  /// （0.72 屏高毛玻璃、顶部圆角 20），hero 仍露在弹层上方。
+  /// 首页源行点按走既有 [_switchSource]；站点行点按进搜索页
+  /// （站内选站，见 _PlatformSheet 注释——搜索页无初始站点
+  /// 入参，单站直达需另行改 search_page.dart，不在本轮文件内）。
+  void _showPlatformSheet(BuildContext context) {
+    final homeSource = _model.source;
+    unawaited(showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) => SizedBox(
+        height: MediaQuery.of(sheetCtx).size.height * 0.72,
+        child: GlassSurface(
+          borderRadius:
+              const BorderRadius.vertical(top: Radius.circular(20)),
+          tintOpacity: 0.42,
+          child: _PlatformSheet(
+            store: widget.store,
+            homeSource: homeSource,
+            onSelectHomeSource: (value) {
+              Navigator.pop(sheetCtx);
+              if (value != homeSource) _switchSource(value);
+            },
+            onOpenSourceSwitch: () {
+              Navigator.pop(sheetCtx);
+              unawaited(showSourceSwitchSheet(context, widget.store));
+            },
+            onSelectSite: (_) {
+              Navigator.pop(sheetCtx);
+              // 与底栏搜索按钮同一写法：结果点按进详情。
+              Navigator.of(context).push(MaterialPageRoute<void>(
+                builder: (_) => SearchPage(
+                  store: widget.store,
+                  onTapItem: (VideoItem item) {
+                    Navigator.of(context).push(MaterialPageRoute<void>(
+                      builder: (_) => VideoDetailPage(
+                          store: widget.store, target: item),
+                    ));
+                  },
+                ),
+              ));
+            },
+          ),
+        ),
+      ),
+    ));
   }
 
   /// R54 直播 pill：点按进直播频道列表页（源胶囊/分组/搜索）。
@@ -510,11 +569,17 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// Hero 底部叠加层（R57 逐帧校准 biecuile TMDB 展示视频）：
-  /// 海报为竖版 poster 全幅（非横版 backdrop），美术字即标题，
-  /// 不再叠文字标题。底部居中：TMDB 态「年份 · 评分」一行；
+  /// Hero 底部叠加层（R57 逐帧校准 biecuile TMDB 展示视频；R64 改
+  /// 用横幅 backdrop 后复核）：
+  /// hero 图为 TMDB backdrop w780 横幅（无 backdrop 回落 poster，
+  /// 见 tmdb_service.dart），美术字即标题，不再叠文字标题。底部居中：
+  /// TMDB 态「年份 · TMDB 评分」一行（对标帧 b001「2026 • 0.0」）；
   /// 豆瓣态评分芯片行；双评分俱在时第二行粉色 ✓+豆瓣分
   /// （对标帧图第二行，无数据不渲染、不编造）→ dots。
+  /// R64 核查：TMDB 项 remarks 为 'movie'/'tv'（非数字），故
+  /// doubanRate 恒 null，第二评分行在 TMDB 态恒不画——TMDB 只给
+  /// 一个 vote_average，无第二评分来源，不编造；帧 b001 的「✓ 7.2」
+  /// 是 biecuile 自有第二评分源，CatFlix 无此数据，诚实只画一行。
   Widget _heroBottomOverlay(VideoItem item, int dotCount, int dotIndex) {
     final doubanRate = double.tryParse(item.remarks.trim());
     final tmdbScore = item.tmdbScore;
@@ -792,5 +857,335 @@ class _HomePageState extends State<HomePage> {
 
   Widget _skeleton() {
     return const Center(child: CircularProgressIndicator());
+  }
+}
+
+/// R64：「切换平台」底弹（点源胶囊开，对标 biecuile 帧 b002–b005、
+/// b007–b008、b012、b021）。
+///
+/// 帧核对：
+/// - 入口是左上源胶囊（唐三/豆儿），不是 TMDB pill、不是 hero；
+///   点开后 hero 仍露在弹层上方，弹层黑底、上圆角、顶部拖拽把手。
+/// - 标题「切换平台」+ 右侧一排圆形图标钮 + X；行 = 平台名，
+///   当前平台右侧粉色 ✓；TMDB 行带副文案「趋势、电影与剧集推荐」；
+///   列表可滚动（b003/b004 下滑露出更多平台）。
+/// - 点行即切换并关弹层（b005→b006：点「豆瓣|首页」后弹层关闭，
+///   第二 pill 变「豆瓣|首页」，hero 换成豆瓣首页内容）。
+///
+/// 诚实映射（CatFlix 无对应物的不造假）：
+/// - 「自定义组件」卡片省略：CatFlix 没有组件首页功能，放上来
+///   就是死卡片。标题旁的 ⇄ / ◎ 图标省略：帧里功能未知，见
+///   source_switch_sheet.dart 头注释同一口径（不放死按钮）。
+/// - 平台行 = 首页数据源（TMDB / 豆瓣|首页）+ 当前订阅内站点
+///   （Store.sites，真清单）。站点名按 biecuile b021 样式带
+///   「X」分类角标（如「盘」玩偶）+ 右侧 PY/JS 类型角标。
+/// - ✓ 只打在当前首页数据源行：CatFlix 没有「当前激活站点」
+///   这一状态（站点只是搜索池，见 Store.sites），不在站点行
+///   伪造激活态。点 TMDB/豆瓣行走既有 _switchSource 全链。
+/// - 站点行点按进搜索页（站内左栏即本站点清单，点站名可筛
+///   该站结果）：SearchPage 无初始站点入参（_selectedKey 内部
+///   态默认 'all'），点站后不能一步直达单站筛选——这是缺口，
+///   不是本弹层能修的：需给 SearchPage 加 initialSiteKey，
+///   改 search_page.dart，不在本轮文件范围内，需另行授权。
+///   不拿「已切到该站」假装直达。
+/// - 无站点时行内明示原因（HTML 源：无站点清单；其余：未部署），
+///   不留白、不编造站点。
+class _PlatformSheet extends StatefulWidget {
+  const _PlatformSheet({
+    required this.store,
+    required this.homeSource,
+    required this.onSelectHomeSource,
+    required this.onOpenSourceSwitch,
+    required this.onSelectSite,
+  });
+
+  final Store store;
+
+  /// 当前首页数据源（'tmdb' / 'douban'），✓ 的唯一依据。
+  final String homeSource;
+  final void Function(String value) onSelectHomeSource;
+
+  /// 标题栏列表图标：进订阅级「切换资源」弹层（既有实现）。
+  final VoidCallback onOpenSourceSwitch;
+
+  /// 站点行点按：进搜索页（站内选站，缺口见本文件头注释）。
+  final void Function(Site site) onSelectSite;
+
+  @override
+  State<_PlatformSheet> createState() => _PlatformSheetState();
+}
+
+class _PlatformSheetState extends State<_PlatformSheet> {
+  String _nameQuery = '';
+  bool _searchOpen = false;
+  final TextEditingController _searchController = TextEditingController();
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  List<Site> get _visibleSites {
+    final sites = widget.store.sites;
+    if (_nameQuery.isEmpty) return sites;
+    final q = _nameQuery.toLowerCase();
+    return sites
+        .where((s) =>
+            s.name.toLowerCase().contains(q) ||
+            s.displayName.toLowerCase().contains(q))
+        .toList();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 拖拽把手（对标帧弹层顶部）。
+        Center(
+          child: Container(
+            margin: const EdgeInsets.only(top: 10, bottom: 6),
+            width: 40,
+            height: 4,
+            decoration: BoxDecoration(
+              color: Colors.white.withOpacity(0.3),
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+        ),
+        _buildHeader(),
+        if (_searchOpen) _buildSearchField(),
+        Expanded(child: _buildList()),
+      ],
+    );
+  }
+
+  /// 标题行：大标题「切换平台」+ 列表圆钮（进切换资源）+
+  /// 搜索圆钮（按名称筛站点）+ X 圆钮（对标帧；⇄ / ◎ 省略，
+  /// 原因见本文件头注释）。
+  Widget _buildHeader() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 8, 16, 4),
+      child: Row(
+        children: [
+          const Text('切换平台',
+              style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
+          const Spacer(),
+          _headerCircleButton(
+            icon: Icons.format_list_bulleted,
+            iconColor: AppTheme.pink,
+            tooltip: '切换资源',
+            onTap: widget.onOpenSourceSwitch,
+          ),
+          const SizedBox(width: 10),
+          _headerCircleButton(
+            icon: Icons.search,
+            iconColor: AppTheme.pink,
+            tooltip: '按名称筛选站点',
+            onTap: () {
+              setState(() {
+                _searchOpen = !_searchOpen;
+                if (!_searchOpen) {
+                  _nameQuery = '';
+                  _searchController.clear();
+                }
+              });
+            },
+          ),
+          const SizedBox(width: 10),
+          _headerCircleButton(
+            icon: Icons.close,
+            iconColor: Colors.white,
+            tooltip: '关闭',
+            onTap: () => Navigator.pop(context),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _headerCircleButton({
+    required IconData icon,
+    required Color iconColor,
+    required String tooltip,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        width: 36,
+        height: 36,
+        decoration: BoxDecoration(
+          color: Colors.white.withOpacity(0.1),
+          shape: BoxShape.circle,
+        ),
+        child: Icon(icon, size: 20, color: iconColor),
+      ),
+    );
+  }
+
+  Widget _buildSearchField() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
+      child: TextField(
+        controller: _searchController,
+        autofocus: true,
+        decoration: InputDecoration(
+          hintText: '按名称筛选站点',
+          prefixIcon: const Icon(Icons.search, size: 20),
+          isDense: true,
+          filled: true,
+          fillColor: AppTheme.darkChip,
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(20),
+            borderSide: BorderSide.none,
+          ),
+        ),
+        onChanged: (v) => setState(() => _nameQuery = v.trim()),
+      ),
+    );
+  }
+
+  /// 内层列表卡（对标帧：标题下一块圆角深色面板装全部行，可滚动）。
+  Widget _buildList() {
+    final sites = _visibleSites;
+    final allSites = widget.store.sites;
+    // 行 = TMDB + 豆瓣|首页 + 站点行（无站点/筛后无结果时各 1 行说明）。
+    final siteRows =
+        allSites.isEmpty ? 1 : (sites.isEmpty ? 1 : sites.length);
+    final rowCount = 2 + siteRows;
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+      decoration: BoxDecoration(
+        color: AppTheme.darkSurface,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(20),
+        child: ListView.separated(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          itemCount: rowCount,
+          separatorBuilder: (_, __) => Divider(
+            height: 1,
+            thickness: 1,
+            color: Colors.white.withOpacity(0.06),
+            indent: 16,
+            endIndent: 16,
+          ),
+          itemBuilder: (_, i) {
+            if (i == 0) return _buildHomeSourceRow('tmdb');
+            if (i == 1) return _buildHomeSourceRow('douban');
+            if (allSites.isEmpty) return _buildNoSitesRow();
+            if (sites.isEmpty) {
+              return const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                child: Text('没有符合条件的站点',
+                    style: TextStyle(color: Colors.grey, fontSize: 14)),
+              );
+            }
+            return _buildSiteRow(sites[i - 2]);
+          },
+        ),
+      ),
+    );
+  }
+
+  /// 首页数据源行（对标帧）：TMDB 带副文案，豆瓣|首页无副文案；
+  /// 当前数据源右侧粉色 ✓；点按走 _switchSource（已是当前源
+  /// 时只关弹层，不重载）。
+  Widget _buildHomeSourceRow(String source) {
+    final isTmdb = source == 'tmdb';
+    final active = widget.homeSource == source;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => widget.onSelectHomeSource(source),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(isTmdb ? 'TMDB' : '豆瓣|首页',
+                        style: const TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.bold),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                    if (isTmdb) ...[
+                      const SizedBox(height: 3),
+                      const Text('趋势、电影与剧集推荐',
+                          style: TextStyle(fontSize: 13, color: Colors.grey),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis),
+                    ],
+                  ],
+                ),
+              ),
+              if (active)
+                const Icon(Icons.check, size: 24, color: AppTheme.pink),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 无站点说明行（诚实空态）：HTML 源无站点清单；其余源未部署。
+  Widget _buildNoSitesRow() {
+    final isHtml = widget.store.activeHtmlEntry != null &&
+        widget.store.activeHtmlEntry!.id == widget.store.activeSourceId;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      child: Text(
+        isHtml
+            ? '当前源为 HTML 网页，无站点清单'
+            : '暂无站点清单：先添加源并点卡片换源，部署成功后这里会显示站点。',
+        style: const TextStyle(color: Colors.grey, fontSize: 14),
+      ),
+    );
+  }
+
+  /// 站点行（对标帧 b021）：名含「X」分类角标（如「盘」玩偶），
+  /// 右侧 PY/JS 类型角标；无激活态，不画 ✓（见本文件头注释）。
+  Widget _buildSiteRow(Site site) {
+    final prefix = site.categoryPrefix;
+    final name =
+        prefix.isEmpty ? site.displayName : '「$prefix」${site.displayName}';
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => widget.onSelectSite(site),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(name,
+                    style: const TextStyle(
+                        fontSize: 16, fontWeight: FontWeight.bold),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis),
+              ),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: AppTheme.darkChip,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(site.kindLabel,
+                    style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.white70)),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }

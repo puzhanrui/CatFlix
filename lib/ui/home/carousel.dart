@@ -250,6 +250,10 @@ class _HeroCarouselState extends State<HeroCarousel> {
   }
 
   Widget _card(VideoItem item) {
+    // R64：hero 优先用 heroPic（TMDB backdrop w780 横幅，标题美术字
+    // 在图内）；空时回落 pic（豆瓣/缓存老数据无 heroPic，走竖版海报
+    // 旧行为，不留白）。
+    final pic = item.heroPic.isNotEmpty ? item.heroPic : item.pic;
     return GestureDetector(
       // R53：opaque 让整张 hero（含海报加载中/失败的占位区）都
       // 命中点按，不依赖子项（图片/渐变层）各自的 hit test。
@@ -259,9 +263,9 @@ class _HeroCarouselState extends State<HeroCarousel> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (item.pic.isNotEmpty)
-            Image.network(item.pic, fit: BoxFit.cover,
-                headers: _picHeaders(item.pic),
+          if (pic.isNotEmpty)
+            Image.network(pic, fit: BoxFit.cover,
+                headers: _picHeaders(pic),
                 loadingBuilder: (_, child, progress) =>
                     progress == null ? child : _fallback(),
                 // R38 F4：失败只记 host + 错误对象（不记完整 URL）；
@@ -271,7 +275,7 @@ class _HeroCarouselState extends State<HeroCarousel> {
                   final statusCode =
                       e is NetworkImageLoadException ? e.statusCode : null;
                   AppLogger.instance.error(
-                    '[douban-poster] Hero 海报加载失败 host=${Uri.tryParse(item.pic)?.host ?? '?'} statusCode=${statusCode ?? '?'} error=$e',
+                    '[douban-poster] Hero 海报加载失败 host=${Uri.tryParse(pic)?.host ?? '?'} statusCode=${statusCode ?? '?'} error=$e',
                     screen: '首页',
                     operation: 'poster',
                   );
@@ -280,12 +284,16 @@ class _HeroCarouselState extends State<HeroCarousel> {
           else
             _fallback(),
           // 底部渐隐入黑：与海报下方黑底、评分/dots 行自然衔接（对标截图）。
+          // R64：改用横幅 backdrop 后底部文字区仍需压暗——渐变提前到
+          // 0.45 起（原 0.55），标题美术字多在中下部，提前起 fade 保证
+          // 年份/评分/dots 行在亮色横幅上可读；home_page 顶部/底部
+          // 叠加渐变仍在，两层叠加不变。
           Container(
             decoration: const BoxDecoration(
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
-                stops: [0.55, 1.0],
+                stops: [0.45, 1.0],
                 colors: [Colors.transparent, Colors.black],
               ),
             ),

@@ -113,6 +113,14 @@ class TmdbService {
     final isMovie = m['title'] != null;
     final title = (m['title'] ?? m['name'] ?? '').toString();
     final poster = (m['poster_path'] ?? '').toString();
+    // R64：hero 用 backdrop_path（w780 横幅，标题美术字在图内，
+    // 对标 biecuile 首帧）；无 backdrop 才回落 poster。pic 仍为
+    // 竖版海报 w500，栏目卡片不受影响；hero 图走 heroPic 字段
+    // （VideoItem 新增，见该文件 R64 注释）。
+    final backdrop = (m['backdrop_path'] ?? '').toString();
+    final heroPic = backdrop.isEmpty
+        ? (poster.isEmpty ? '' : '$_imageBase/w500$poster')
+        : '$_imageBase/w780$backdrop';
     // R34 §九.2：TMDB 其实给了日期与评分，之前被丢弃——现在保留，
     // 首页轮播下方显示年份、TMDB 评分芯片；缺失时为空/null，不编造。
     final date = (m['release_date'] ?? m['first_air_date'] ?? '').toString();
@@ -123,6 +131,7 @@ class TmdbService {
       // R41：图片根地址取自配置（含图片代理），尺寸段 /w500 在此拼接；
       // 未配代理时 _imageBase 即默认 image.tmdb.org/t/p，与旧常量一致。
       pic: poster.isEmpty ? '' : '$_imageBase/w500$poster',
+      heroPic: heroPic,
       remarks: isMovie ? 'movie' : 'tv',
       siteKey: 'tmdb:$section',
       groupKey: title,

@@ -700,6 +700,14 @@ Future<void> main() async {
     WidgetsFlutterBinding.ensureInitialized();
   });
 
+  // R64：日志会话落盘——main() 内尽早初始化（binding 之后、其余
+  // 启动阶段之前），之后所有启动日志（含冷启动恢复）都写入本次
+  // 会话文件 ApplicationSupport/logs/<启动时间>.txt；init 之前已
+  // 产生的日志由 AppLogger 内部缓存并在 init 时刷入文件，不丢。
+  // init 内部已 try/catch：落盘失败只记内存，绝不阻塞启动。
+  await guard.run(
+      'AppLogger.initSession', () => AppLogger.instance.initSession());
+
   Store? store;
   SourceManager? manager;
 

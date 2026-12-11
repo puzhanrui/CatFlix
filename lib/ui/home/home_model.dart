@@ -61,6 +61,9 @@ class HomeModel extends ChangeNotifier {
                 // VideoItem.fromJson 已做缺省，不影响旧数据读取）。
                 if (i.year.isNotEmpty) 'year': i.year,
                 if (i.tmdbScore != null) 'tmdbScore': i.tmdbScore,
+                // R64：hero 横幅图同理持久化，否则冷启动恢复后轮播
+                // 回落 pic 竖版海报、又被横向裁切（本次修的正是此 bug）。
+                if (i.heroPic.isNotEmpty) 'heroPic': i.heroPic,
               }).toList(),
         );
       }

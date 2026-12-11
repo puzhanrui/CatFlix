@@ -64,6 +64,12 @@ final class CatLogPlugin: NSObject, FlutterPlugin {
                                            binaryMessenger: registrar.messenger())
         let instance = CatLogPlugin()
         registrar.addMethodCallDelegate(instance, channel: channel)
+        // R64：日志会话分享通道（Dart 侧 AppLogger.shareSession 调
+        // 'catflix/share' 的 shareFile，用 UIActivityViewController
+        // 分享会话 txt 文件；iOS 15 兼容）。
+        let shareChannel = FlutterMethodChannel(name: "catflix/share",
+                                                binaryMessenger: registrar.messenger())
+        registrar.addMethodCallDelegate(instance, channel: shareChannel)
         instance.installCrashHandlers()
     }
 
@@ -82,6 +88,33 @@ final class CatLogPlugin: NSObject, FlutterPlugin {
         case "export":
             let s = CatLogStore.shared.snapshot()
             result(s.lines.joined(separator: "\n"))
+        case "shareFile":
+            // R64：系统分享会话日志 txt（Dart 侧已校验文件存在；
+            // 此处再校验一次，缺文件回 false，Dart 侧退回剪贴板）。
+            guard let path = args["path"] as? String, !path.isEmpty,
+                  FileManager.default.fileExists(atPath: path) else {
+                result(false)
+                return
+            }
+            let url = URL(fileURLWithPath: path)
+            let activity = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+            guard let root = UIApplication.shared.keyWindow?.rootViewController else {
+                result(false)
+                return
+            }
+            var presenter = root
+            while let presented = presenter.presentedViewController {
+                presenter = presented
+            }
+            if let popover = activity.popoverPresentationController {
+                popover.sourceView = presenter.view
+                popover.sourceRect = CGRect(x: presenter.view.bounds.midX,
+                                            y: presenter.view.bounds.midY,
+                                            width: 0, height: 0)
+                popover.permittedArrowDirections = []
+            }
+            presenter.present(activity, animated: true)
+            result(true)
         default:
             result(FlutterMethodNotImplemented)
         }
