@@ -255,6 +255,55 @@ class _SitesExtraction {
   final Map<String, int> otherBuckets;
 }
 
+/// R72：一次配置页路径探测的单路径观测（供 ConfigPage 失败文案与
+/// stage 日志用）。只记路径、HTTP 状态与失败类别，不记 URL 全文、
+/// 不记响应体、不记任何凭据。
+class ConfigPathAttempt {
+  const ConfigPathAttempt({
+    required this.path,
+    this.statusCode,
+    this.error,
+  });
+
+  /// 探测的路径（如 '/website'）。
+  final String path;
+
+  /// 收到 HTTP 响应时的状态码；无响应时为 null。
+  final int? statusCode;
+
+  /// 无响应或未命中时的短类别：'timeout' | 'connection' |
+  /// 'not-html'（200 但不是 HTML 页面）。
+  final String? error;
+
+  /// 失败文案用的一行摘要（如 '/website → HTTP 404'）。
+  String get summary {
+    if (statusCode != null) return '$path → HTTP $statusCode';
+    return '$path → ${error ?? '无响应'}';
+  }
+}
+
+/// R72：配置页路径探测的完整结果。
+///
+/// R70 的 detectConfigPath 在两路都不命中时静默回退 '/website'，
+/// ConfigPage 再无条件加载——404/空响应在无 NavigationDelegate
+/// 的 WebView 里就是一张白页，这正是「点配置进去是空的」。
+/// 现把「未命中」如实返回：[path] 为 null 时调用方必须出失败态，
+/// 不得再拿默认路径去撞 WebView。
+class ConfigPathProbe {
+  const ConfigPathProbe({required this.path, required this.attempts});
+
+  /// 首个返回 200 + text/html + 含 <html 的路径；未命中为 null。
+  final String? path;
+
+  /// 每条候选路径的观测（顺序即探测顺序）。
+  final List<ConfigPathAttempt> attempts;
+
+  bool get found => path != null;
+
+  /// 失败文案用：各路径观测以 '；' 连接。
+  String get summary => attempts.map((a) => a.summary).join('；');
+}
+
 /// 源业务端点探针（照 v63 SourceProbe / SourceConfigView 行为）。
 ///
 /// /config 双重角色：站点清单数据源 + 就绪探针（200 + 合法 JSON + 站点非空）；
@@ -626,33 +675,54 @@ class SourceProbe {
     );
   }
 
-  /// 依次探测 /website、/，取第一个 200 + text/html + body 含 <html/<!doctype；
-  /// 都不命中回退 /website（照 v63 SourceConfigView.detectConfigPath）。
+  /// R72：依次探测 /website、/，取第一个 200 + text/html + body 含
+  /// <html/<!doctype 的路径（照 v63 SourceConfigView.detectConfigPath）。
+  /// 与 R70 不同：都不命中时返回 path=null + 逐路径观测，不再静默
+  /// 回退 '/website'（回退是白页的根因，见 [ConfigPathProbe]）。
+  /// 命中时仍更新 [_configPath]，供 [configUrl] 复用；未命中时
+  /// [_configPath] 保持原值（默认 /website），只供失败态里的
+  /// 「仍要打开」手动兜底用。
   ///
   /// R35：单次超时固定 3s，不复用 [AppConfig.configProbeTimeout]
   /// （已放宽到 10s）。这里是换源成功后的配置页路径嗅探，任一路径
   /// 10s 不答会把成功快照拖后最多 20s；3s 足够区分「有页面」与「无页面」。
-  Future<String> detectConfigPath(int port) async {
+  Future<ConfigPathProbe> detectConfigPath(int port) async {
     const probeTimeout = Duration(seconds: 3);
+    final attempts = <ConfigPathAttempt>[];
     for (final path in const ['/website', '/']) {
       try {
         final resp = await _client
             .get(_uri(port, path), headers: {'cache-control': 'no-cache'})
             .timeout(probeTimeout);
-        if (resp.statusCode != 200) continue;
+        if (resp.statusCode != 200) {
+          attempts.add(
+            ConfigPathAttempt(path: path, statusCode: resp.statusCode),
+          );
+          continue;
+        }
         final contentType = resp.headers['content-type'] ?? '';
-        if (!contentType.toLowerCase().contains('text/html')) continue;
+        if (!contentType.toLowerCase().contains('text/html')) {
+          attempts.add(
+            ConfigPathAttempt(path: path, statusCode: 200, error: 'not-html'),
+          );
+          continue;
+        }
         final head = String.fromCharCodes(resp.bodyBytes.take(4096)).toLowerCase();
         if (head.contains('<!doctype') || head.contains('<html')) {
           _configPath = path;
-          return path;
+          return ConfigPathProbe(path: path, attempts: attempts);
         }
+        attempts.add(
+          ConfigPathAttempt(path: path, statusCode: 200, error: 'not-html'),
+        );
+      } on TimeoutException {
+        attempts.add(ConfigPathAttempt(path: path, error: 'timeout'));
       } catch (_) {
-        // 该路径不可用，继续下一个候选。
+        // 该路径不可用（连接被拒/中断等），记一笔，继续下一个候选。
+        attempts.add(ConfigPathAttempt(path: path, error: 'connection'));
       }
     }
-    _configPath = '/website';
-    return _configPath;
+    return ConfigPathProbe(path: null, attempts: attempts);
   }
 
   /// 配置页 URL：端口来自 /load 返回值（唯一真相源），绝不硬编码。

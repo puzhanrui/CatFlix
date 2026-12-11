@@ -16,10 +16,10 @@ import '../../data/live_registry.dart';
 import '../../data/store.dart';
 import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
+import '../config/config_page.dart';
 import '../detail/video_detail_page.dart';
 import '../live/live_page.dart';
 import '../search/search_page.dart';
-import '../settings/config_center_page.dart';
 import '../tmdb/tmdb_settings_page.dart';
 import 'carousel.dart';
 import 'html_home_page.dart';
@@ -62,7 +62,7 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R71';
+const String kDiagVersion = 'v64-R72';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -586,7 +586,8 @@ class _HomePageState extends State<HomePage> {
   /// 仍露在弹层上方。首页源行点按走既有 [_switchSource]；站点行
   /// 点按进搜索页（站内选站，见 _PlatformSheet 注释——搜索页无
   /// 初始站点入参，单站直达需另行改 search_page.dart，不在本轮
-  /// 文件内）。
+  /// 文件内）。R72 例外：底弹里常驻「配置中心」行与源内配置站点行
+  /// 点按开 ConfigPage（源自带配置页），不进空搜索页。
   void _showPlatformSheet(BuildContext context) {
     final homeSource = _model.source;
     AppLogger.instance.info(
@@ -615,25 +616,32 @@ class _HomePageState extends State<HomePage> {
               Navigator.pop(sheetCtx);
               unawaited(showSourceSwitchSheet(context, widget.store));
             },
-            onOpenConfigCenter: () {
+            onOpenConfig: () {
               Navigator.pop(sheetCtx);
+              AppLogger.instance.info(
+                '[stage=home-platform-config] source=$homeSource',
+                screen: '首页',
+                operation: 'home-platform-sheet',
+              );
               Navigator.of(context).push(MaterialPageRoute<void>(
-                builder: (_) => ConfigCenterPage(store: widget.store),
+                builder: (_) => const ConfigPage(),
               ));
             },
             onSelectSite: (site) {
               Navigator.pop(sheetCtx);
-              // R71：源站点清单里自带「配置 [设置]」这类站点名时，
-              // 点按开配置中心，不进空搜索页（用户视频 our-config.mp4
-              // 的问题）；其它站点仍进搜索页（既有行为）。
-              if (ConfigCenterPage.isConfigSite(site)) {
+              // R72：源内「配置」站（searchable=0 或名叫「配置 [设置]」/
+              // 「配置中心」，见 ConfigPage.isConfigSite）点按开 ConfigPage
+              // （源自带配置页），不进空搜索页（搜索池本就剔除它们，
+              // 进搜索必空；用户视频 our-config.mp4 的问题）。
+              // 其它站点仍进搜索页（既有行为）。
+              if (ConfigPage.isConfigSite(site)) {
                 AppLogger.instance.info(
-                  '[stage=home-platform-config-site] site=${site.key}',
+                  '[stage=home-platform-config-site] siteKey=${site.key}',
                   screen: '首页',
                   operation: 'home-platform-sheet',
                 );
                 Navigator.of(context).push(MaterialPageRoute<void>(
-                  builder: (_) => ConfigCenterPage(store: widget.store),
+                  builder: (_) => const ConfigPage(),
                 ));
                 return;
               }
@@ -990,14 +998,11 @@ class _HomePageState extends State<HomePage> {
 ///   source_switch_sheet.dart 头注释同一口径（不放死按钮）；
 ///   ⇄ 在 R70 起用作进「切换资源」的圆钮（与既有列表图标同一
 ///   入口，只换图标、避免与九宫格切换的列表图标重样）。
-/// - 「配置中心」行：R70 省略（biecuile 点开是扫码配置页 QR +
-///   http://127.0.0.1:9988/，CatFlix 没有扫码配网后端）；R71 起
-///   做实为真功能行：进配置中心页（网盘登录 / 站源设置 / 综合设置 /
-///   备份数据，见 ui/settings/config_center_page.dart），扫码页与
-///   通用配置页（弹幕服务 / Apple Music）仍无后端、不画。
-///   源站点清单里自带「配置 [设置]」这类站点名时，点按也改开
-///   配置中心（见 _showPlatformSheet 的 onSelectSite 拦截），
-///   不再进空搜索页。
+/// - 「配置中心」行（R72）：常驻功能行，点按开 ConfigPage——当前源
+///   自带的配置页（豆儿源截图实证：登录/设置/同步/备份 Tab + 网盘
+///   Tab + 扫码二维码 + 复制/入库，源服务端自己的网页）。App 不画
+///   任何配置项，只负责打开它。R70 把它省略是错的（用户原话：配置页
+///   是源的配置页，不是我们自己软件的）。
 /// - 「我的网盘」行省略：CatFlix 没有网盘浏览/播放后端。
 /// - 「日期:20261208」行省略：biecuile 内含义不明的日期行，
 ///   CatFlix 无对应物，不画假行。
@@ -1013,26 +1018,28 @@ class _HomePageState extends State<HomePage> {
 ///   不是本弹层能修的：需给 SearchPage 加 initialSiteKey，
 ///   改 search_page.dart，不在本轮文件范围内，需另行授权。
 ///   不拿「已切到该站」假装直达。
+/// - 例外（R72）：配置站不进搜索页——ConfigPage.isConfigSite
+///   命中的站点行点按开 ConfigPage（源自带配置页）。
 /// - 无站点时行内明示原因（HTML 源：无站点清单；其余：未部署），
 ///   不留白、不编造站点。
 /// R70：列表/九宫格切换（视频1 f040：标题栏 ▦ 图标粉底激活态，
 /// 弹内 TMDB 分组卡 + 两列站点卡片）。九宫格卡片 = 当前源真实
 /// 站点（Store.sites，源内顺序，与列表同序），只画真实存在的站：
-/// 视频里的 日期:20261208 / 配置|中心 / 我的|网盘只是源内站点名，
-/// 有则以站点卡片出现（点按进搜索，与其它站点卡同款），无则不画；
-/// 绝不把它们画成功能入口（网盘浏览在 CatFlix 仍无后端）。
-/// 例外是「配置」站点：R71 起点按开配置中心（见上条），因为它
-/// 在 biecuile 里就是配置中心入口，不是片源。「自定义组件」卡片
-/// 与 ⇄ / ◎ 图标仍省略（无后端/功能未知）。豆瓣|首页格点按切豆瓣
-/// 首页源（TMDB 分组头点按切 TMDB），其余格点按进搜索。排布偏好
-/// SharedPreferences 持久化（键 r70_platform_sheet_grid，默认列表）。
+/// 视频里的 日期:20261208 / 我的|网盘只是源内站点名，有则以站点
+/// 卡片出现（点按进搜索，与其它站点卡同款），无则不画；「配置|中心」
+/// 这类源内配置站点名点按改开 ConfigPage（源自带配置页），不进空
+/// 搜索页（R72，见 onSelectSite 拦截）。「自定义组件」卡片与 ⇄ /
+/// ◎ 图标仍省略（无后端/功能未知）。豆瓣|首页格点按切豆瓣首页源
+/// （TMDB 分组头点按切 TMDB），其余格点按进搜索。常驻「配置中心」
+/// 行在列表与九宫格顶部都有（R72）。排布偏好 SharedPreferences 持久化
+/// （键 r70_platform_sheet_grid，默认列表）。
 class _PlatformSheet extends StatefulWidget {
   const _PlatformSheet({
     required this.store,
     required this.homeSource,
     required this.onSelectHomeSource,
     required this.onOpenSourceSwitch,
-    required this.onOpenConfigCenter,
+    required this.onOpenConfig,
     required this.onSelectSite,
   });
 
@@ -1045,9 +1052,9 @@ class _PlatformSheet extends StatefulWidget {
   /// 标题栏列表图标：进订阅级「切换资源」弹层（既有实现）。
   final VoidCallback onOpenSourceSwitch;
 
-  /// R71：常驻「配置中心」行：进配置中心页（网盘登录 / 站源设置 /
-  /// 综合设置 / 备份数据）。
-  final VoidCallback onOpenConfigCenter;
+  /// R72：常驻「配置中心」行：开 ConfigPage（当前源自带的配置页，
+  /// 不是 App 自己设计的配置中心）。
+  final VoidCallback onOpenConfig;
 
   /// 站点行点按：进搜索页（站内选站，缺口见本文件头注释）。
   final void Function(Site site) onSelectSite;
@@ -1108,7 +1115,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
         .toList();
   }
 
-  /// R71：常驻「配置中心」行是否显示：与站点同受名称筛选（搜
+  /// R72：常驻「配置中心」行是否显示：与站点同受名称筛选（搜
   /// 「配置」才出现；无查询时常驻）。
   bool get _showConfigRow =>
       _nameQuery.isEmpty || '配置中心'.contains(_nameQuery);
@@ -1241,21 +1248,38 @@ class _PlatformSheetState extends State<_PlatformSheet> {
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(20),
+        // R72：无站点/筛空的空态里「配置中心」行也保留（与列表同款，
+        // 不因空态消失）；点按同样开 ConfigPage。
         child: allSites.isEmpty
-            ? _buildNoSitesRow()
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (_showConfigRow) _buildConfigRow(),
+                  _buildNoSitesRow(),
+                ],
+              )
             : sites.isEmpty && !showDoubanCell
-                ? const Padding(
-                    padding:
-                        EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-                    child: Text('没有符合条件的站点',
-                        style: TextStyle(color: Colors.grey, fontSize: 14)),
+                ? Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (_showConfigRow) _buildConfigRow(),
+                      const Padding(
+                        padding: EdgeInsets.symmetric(
+                            horizontal: 16, vertical: 14),
+                        child: Text('没有符合条件的站点',
+                            style:
+                                TextStyle(color: Colors.grey, fontSize: 14)),
+                      ),
+                    ],
                   )
                 : ListView(
                     padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
                     children: [
-                      // R71：九宫格顶部同样常驻「配置中心」行（与列表同款）。
+                      // R72：九宫格顶部同样常驻「配置中心」行（与列表同款）。
                       if (_showConfigRow) ...[
-                        _buildConfigCenterRow(),
+                        _buildConfigRow(),
                         const SizedBox(height: 12),
                       ],
                       _buildGridGroupHeader(),
@@ -1388,87 +1412,18 @@ class _PlatformSheetState extends State<_PlatformSheet> {
     );
   }
 
-  Widget _buildSearchField() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
-      child: TextField(
-        controller: _searchController,
-        autofocus: true,
-        decoration: InputDecoration(
-          hintText: '按名称筛选站点',
-          prefixIcon: const Icon(Icons.search, size: 20),
-          isDense: true,
-          filled: true,
-          fillColor: AppTheme.darkChip,
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(20),
-            borderSide: BorderSide.none,
-          ),
-        ),
-        onChanged: (v) => setState(() => _nameQuery = v.trim()),
-      ),
-    );
-  }
-
-  /// 内层列表卡（对标帧：标题下一块圆角深色面板装全部行，可滚动）。
-  /// R71：行 = TMDB + 豆瓣|首页 + 配置中心（常驻功能行）+ 站点行。
-  Widget _buildList() {
-    final sites = _visibleSites;
-    final allSites = widget.store.sites;
-    // 行 = TMDB + 豆瓣|首页 + 站点行（无站点/筛后无结果时各 1 行说明）。
-    final siteRows =
-        allSites.isEmpty ? 1 : (sites.isEmpty ? 1 : sites.length);
-    final configOffset = _showConfigRow ? 1 : 0;
-    final rowCount = 2 + configOffset + siteRows;
-    return Container(
-      margin: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-      decoration: BoxDecoration(
-        color: AppTheme.darkSurface,
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(20),
-        child: ListView.separated(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          itemCount: rowCount,
-          separatorBuilder: (_, __) => Divider(
-            height: 1,
-            thickness: 1,
-            color: Colors.white.withOpacity(0.06),
-            indent: 16,
-            endIndent: 16,
-          ),
-          itemBuilder: (_, i) {
-            if (i == 0) return _buildHomeSourceRow('tmdb');
-            if (i == 1) return _buildHomeSourceRow('douban');
-            if (configOffset == 1 && i == 2) return _buildConfigCenterRow();
-            if (allSites.isEmpty) return _buildNoSitesRow();
-            if (sites.isEmpty) {
-              return const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-                child: Text('没有符合条件的站点',
-                    style: TextStyle(color: Colors.grey, fontSize: 14)),
-              );
-            }
-            return _buildSiteRow(sites[i - 2 - configOffset]);
-          },
-        ),
-      ),
-    );
-  }
-
-  /// R71：常驻「配置中心」行（列表与九宫格共用）：设置图标 +
-  /// 「配置中心」+ 副文案「网盘登录 · 站源设置 · 综合设置 · 备份数据」
-  /// + 右箭头；点按进配置中心页。深色芯片底，与站点行区分开。
-  Widget _buildConfigCenterRow() {
+  /// R72：常驻「配置中心」行（列表与九宫格共用）：设置图标 +
+  /// 「配置中心」+ 副文案「打开当前源自带的配置页」+ 右箭头；点按
+  /// 开 ConfigPage（源自带页面，网盘登录在其中完成）。深色芯片底，
+  /// 与站点行区分开。不画任何配置项。
+  Widget _buildConfigRow() {
     return Material(
       color: Colors.transparent,
       child: InkWell(
-        onTap: widget.onOpenConfigCenter,
+        onTap: widget.onOpenConfig,
         child: Container(
           margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          padding:
-              const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
           decoration: BoxDecoration(
             color: AppTheme.darkChip,
             borderRadius: BorderRadius.circular(12),
@@ -1496,16 +1451,86 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis),
                     SizedBox(height: 3),
-                    Text('网盘登录 · 站源设置 · 综合设置 · 备份数据',
+                    Text('打开当前源自带的配置页',
                         style: TextStyle(fontSize: 13, color: Colors.grey),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis),
                   ],
                 ),
               ),
-              const Icon(Icons.chevron_right, color: Colors.grey),
+              const Icon(Icons.chevron_right,
+                  size: 22, color: Colors.white54),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSearchField() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
+      child: TextField(
+        controller: _searchController,
+        autofocus: true,
+        decoration: InputDecoration(
+          hintText: '按名称筛选站点',
+          prefixIcon: const Icon(Icons.search, size: 20),
+          isDense: true,
+          filled: true,
+          fillColor: AppTheme.darkChip,
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(20),
+            borderSide: BorderSide.none,
+          ),
+        ),
+        onChanged: (v) => setState(() => _nameQuery = v.trim()),
+      ),
+    );
+  }
+
+  /// 内层列表卡（对标帧：标题下一块圆角深色面板装全部行，可滚动）。
+  /// R72：行 = TMDB + 豆瓣|首页 + 配置中心（常驻功能行）+ 站点行。
+  Widget _buildList() {
+    final sites = _visibleSites;
+    final allSites = widget.store.sites;
+    // 行 = TMDB + 豆瓣|首页 + 配置中心 + 站点行（无站点/筛后无结果时各 1 行说明）。
+    final siteRows =
+        allSites.isEmpty ? 1 : (sites.isEmpty ? 1 : sites.length);
+    final configOffset = _showConfigRow ? 1 : 0;
+    final rowCount = 2 + configOffset + siteRows;
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+      decoration: BoxDecoration(
+        color: AppTheme.darkSurface,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(20),
+        child: ListView.separated(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          itemCount: rowCount,
+          separatorBuilder: (_, __) => Divider(
+            height: 1,
+            thickness: 1,
+            color: Colors.white.withOpacity(0.06),
+            indent: 16,
+            endIndent: 16,
+          ),
+          itemBuilder: (_, i) {
+            if (i == 0) return _buildHomeSourceRow('tmdb');
+            if (i == 1) return _buildHomeSourceRow('douban');
+            if (configOffset == 1 && i == 2) return _buildConfigRow();
+            if (allSites.isEmpty) return _buildNoSitesRow();
+            if (sites.isEmpty) {
+              return const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                child: Text('没有符合条件的站点',
+                    style: TextStyle(color: Colors.grey, fontSize: 14)),
+              );
+            }
+            return _buildSiteRow(sites[i - 2 - configOffset]);
+          },
         ),
       ),
     );
