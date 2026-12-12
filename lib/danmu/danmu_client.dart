@@ -55,11 +55,50 @@ const DanmuFetchResult({
 required this.source,
 required this.comments,
 required this.elapsed,
+this.matchedLabel,
 });
 
 final DanmuSource source;
 final List<DanmuComment> comments;
 final Duration elapsed;
+
+/// R74：实际匹配到的「番剧名 · 集名」（弹幕面板「选择弹幕」
+/// 行副文案展示当前匹配；取不到集名时只有番剧名）。
+final String? matchedLabel;
+}
+
+/// R74 手动选择：单个源搜索到的一条番剧结果。
+class DanmuAnimeOption {
+const DanmuAnimeOption({
+required this.source,
+required this.animeId,
+required this.title,
+});
+
+final DanmuSource source;
+final String animeId;
+final String title;
+}
+
+/// R74 手动选择：一条番剧下的一集（点选即加载该集弹幕）。
+class DanmuEpisodeOption {
+const DanmuEpisodeOption({
+required this.source,
+required this.animeTitle,
+required this.episodeId,
+required this.episodeTitle,
+this.number,
+});
+
+final DanmuSource source;
+final String animeTitle;
+final String episodeId;
+final String episodeTitle;
+final int? number;
+
+/// 面板副文案/选中回显用的展示名。
+String get label =>
+episodeTitle.isEmpty ? animeTitle : '$animeTitle · $episodeTitle';
 }
 
 /// 面向用户的失败原因（源管理页测速/保存试探、播放页小提示
@@ -90,8 +129,8 @@ static const Duration _commentTimeout = Duration(seconds: 30);
 /// 内存缓存：同一集重复进播放不重复请求。key 含片名+集数+
 /// 已启用源根地址指纹（源增删/改地址/开关变化即失效）；
 /// 只存内存、不落盘、不进日志。容量封顶，超了丢最旧。
-static final Map<String, List<DanmuComment>> _cache =
-<String, List<DanmuComment>>{};
+static final Map<String, DanmuFetchResult> _cache =
+<String, DanmuFetchResult>{};
 static const int _cacheCap = 8;
 
 static String _cacheKey(
@@ -114,15 +153,11 @@ final key = _cacheKey(title, episode, sources);
 final cached = _cache[key];
 if (cached!= null) {
 AppLogger.instance.info(
-'[danmu-load] cache hit count=${cached.length}',
+'[danmu-load] cache hit count=${cached.comments.length}',
 screen: '播放',
 operation: 'danmu-load',
 );
-return DanmuFetchResult(
-source: sources.first,
-comments: cached,
-elapsed: Duration.zero,
-);
+return cached;
 }
 for (final source in sources) {
 try {
@@ -132,7 +167,7 @@ title: title,
 episode: episode,
 );
 if (result.comments.isNotEmpty) {
-_cache[key] = result.comments;
+_cache[key] = result;
 while (_cache.length > _cacheCap) {
 _cache.remove(_cache.keys.first);
 }
@@ -191,7 +226,91 @@ return DanmuFetchResult(
 source: source,
 comments: comments,
 elapsed: stopwatch.elapsed,
+matchedLabel: picked.title.isEmpty
+? anime.title
+: '${anime.title} · ${picked.title}',
 );
+}
+
+/// R74 手动选择第一步：单个源按关键词搜番剧（面板逐个
+/// 已启用源调用、逐源列出；单源失败抛 [DanmuException]，
+/// 面板在该源名下展示原因，不中断其它源）。
+/// 日志只记 host + 条数，不记关键词、不记地址全文。
+Future<List<DanmuAnimeOption>> searchAnimeForManual(
+DanmuSource source,
+String keyword,
+) async {
+final animes = await _searchAnime(source, keyword);
+AppLogger.instance.info(
+'[danmu-manual-search] host=${source.host} results=${animes.length}',
+screen: '播放',
+operation: 'danmu-manual-search',
+);
+return animes
+.map((a) => DanmuAnimeOption(
+source: source, animeId: a.id, title: a.title))
+.toList();
+}
+
+/// R74 手动选择第二步：取一条番剧的集列表。
+Future<List<DanmuEpisodeOption>> fetchEpisodesForManual(
+DanmuAnimeOption anime,
+) async {
+final episodes = await _fetchEpisodes(anime.source, anime.animeId);
+AppLogger.instance.info(
+'[danmu-manual-episodes] host=${anime.source.host} '
+'episodes=${episodes.length}',
+screen: '播放',
+operation: 'danmu-manual-episodes',
+);
+return episodes
+.map((e) => DanmuEpisodeOption(
+source: anime.source,
+animeTitle: anime.title,
+episodeId: e.id,
+episodeTitle: e.title,
+number: e.number,
+))
+.toList();
+}
+
+/// R74 手动选择第三步：加载选中集的整集弹幕替换当前。
+Future<DanmuFetchResult> fetchEpisodeForManual(
+DanmuEpisodeOption episode,
+) async {
+final stopwatch = Stopwatch()..start();
+final comments =
+await _fetchComments(episode.source, episode.episodeId);
+stopwatch.stop();
+AppLogger.instance.info(
+'[danmu-manual-pick] host=${episode.source.host} '
+'count=${comments.length} '
+'elapsedMs=${stopwatch.elapsedMilliseconds}',
+screen: '播放',
+operation: 'danmu-manual-pick',
+);
+return DanmuFetchResult(
+source: episode.source,
+comments: comments,
+elapsed: stopwatch.elapsed,
+matchedLabel: episode.label,
+);
+}
+
+/// R74：手动选中的结果回填自动匹配缓存——同一集退出再进
+/// 仍是手动选的那条，不被自动匹配覆盖（源列表变化后
+/// 指纹失效，自动重新匹配）。
+void rememberManualPick({
+required String title,
+required int episode,
+required DanmuFetchResult result,
+}) {
+final sources = DanmuStore.instance.enabledSources;
+if (sources.isEmpty || result.comments.isEmpty) return;
+_cache[_cacheKey(title, episode, sources)] = result;
+while (_cache.length > _cacheCap) {
+_cache.remove(_cache.keys.first);
+}
 }
 
 /// 保存前试探（编辑弹幕源页）：调一次搜索接口确认可用。

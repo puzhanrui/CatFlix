@@ -62,7 +62,7 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R73';
+const String kDiagVersion = 'v64-R74';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。

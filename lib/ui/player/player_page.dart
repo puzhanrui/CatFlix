@@ -11,6 +11,7 @@ import '../../core/channels/native_play_channel.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/models/play_result.dart';
 import '../../danmu/danmu_client.dart';
+import '../../danmu/danmu_settings.dart';
 import '../../danmu/danmu_store.dart';
 import '../../data/store.dart';
 import '../../player/media_badge.dart';
@@ -21,6 +22,7 @@ import '../../player/player_session.dart';
 import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 import 'danmu_overlay.dart';
+import 'danmu_panel.dart';
 
 /// R43：播放页全功能 + 小窗停靠。
 ///
@@ -33,10 +35,13 @@ import 'danmu_overlay.dart';
 /// 锁屏/旋转/截图/倍速/字幕/音轨/比例/画面/信息/选集/上一集/
 /// 下一集/±10s/进度拖动/单击显隐/双击快进退/加载速度（MPV
 /// cache-speed 真实属性，取不到降级显示缓冲进度）。
-/// 省略（无后端/无插件，不画死按钮）：评论、弹幕
-/// （danmuSearchUrl 字段现代码未保留、协议不明）、代理
+/// 省略（无后端/无插件，不画死按钮）：评论、代理
 /// （本地代理/直连由恢复梯子自动选，无用户级开关 API）、
 /// 参考图左侧音符/闪光与右侧第三个语义不明图标。
+/// 弹幕 R73 已真实现（弹幕源匹配 + 滚动渲染），R74 底部
+/// 「弹幕」钮点开设置面板（见 danmu_panel.dart）；源自带
+/// 弹幕通道仍无（danmuSearchUrl 字段现代码未保留、协议
+/// 不明），面板该行做不可用态。
 /// R46：投屏已真实现（底部「投屏」-> 系统 AirPlay 路由选择器；
 /// MPV 内核先提示一键切 AVPlayer，见 _showAirPlay）；小窗图标
 /// 移到底部文字行（投屏右侧，对齐参考视频）；旋转按钮点按改
@@ -953,10 +958,15 @@ class _PlayerPageState extends State<PlayerPage>
   bool _sheetOpen = false;
 
   // ---- R73 弹幕状态 ----
-  /// 本次播放弹幕开关（初始取设置「默认显示弹幕」，播放中
-  /// 临时开关不回写设置）。
+  /// 本次播放弹幕开关（初始取设置「默认显示弹幕」）。
+  /// R74：面板「显示弹幕」改动即写回「默认显示弹幕」
+  /// （同一开关两个入口，下次进播放页/设置页看到一致）。
   bool _danmuOn = DanmuStore.instance.defaultShow;
   List<DanmuComment> _danmuComments = const <DanmuComment>[];
+
+  /// R74 当前已匹配弹幕名（「番剧 · 集名」，面板「选择弹幕」
+  /// 行副文案；null = 未匹配到，副文案照截图提示手动选择）。
+  String? _danmuMatchedLabel;
 
   /// 当前片名|集名 key 与已完成加载的 key（换集即变，触发
   /// 重新匹配；弹幕关时只记 key 不请求，开时再补加载）。
@@ -1143,6 +1153,9 @@ class _PlayerPageState extends State<PlayerPage>
   /// R73 弹幕加载入口（进页 / 换集 / 手动开弹幕时调）：
   /// 直播不挂弹幕；弹幕关时不请求；按源顺序匹配、匹配到
   /// 即停（DanmuClient 内部），同集重复进走内存缓存。
+  /// R74：面板「自动匹配弹幕」关时不自动请求（手动
+  /// 「选择弹幕」仍可用，且不写 _danmuLoadedKey，之后
+  /// 打开自动匹配可补加载）。
   void _maybeLoadDanmu() {
     final key = '${_session.title}|${_session.episodeName ?? ''}';
     if (key != _danmuKey) {
@@ -1151,8 +1164,10 @@ class _PlayerPageState extends State<PlayerPage>
       if (_danmuComments.isNotEmpty) {
         _danmuComments = const <DanmuComment>[];
       }
+      _danmuMatchedLabel = null;
     }
     if (_session.isLive || !_danmuOn) return;
+    if (!DanmuSettings.instance.autoMatch) return;
     if (_danmuLoadedKey == key) return;
     _danmuLoadedKey = key;
     if (DanmuStore.instance.enabledSources.isEmpty) {
@@ -1170,10 +1185,16 @@ class _PlayerPageState extends State<PlayerPage>
           .fetchForPlayback(title: title, episode: episode);
       if (!mounted || gen != _danmuGen) return;
       if (result == null || result.comments.isEmpty) {
-        setState(() => _danmuComments = const <DanmuComment>[]);
+        setState(() {
+          _danmuComments = const <DanmuComment>[];
+          _danmuMatchedLabel = null;
+        });
         _showDanmuHint('未匹配到弹幕');
       } else {
-        setState(() => _danmuComments = result.comments);
+        setState(() {
+          _danmuComments = result.comments;
+          _danmuMatchedLabel = result.matchedLabel;
+        });
         _showDanmuHint('已加载弹幕 ${result.comments.length} 条');
       }
     }());
@@ -1187,18 +1208,99 @@ class _PlayerPageState extends State<PlayerPage>
     });
   }
 
-  void _toggleDanmu() {
-    _poke();
-    setState(() => _danmuOn = !_danmuOn);
-    if (_danmuOn) {
-      // 手动开弹幕且当前无弹幕：补一次匹配（关时换过集、
-      // 从未加载、或上次未匹配到都重试，用户主动开即重试）。
-      if (_danmuComments.isEmpty &&
-          DanmuStore.instance.enabledSources.isNotEmpty) {
-        _danmuLoadedKey = '';
-      }
+  /// R74：底部「弹幕」钮点开设置面板（照 biecuile 视频；
+  /// R73 的点按开关改为面板内「显示弹幕」开关）。按钮本身
+  /// 仍服从播放页按钮布局/文字图标样式（_layoutButtons），
+  /// 选中态粉色 = 当前显示弹幕。_openSheet 统一处理控件
+  /// 隐藏定时器（面板打开期间控件不自动消失）。
+  void _openDanmuPanel() {
+    unawaited(_openSheet(
+      () => showDanmuPanel(
+        context,
+        show: _danmuOn,
+        matchedLabel: _danmuMatchedLabel,
+        title: _session.title,
+        episode: _danmuEpisode,
+        onShowChanged: _onDanmuShowChanged,
+        onManualPick: _onDanmuManualPick,
+        onAutoMatchTurnedOn: _onDanmuAutoMatchTurnedOn,
+      ),
+    ));
+  }
+
+  /// 面板「显示弹幕」：改当前状态并写回设置页「默认显示
+  /// 弹幕」（同一开关）。打开且当前无弹幕、自动匹配开时
+  /// 补一次匹配（关时换过集/从未加载/上次未匹配都重试）；
+  /// 自动匹配关时不自动请求，等用户手动「选择弹幕」。
+  void _onDanmuShowChanged(bool value) {
+    if (!mounted) return;
+    setState(() => _danmuOn = value);
+    unawaited(DanmuStore.instance.setDefaultShow(value));
+    if (value &&
+        _danmuComments.isEmpty &&
+        DanmuSettings.instance.autoMatch &&
+        DanmuStore.instance.enabledSources.isNotEmpty) {
+      _danmuLoadedKey = '';
       _maybeLoadDanmu();
     }
+  }
+
+  /// 面板「自动匹配弹幕」由关转开：当前显示中且无弹幕
+  /// 时立即补一次自动匹配，不用退出重进。
+  void _onDanmuAutoMatchTurnedOn() {
+    if (!_danmuOn || _danmuComments.isNotEmpty) return;
+    if (DanmuStore.instance.enabledSources.isEmpty) return;
+    _danmuLoadedKey = '';
+    _maybeLoadDanmu();
+  }
+
+  /// 面板手动选中一条弹幕轨：替换当前弹幕、记匹配名，
+  /// 并回填自动匹配缓存（同集退出再进仍是手动选的）；
+  /// _danmuLoadedKey 置当前 key，自动匹配不再覆盖。
+  void _onDanmuManualPick(DanmuFetchResult result) {
+    if (!mounted) return;
+    _danmuGen++;
+    setState(() {
+      _danmuComments = result.comments;
+      _danmuMatchedLabel = result.matchedLabel;
+    });
+    _danmuLoadedKey = _danmuKey;
+    DanmuClient.instance.rememberManualPick(
+      title: _session.title,
+      episode: _danmuEpisode,
+      result: result,
+    );
+    _showDanmuHint('已加载弹幕 ${result.comments.length} 条');
+  }
+
+  /// R74「覆盖整个屏幕（含黑边）」关时的弹幕层矩形：
+  /// 按视频真实宽高 + 比例模式算画面矩形——contain 为
+  /// 居中内接矩形（黑边在矩形外，弹幕不进黑边）；
+  /// cover/fill 画面本就铺满全屏，矩形即全屏；视频尺寸
+  /// 尚未取到时退回全屏（不假装知道画面位置）。
+  Rect _danmuRect(Size screen) {
+    if (DanmuSettings.instance.coverScreen) {
+      return Offset.zero & screen;
+    }
+    if (PlaySettings.instance.fitMode != 'contain') {
+      return Offset.zero & screen;
+    }
+    final w = _session.videoWidth?.toDouble();
+    final h = _session.videoHeight?.toDouble();
+    if (w == null || h == null || w <= 0 || h <= 0) {
+      return Offset.zero & screen;
+    }
+    final scale = (screen.width / w) < (screen.height / h)
+        ? screen.width / w
+        : screen.height / h;
+    final rectW = w * scale;
+    final rectH = h * scale;
+    return Rect.fromLTWH(
+      (screen.width - rectW) / 2,
+      (screen.height - rectH) / 2,
+      rectW,
+      rectH,
+    );
   }
 
   void _armHideTimer() {
@@ -1876,19 +1978,25 @@ class _PlayerPageState extends State<PlayerPage>
         listenable: Listenable.merge(<Listenable>[
           PlaySettings.instance,
           MediaBadgeSettings.instance,
+          // R74：「覆盖整个屏幕」切换时弹幕层矩形立即跟随。
+          DanmuSettings.instance,
         ]),
         builder: (context, _) => Stack(
           fit: StackFit.expand,
           children: [
             PlayerSurface(session: _session),
             // R73 弹幕层：画面之上、控件之下，IgnorePointer
-            // 不挡手势；横竖屏共用（尺寸随 Stack 全屏）。
+            // 不挡手势；横竖屏共用。R74 矩形由面板「覆盖
+            // 整个屏幕（含黑边）」决定：开 = 全屏，关 =
+            // 视频画面矩形（见 _danmuRect）。
             if (!_session.isLive)
-              Positioned.fill(
+              Positioned.fromRect(
+                rect: _danmuRect(MediaQuery.sizeOf(context)),
                 child: DanmuOverlay(
                   session: _session,
                   comments: _danmuComments,
                   visible: _danmuOn,
+                  settings: DanmuSettings.instance,
                 ),
               ),
             if (_danmuHint != null)
@@ -2380,7 +2488,8 @@ class _PlayerPageState extends State<PlayerPage>
                 icon: Icons.chat_bubble_outline,
                 selected: _danmuOn,
                 dimmed: !_danmuOn,
-                onPressed: _toggleDanmu,
+                // R74：点开弹幕设置面板（显示开关在面板内）。
+                onPressed: _openDanmuPanel,
               ),
         'fit' => _actionButton(
             label: '比例',

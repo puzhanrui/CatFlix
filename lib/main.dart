@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'api/tmdb_config.dart';
 import 'app.dart';
 import 'core/app_settings.dart';
+import 'danmu/danmu_settings.dart';
 import 'danmu/danmu_store.dart';
 import 'core/channels/cat_bridge.dart';
 import 'core/config/app_config.dart';
@@ -816,6 +817,10 @@ Future<void> main() async {
   // R73：弹幕源与默认显示弹幕（SharedPreferences）在首帧前加载完成，
   // 设置页个数/播放页默认开关直接读单例；load() 内部 try/catch。
   await guard.run('DanmuStore.load', () => DanmuStore.instance.load());
+  // R74：视频页弹幕面板设置（自动匹配/不透明度/字号等）
+  // 同样首帧前加载，播放页弹幕层直接读单例。
+  await guard.run(
+      'DanmuSettings.load', () => DanmuSettings.instance.load());
   await guard.run('TmdbConfig.load', () => TmdbConfig.instance.load());
   // R43：媒体徽章开关/徽章包选择在首帧前加载，播放页与资源卡片
   // 直接读单例；load() 内部 try/catch，读不到只留默认值。

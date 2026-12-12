@@ -93,7 +93,8 @@ class DanmuStore extends ChangeNotifier {
   final List<DanmuSource> sources = <DanmuSource>[];
 
   /// 默认显示弹幕（设置 → 播放开关，默认开，与 biecuile 一致）。
-  /// 播放页弹幕钮的初始状态取此值，播放中临时开关不回写。
+  /// 播放页弹幕初始状态取此值；R74 起视频页弹幕面板的
+  /// 「显示弹幕」与此为同一开关，面板改动写回这里。
   bool defaultShow = true;
 
   /// 已启用的源（匹配/测速只用这些？测速测全部，见源管理页）。
