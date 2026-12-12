@@ -360,6 +360,20 @@ final class CatHLSProxyServer {
         return s.allSatisfy { $0 == "-" || $0.isHexDigit }
     }
 
+    /// R78：宽容解析流地址——源给的地址含空格/非 ASCII 等未
+    /// 编码字符时 URL(string:) 直接 nil 判 invalidURL，代理步
+    /// 退化成重复直连（真机日志 YY/斗鱼频道实证）。先原样解析，
+    /// 失败再 percent-encode（保留已编码的 % 防双重编码）。
+    static func lenientURL(_ url: String) -> URL? {
+        if let u = URL(string: url) { return u }
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.insert(charactersIn: "%")
+        guard let encoded = url.addingPercentEncoding(withAllowedCharacters: allowed) else {
+            return nil
+        }
+        return URL(string: encoded)
+    }
+
     // MARK: prepare（插件入口调用）
 
     /// 返回给 Dart 的字典：url/headers/proxied + transport/reason。
@@ -373,7 +387,7 @@ final class CatHLSProxyServer {
                     "transport": "direct", "reason": reason]
         }
         if forceDirect { return direct("forceDirect") }
-        guard let real = URL(string: url), real.host != nil else {
+        guard let real = Self.lenientURL(url), real.host != nil else {
             return direct("invalidURL")
         }
         guard ["http", "https"].contains(real.scheme?.lowercased() ?? "") else {
@@ -408,7 +422,7 @@ final class CatHLSProxyServer {
             return ["url": url, "headers": headers, "proxied": false,
                     "transport": "direct", "reason": reason]
         }
-        guard let real = URL(string: url), real.host != nil else {
+        guard let real = Self.lenientURL(url), real.host != nil else {
             return direct("invalidURL")
         }
         guard ["http", "https"].contains(real.scheme?.lowercased() ?? "") else {

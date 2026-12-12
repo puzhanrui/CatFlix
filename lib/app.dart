@@ -148,6 +148,9 @@ class _CatFlixAppState extends State<CatFlixApp> {
             FlutterError.onError = (details) {
               FlutterError.presentError(details);
               AppLogger.instance.error(
+                // R78：带 context/library 定性（如图片 TLS 异常
+                // 无上下文无法定位来源）。
+                'context=${details.context} library=${details.library} '
                 '${details.exceptionAsString()}\n${details.stack ?? ''}',
                 screen: '全局',
                 operation: 'flutterError',

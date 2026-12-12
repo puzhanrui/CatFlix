@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/app_toast.dart';
+import '../../core/models/site.dart';
 import '../../core/logging/app_logger.dart';
 import '../../engine/runtime.dart';
 import '../../engine/source_probe.dart';
@@ -72,7 +73,17 @@ class _QrCard {
   String get logAddr {
     final uri = Uri.tryParse(qrUrl ?? localUrl);
     if (uri == null) return '(unparsed)';
-    return '${uri.host}:${uri.port}${uri.path}';
+    // R78：日志只记 host 形态（loopback/lan/public）+端口+路径，
+    // 不记用户局域网 IP（日志要发出来看）。
+    final host = uri.host;
+    final form = (host == '127.0.0.1' || host == 'localhost')
+        ? 'loopback'
+        : (host.startsWith('192.168.') ||
+                host.startsWith('10.') ||
+                RegExp(r'^172\.(1[6-9]|2\d|3[01])\.').hasMatch(host))
+            ? 'lan'
+            : 'public';
+    return '$form:${uri.port}${uri.path}';
   }
 }
 
@@ -101,6 +112,21 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
       );
 
   Future<void> _load() async {
+    // R78：整链兜底——heal/枚举/发现任一环节抛错都进失败态
+    // （重试 + 直达源自带配置页），绝不留空白或无限转圈。
+    try {
+      await _loadInner();
+    } catch (e) {
+      _log('[stage=config-qr-error] type=${e.runtimeType}');
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = '读取源下发地址失败，可重试或直接打开源自带配置页';
+      });
+    }
+  }
+
+  Future<void> _loadInner() async {
     setState(() {
       _loading = true;
       _error = null;
@@ -126,9 +152,13 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
     }
     _lanIp = await _lanIpv4();
     if (!mounted) return;
-    _log('[stage=config-qr-lan] lan=${_lanIp ?? 'none'} port=$_port');
+    _log('[stage=config-qr-lan] lan=${_lanIp == null ? 'none' : 'present'} port=$_port');
 
-    final discovery = _SourceDiscovery(port: _port, lanIp: _lanIp);
+    final discovery = _SourceDiscovery(
+        port: _port,
+        lanIp: _lanIp,
+        sites: AppRuntime.instance.store.sites,
+      );
     final result = await discovery.run();
     if (!mounted) return;
     _log('[stage=config-qr-cards] source=$_sourceName '
@@ -137,6 +167,14 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
     setState(() {
       _loading = false;
       _cards = result.cards;
+      // R78：成功态渲染留证，下一轮日志可区分「卡算出」与
+      // 「卡画出」（R77 卡算出但 QR build 抛错整页灰白）。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _log('[stage=config-qr-render] cards=${_cards.length} '
+              'missing=${_missing.join(',')}');
+        }
+      });
       _missing = result.missing;
       if (_cards.isEmpty) {
         _error = '源未下发可用的配置地址（已查 /config 与源配置页），'
@@ -525,10 +563,13 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
 
 /// 源下发地址发现：只读源的 /config 与配置页，不拼造。
 class _SourceDiscovery {
-  _SourceDiscovery({required this.port, required this.lanIp});
+  _SourceDiscovery({required this.port, required this.lanIp, this.sites = const <Site>[]});
 
   final int port;
   final String? lanIp;
+
+  /// R78：当前源站点池（源下发，含 Apple Music 网页站）。
+  final List<Site> sites;
 
   void _log(String message) => AppLogger.instance.info(
         message,
@@ -539,6 +580,8 @@ class _SourceDiscovery {
   Future<({List<_QrCard> cards, List<String> missing})> run() async {
     // 1) /config：卡片列表 / danmu·music·config 字段 / 站点 ext。
     final fromConfig = await _fromConfig();
+    // 1b) R78：站点池身份关联扫描（kind 定类 + 该站 ext/api）。
+    final fromSites = _fromSites();
     // 2) 配置页 HTML + 同源脚本：danmu/music 上下文地址。
     final fromWebsite = await _fromWebsite();
     // 3) 合并：config 优先，website 补缺；通用配置仍缺时
@@ -549,6 +592,15 @@ class _SourceDiscovery {
     }
     for (final entry in fromConfig.entries) {
       byKind[entry.key] = entry.value;
+    }
+    for (final entry in fromSites.entries) {
+      byKind.putIfAbsent(entry.key, () => entry.value);
+    }
+    // 1c) R78：音乐卡仍缺且有网页型音乐站时，探活源自己声明
+    // 的 api 入口是否为 HTML 页，是才出卡（不拼造路径）。
+    if (!byKind.containsKey('music')) {
+      final probed = await _probeMusicSiteApi();
+      if (probed != null) byKind['music'] = probed;
     }
     if (!byKind.containsKey('general')) {
       final probe = await _probeConfigPath();
@@ -675,6 +727,32 @@ class _SourceDiscovery {
     if (decoded is Map) {
       _log('[stage=config-qr-config] topKeys='
           '${decoded.keys.map((k) => k.toString()).join(',')}');
+      // R78：各桶形态留证（music 卡缺失定性用）：只记 keys、
+      // sites 条数与站点字段形态（api 是蜘蛛端点还是地址、
+      // ext 类型/keys），不记凭据与完整地址。
+      for (final bucket in const ['music', 'read', 'comic', 'pan']) {
+        final value = decoded[bucket];
+        if (value is Map) {
+          final sites = value['sites'];
+          _log('[stage=config-qr-bucket] bucket=$bucket '
+              'keys=${value.keys.map((k) => k.toString()).join(',')} '
+              'sites=${sites is List ? sites.length : 'none'}');
+          if (bucket == 'music' && sites is List) {
+            for (final site in sites.take(4)) {
+              if (site is! Map) continue;
+              final api = site['api']?.toString() ?? '';
+              final ext = site['ext'];
+              _log('[stage=config-qr-bucket] musicSite '
+                  'name=${site['name']} type=${site['type']} '
+                  'apiKind=${api.contains('/spider/') ? 'spider' : (api.startsWith('http') ? 'url' : 'other')} '
+                  'extKind=${ext is Map ? 'map:${ext.keys.map((k) => k.toString()).join(',')}' : ext.runtimeType}');
+            }
+          }
+        } else if (value != null) {
+          _log('[stage=config-qr-bucket] bucket=$bucket '
+              'kind=${value.runtimeType}');
+        }
+      }
     }
     final hits = <String>[];
     void consider(String kind, String name, String rawUrl, String origin,
@@ -699,6 +777,32 @@ class _SourceDiscovery {
         if (name != null && url != null && _looksLikeAddress(url)) {
           final kind = _classify('$path $name', url) ?? 'extra:$name';
           consider(kind, name, url, 'config-cards', path);
+        }
+        // R78：站点形态 {name, api, ext} 按站名定类，再扫该站
+        // 自己的 api/ext 地址——旧逻辑只看字段路径与地址内容，
+        // 音乐站 ext 里的地址若不带 music 字样就认不出归属
+        // （Apple Music 卡缺失主因）。api 是蜘蛛端点仍被
+        // consider 挡下，只认源给的真实服务地址。
+        if (name != null && (node.containsKey('api') || node.containsKey('ext'))) {
+          final kind = _classify('$path $name', '');
+          if (kind != null) {
+            void scanSiteValue(Object? value, String field) {
+              if (value is String) {
+                for (final candidate in _extractAddresses(value)) {
+                  consider(kind, name, candidate, 'site-ext', '$path.$field');
+                }
+              } else if (value is Map) {
+                value.forEach((k, v) => scanSiteValue(v, '$field.$k'));
+              } else if (value is List) {
+                for (var i = 0; i < value.length; i++) {
+                  scanSiteValue(value[i], '$field[$i]');
+                }
+              }
+            }
+
+            scanSiteValue(node['ext'], 'ext');
+            scanSiteValue(node['api'], 'api');
+          }
         }
         node.forEach((key, value) {
           walk(value, path.isEmpty ? '$key' : '$path.$key');
@@ -740,6 +844,8 @@ class _SourceDiscovery {
   /// 从字符串里抽地址：整串即地址，或内嵌的 http(s) URL
   /// （ext JSON 串等）。只抽不改，内容仍是源给的。
   List<String> _extractAddresses(String text) {
+    // ext JSON 串里地址常带转义斜杠，先还原再抽（内容不变）。
+    text = text.replaceAll(r'\/', '/');
     final trimmed = text.trim();
     final out = <String>[];
     if (_looksLikeAddress(trimmed) && !trimmed.contains(' ')) {
@@ -751,6 +857,127 @@ class _SourceDiscovery {
       if (!out.contains(url)) out.add(url);
     }
     return out;
+  }
+
+  /// R78：站点池身份关联扫描。旧逻辑只扫 /config 字符串、
+  /// 不看兄弟字段 name，音乐站 ext 里的地址不带 music 字样
+  /// 就认不出归属。这里按站点 kind 定类，扫该站自己的
+  /// ext（JSON 串先解码）与 api；蜘蛛端点仍不当卡片地址。
+  Map<String, _QrCard> _fromSites() {
+    final out = <String, _QrCard>{};
+    var musicSites = 0;
+    for (final site in sites) {
+      final kind = switch (site.kind) {
+        SiteKind.music => 'music',
+        SiteKind.live => null,
+        SiteKind.vod =>
+          _classify(site.fullName, '') == 'danmu' ? 'danmu' : null,
+      };
+      if (site.kind == SiteKind.music) musicSites++;
+      if (kind == null || out.containsKey(kind)) continue;
+      final candidates = <String>[];
+      void collect(Object? value) {
+        if (value is String) {
+          candidates.addAll(_extractAddresses(value));
+          // 无前导斜杠的相对路径（源给的站内入口形态）。
+          final t = value.trim();
+          if (RegExp(r'^[A-Za-z0-9_\-\.]+(/[A-Za-z0-9_\-\.]+)+/?$')
+              .hasMatch(t)) {
+            candidates.add('/$t');
+          }
+          try {
+            collect(jsonDecode(value));
+          } catch (_) {
+            // 非 JSON 串，忽略。
+          }
+        } else if (value is Map) {
+          for (final v in value.values) {
+            collect(v);
+          }
+        } else if (value is List) {
+          for (final v in value) {
+            collect(v);
+          }
+        }
+      }
+
+      collect(site.ext);
+      collect(site.api);
+      for (final candidate in candidates) {
+        if (candidate.contains('/spider/')) continue;
+        final card = _tryMakeCard(
+          name: site.fullName.isEmpty ? _defaultName(kind) : site.fullName,
+          rawUrl: candidate,
+          origin: 'site-ext',
+        );
+        if (card != null) {
+          out[kind] = card;
+          break;
+        }
+      }
+      _log('[stage=config-qr-site-scan] kind=$kind type=${site.type} '
+          'apiForm=${site.api.contains('/spider/') ? 'spider' : (site.api.startsWith('http') ? 'url' : 'other')} '
+          'extLen=${site.ext.length} candidates=${candidates.length} '
+          'hit=${out.containsKey(kind)}');
+    }
+    _log('[stage=config-qr-site-scan] musicSites=$musicSites '
+        'hits=${out.keys.join(',')}');
+    return out;
+  }
+
+  /// R78：网页型音乐站（type=7 / key 含 webpage）的 api 是源
+  /// 自己声明的入口；GET 探活确认 200 且为 HTML 才生成卡片，
+  /// 返回 JSON/404 不出卡、只记形态。不拼造任何路径。
+  Future<_QrCard?> _probeMusicSiteApi() async {
+    for (final site in sites) {
+      if (site.kind != SiteKind.music) continue;
+      final isWebpage = site.type == 7 || site.key.contains('webpage');
+      if (!isWebpage) continue;
+      final api = site.api.trim();
+      if (!api.startsWith('/')) continue;
+      for (final path in <String>[api, if (!api.endsWith('/')) '$api/']) {
+        final ok = await _probeHtml(path);
+        _log('[stage=config-qr-site-probe] path=$path html=$ok');
+        if (ok) {
+          return _tryMakeCard(
+            name: site.fullName.isEmpty ? 'Apple Music' : site.fullName,
+            rawUrl: path,
+            origin: 'site-api-probe',
+          );
+        }
+      }
+    }
+    return null;
+  }
+
+  /// GET 本机源服务路径，200 且 content-type 为 HTML（或正文
+  /// 以 HTML 形态开头）返回 true。只记形态不记内容。
+  Future<bool> _probeHtml(String path) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 3);
+    try {
+      final request = await client
+          .getUrl(Uri.parse('http://127.0.0.1:$port$path'))
+          .timeout(const Duration(seconds: 3));
+      final response =
+          await request.close().timeout(const Duration(seconds: 3));
+      final ctype = response.headers.contentType?.mimeType ?? '';
+      var head = '';
+      await for (final chunk
+          in response.timeout(const Duration(seconds: 3))) {
+        head += utf8.decode(chunk, allowMalformed: true);
+        if (head.length > 512) break;
+      }
+      if (response.statusCode != 200) return false;
+      if (ctype.contains('html')) return true;
+      final trimmed = head.trimLeft().toLowerCase();
+      return trimmed.startsWith('<!doctype html') ||
+          trimmed.startsWith('<html');
+    } catch (_) {
+      return false;
+    } finally {
+      client.close(force: true);
+    }
   }
 
   /// 读源配置页 HTML 及其同源脚本包，扫 danmu/music/配置
@@ -816,11 +1043,12 @@ class _SourceDiscovery {
     }
 
     scan(html, 'website-html');
-    // 同源脚本包（SPA 的地址常在 JS 里）：最多 2 个、限大小。
+    // 同源脚本包（SPA 的地址常在 JS 里）：最多 6 个、限大小
+    // （R78 由 2 放宽，music 地址可能在后续 chunk）。
     final scriptSrcs = RegExp(r'''<script[^>]+src=["']([^"']+)["']''')
         .allMatches(html)
         .map((m) => m.group(1)!)
-        .take(2)
+        .take(6)
         .toList();
     for (final src in scriptSrcs) {
       if (out.containsKey('danmu') && out.containsKey('music')) break;

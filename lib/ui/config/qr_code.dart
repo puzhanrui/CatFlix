@@ -70,8 +70,20 @@ class QrCodeData {
     return _rawDataModules(version) ~/ 8 - ecc[0] * ecc[1];
   }
 
+  /// R78：编码结果缓存（同一地址顶部大码/卡片小码/底单码
+  /// 多处复用，rebuild 不重算）。
+  static final Map<String, QrCodeData?> _cache = <String, QrCodeData?>{};
+
   /// 编码文本（UTF-8 byte mode）；超版本 10-M 容量返回 null。
   static QrCodeData? encode(String text) {
+    if (_cache.containsKey(text)) return _cache[text];
+    final result = _encodeUncached(text);
+    if (_cache.length > 32) _cache.clear();
+    _cache[text] = result;
+    return result;
+  }
+
+  static QrCodeData? _encodeUncached(String text) {
     final bytes = utf8.encode(text);
     int? version;
     for (var v = 1; v <= 10; v++) {
@@ -161,7 +173,9 @@ class QrCodeData {
 
   /// Reed-Solomon 生成多项式系数（GF(256)，本原多项式 0x11D）。
   static List<int> _rsDivisor(int degree) {
-    final result = List<int>.filled(degree - 1, 0)..add(1);
+    // R78：List.filled 默认定长，add/removeAt 会抛 Unsupported
+    // operation（R77 真机日志实锤，整页灰白）；必须 growable。
+    final result = List<int>.filled(degree - 1, 0, growable: true)..add(1);
     var root = 1;
     for (var i = 0; i < degree; i++) {
       for (var j = 0; j < result.length; j++) {
@@ -174,7 +188,7 @@ class QrCodeData {
   }
 
   static List<int> _rsRemainder(List<int> data, List<int> divisor) {
-    final result = List<int>.filled(divisor.length, 0);
+    final result = List<int>.filled(divisor.length, 0, growable: true);
     for (final b in data) {
       final factor = b ^ result.removeAt(0);
       result.add(0);
@@ -462,7 +476,14 @@ class QrCodeView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final qr = QrCodeData.encode(data);
+    // R78：编码异常只降级本组件（占位图标），绝不拖垮整页
+    // （R77 编码抛错 → body 整块灰色 ErrorWidget）。
+    QrCodeData? qr;
+    try {
+      qr = QrCodeData.encode(data);
+    } catch (_) {
+      qr = null;
+    }
     return Container(
       width: size,
       height: size,
@@ -471,7 +492,20 @@ class QrCodeView extends StatelessWidget {
         borderRadius: BorderRadius.circular(size * 0.06),
       ),
       child: qr == null
-          ? Icon(Icons.qr_code_2, size: size * 0.5, color: Colors.black26)
+          ? Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.qr_code_2,
+                    size: size * 0.4, color: Colors.black26),
+                if (size >= 100) ...[
+                  const SizedBox(height: 6),
+                  const Text('二维码生成失败',
+                      style: TextStyle(fontSize: 12, color: Colors.black45)),
+                  const Text('可点卡片在应用里打开',
+                      style: TextStyle(fontSize: 12, color: Colors.black45)),
+                ],
+              ],
+            )
           : CustomPaint(
               size: Size.square(size),
               painter: _QrPainter(qr),
