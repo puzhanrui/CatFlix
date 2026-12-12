@@ -44,6 +44,7 @@ class PyShapeInfo {
     required this.hasServeForever,
     required this.hasMainGuard,
     required this.portArgStyle,
+    required this.portArgEvidence,
     required this.supportsNo4k,
     required this.hasHealthRoute,
     required this.hasAllM3uRoute,
@@ -57,8 +58,15 @@ class PyShapeInfo {
   final bool hasMainGuard;
   final PyPortArgStyle portArgStyle;
 
-  /// 脚本自带 --no-4k 开关（文本含该字面量才传，argparse
-  /// 对未知参数会直接退出，绝不乱传）。
+  /// 端口约定判定依据（stage 日志用，如
+  /// `add_argument-positional` / `add_argument-flag` /
+  /// `argv-flag` / `argv-positional` / `weak-positional` /
+  /// `none`），真机日志一眼看出走了哪条规则。
+  final String portArgEvidence;
+
+  /// 脚本自带 --no-4k 开关（须是它自己的参数声明或
+  /// sys.argv 手工判断才传；全文出现字面量不算——可能
+  /// 只是注释/子进程参数，argparse 对未知参数直接退出）。
   final bool supportsNo4k;
   final bool hasHealthRoute;
   final bool hasAllM3uRoute;
@@ -66,7 +74,8 @@ class PyShapeInfo {
   String get summary => 'shape=${shape.name} spiderClass=$hasSpiderClass '
       'spiderFns=$hasSpiderFunctions httpServer=$hasHttpServer '
       'serveForever=$hasServeForever mainGuard=$hasMainGuard '
-      'portArg=${portArgStyle.name} no4k=$supportsNo4k '
+      'portArg=${portArgStyle.name}($portArgEvidence) '
+      'no4k=$supportsNo4k '
       'health=$hasHealthRoute allM3u=$hasAllM3uRoute';
 
   /// 按脚本自带约定拼 argv：[脚本路径, 端口, 自带开关…]。
@@ -84,6 +93,39 @@ class PyShapeInfo {
     if (supportsNo4k) argv.add('--no-4k');
     return argv;
   }
+
+  /// R76 兜底切换后的有效形态（启动成功后存入管理器，
+  /// 重启沿用纠正后的约定，不再重蹈误判）。
+  PyShapeInfo withPortArgStyle(PyPortArgStyle style, String evidence) =>
+      PyShapeInfo(
+        shape: shape,
+        hasSpiderClass: hasSpiderClass,
+        hasSpiderFunctions: hasSpiderFunctions,
+        hasHttpServer: hasHttpServer,
+        hasServeForever: hasServeForever,
+        hasMainGuard: hasMainGuard,
+        portArgStyle: style,
+        portArgEvidence: evidence,
+        supportsNo4k: supportsNo4k,
+        hasHealthRoute: hasHealthRoute,
+        hasAllM3uRoute: hasAllM3uRoute,
+      );
+
+  /// R76：--no-4k 被脚本报 unrecognized 时去掉它重试的
+  /// 有效形态（识别误判的兜底，见 start 的重试链）。
+  PyShapeInfo withoutNo4k() => PyShapeInfo(
+        shape: shape,
+        hasSpiderClass: hasSpiderClass,
+        hasSpiderFunctions: hasSpiderFunctions,
+        hasHttpServer: hasHttpServer,
+        hasServeForever: hasServeForever,
+        hasMainGuard: hasMainGuard,
+        portArgStyle: portArgStyle,
+        portArgEvidence: portArgEvidence,
+        supportsNo4k: false,
+        hasHealthRoute: hasHealthRoute,
+        hasAllM3uRoute: hasAllM3uRoute,
+      );
 }
 
 /// 静态识别 PY 源形态（只读文本，绝不执行）。
@@ -97,11 +139,14 @@ class PyShapeInfo {
 /// 2. 服务型：无蜘蛛特征，且含 HTTPServer/
 ///    ThreadingHTTPServer 字面量 + serve_forever 调用。
 ///    main 守卫不作硬条件（顶层直接起服务的脚本 runpy
-///    同样能跑），只记特征。端口约定另行识别：文本含
-///    `--port` → 选项式；含 argparse 且含 port 字面量，
-///    或读 sys.argv → 位置参数式；都没有 → none，激活时
-///    给可读错误（不知道怎么把端口告诉它，不猜默认端口
-///    硬连——默认端口可能被占且无法停服/换端口）。
+///    同样能跑），只记特征。端口约定另行识别（见
+///    [_detectPortArgStyle]，R76 修：只认脚本自己的参数
+///    声明/手工 argv 解析，全文出现 `--port` 字面量不算
+///    ——ysp-live.py 给外部 4K 二进制传 `--port`，R75
+///    全文 contains 误判选项式，真机 SystemExit(2)
+///    unrecognized arguments: --port）；识别不到 → none，
+///    激活时给可读错误（不知道怎么把端口告诉它，不猜
+///    默认端口硬连——默认端口可能被占且无法停服/换端口）。
 /// 3. 其余 unknown：激活时给可读错误并列出缺失特征。
 PyShapeInfo classifyPySourceText(String text) {
   final hasSpiderClass =
@@ -116,15 +161,8 @@ PyShapeInfo classifyPySourceText(String text) {
   final hasMainGuard = RegExp(
     r'''__name__\s*==\s*['"]__main__['"]''',
   ).hasMatch(text);
-  final PyPortArgStyle portArgStyle;
-  if (text.contains('--port')) {
-    portArgStyle = PyPortArgStyle.flag;
-  } else if ((text.contains('argparse') && text.contains('port')) ||
-      text.contains('sys.argv')) {
-    portArgStyle = PyPortArgStyle.positional;
-  } else {
-    portArgStyle = PyPortArgStyle.none;
-  }
+  final portArg = _detectPortArgStyle(text);
+  final portArgStyle = portArg.$1;
   final PySourceShape shape;
   if (hasSpiderClass || hasSpiderFunctions) {
     shape = PySourceShape.spider;
@@ -141,11 +179,124 @@ PyShapeInfo classifyPySourceText(String text) {
     hasServeForever: hasServeForever,
     hasMainGuard: hasMainGuard,
     portArgStyle: portArgStyle,
-    supportsNo4k: text.contains('--no-4k'),
+    portArgEvidence: portArg.$2,
+    supportsNo4k: _detectNo4k(text),
     hasHealthRoute: text.contains('/health'),
     hasAllM3uRoute: text.contains('/all.m3u'),
   );
 }
+
+/// 收集脚本自己参数声明的打头字符串字面量组：
+/// `add_argument('port', …)` → ['port']（位置参数）、
+/// `add_argument('-p', '--port', …)` → ['-p', '--port']
+/// （选项式）、click 的 option/argument 同理。只取声明
+/// 开头连续的字面量（help= 等后面的字符串不算），
+/// 注释/子进程命令里的 `--port` 字面量不在声明里，
+/// 不会被误认（R75 全文 contains 的误判根源）。
+List<List<String>> _declaredArgTokens(String text) {
+  final groups = <List<String>>[];
+  final callPattern = RegExp(
+    r'(?:add_argument|click\.option|click\.argument)\s*\(([^)]*)\)',
+  );
+  final literalPattern = RegExp(r'''['"]([^'"]*)['"]''');
+  for (final call in callPattern.allMatches(text)) {
+    final args = call.group(1) ?? '';
+    final tokens = <String>[];
+    var cursor = 0;
+    for (final literal in literalPattern.allMatches(args)) {
+      // 字面量之间只允许空白与逗号；出现 type=/help=
+      // 等代码即声明的打头部分结束，后面不再收集。
+      final gap = args.substring(cursor, literal.start);
+      if (!RegExp(r'^[\s,]*$').hasMatch(gap)) break;
+      tokens.add(literal.group(1) ?? '');
+      cursor = literal.end;
+    }
+    if (tokens.isNotEmpty) groups.add(tokens);
+  }
+  return groups;
+}
+
+/// 端口传参约定识别（R76）。优先级（强→弱，返回
+/// (约定, 判定依据)）：
+/// 1. argparse/click 声明：打头字面量含 `--port` →
+///    选项式；首字面量恰为 `port` → 位置式。两者都
+///    声明（罕见）取选项式，启动兜底切换仍可纠正。
+/// 2. sys.argv 手工解析：`'--port' in sys.argv` /
+///    `argv.index('--port')` / `startswith('--port=')` /
+///    `== '--port'`（getopt 循环）→ 选项式；getopt
+///    长选项表含 `port=`/`port:` → 选项式；
+///    `sys.argv[1]` → 位置式。
+/// 3. 弱证据（argparse+port 字面量，或读 sys.argv 但
+///    看不出拼法）：猜位置式——这类服务脚本位置参数
+///    更常见，且猜错有启动期 unrecognized 兜底切换
+///    纠正（见 start），不会像 R75 那样换端口盲重试。
+/// 4. 全无证据 → none，拒绝启动给可读错误，不猜。
+(PyPortArgStyle, String) _detectPortArgStyle(String text) {
+  final declared = _declaredArgTokens(text);
+  final declaredFlag =
+      declared.any((tokens) => tokens.contains('--port'));
+  final declaredPositional =
+      declared.any((tokens) => tokens.first == 'port');
+  if (declaredFlag && declaredPositional) {
+    return (PyPortArgStyle.flag, 'add_argument-both-flag');
+  }
+  if (declaredFlag) {
+    return (PyPortArgStyle.flag, 'add_argument-flag');
+  }
+  if (declaredPositional) {
+    return (PyPortArgStyle.positional, 'add_argument-positional');
+  }
+  final manualFlag = RegExp(
+        r'''['"]--port=?['"]\s+in\s+(?:sys\.)?argv'''
+        r'''|(?:sys\.)?argv\.(?:index|count)\(\s*['"]--port['"]'''
+        r'''|\.startswith\(\s*['"]--port='''
+        r'''|==\s*['"]--port['"]''',
+      ).hasMatch(text) ||
+      (text.contains('getopt') &&
+          RegExp(r'''['"]port[:=]['"]''').hasMatch(text));
+  if (manualFlag) {
+    return (PyPortArgStyle.flag, 'argv-flag');
+  }
+  if (RegExp(r'(?:sys\.)?argv\[\s*1\s*\]').hasMatch(text)) {
+    return (PyPortArgStyle.positional, 'argv-positional');
+  }
+  if ((text.contains('argparse') &&
+          RegExp(r'\bport\b').hasMatch(text)) ||
+      text.contains('sys.argv')) {
+    return (PyPortArgStyle.positional, 'weak-positional');
+  }
+  return (PyPortArgStyle.none, 'none');
+}
+
+/// --no-4k 是否脚本自己的开关（R76 同类扫查）：只认
+/// 参数声明打头字面量、sys.argv 手工判断、getopt 长
+/// 选项表；注释/子进程/帮助文本里的字面量不算，误传
+/// 会被 argparse 以 unrecognized arguments 拒绝。
+/// 识别仍可能漏（动态拼名等），启动期有去掉重试兜底。
+bool _detectNo4k(String text) {
+  if (_declaredArgTokens(text)
+      .any((tokens) => tokens.contains('--no-4k'))) {
+    return true;
+  }
+  if (RegExp(
+    r'''['"]--no-4k['"]\s+in\s+(?:sys\.)?argv'''
+    r'''|\.startswith\(\s*['"]--no-4k'''
+    r'''|==\s*['"]--no-4k['"]''',
+  ).hasMatch(text)) {
+    return true;
+  }
+  return text.contains('getopt') &&
+      RegExp(r'''['"]no-4k['"]''').hasMatch(text);
+}
+
+/// 启动失败是否参数类（传参约定大概率猜错）：argparse
+/// 拒绝未知参数/缺必填参数都以 SystemExit(2) 退出，
+/// 日志尾含其原文。端口占用（OSError Address already
+/// in use）、语法/依赖错误不命中，仍走换端口重试。
+bool _isArgStyleFailure(String failureText) =>
+    failureText.contains('unrecognized arguments') ||
+    failureText.contains('the following arguments are required') ||
+    failureText.contains('SystemExit(2)');
 
 /// 服务型 PY 源启动失败（带 stage，调用方原样展示）。
 class PythonServiceException implements Exception {
@@ -183,6 +334,17 @@ class PythonServiceSource extends ChangeNotifier {
   bool _busy = false;
   String _lastError = '';
 
+  /// R76 并发启动互斥：进行中的启动（冷启动恢复与手动
+  /// 换源可能同时启动同一服务，真机日志 attempt 计数
+  /// 交叉、双方停服清理互清记录 state=none）。同条目
+  /// 同文件后来者等待并复用这次启动结果；不同条目排队
+  /// 等它落定再启动，绝不双开抢端口/互清宿主记录。
+  Future<LiveSourceEntry>? _startInFlight;
+  String _startInFlightEntryId = '';
+  String _startInFlightPath = '';
+  int _startInFlightRunId = 0;
+  int _startRunSeq = 0;
+
   String get entryId => _entryId;
   String get entryName => _entryName;
   int get port => _port;
@@ -211,13 +373,100 @@ class PythonServiceSource extends ChangeNotifier {
   ///
   /// 幂等：同条目同文件且健康检查通过直接复用（重复点卡片
   /// 不重启服务、频道不断流）。端口冲突/脚本早死换端口
-  /// 重试最多 3 次。失败抛 [PythonServiceException] 且不留
+  /// 重试最多 3 次；R76：参数类失败（SystemExit(2) /
+  /// unrecognized arguments / 缺必填参数）先自动换另一
+  /// 种端口传参约定重试一次（位置式↔选项式，不消耗换
+  /// 端口次数），--no-4k 被报 unrecognized 时去掉它
+  /// 重试一次——识别误判不再换端口盲重试 3 次同错。
+  /// 失败抛 [PythonServiceException] 且不留
   /// 半死服务（尽力停服），调用方保持当前源不变。
   Future<LiveSourceEntry> start({
     required String entryId,
     required String entryName,
     required String path,
     required PyShapeInfo shape,
+  }) async {
+    final inFlight = _startInFlight;
+    if (inFlight != null) {
+      if (_startInFlightEntryId == entryId &&
+          _startInFlightPath == path) {
+        // 同一源已有启动进行中：等待并复用其结果（失败
+        // 同因抛出，不再重复一轮注定同错的启动）。
+        AppLogger.instance.info(
+          '服务型 PY 源已有启动进行中，复用等待'
+          '[stage=py-service-start-join] name=$entryName '
+          'run=$_startInFlightRunId',
+          screen: '订阅',
+          operation: 'pyService',
+        );
+        await inFlight;
+        return _liveSource(entryName);
+      }
+      // 不同源：排队等当前启动落定（成败都等），再走
+      // 自己的启动（届时会先停旧服务），不双开。
+      AppLogger.instance.info(
+        '服务型 PY 源启动排队等待'
+        '[stage=py-service-start-queue] name=$entryName '
+        'waitingRun=$_startInFlightRunId '
+        'waitingEntry=$_startInFlightEntryId',
+        screen: '订阅',
+        operation: 'pyService',
+      );
+      try {
+        await inFlight;
+      } catch (_) {
+        // 前一次启动失败不阻断本次排队启动。
+      }
+      return start(
+        entryId: entryId,
+        entryName: entryName,
+        path: path,
+        shape: shape,
+      );
+    }
+    final runId = ++_startRunSeq;
+    final completer = Completer<LiveSourceEntry>();
+    _startInFlight = completer.future;
+    _startInFlightEntryId = entryId;
+    _startInFlightPath = path;
+    _startInFlightRunId = runId;
+    // 无复用等待者时失败不算未处理异步错误（等待者
+    // 仍从 completer.future 收到同一失败）。
+    unawaited(
+      completer.future.then<void>(
+        (_) {},
+        onError: (Object error, StackTrace stack) {},
+      ),
+    );
+    try {
+      final source = await _startOnce(
+        entryId: entryId,
+        entryName: entryName,
+        path: path,
+        shape: shape,
+        runId: runId,
+      );
+      completer.complete(source);
+      return source;
+    } catch (e, stack) {
+      completer.completeError(e, stack);
+      rethrow;
+    } finally {
+      if (identical(_startInFlight, completer.future)) {
+        _startInFlight = null;
+        _startInFlightEntryId = '';
+        _startInFlightPath = '';
+        _startInFlightRunId = 0;
+      }
+    }
+  }
+
+  Future<LiveSourceEntry> _startOnce({
+    required String entryId,
+    required String entryName,
+    required String path,
+    required PyShapeInfo shape,
+    required int runId,
   }) async {
     if (_running && _entryId == entryId && _path == path) {
       if (await checkHealth()) {
@@ -258,13 +507,20 @@ class PythonServiceSource extends ChangeNotifier {
     notifyListeners();
     try {
       Object? lastFailure;
+      // R76 有效形态：兜底切换/去掉 --no-4k 后更新，
+      // 成功时存入 _shape，重启沿用纠正后的约定。
+      var effectiveShape = shape;
+      var styleSwitched = false;
+      var no4kDropped = false;
       for (var attempt = 1; attempt <= 3; attempt++) {
         final port = await _pickFreePort();
-        final argv = shape.argvFor(path, port)!;
+        final argv = effectiveShape.argvFor(path, port)!;
         AppLogger.instance.info(
           '服务型 PY 源启动[stage=py-service-start] name=$entryName '
-          'attempt=$attempt port=$port argv=${argv.skip(1).join(' ')} '
-          '${shape.summary}',
+          'run=$runId attempt=$attempt port=$port '
+          'argv=${argv.skip(1).join(' ')} '
+          'styleSwitched=$styleSwitched no4kDropped=$no4kDropped '
+          '${effectiveShape.summary}',
           screen: '订阅',
           operation: 'pyService',
         );
@@ -288,13 +544,13 @@ class PythonServiceSource extends ChangeNotifier {
           _entryId = entryId;
           _entryName = entryName;
           _path = path;
-          _shape = shape;
+          _shape = effectiveShape;
           _port = effectivePort;
           _running = true;
           _lastError = '';
           AppLogger.instance.info(
             '服务型 PY 源就绪[stage=py-service-ok] name=$entryName '
-            'port=$_port playlist=$playlistUrl',
+            'run=$runId port=$_port playlist=$playlistUrl',
             screen: '订阅',
             operation: 'pyService',
           );
@@ -307,15 +563,60 @@ class PythonServiceSource extends ChangeNotifier {
             screen: '订阅',
             operation: 'pyService',
           );
-          // 半死服务清理后再换端口（停不掉的如实记日志，
+          // 半死服务清理后再重试（停不掉的如实记日志，
           // 新端口不受旧端口占用影响）。
           await _stopQuietly(entryId, '启动失败清理');
+          // R76 参数类失败兜底：换约定/去掉 --no-4k
+          // 各重试一次，不消耗换端口次数（attempt--）。
+          // 判定看错误文本（脚本日志尾含 argparse 原文）：
+          // unrecognized 明确点名 --no-4k 先去掉它；
+          // 其余参数类失败换另一种端口传参约定。
+          final failureText = '$e';
+          if (!no4kDropped &&
+              effectiveShape.supportsNo4k &&
+              failureText.contains('unrecognized arguments') &&
+              failureText.contains('--no-4k')) {
+            no4kDropped = true;
+            effectiveShape = effectiveShape.withoutNo4k();
+            attempt--;
+            AppLogger.instance.warn(
+              '服务型 PY 源 --no-4k 被脚本拒绝，去掉后重试'
+              '[stage=py-service-argv-fallback] name=$entryName '
+              'portArg=${effectiveShape.portArgStyle.name} '
+              '(${effectiveShape.portArgEvidence})',
+              screen: '订阅',
+              operation: 'pyService',
+            );
+          } else if (!styleSwitched && _isArgStyleFailure(failureText)) {
+            styleSwitched = true;
+            final from = effectiveShape.portArgStyle;
+            final to = from == PyPortArgStyle.flag
+                ? PyPortArgStyle.positional
+                : PyPortArgStyle.flag;
+            effectiveShape = effectiveShape.withPortArgStyle(
+              to,
+              'fallback-from-${from.name}',
+            );
+            attempt--;
+            AppLogger.instance.warn(
+              '服务型 PY 源端口传参约定切换重试'
+              '[stage=py-service-argv-fallback] name=$entryName '
+              'from=${from.name} to=${to.name}',
+              screen: '订阅',
+              operation: 'pyService',
+            );
+          }
         }
       }
       _lastError = '$lastFailure';
       throw PythonServiceException(
         'py-service-start',
-        '服务型 PY 源启动失败（已换端口重试 3 次）：$lastFailure',
+        '服务型 PY 源启动失败（portArg='
+            '${effectiveShape.portArgStyle.name}'
+            '(${effectiveShape.portArgEvidence}) '
+            '兜底切换=${styleSwitched ? '已换约定' : '未触发'}'
+            '${no4kDropped ? '、已去掉 --no-4k' : ''}，'
+            '换端口重试 3 次）：$lastFailure',
       );
     } finally {
       _busy = false;
@@ -413,11 +714,27 @@ class PythonServiceSource extends ChangeNotifier {
     }
   }
 
+  /// 等进行中的启动落定（成败都等，失败由启动方报告）。
+  /// 只供 restartCurrent/forget 用；start 链内部绝不调用
+  /// （会等自己死锁），其清理停服走 stop 直达。
+  Future<void> _awaitStartSettled() async {
+    final inFlight = _startInFlight;
+    if (inFlight == null) return;
+    try {
+      await inFlight;
+    } catch (_) {
+      // 启动失败已由启动调用方处理。
+    }
+  }
+
   /// 直播页重启入口：停旧起新并把新端口 URL 重新登记进
   /// 直播构成（构成快照沿用现有，频道缓存随构成替换清空）。
   /// 成功返回 true；无服务记录（冷启动恢复未完成）返回
   /// false，调用方走全链换源重建。
   Future<bool> restartCurrent() async {
+    // R76：有启动进行中先等它落定再读记录/停服，避免
+    // stop 掉正在启动的服务、随后 start 又复用其结果。
+    await _awaitStartSettled();
     if (_entryId.isEmpty || _path.isEmpty || _shape == null) {
       return false;
     }
@@ -500,6 +817,11 @@ class PythonServiceSource extends ChangeNotifier {
   /// 删除条目时彻底忘记服务记录（停服 + 清 entry/path，
   /// 之后直播页不再对已删源尝试重启）。
   Future<void> forget(String entryId) async {
+    // R76：该条目正在启动时记录已被清空，先等启动落定
+    // 再判定/停服，否则启动完成会留下一个已删源的服务。
+    if (_startInFlightEntryId == entryId) {
+      await _awaitStartSettled();
+    }
     if (_entryId != entryId) return;
     await stop(reason: '删除源');
     _entryId = '';

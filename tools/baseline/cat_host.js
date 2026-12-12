@@ -167,7 +167,15 @@ function load(id, dir) {
   return ready;
 }
 
-http.createServer((req, res) => {
+// R76：宿主保活。NodeMobile 引擎一旦退出，同进程重启不受
+// 官方支持（Dart 侧自愈只能尽力），故宿主绝不能因事件循环
+// 空转退出：常驻一个 ref'd 定时器兜底。控制口 listen 出错/
+// 被关闭时自动重监听——旧版无 error 处理，listen 失败被
+// uncaughtException 吞掉后进程活着但控制口永久消失，App 侧
+// 每次 /load 都连接被拒且无从恢复（真机 16:30 三连失败形态）。
+setInterval(() => {}, 2147483647);
+
+const controlServer = http.createServer((req, res) => {
   const send = (code, body) => {
     res.writeHead(code, { 'content-type': 'application/json' });
     res.end(JSON.stringify(body));
@@ -194,4 +202,38 @@ http.createServer((req, res) => {
       send(500, { error: String((e && e.message) || e) });
     }
   });
-}).listen(Number(controlPort), '127.0.0.1', () => console.log('cat host ready on ' + controlPort));
+});
+
+let controlListening = false;
+let controlRelistenTimer = null;
+function listenControl() {
+  if (controlListening) return;
+  try {
+    controlServer.listen(Number(controlPort), '127.0.0.1');
+  } catch (e) {
+    console.error('[cat_host] control listen throw', e && e.stack || e);
+    scheduleControlRelisten();
+  }
+}
+function scheduleControlRelisten() {
+  if (controlRelistenTimer) return;
+  controlRelistenTimer = setTimeout(() => {
+    controlRelistenTimer = null;
+    listenControl();
+  }, 1000);
+}
+controlServer.on('listening', () => {
+  controlListening = true;
+  console.log('cat host ready on ' + controlPort);
+});
+controlServer.on('error', (e) => {
+  controlListening = false;
+  console.error('[cat_host] control server error, relisten in 1s', e && e.stack || e);
+  scheduleControlRelisten();
+});
+controlServer.on('close', () => {
+  controlListening = false;
+  console.error('[cat_host] control server closed, relisten in 1s');
+  scheduleControlRelisten();
+});
+listenControl();

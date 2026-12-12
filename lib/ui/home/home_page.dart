@@ -62,7 +62,7 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R75';
+const String kDiagVersion = 'v64-R76';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -584,10 +584,10 @@ class _HomePageState extends State<HomePage> {
   /// R68 两枚都接本弹是错的，见包内 R69-修改说明.md）。弹层壳与
   /// 既有「切换资源」同款（0.72 屏高毛玻璃、顶部圆角 20），hero
   /// 仍露在弹层上方。首页源行点按走既有 [_switchSource]；站点行
-  /// 点按进搜索页（站内选站，见 _PlatformSheet 注释——搜索页无
-  /// 初始站点入参，单站直达需另行改 search_page.dart，不在本轮
-  /// 文件内）。R72 例外：底弹里常驻「配置中心」行与源内配置站点行
-  /// 点按开 ConfigPage（源自带配置页），不进空搜索页。
+  /// 点按按形态路由（R76，见 onSelectSite：直播站进直播页、
+  /// 配置站开 ConfigPage、普通/音乐站进该站作用域搜索）。
+  /// R72：底弹里常驻「配置中心」行点按开 ConfigPage
+  /// （源自带配置页），不进空搜索页。
   void _showPlatformSheet(BuildContext context) {
     final homeSource = _model.source;
     AppLogger.instance.info(
@@ -629,12 +629,36 @@ class _HomePageState extends State<HomePage> {
             },
             onSelectSite: (site) {
               Navigator.pop(sheetCtx);
+              // R76：按站点形态路由（判定见 Site.kind，只用源
+              // 自带标记）。顺序要紧：直播/音乐站在配置判定之前
+              // ——isConfigSite 把 searchable=0 一律当配置站，
+              // 浏览型直播/音乐站若 searchable=0 会被误送配置页。
+              // 真机日志实证（R75）：豆儿源 lives=0，「直」直播与
+              // Apple Music 都是 sites[] 里的普通 JS 蜘蛛站，旧版
+              // 点站一律进通用搜索页，与点的站无关，用户原话
+              // 「没有匹配，这个都是源自带的，你还没有适配」。
+              if (site.isLiveSite) {
+                AppLogger.instance.info(
+                  '[stage=home-platform-live-site] siteKey=${site.key} '
+                  'searchable=${site.searchable} type=${site.typeText}',
+                  screen: '首页',
+                  operation: 'home-platform-sheet',
+                );
+                Navigator.of(context).push(MaterialPageRoute<void>(
+                  builder: (_) => LivePage(
+                    store: widget.store,
+                    spiderSite: site,
+                  ),
+                ));
+                return;
+              }
               // R72：源内「配置」站（searchable=0 或名叫「配置 [设置]」/
               // 「配置中心」，见 ConfigPage.isConfigSite）点按开 ConfigPage
               // （源自带配置页），不进空搜索页（搜索池本就剔除它们，
               // 进搜索必空；用户视频 our-config.mp4 的问题）。
-              // 其它站点仍进搜索页（既有行为）。
-              if (ConfigPage.isConfigSite(site)) {
+              // R76：音乐站豁免——searchable=0 的音乐站也要进
+              // 作用域搜索（强制入池），不被配置判定截走。
+              if (!site.isMusicSite && ConfigPage.isConfigSite(site)) {
                 AppLogger.instance.info(
                   '[stage=home-platform-config-site] siteKey=${site.key}',
                   screen: '首页',
@@ -645,10 +669,21 @@ class _HomePageState extends State<HomePage> {
                 ));
                 return;
               }
-              // 与底栏搜索按钮同一写法：结果点按进详情。
+              // R76：普通站与音乐站进该站作用域搜索（左栏预选
+              // 该站、该站强制入池；音乐站结果走既有详情→播放
+              // 链，音频直链由现有播放器播）。结果点按进详情，
+              // 与底栏搜索按钮同一写法。
+              AppLogger.instance.info(
+                '[stage=home-platform-site-search] siteKey=${site.key} '
+                'kind=${site.kind.name} searchable=${site.searchable} '
+                'type=${site.typeText}',
+                screen: '首页',
+                operation: 'home-platform-sheet',
+              );
               Navigator.of(context).push(MaterialPageRoute<void>(
                 builder: (_) => SearchPage(
                   store: widget.store,
+                  initialSiteKey: site.key,
                   onTapItem: (VideoItem item) {
                     Navigator.of(context).push(MaterialPageRoute<void>(
                       builder: (_) => VideoDetailPage(
@@ -1012,14 +1047,15 @@ class _HomePageState extends State<HomePage> {
 /// - ✓ 只打在当前首页数据源行：CatFlix 没有「当前激活站点」
 ///   这一状态（站点只是搜索池，见 Store.sites），不在站点行
 ///   伪造激活态。点 TMDB/豆瓣行走既有 _switchSource 全链。
-/// - 站点行点按进搜索页（站内左栏即本站点清单，点站名可筛
-///   该站结果）：SearchPage 无初始站点入参（_selectedKey 内部
-///   态默认 'all'），点站后不能一步直达单站筛选——这是缺口，
-///   不是本弹层能修的：需给 SearchPage 加 initialSiteKey，
-///   改 search_page.dart，不在本轮文件范围内，需另行授权。
-///   不拿「已切到该站」假装直达。
+/// - 站点行点按按形态路由（R76，判定见 Site.kind）：直播站
+///   进直播页拉频道（蜘蛛 home/category），普通/音乐站进
+///   该站作用域搜索（SearchPage.initialSiteKey，左栏预选
+///   该站、该站强制入池），不再落到与点的站无关的通用
+///   搜索页（R75 真机视频/日志实证的旧行为）。
 /// - 例外（R72）：配置站不进搜索页——ConfigPage.isConfigSite
-///   命中的站点行点按开 ConfigPage（源自带配置页）。
+///   命中的站点行点按开 ConfigPage（源自带配置页）；直播/
+///   音乐判定在配置判定之前，searchable=0 的浏览型直播/
+///   音乐站不被误送配置页。
 /// - 无站点时行内明示原因（HTML 源：无站点清单；其余：未部署），
 ///   不留白、不编造站点。
 /// R70：列表/九宫格切换（视频1 f040：标题栏 ▦ 图标粉底激活态，
@@ -1056,7 +1092,7 @@ class _PlatformSheet extends StatefulWidget {
   /// 不是 App 自己设计的配置中心）。
   final VoidCallback onOpenConfig;
 
-  /// 站点行点按：进搜索页（站内选站，缺口见本文件头注释）。
+  /// 站点行点按：按形态路由（R76，见 onSelectSite 实现）。
   final void Function(Site site) onSelectSite;
 
   @override

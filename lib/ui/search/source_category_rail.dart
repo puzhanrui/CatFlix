@@ -4,7 +4,15 @@ import '../../core/models/site.dart';
 
 /// 左侧站点分类栏（对齐 MiraPlay 帧30/37）：「全部（N/M）」置顶蓝色高亮横条 +
 /// 每个源名带橙色数字角标；R27 起 116pt 宽、选中整条实心蓝填充白字。
-class SourceCategoryRail extends StatelessWidget {
+///
+/// R76：改 Stateful 只为初始滚动定位——平台表点站进来时左栏
+/// 预选该站，站点可能在清单末尾（如 62 站的最后一个），不滚
+/// 过去选中态在屏外，用户看不到自己在哪个站。初始偏移按
+/// 选中站下标 × 单行估高（padding 上下 12 + 12pt 字行 ≈38.5）
+/// 计算，超出可滚范围时 ListView 自行钳制；选中「全部」或
+/// 首站时偏移 0，与旧版一致。后续点选不自动滚动（用户手在
+/// 栏上，跳动反而碍事）。
+class SourceCategoryRail extends StatefulWidget {
   const SourceCategoryRail({
     super.key,
     required this.sites,
@@ -19,7 +27,34 @@ class SourceCategoryRail extends StatelessWidget {
   final void Function(String key) onSelect;
 
   @override
+  State<SourceCategoryRail> createState() => _SourceCategoryRailState();
+}
+
+class _SourceCategoryRailState extends State<SourceCategoryRail> {
+  late final ScrollController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    final index =
+        widget.sites.indexWhere((s) => s.key == widget.selectedKey);
+    // +1 为置顶「全部」行；选中行尽量落在可视区上部。
+    final offset = index <= 0 ? 0.0 : (index + 1) * 38.5 - 76;
+    _controller = ScrollController(initialScrollOffset: offset);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final sites = widget.sites;
+    final countsByKey = widget.countsByKey;
+    final selectedKey = widget.selectedKey;
+    final onSelect = widget.onSelect;
     // MiraPlay 帧30：N 为「有结果的源个数」（命中源数），非结果条数，保证 N<=M。
     final found = countsByKey.values.where((c) => c > 0).length;
     return SizedBox(
@@ -27,6 +62,7 @@ class SourceCategoryRail extends StatelessWidget {
       // 给右侧海报网格让出宽度（录屏对比实证）。
       width: 116,
       child: ListView.builder(
+        controller: _controller,
         // R38 问题 1：底部 padding 16（与右侧网格同口径），最大滚动时
         // 末行与 Home Indicator 之间留出可见黑隙；顶部不加（栏顶与网
         // 格顶对齐）。

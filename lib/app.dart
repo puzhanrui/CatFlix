@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'core/app_settings.dart';
 import 'core/app_toast.dart';
@@ -11,6 +12,21 @@ import 'engine/source_manager.dart';
 import 'ui/log/log_center_page.dart';
 import 'ui/shell/main_shell.dart';
 import 'widgets/theme.dart';
+
+/// R76：全 App 固定简体中文 locale。界面本就是中文，固定 locale
+/// 而非跟随系统，避免系统语言为英文时文本选择工具栏（复制/全选/
+/// 粘贴/剪切/删除等）与 Material/Cupertino 默认文案变回英文。
+/// 两个 MaterialApp（正常 / 启动诊断）共用同一组配置。
+const Locale _kAppLocale = Locale('zh', 'CN');
+
+const List<LocalizationsDelegate<dynamic>> _kLocalizationsDelegates =
+    <LocalizationsDelegate<dynamic>>[
+  GlobalMaterialLocalizations.delegate,
+  GlobalWidgetsLocalizations.delegate,
+  GlobalCupertinoLocalizations.delegate,
+];
+
+const List<Locale> _kSupportedLocales = <Locale>[_kAppLocale];
 
 /// 单个启动阶段的失败详情（由 main() 收集）。
 class BootFailure {
@@ -107,6 +123,10 @@ class _CatFlixAppState extends State<CatFlixApp> {
         return MaterialApp(
           title: 'CatFlix',
           debugShowCheckedModeBanner: false,
+          // R76：固定中文，文本选择工具栏等系统文案全中文。
+          locale: _kAppLocale,
+          localizationsDelegates: _kLocalizationsDelegates,
+          supportedLocales: _kSupportedLocales,
           // R41：根 messenger key，供页面在 dispose 时收掉残留提示药丸。
           scaffoldMessengerKey: rootMessengerKey,
           theme: AppTheme.light(),
@@ -152,6 +172,11 @@ class _CatFlixAppState extends State<CatFlixApp> {
     return MaterialApp(
       title: 'CatFlix 启动诊断',
       debugShowCheckedModeBanner: false,
+      // R76：与正常 App 同一中文 locale（本页 SelectableText 长按
+      // 复制菜单同样中文化）。
+      locale: _kAppLocale,
+      localizationsDelegates: _kLocalizationsDelegates,
+      supportedLocales: _kSupportedLocales,
       theme: AppTheme.dark(),
       home: BootErrorPage(
         report: widget.bootReport,

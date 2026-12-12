@@ -1,5 +1,26 @@
 import 'dart:convert';
 
+/// R76：源内站点的业务形态（平台表点站路由依据）。
+///
+/// cat/TVBox 配置里 sites[] 没有统一的「直播/音乐」类型枚举：
+/// type 多为数字（0/1 采集、3 蜘蛛），直播站/音乐站与普通点播站
+/// 同为 type=3 蜘蛛，区别只在蜘蛛实现的方法面（直播站 home/
+/// category 返回频道、音乐站返回专辑/曲目）与站名/key。个别配置
+/// 会把 type 写成字符串（如 "live"），[Site.typeText] 原样保留
+/// 供判定。判定只用源自己给的标记（type 原文/api 形态/站名/
+/// key），不写死任何具体源。
+enum SiteKind {
+  /// 普通点播站：点按进该站作用域搜索。
+  vod,
+
+  /// 直播类站：点按进直播页拉频道（m3u/txt 列表或蜘蛛分类）。
+  live,
+
+  /// 音乐类站（如 Apple Music）：点按进该站作用域搜索，
+  /// 结果走既有详情→播放链（音频直链由现有播放器播）。
+  music,
+}
+
 /// 站点（来自 /config -> video.sites[]，与 v63 NodeCatClient.Site 对齐）。
 class Site {
   /// 站点 key，用于 /spider/{key}/{type} 与 fallbackByKey 分组。
@@ -12,6 +33,11 @@ class Site {
   final int? searchable;
   /// 站点类型（数字串或字符串），透传。
   final int? type;
+
+  /// R76：type 字段原文（未做 int 解析）。数字 type 时与 [type]
+  /// 同值字符串；字符串 type（如 "live"）旧版 int.tryParse 后
+  /// 直接丢弃，直播/音乐判定无从依据，现原样保留。
+  final String typeText;
 
   /// R28：站点 ext 原始串（TVBox 配置格式：字符串或 JSON 对象）。
   /// PY/JS 蜘蛛的 init 参数，派发时原样透传给 runner.call 的 ext。
@@ -26,6 +52,7 @@ class Site {
     required this.api,
     this.searchable,
     this.type,
+    this.typeText = '',
     this.ext = '',
     this.jar = '',
   });
@@ -47,6 +74,78 @@ class Site {
   /// R28：类型角标文案（资源/站点列表展示用）。
   String get kindLabel => isPython ? 'PY' : 'JS';
 
+  /// R76：业务形态判定（见 [SiteKind]）。顺序：配置站名先排除
+  /// （「直播配置」类站仍是配置站，归 ConfigPage.isConfigSite
+  /// 管，本判定不抢）；再直播、后音乐。
+  ///
+  /// 直播命中任一：type 原文含 live；api 是 m3u/txt 频道列表
+  /// 地址（与 live_source.isLiveListUrl 同口径，此处内联判定
+  /// 避免模型层互相 import）；站名（去「X」角标后）含「直播」
+  /// 或「轮播」；key 含独立 live 词元。注意「立播」类站名不含
+  /// 「直播」二字，不误判；「「直」多多」的直是直连角标，
+  /// displayName 已剥角标，不误判。
+  ///
+  /// 音乐命中任一：type 原文含 music；站名含 music（不分大小
+  /// 写）或「音乐」；key 含独立 music 词元。只认 music/音乐，
+  /// 不认 apple——站名「苹果」是普通点播站，不误判。
+  SiteKind get kind {
+    final name = displayName.trim();
+    if (name.contains('配置')) return SiteKind.vod;
+    final typeLower = typeText.trim().toLowerCase();
+    final nameLower = name.toLowerCase();
+    final keyLower = key.trim().toLowerCase();
+    if (typeLower.contains('live') ||
+        _apiIsLiveList ||
+        name.contains('直播') ||
+        name.contains('轮播') ||
+        _hasWordToken(keyLower, 'live')) {
+      return SiteKind.live;
+    }
+    if (typeLower.contains('music') ||
+        nameLower.contains('music') ||
+        name.contains('音乐') ||
+        _hasWordToken(keyLower, 'music')) {
+      return SiteKind.music;
+    }
+    return SiteKind.vod;
+  }
+
+  bool get isLiveSite => kind == SiteKind.live;
+  bool get isMusicSite => kind == SiteKind.music;
+
+  /// api 是否 m3u/txt 频道列表地址（剥 query/fragment 后判后缀；
+  /// .m3u8 是单流清单不是频道列表，不在此列）。
+  bool get _apiIsLiveList {
+    var path = api.trim();
+    var end = path.length;
+    for (final sep in const ['?', '#']) {
+      final i = path.indexOf(sep);
+      if (i >= 0 && i < end) end = i;
+    }
+    final lower = path.substring(0, end).toLowerCase();
+    return lower.endsWith('.m3u') || lower.endsWith('.txt');
+  }
+
+  /// key 里是否含独立词元 [word]（前后为非字母或串边界），
+  /// 防 liverpool/musicbox 类 key 子串误判。
+  static bool _hasWordToken(String text, String word) {
+    var from = 0;
+    while (true) {
+      final i = text.indexOf(word, from);
+      if (i < 0) return false;
+      final beforeOk =
+          i == 0 || !_isAsciiLetter(text.codeUnitAt(i - 1));
+      final after = i + word.length;
+      final afterOk = after >= text.length ||
+          !_isAsciiLetter(text.codeUnitAt(after));
+      if (beforeOk && afterOk) return true;
+      from = i + 1;
+    }
+  }
+
+  static bool _isAsciiLetter(int code) =>
+      (code >= 0x61 && code <= 0x7a) || (code >= 0x41 && code <= 0x5a);
+
   /// VIP/聚合前缀角标（PRD S04）：从 name 中解析「直/盘/采/荐」前缀。
   /// 例：「「盘」多多」-> categoryPrefix="盘", displayName="多多"。
   String get categoryPrefix {
@@ -66,6 +165,8 @@ class Site {
       api: (json['api'] ?? '').toString(),
       searchable: json['searchable'] == null ? null : int.tryParse(json['searchable'].toString()),
       type: json['type'] == null ? null : int.tryParse(json['type'].toString()),
+      // R76：type 原文保留（字符串 type 如 "live" 不再被 int 解析丢弃）。
+      typeText: (json['type'] ?? '').toString(),
       // R28：ext 可能是字符串或 JSON 对象/数组，统一存原始串供蜘蛛 init 透传。
       ext: _extToString(json['ext']),
       jar: (json['jar'] ?? '').toString(),
@@ -87,7 +188,10 @@ class Site {
         'name': name,
         'api': api,
         'searchable': searchable,
-        'type': type,
+        // R76：type 原文优先回写（字符串 type 不丢）；无原文时
+        // 回写数字 type，与旧持久化格式兼容（老数据读回 typeText
+        // 为数字串，判定不受影响）。
+        'type': typeText.isNotEmpty ? typeText : type,
         if (ext.isNotEmpty) 'ext': ext,
         if (jar.isNotEmpty) 'jar': jar,
       };

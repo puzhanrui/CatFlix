@@ -94,6 +94,18 @@ class _ConfigPageState extends State<ConfigPage> {
       });
       return;
     }
+    // R76：探活前统一自愈——宿主/Worker 已死时先重启重载，
+    // 再重读 activePort（端口可能已变）；活着时只是毫秒级
+    // /ping。自愈失败仍继续探测，失败态文案照旧呈现。护栏：
+    // 仅当 Store 当前源就是 manager 的 JS 源时才自愈，避免
+    // PY 源为当前源时重载快照把 Store 翻回旧 JS 源。
+    if (AppRuntime.instance.store.activeSourceId ==
+        AppRuntime.instance.manager.activeId) {
+      await AppRuntime.instance.manager
+          .healActiveWorker(reason: 'config-page');
+      if (!mounted) return;
+      _port = AppRuntime.instance.manager.activePort;
+    }
     // 探测 /website → /，取第一个 HTML 配置页；端口来自 /load 返回值。
     final probe = await _probe.detectConfigPath(_port);
     if (!mounted) return;

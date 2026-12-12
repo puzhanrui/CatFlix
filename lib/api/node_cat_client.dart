@@ -7,6 +7,7 @@ import '../core/logging/app_logger.dart';
 import '../core/models/play_result.dart';
 import '../core/models/site.dart';
 import '../core/models/video_item.dart';
+import '../engine/node_host_client.dart';
 import '../engine/source_manager.dart';
 import 'python_spider_client.dart';
 
@@ -134,6 +135,41 @@ class VideoDetailInfo {
   bool get hasResources => resources.isNotEmpty;
 }
 
+/// R76：蜘蛛首页的一个分类（home 返回的 class[] 一项）。
+class SiteClass {
+  const SiteClass({required this.typeId, required this.typeName});
+
+  /// 分类 id（category 的 tid 入参，原样回传蜘蛛）。
+  final String typeId;
+
+  /// 分类名（直播站多为频道分组名，音乐站多为榜单/歌单名）。
+  final String typeName;
+}
+
+/// R76：蜘蛛 home 解析结果（分类 + 首页推荐列表，两者可任一为空）。
+class SiteHomeResult {
+  const SiteHomeResult({
+    this.classes = const <SiteClass>[],
+    this.list = const <VideoItem>[],
+  });
+
+  final List<SiteClass> classes;
+  final List<VideoItem> list;
+}
+
+/// R76：蜘蛛 category 解析结果（一页条目 + 分页信息）。
+class SiteCategoryResult {
+  const SiteCategoryResult({
+    this.list = const <VideoItem>[],
+    this.page = 1,
+    this.pageCount = 1,
+  });
+
+  final List<VideoItem> list;
+  final int page;
+  final int pageCount;
+}
+
 /// 猫源业务客户端（N01-S08 数据入口）。
 ///
 /// 所有请求 URL 都基于 SourceManager.activePort（动态端口唯一真相源），
@@ -158,11 +194,52 @@ class NodeCatClient {
     return 'http://${AppConfig.loopbackHost}:$port';
   }
 
+  /// R76：业务请求自愈包装。连接被拒（宿主/Worker 已死）→
+  /// SourceManager.healActiveWorker 重启宿主并重载 active 源
+  /// → 重发一次（send 闭包每次重算 URI，自动用上新端口）。
+  /// 绝对 api 站（额外 Worker 子集站）不走此自愈：其 Worker
+  /// 不归 active 重载管，healable=false 时原样抛错。
+  Future<http.Response> _sendWithHeal(
+    Future<http.Response> Function() send, {
+    required bool healable,
+    required String context,
+  }) async {
+    try {
+      return await send();
+    } catch (e) {
+      if (!healable || !NodeHostClient.isHostDownError(e)) rethrow;
+      AppLogger.instance.warn(
+        '业务请求连接被拒[stage=node-host-business-refused] '
+        'context=$context error=$e',
+        screen: '蜘蛛',
+        operation: 'hostHeal',
+      );
+      final healed = await manager.healActiveWorker(reason: context);
+      if (!healed) {
+        throw HttpFailure(
+          '源引擎已停止且自动恢复失败，请完全关闭 App 后重新打开（原始错误：$e）',
+        );
+      }
+      final resp = await send();
+      AppLogger.instance.info(
+        '业务请求自愈重试[stage=node-host-business-retry] '
+        'context=$context status=${resp.statusCode} port=${manager.activePort}',
+        screen: '蜘蛛',
+        operation: 'hostHeal',
+      );
+      return resp;
+    }
+  }
+
   /// GET /config -> video.sites[]（全量，含 searchable=0）。
   Future<List<Site>> fetchAllSites({bool filterSearchable = false}) async {
-    final resp = await _client
-        .get(Uri.parse('$_base/config'))
-        .timeout(AppConfig.detailTimeout);
+    final resp = await _sendWithHeal(
+      () => _client
+          .get(Uri.parse('$_base/config'))
+          .timeout(AppConfig.detailTimeout),
+      healable: true,
+      context: 'fetchAllSites',
+    );
     if (resp.statusCode != 200) return const [];
     final body = jsonDecode(resp.body) as Map<String, dynamic>;
     final video = body['video'];
@@ -194,13 +271,21 @@ class NodeCatClient {
     Map<String, dynamic> body, {
     Duration? timeout,
   }) async {
-    final resp = await _client
-        .post(
-          _spiderUri(site, method),
-          headers: {'content-type': 'application/json; charset=utf-8'},
-          body: jsonEncode(body),
-        )
-        .timeout(timeout ?? AppConfig.detailTimeout);
+    // R76：search/detail/play/home/category 全经此统一入口，
+    // 连接被拒统一走宿主自愈重试（绝对 api 子集站除外）。
+    final healable =
+        !site.api.startsWith('http://') && !site.api.startsWith('https://');
+    final resp = await _sendWithHeal(
+      () => _client
+          .post(
+            _spiderUri(site, method),
+            headers: {'content-type': 'application/json; charset=utf-8'},
+            body: jsonEncode(body),
+          )
+          .timeout(timeout ?? AppConfig.detailTimeout),
+      healable: healable,
+      context: 'spider-$method',
+    );
     if (resp.statusCode != 200) {
       // R42：只提取响应 JSON 的 message/msg/error 摘要（脱敏截断），
       // 让 401/500 能区分需登录/cookie 失效/蜘蛛崩溃；不记录整包
@@ -276,6 +361,132 @@ class NodeCatClient {
         .map((m) => VideoItem.fromJson(m))
         .where((it) => it.title.isNotEmpty)
         .toList();
+  }
+
+  /// R76：蜘蛛首页：POST /spider/{key}/{type}/home {filter}。
+  ///
+  /// 此前 CatFlix 只调 search/detail/play，从不调 home/category——
+  /// 浏览型蜘蛛（源自带「直播」站的频道分组、「Apple Music」站的
+  /// 榜单/歌单）因此没有任何入口，平台表点站只能落到通用搜索。
+  /// 返回 {class:[{type_id,type_name}], list:[vod...]} 为主流
+  /// 形态，解析宽容兼容 id/name、tid/title 字段别名。每次调用
+  /// 记一条形态摘要日志（只记顶层键/计数/首条键名，不记内容），
+  /// 真机一轮即可定性该站真实返回形态。
+  Future<SiteHomeResult> home(Site site) async {
+    final dynamic data;
+    if (site.isPython) {
+      data = await _python.home(site);
+    } else {
+      data = await post(site, 'home', {'filter': true},
+          timeout: AppConfig.searchTimeout);
+    }
+    AppLogger.instance.info(
+      '蜘蛛 home 形态[stage=spider-home] siteKey=${site.key} '
+      'kind=${site.kind.name} ${_shapeSummary(data)}',
+      screen: '蜘蛛',
+      operation: 'home',
+    );
+    return parseHome(site, data);
+  }
+
+  /// R76：蜘蛛分类列表：POST /spider/{key}/{type}/category。
+  /// body 超集携带 id/tid/page/filter/extend（各版本蜘蛛读的
+  /// 字段不一，与 search 的 kw/wd/key 超集同一口径）。
+  Future<SiteCategoryResult> category(Site site, String tid,
+      {int page = 1}) async {
+    final dynamic data;
+    if (site.isPython) {
+      data = await _python.category(site, tid, page: '$page');
+    } else {
+      data = await post(
+          site,
+          'category',
+          {
+            'id': tid,
+            'tid': tid,
+            'page': page,
+            'filter': true,
+            'extend': <String, dynamic>{},
+          },
+          timeout: AppConfig.searchTimeout);
+    }
+    AppLogger.instance.info(
+      '蜘蛛 category 形态[stage=spider-category] siteKey=${site.key} '
+      'kind=${site.kind.name} page=$page ${_shapeSummary(data)}',
+      screen: '蜘蛛',
+      operation: 'category',
+    );
+    return parseCategory(site, data, page: page);
+  }
+
+  /// R76：响应形态摘要（结构定性用）：顶层键名、class/list 计数、
+  /// 首条 list/class 的键名。只记结构，绝不记条目内容/URL/凭据。
+  static String _shapeSummary(dynamic data) {
+    if (data is! Map) return 'shape=${data.runtimeType}';
+    final topKeys = data.keys.map((k) => k.toString()).join(',');
+    String countAndKeys(String field) {
+      final raw = data[field];
+      if (raw is! List) return '$field=${raw == null ? 'absent' : raw.runtimeType}';
+      var firstKeys = '';
+      for (final item in raw) {
+        if (item is Map) {
+          firstKeys = item.keys.map((k) => k.toString()).join(',');
+          break;
+        }
+      }
+      return '$field=${raw.length} firstKeys=[$firstKeys]';
+    }
+
+    return 'topKeys=[$topKeys] ${countAndKeys('class')} '
+        '${countAndKeys('list')}';
+  }
+
+  /// R76：home JSON -> 分类 + 首页列表。条目预填 siteKey/角标，
+  /// 调用方（直播页/详情）可直接按本站条目走 detail→play。
+  static SiteHomeResult parseHome(Site site, dynamic data) {
+    if (data is! Map) return const SiteHomeResult();
+    final classes = <SiteClass>[];
+    final rawClass = data['class'];
+    if (rawClass is List) {
+      for (final item in rawClass) {
+        if (item is! Map) continue;
+        final id =
+            (item['type_id'] ?? item['id'] ?? item['tid'] ?? '').toString();
+        final name = (item['type_name'] ?? item['name'] ?? item['title'] ?? '')
+            .toString()
+            .trim();
+        if (id.isEmpty || name.isEmpty) continue;
+        classes.add(SiteClass(typeId: id, typeName: name));
+      }
+    }
+    return SiteHomeResult(
+      classes: List<SiteClass>.unmodifiable(classes),
+      list: _parseVodList(site, data['list']),
+    );
+  }
+
+  /// R76：category JSON -> 一页条目 + 分页（page/pagecount 宽容
+  /// 解析，缺失按单页处理，不编造总页数）。
+  static SiteCategoryResult parseCategory(Site site, dynamic data,
+      {int page = 1}) {
+    if (data is! Map) return SiteCategoryResult(page: page);
+    int parseInt(dynamic raw, int fallback) =>
+        int.tryParse((raw ?? '').toString()) ?? fallback;
+    return SiteCategoryResult(
+      list: _parseVodList(site, data['list']),
+      page: parseInt(data['page'], page),
+      pageCount: parseInt(data['pagecount'] ?? data['pageCount'], page),
+    );
+  }
+
+  static List<VideoItem> _parseVodList(Site site, dynamic raw) {
+    if (raw is! List) return const <VideoItem>[];
+    return raw
+        .whereType<Map<String, dynamic>>()
+        .map((m) => VideoItem.fromJson(m,
+            siteKey: site.key, categoryPrefix: site.categoryPrefix))
+        .where((it) => it.title.isNotEmpty)
+        .toList(growable: false);
   }
 
   /// 详情：POST /spider/{key}/{type}/detail {id}。

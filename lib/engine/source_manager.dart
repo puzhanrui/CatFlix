@@ -6,6 +6,7 @@ import '../core/config/app_config.dart';
 import '../core/logging/app_logger.dart';
 import '../core/models/live_source.dart';
 import '../core/models/site.dart';
+import '../core/result.dart';
 import 'node_host_client.dart';
 import 'source_probe.dart';
 
@@ -98,13 +99,22 @@ class SourceManager {
   bool _swapping = false;
   bool get isSwapping => _swapping;
 
-  Future<SwapResult> _enqueueSwap(Future<SwapResult> Function() action) {
+  Future<SwapResult> _enqueueSwap(Future<SwapResult> Function() action) =>
+      _enqueueSerial<SwapResult>(action, markSwapping: true);
+
+  /// R76：串行链泛化——换源事务与宿主自愈重载共用同一条链，
+  /// 杜绝「自愈重载旧源」与「换新源」并发交错。链内动作绝不能
+  /// 再 _enqueueSerial 等自己（死锁）；链内自愈走内部直调版本。
+  Future<T> _enqueueSerial<T>(
+    Future<T> Function() action, {
+    bool markSwapping = false,
+  }) {
     final result = _swapChain.then((_) async {
-      _swapping = true;
+      if (markSwapping) _swapping = true;
       try {
         return await action();
       } finally {
-        _swapping = false;
+        if (markSwapping) _swapping = false;
       }
     });
     // 无论成功失败都让链继续，避免一次失败卡死后续换源。
@@ -114,21 +124,57 @@ class SourceManager {
 
   bool _started = false;
 
+  /// R76：宿主启动参数留存，宿主死亡后走同一启动链重启。
+  /// token 必须复用首启的值：若旧宿主其实还活着（探活假阴性），
+  /// 换新 token 会让 /ping 恒 403、把活宿主误判成死宿主。
+  String _hostJsPath = '';
+  String _token = '';
+
+  /// R76：当前 active Worker 是否确认活着。宿主死亡/重启后置
+  /// false——此时 activePort 是死端口，换源 no-op 与业务请求
+  /// 都必须先重载，不能假装当前源还在服务。
+  bool _activeWorkerAlive = false;
+
+  /// R76：active 源字节留存（自愈重载用）。只留当前一份，
+  /// 换源成功时替换；宿主重启后无需重新下载即可重载。
+  Uint8List? _activeBytes;
+  Uint8List? _activeConfigBytes;
+
+  /// R76：首启/重启单飞。并发 ensureStarted/换源/业务自愈
+  /// 合并到同一个 Future，绝不双开宿主。
+  Future<bool>? _startFuture;
+  Future<bool>? _restartFuture;
+  int _restartCount = 0;
+
   /// 冷启动：dlopen NodeMobile + 轮询 /ping。首屏零 Node（H05）由 UI 控制何时调用。
+  /// R76：已启动不再无条件返回 true——先探活，宿主已死则走
+  /// 重启自愈（旧版 _started 一次性闩锁，宿主死后每次换源都
+  /// 在 /load 连接被拒且永不恢复，真机 16:30 三连失败即此）。
   Future<bool> ensureStarted({
     required String tmpDir,
     required String hostJsPath,
-  }) async {
-    if (_started) return true;
+  }) {
     _tmpDir = tmpDir;
-    // token 进程内随机，写入配置供 HTTP 客户端使用。
-    final token = _makeToken();
-    _host.token = token;
+    _hostJsPath = hostJsPath;
+    if (_started) return ensureHostAlive(reason: 'ensureStarted');
+    final pending = _startFuture;
+    if (pending != null) return pending;
+    late final Future<bool> fut;
+    fut = _startHostFirst().whenComplete(() {
+      if (identical(_startFuture, fut)) _startFuture = null;
+    });
+    _startFuture = fut;
+    return fut;
+  }
+
+  Future<bool> _startHostFirst() async {
+    if (_token.isEmpty) _token = _makeToken();
+    _host.token = _token;
     final ok = await _bridge.engineStart(
       controlPort: AppConfig.controlPort,
-      token: token,
-      tmpDir: tmpDir,
-      hostJsPath: hostJsPath,
+      token: _token,
+      tmpDir: _tmpDir,
+      hostJsPath: _hostJsPath,
     );
     if (!ok) {
       AppLogger.instance.error('Node 引擎启动失败', screen: '源管理', operation: 'engineStart');
@@ -140,6 +186,248 @@ class SourceManager {
       AppLogger.instance.error('宿主 /ping 未就绪', screen: '源管理', operation: 'ping');
     }
     return alive;
+  }
+
+  /// R76：宿主存活保证（统一自愈入口）。未首启返回 false 不
+  /// 擅自拉起 Node（首屏零 Node 约束）；已启动先 /ping 复检，
+  /// 不通才重启。换源前（EngineBootstrap.ensureReady）与业务
+  /// 请求失败后都走这里，重启单飞合并。
+  Future<bool> ensureHostAlive({required String reason}) async {
+    if (!_started) {
+      // 从未首启（无留存参数）不擅自拉起；首启过但重启失败
+      // 时允许再次尝试重启，否则一次失败后换源被永久挡在
+      // ensureReady 门外、连 /load 自愈都走不到。
+      if (_hostJsPath.isEmpty) return false;
+      return _restartHost(reason);
+    }
+    // 3s 轮询确认：宿主事件循环被源同步 JS 短暂占满时 /ping
+    // 会迟到，单次探活假阴性只会多一次无害重载，但仍尽量避免。
+    final alive = await _host.ping(
+      totalTimeout: const Duration(seconds: 3),
+      interval: const Duration(milliseconds: 500),
+    );
+    if (alive) return true;
+    AppLogger.instance.warn(
+      'Node 宿主 /ping 不通[stage=node-host-dead] reason=$reason，尝试重启',
+      screen: '源管理',
+      operation: 'hostHeal',
+    );
+    return _restartHost(reason);
+  }
+
+  /// R76：重启 Node 宿主（单飞合并并发请求）。
+  Future<bool> _restartHost(String reason) {
+    final pending = _restartFuture;
+    if (pending != null) return pending;
+    late final Future<bool> fut;
+    fut = _restartHostInternal(reason).whenComplete(() {
+      if (identical(_restartFuture, fut)) _restartFuture = null;
+    });
+    _restartFuture = fut;
+    return fut;
+  }
+
+  Future<bool> _restartHostInternal(String reason) async {
+    _started = false;
+    _activeWorkerAlive = false;
+    _host.clearWorkers();
+    _restartCount++;
+    AppLogger.instance.warn(
+      'Node 宿主重启开始[stage=node-host-restart] reason=$reason '
+      'attempt=$_restartCount port=${AppConfig.controlPort}',
+      screen: '源管理',
+      operation: 'hostHeal',
+    );
+    if (_tmpDir.isEmpty || _hostJsPath.isEmpty) {
+      AppLogger.instance.error(
+        'Node 宿主重启失败[stage=node-host-restart-fail] 启动参数未留存',
+        screen: '源管理',
+        operation: 'hostHeal',
+      );
+      return false;
+    }
+    if (_token.isEmpty) _token = _makeToken();
+    _host.token = _token;
+    final ok = await _bridge.engineStart(
+      controlPort: AppConfig.controlPort,
+      token: _token,
+      tmpDir: _tmpDir,
+      hostJsPath: _hostJsPath,
+    );
+    if (!ok) {
+      AppLogger.instance.error(
+        'Node 宿主重启失败[stage=node-host-restart-fail] engineStart 未受理',
+        screen: '源管理',
+        operation: 'hostHeal',
+      );
+      return false;
+    }
+    final alive = await _host.ping();
+    _started = alive;
+    if (alive) {
+      AppLogger.instance.info(
+        'Node 宿主重启成功[stage=node-host-restart-ok] attempt=$_restartCount',
+        screen: '源管理',
+        operation: 'hostHeal',
+      );
+    } else {
+      // NodeMobile 官方注明引擎退出后同进程重启不受支持；若
+      // node_start 已返回，这里 /ping 仍不通即属该情形，只能
+      // 请用户完全关闭 App 重开——文案与日志都如实说明。
+      AppLogger.instance.error(
+        'Node 宿主重启后 /ping 仍不通[stage=node-host-restart-fail] '
+        'attempt=$_restartCount（引擎可能已退出，同进程重启不受支持，'
+        '需完全关闭 App 后重新打开）',
+        screen: '源管理',
+        operation: 'hostHeal',
+      );
+    }
+    return alive;
+  }
+
+  /// R76：/load 自愈包装。连接被拒（宿主已死）→ /ping 确认 →
+  /// 重启宿主 → 重试一次 /load；源自身 /load 500 不触发重启
+  /// （那是源的问题，重启宿主无用且会误杀当前源）。
+  /// 只能在串行链内或无并发换源时调用（换源/额外 Worker 部署
+  /// 都满足）；重启本身单飞。
+  Future<Result<int>> _loadWithHeal(
+    String id,
+    String dir, {
+    required String context,
+  }) async {
+    var loaded = await _host.load(id, dir);
+    if (!loaded.isFail || !_host.lastLoadHostDown) return loaded;
+    final firstError = loaded.error ?? 'load fail';
+    AppLogger.instance.warn(
+      '/load 连接被拒[stage=node-host-load-refused] context=$context '
+      'id=$id error=$firstError',
+      screen: '源管理',
+      operation: 'hostHeal',
+    );
+    // /ping 还通说明只是瞬时抖动（控制口在、单请求被重置），
+    // 不重启宿主，直接重试一次。
+    if (await _host.pingOnce(timeout: const Duration(seconds: 1))) {
+      loaded = await _host.load(id, dir);
+      AppLogger.instance.info(
+        '/load 瞬时失败重试[stage=node-host-retry] context=$context '
+        'ok=${!loaded.isFail} port=${loaded.valueOr(0)} '
+        'error=${loaded.error ?? ''}',
+        screen: '源管理',
+        operation: 'hostHeal',
+      );
+      return loaded;
+    }
+    final restarted = await _restartHost('load-refused:$context');
+    if (!restarted) {
+      return Result<int>.fail(
+        'Node 宿主已停止且自动重启失败，请完全关闭 App 后重新打开再换源'
+        '（原始错误：$firstError）',
+      );
+    }
+    loaded = await _host.load(id, dir);
+    AppLogger.instance.info(
+      '宿主重启后 /load 重试[stage=node-host-retry] context=$context '
+      'ok=${!loaded.isFail} port=${loaded.valueOr(0)} '
+      'error=${loaded.error ?? ''}',
+      screen: '源管理',
+      operation: 'hostHeal',
+    );
+    if (loaded.isFail && _host.lastLoadHostDown) {
+      return Result<int>.fail(
+        'Node 宿主重启后仍无法连接，请完全关闭 App 后重新打开再换源'
+        '（原始错误：${loaded.error}）',
+      );
+    }
+    return loaded;
+  }
+
+  /// R76：业务路径自愈（搜索/详情/播放解析等连接被拒时调用）：
+  /// 重启宿主并用留存字节重载当前 active 源，更新 activePort
+  /// 后发快照，调用方重试一次原请求。排入换源串行链，与换源
+  /// 事务互斥；宿主与 Worker 都活着时快速返回 true 不做事。
+  Future<bool> healActiveWorker({required String reason}) {
+    return _enqueueSerial<bool>(() => _healActiveWorkerInternal(reason));
+  }
+
+  Future<bool> _healActiveWorkerInternal(String reason) async {
+    if (_activeId.isEmpty) return false;
+    if (!_started && _hostJsPath.isEmpty) return false;
+    if (_started && _activeWorkerAlive && await _host.pingOnce()) return true;
+    AppLogger.instance.warn(
+      'active Worker 自愈开始[stage=node-host-heal] reason=$reason '
+      'activeId=$_activeId oldPort=$_activePort',
+      screen: '源管理',
+      operation: 'hostHeal',
+    );
+    if (!await _restartHost('heal-active:$reason')) return false;
+    final bytes = _activeBytes;
+    if (bytes == null) {
+      AppLogger.instance.error(
+        'active Worker 自愈失败[stage=node-host-heal-fail] '
+        '无留存源字节，请手动重新换源',
+        screen: '源管理',
+        operation: 'hostHeal',
+      );
+      return false;
+    }
+    final dir = await _bridge.deploySource(
+      _activeId,
+      bytes,
+      configBytes: _activeConfigBytes,
+      tmpDir: _tmpDir,
+    );
+    if (dir == null || dir.isEmpty) {
+      AppLogger.instance.error(
+        'active Worker 自愈失败[stage=node-host-heal-fail] deploy 失败',
+        screen: '源管理',
+        operation: 'hostHeal',
+      );
+      return false;
+    }
+    final loaded = await _host.load(_activeId, dir);
+    if (loaded.isFail) {
+      AppLogger.instance.error(
+        'active Worker 自愈失败[stage=node-host-heal-fail] '
+        '重载 /load 失败：${loaded.error}',
+        screen: '源管理',
+        operation: 'hostHeal',
+      );
+      return false;
+    }
+    final newPort = loaded.valueOr(0);
+    final diagnosis = await _probe.configReady(newPort);
+    if (!diagnosis.ready) {
+      await _host.unload(_activeId);
+      AppLogger.instance.error(
+        'active Worker 自愈失败[stage=node-host-heal-fail] '
+        '重载验活失败 port=$newPort ${diagnosis.logDetail}',
+        screen: '源管理',
+        operation: 'hostHeal',
+      );
+      return false;
+    }
+    _activePort = newPort;
+    if (diagnosis.sites.isNotEmpty) {
+      _sites = diagnosis.sites.map(Site.fromJson).toList(growable: false);
+      _liveExtract = diagnosis.liveExtract;
+    }
+    _activeWorkerAlive = true;
+    _generation++;
+    _changed.add(SourceSnapshot(
+      activeId: _activeId,
+      activePort: _activePort,
+      sites: _sites,
+      generation: _generation,
+      liveExtract: _liveExtract,
+    ));
+    unawaited(_probe.detectConfigPath(newPort));
+    AppLogger.instance.info(
+      'active Worker 自愈成功[stage=node-host-heal-ok] '
+      'activeId=$_activeId port=$newPort sites=${_sites.length}',
+      screen: '源管理',
+      operation: 'hostHeal',
+    );
+    return true;
   }
 
   /// 首次加载（无旧源）：deploy → /load → 验活 → 提交。
@@ -170,7 +458,17 @@ class SourceManager {
     // 返回 ok 却不发 onSourceChanged，Store 里仍是 PY 的单站点清单，
     // 与订阅侧「当前使用」标记分叉。重发快照让 Store 回同步到本
     // 管理器持有的真实站点清单。
-    if (!isFirst && id == oldId && _activePort > 0) {
+    // R76：no-op 前提是 active Worker 确认活着。宿主死过/
+    // 重启过时 _activePort 是死端口，必须走完整 deploy/load
+    // 重载同一源，不能重发快照假装成功。
+    if (!isFirst && id == oldId && _activePort > 0 && !_activeWorkerAlive) {
+      AppLogger.instance.warn(
+        '换源同源重载[stage=node-host-reload-same] id=$id '
+        'active Worker 已失效，走完整 /load',
+        screen: '源管理', operation: 'swap',
+      );
+    }
+    if (!isFirst && id == oldId && _activePort > 0 && _activeWorkerAlive) {
       _changed.add(SourceSnapshot(
         activeId: _activeId,
         activePort: _activePort,
@@ -203,7 +501,9 @@ class SourceManager {
     }
 
     // 2) /load(新)，旧 Worker 此刻仍在服务。
-    final loaded = await _host.load(id, dir);
+    // R76：走自愈包装——宿主已死（连接被拒）时重启宿主后
+    // 重试一次，不再三次手动换源三次被拒。
+    final loaded = await _loadWithHeal(id, dir, context: 'swap');
     if (loaded.isFail) {
       AppLogger.instance.error('换源失败[load]: ${loaded.error}', screen: '源管理', operation: 'swap');
       return SwapResult(ok: false, oldId: oldId, newId: id, error: 'load: ${loaded.error ?? 'load fail'}');
@@ -220,6 +520,9 @@ class SourceManager {
     if (!diagnosis.ready) {
       // 失败分支：unload 新源，保持旧 active，绝不进 SafeMode。
       await _host.unload(id);
+      // R76：同源重载失败时被 unload 的就是 active Worker 本人，
+      // 失效标记同步置 false，下次业务/换源走自愈重载。
+      if (id == oldId) _activeWorkerAlive = false;
       await _bridge.deleteSourceDir(id, tmpDir: _tmpDir);
       AppLogger.instance.error(
         '换源失败[verify]: 新源 /config 验活失败，已回滚'
@@ -258,6 +561,7 @@ class SourceManager {
     // （与 v63 SourceSwapGuard.mayReplaceSources 同语义）。
     if (newSites.isEmpty) {
       await _host.unload(id);
+      if (id == oldId) _activeWorkerAlive = false;
       await _bridge.deleteSourceDir(id, tmpDir: _tmpDir);
       AppLogger.instance.error(
         '换源失败[verify]: /config 站点清单为空，已回滚'
@@ -273,6 +577,10 @@ class SourceManager {
     _activePort = newPort;
     _sites = newSites;
     _liveExtract = liveExtract;
+    // R76：留存字节供宿主死亡后自愈重载（只留当前一份）。
+    _activeBytes = bytes;
+    _activeConfigBytes = configBytes;
+    _activeWorkerAlive = true;
     _generation++;
 
     // 5) 验活成功后 unload 旧源（100ms 内），保证失败时旧源一直活着。
@@ -327,7 +635,11 @@ class SourceManager {
       );
       return 0;
     }
-    final loaded = await _host.load(id, dir);
+    // R76：同换源走自愈包装（宿主已死则重启后重试一次）。
+    // 注意重启会带走其它额外 Worker 与 active Worker——后者
+    // 由 healActiveWorker 在下次业务请求时重载，前者由子集
+    // 部署方在下次构成替换时重新部署（见回报扫查清单）。
+    final loaded = await _loadWithHeal(id, dir, context: 'extra-worker');
     if (loaded.isFail) {
       AppLogger.instance.error(
         '额外 Worker 启动失败[stage=js-subset-load] id=$id ${loaded.error}',

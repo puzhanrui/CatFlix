@@ -3,14 +3,18 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../api/node_cat_client.dart';
 import '../../core/app_toast.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/models/live_source.dart';
 import '../../core/models/play_result.dart';
+import '../../core/models/site.dart';
+import '../../core/models/video_item.dart';
 import '../../data/live_registry.dart';
 import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
 import '../../engine/python_service_source.dart';
+import '../../engine/runtime.dart';
 import '../subscribe/source_swapper.dart';
 import '../../player/play_url_guard.dart';
 import '../../player/player_session.dart';
@@ -28,10 +32,25 @@ import '../player/player_page.dart';
 /// R56：同组同名频道合并为一行并显示线路数，全部线路交给
 /// 会话自动依次试（搜索/分组计数按合并后）。
 /// 空/失败状态诚实呈现并给重试；jar 直播被过滤时在页脚明示。
+///
+/// R76：新增蜘蛛站模式（[spiderSite] 非空，平台表点源自带
+/// 「直播」站进来）。真机日志实证：豆儿源 62 站全 JS、lives=0，
+/// 「直」直播是 sites[] 里的普通蜘蛛站，不是 lives[] 列表——
+/// 旧直播提取只认 lives[]/m3u-txt/type 含 live，蜘蛛形态直播站
+/// 完全没被匹配（无直播胶囊、点站进通用搜索）。本模式按蜘蛛
+/// 通用约定拉频道：home 分类（频道分组）→ category 条目
+/// （频道）→ 点频道 detail→play 解析流地址进现有播放器；
+/// api 本身是 m3u/txt 列表的站走 LiveRegistry.fetchChannels
+/// 同一链。home/category 返回形态由 NodeCatClient 的
+/// stage=spider-home/spider-category 摘要日志定性。
 class LivePage extends StatefulWidget {
-  const LivePage({super.key, required this.store});
+  const LivePage({super.key, required this.store, this.spiderSite});
 
   final Store store;
+
+  /// R76：源自带直播站（蜘蛛形态）；为空时为既有 registry 模式
+  ///（当前源 lives 构成），行为与旧版完全一致。
+  final Site? spiderSite;
 
   @override
   State<LivePage> createState() => _LivePageState();
@@ -53,19 +72,47 @@ class _LivePageState extends State<LivePage> {
   String? _error;
   List<LiveChannel> _channels = const <LiveChannel>[];
 
+  /// R76：蜘蛛站模式频道（home/category 拉取结果；api 为
+  /// m3u/txt 列表时由 LiveChannel 转换而来，headers 保留）。
+  List<_SpiderChannel> _spiderChannels = const <_SpiderChannel>[];
+
+  /// R76：正在解析播放地址的频道 id（防连点重复 detail/play，
+  /// 行内转圈明示解析中）。
+  String? _resolvingId;
+
+  NodeCatClient? _client;
+
+  /// R76：蜘蛛频道内存缓存（key = 当前源 id + 站点 key；
+  /// 同源重复进页不重拉，刷新强制重拉。换源后 activeSourceId
+  /// 变化自动失效，不串源）。
+  static final Map<String, List<_SpiderChannel>> _spiderCache =
+      <String, List<_SpiderChannel>>{};
+
   LiveRegistry get _registry => LiveRegistry.instance;
+
+  bool get _spiderMode => widget.spiderSite != null;
+
+  NodeCatClient get _spiderClient =>
+      _client ??= NodeCatClient(manager: AppRuntime.instance.manager);
 
   @override
   void initState() {
     super.initState();
-    _registry.addListener(_onRegistryChanged);
-    unawaited(_load(force: false));
+    if (_spiderMode) {
+      // 蜘蛛站模式不监听 registry 构成变化（与 lives 构成无关，
+      // 换源后本页站点已失效，用户返回重进即可）。
+      unawaited(_loadSpider(force: false));
+    } else {
+      _registry.addListener(_onRegistryChanged);
+      unawaited(_load(force: false));
+    }
   }
 
   @override
   void dispose() {
     _registry.removeListener(_onRegistryChanged);
     _search.dispose();
+    _client?.dispose();
     super.dispose();
   }
 
@@ -187,6 +234,293 @@ class _LivePageState extends State<LivePage> {
     }
   }
 
+  /// R76：拉取蜘蛛直播站频道。
+  ///
+  /// 链：api 是 m3u/txt 列表 → LiveRegistry.fetchChannels
+  /// （与 lives 构成同一解析链）；否则 home 分类 → 逐分类
+  /// category（每类最多 3 页、最多 16 类、4 并发，防本地
+  /// Node 宿主被打爆）；无分类时用 home 推荐列表作频道；
+  /// 分类全空但 home 列表非空时回退 home 列表。单分类失败
+  /// 只弃该类并计数，全部失败/零频道才出错误态。形态摘要
+  /// 日志在 NodeCatClient（stage=spider-home/category），
+  /// 本处记汇总（stage=live-spider-load，只记计数）。
+  Future<void> _loadSpider({required bool force}) async {
+    final site = widget.spiderSite;
+    if (site == null) return;
+    final cacheKey = '${widget.store.activeSourceId}|${site.key}';
+    if (!force) {
+      final cached = _spiderCache[cacheKey];
+      if (cached != null && cached.isNotEmpty) {
+        AppLogger.instance.info(
+          '蜘蛛直播频道缓存命中[stage=live-spider-cache] '
+          'siteKey=${site.key} channels=${cached.length}',
+          screen: '直播',
+          operation: 'spiderLoad',
+        );
+        setState(() {
+          _spiderChannels = cached;
+          _error = null;
+          _loading = false;
+        });
+        return;
+      }
+    }
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final channels = isLiveListUrl(site.api)
+          ? await _loadSpiderListChannels(site, force: force)
+          : await _loadSpiderBrowseChannels(site);
+      if (!mounted) return;
+      if (channels.isEmpty) {
+        throw '该直播站没有返回频道[stage=live-spider-load]'
+            '（home/category 均为空，形态见 spider-home 日志）';
+      }
+      _spiderCache[cacheKey] = channels;
+      AppLogger.instance.info(
+        '蜘蛛直播频道拉取完成[stage=live-spider-load] '
+        'siteKey=${site.key} channels=${channels.length} '
+        'groups=${channels.map((c) => c.group).toSet().length}',
+        screen: '直播',
+        operation: 'spiderLoad',
+      );
+      setState(() {
+        _spiderChannels = channels;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      AppLogger.instance.warn(
+        '蜘蛛直播频道拉取失败[stage=live-spider-load] '
+        'siteKey=${site.key} error=$e',
+        screen: '直播',
+        operation: 'spiderLoad',
+      );
+      setState(() {
+        _spiderChannels = const <_SpiderChannel>[];
+        _error = e.toString();
+        _loading = false;
+      });
+    }
+  }
+
+  /// R76：api 为 m3u/txt 列表的直播站——走 registry 既有
+  /// 拉取/解析/缓存链，结果转蜘蛛频道形态统一渲染与点播
+  /// （频道 headers 保留，点播时 id 即直链）。
+  Future<List<_SpiderChannel>> _loadSpiderListChannels(Site site,
+      {required bool force}) async {
+    final entry = LiveSourceEntry(
+      name: site.displayName,
+      url: site.api,
+      origin: 'site',
+    );
+    final channels = await _registry.fetchChannels(entry, force: force);
+    return <_SpiderChannel>[
+      for (final c in channels)
+        _SpiderChannel(
+          item: VideoItem(
+            id: c.url,
+            title: c.name,
+            pic: c.logo,
+            siteKey: site.key,
+          ),
+          group: c.group,
+          headers: c.headers,
+        ),
+    ];
+  }
+
+  /// R76：蜘蛛浏览形态拉频道（home 分类 → category 条目）。
+  Future<List<_SpiderChannel>> _loadSpiderBrowseChannels(Site site) async {
+    final home = await _spiderClient.home(site);
+    if (home.classes.isEmpty) {
+      return <_SpiderChannel>[
+        for (final item in home.list)
+          _SpiderChannel(item: item, group: ''),
+      ];
+    }
+    const maxClasses = 16;
+    const maxPagesPerClass = 3;
+    final classes = home.classes.take(maxClasses).toList();
+    var failedClasses = 0;
+    final byClass = <int, List<_SpiderChannel>>{};
+
+    Future<void> fetchClass(int index) async {
+      final cls = classes[index];
+      final out = <_SpiderChannel>[];
+      try {
+        for (var page = 1; page <= maxPagesPerClass; page++) {
+          final result =
+              await _spiderClient.category(site, cls.typeId, page: page);
+          out.addAll(<_SpiderChannel>[
+            for (final item in result.list)
+              _SpiderChannel(item: item, group: cls.typeName),
+          ]);
+          if (page >= result.pageCount || result.list.isEmpty) break;
+        }
+      } catch (e) {
+        failedClasses++;
+        AppLogger.instance.warn(
+          '蜘蛛直播分类拉取失败[stage=live-spider-category] '
+          'siteKey=${site.key} classIndex=$index error=$e',
+          screen: '直播',
+          operation: 'spiderLoad',
+        );
+      }
+      byClass[index] = out;
+    }
+
+    // 4 并发分批，保分类原序拼装（byClass 按下标取）。
+    for (var start = 0; start < classes.length; start += 4) {
+      final end = (start + 4).clamp(0, classes.length);
+      await Future.wait(<Future<void>>[
+        for (var i = start; i < end; i++) fetchClass(i),
+      ]);
+    }
+    final channels = <_SpiderChannel>[
+      for (var i = 0; i < classes.length; i++) ...?byClass[i],
+    ];
+    AppLogger.instance.info(
+      '蜘蛛直播分类汇总[stage=live-spider-category] '
+      'siteKey=${site.key} classes=${home.classes.length} '
+      'fetched=${classes.length} failed=$failedClasses '
+      'channels=${channels.length} homeList=${home.list.length}',
+      screen: '直播',
+      operation: 'spiderLoad',
+    );
+    if (channels.isEmpty && home.list.isNotEmpty) {
+      return <_SpiderChannel>[
+        for (final item in home.list)
+          _SpiderChannel(item: item, group: ''),
+      ];
+    }
+    return channels;
+  }
+
+  /// R76：点蜘蛛频道——解析流地址后进现有播放器（isLive）。
+  ///
+  /// 解析链：条目 id 本身是 http(s) 直链（列表形态/部分蜘蛛）
+  /// 直接播；否则 detail 取线路，逐线 play 解析（最多试 3 条
+  /// 线路，解析出的地址全交给会话自动依次试，与 registry
+  /// 模式多线路同口径）；play 失败但线路 token 本身是直链时
+  /// 回退 token 直播。detail 无线路/play 全空诚实报错，
+  /// stage 日志记线路数与结果数定性，不记地址全文。
+  Future<void> _playSpider(_SpiderChannel channel) async {
+    final site = widget.spiderSite;
+    if (site == null || _resolvingId != null) return;
+    final item = channel.item;
+    setState(() => _resolvingId = item.id);
+    try {
+      final lines = <PlayResult>[];
+      var webParseOnly = 0;
+      void addLine(String url, Map<String, String> headers,
+          {bool needsWebParse = false}) {
+        if (url.isEmpty || !checkPlayUrl(url).ok) return;
+        final candidate = PlayResult(
+          url: url,
+          headers: headers,
+          flag: '直播',
+          needsWebParse: needsWebParse,
+        );
+        // parse=1 的网页地址内核播不了（见 PlayResult.isWebParseOnly），
+        // 不喂播放器黑屏；计数进日志定性。
+        if (candidate.isWebParseOnly) {
+          webParseOnly++;
+          return;
+        }
+        if (lines.any((l) => l.url == url)) return;
+        lines.add(candidate);
+      }
+
+      if (item.id.startsWith('http://') || item.id.startsWith('https://')) {
+        addLine(item.id, channel.headers);
+      } else {
+        final detail = await _spiderClient.fetchDetailInfo(site, item.id);
+        final detailLines = detail?.lines ?? const <DetailLine>[];
+        AppLogger.instance.info(
+          '蜘蛛直播详情[stage=live-spider-resolve] siteKey=${site.key} '
+          'detailLines=${detailLines.length} '
+          'resources=${detail?.resources.length ?? 0}',
+          screen: '直播',
+          operation: 'spiderPlay',
+        );
+        for (final line in detailLines.take(3)) {
+          try {
+            final results =
+                await _spiderClient.play(site, line.flag, line.token);
+            for (final r in results) {
+              addLine(r.url, r.headers, needsWebParse: r.needsWebParse);
+            }
+          } catch (e) {
+            AppLogger.instance.warn(
+              '蜘蛛直播线路解析失败[stage=live-spider-resolve] '
+              'siteKey=${site.key} line=${line.line} error=$e',
+              screen: '直播',
+              operation: 'spiderPlay',
+            );
+            // token 本身是直链时回退直播，不因 play 报错整场判死。
+            if (line.token.startsWith('http://') ||
+                line.token.startsWith('https://')) {
+              addLine(line.token, const <String, String>{});
+            }
+          }
+        }
+      }
+      if (!mounted) return;
+      if (lines.isEmpty) {
+        AppLogger.instance.warn(
+          '蜘蛛直播无可播地址[stage=live-spider-play] '
+          'siteKey=${site.key} group=${channel.group} '
+          'webParseOnly=$webParseOnly',
+          screen: '直播',
+          operation: 'spiderPlay',
+        );
+        showAppToast(
+            context,
+            webParseOnly > 0
+                ? '该频道需要网页嗅探解析，暂不支持直接播放'
+                : '该频道没有解析出可播地址',
+            isError: true);
+        return;
+      }
+      AppLogger.instance.info(
+        '蜘蛛直播点播[stage=live-spider-play] siteKey=${site.key} '
+        'channel=${item.title} group=${channel.group} '
+        'lines=${lines.length} '
+        'hosts=${lines.map((l) => Uri.tryParse(l.url)?.host ?? '?').join(',')}',
+        screen: '直播',
+        operation: 'spiderPlay',
+      );
+      final session = PlayerSession.instance;
+      session.start(
+        line: lines.first,
+        liveLines: lines,
+        sessionKey: 'live-spider::${site.key}::${channel.group}::${item.title}',
+        store: widget.store,
+        title: item.title,
+        episodeName: site.displayName,
+        isLive: true,
+      );
+      session.beginFullscreen();
+      await Navigator.of(context).push(MaterialPageRoute<void>(
+        builder: (_) => PlayerPage.session(session),
+      ));
+    } catch (e) {
+      if (!mounted) return;
+      AppLogger.instance.warn(
+        '蜘蛛直播解析失败[stage=live-spider-resolve] '
+        'siteKey=${site.key} error=$e',
+        screen: '直播',
+        operation: 'spiderPlay',
+      );
+      showAppToast(context, '频道解析失败：$e', isError: true);
+    } finally {
+      if (mounted) setState(() => _resolvingId = null);
+    }
+  }
+
   /// R55：构成缓存已知含直播但 registry sources 为空（冷启动
   /// 恢复未完成/失败）时，空态「重新拉取」走当前源换源全链
   /// 重建构成；成功后 registry 通知触发本页重拉频道（见
@@ -284,10 +618,13 @@ class _LivePageState extends State<LivePage> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             _header(),
-            if (sources.isNotEmpty) _sourceCapsules(sources),
+            // R76：蜘蛛站模式无 lives 源胶囊/ jar 页脚（构成与
+            // 本站无关，不混显）。
+            if (!_spiderMode && sources.isNotEmpty)
+              _sourceCapsules(sources),
             _searchField(),
-            Expanded(child: _body()),
-            if (_registry.jarLiveCount > 0)
+            Expanded(child: _spiderMode ? _spiderBody() : _body()),
+            if (!_spiderMode && _registry.jarLiveCount > 0)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
                 child: Text(
@@ -321,16 +658,27 @@ class _LivePageState extends State<LivePage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  '直播',
-                  style: TextStyle(
+                Text(
+                  // R76：蜘蛛站模式标题为站名（如「直播」），
+                  // 副标题为当前源名；registry 模式与旧版一致。
+                  _spiderMode
+                      ? widget.spiderSite!.displayName
+                      : '直播',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
                       color: Colors.white,
                       fontSize: 20,
                       fontWeight: FontWeight.bold),
                 ),
-                if (_registry.entryName.isNotEmpty)
+                if ((_spiderMode
+                        ? widget.store.activeSourceName
+                        : _registry.entryName)
+                    .isNotEmpty)
                   Text(
-                    _registry.entryName,
+                    _spiderMode
+                        ? widget.store.activeSourceName
+                        : _registry.entryName,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -346,9 +694,11 @@ class _LivePageState extends State<LivePage> {
             // 换源），不再是无反应的死按钮。
             onPressed: (_loading || _refetching)
                 ? null
-                : () => unawaited(_registry.sources.isEmpty
-                    ? _refetchComposition()
-                    : _load(force: true)),
+                : () => unawaited(_spiderMode
+                    ? _loadSpider(force: true)
+                    : _registry.sources.isEmpty
+                        ? _refetchComposition()
+                        : _load(force: true)),
           ),
         ],
       ),
@@ -431,6 +781,151 @@ class _LivePageState extends State<LivePage> {
           ),
         ),
         onChanged: (v) => setState(() => _query = v.trim()),
+      ),
+    );
+  }
+
+  /// R76：蜘蛛站模式主体——加载/失败重试/空态/按分组频道行，
+  /// 与 registry 模式同一视觉口径（分组保序、搜索按频道名过滤）。
+  Widget _spiderBody() {
+    if (_loading) {
+      return const Center(
+        child: CircularProgressIndicator(color: AppTheme.pink),
+      );
+    }
+    if (_error != null) {
+      return EmptyState(
+        icon: Icons.cloud_off_outlined,
+        title: '频道拉取失败',
+        message: _error!,
+        actionLabel: '重试',
+        onAction: () => unawaited(_loadSpider(force: true)),
+      );
+    }
+    final query = _query.toLowerCase();
+    final filtered = query.isEmpty
+        ? _spiderChannels
+        : _spiderChannels
+            .where((c) => c.item.title.toLowerCase().contains(query))
+            .toList();
+    if (filtered.isEmpty) {
+      return EmptyState(
+        icon: Icons.search_off_outlined,
+        title: _query.isEmpty ? '暂无频道' : '没有匹配「$_query」的频道',
+        message: _query.isEmpty ? '该直播站没有返回频道。' : '换个关键词试试。',
+      );
+    }
+    final groups = <String, List<_SpiderChannel>>{};
+    for (final channel in filtered) {
+      final key = channel.group.isEmpty ? '全部频道' : channel.group;
+      groups.putIfAbsent(key, () => <_SpiderChannel>[]).add(channel);
+    }
+    final rows = <Widget>[];
+    for (final entry in groups.entries) {
+      rows.add(Padding(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                entry.key,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              '${entry.value.length}',
+              style: const TextStyle(color: Colors.white38, fontSize: 12),
+            ),
+          ],
+        ),
+      ));
+      for (final channel in entry.value) {
+        rows.add(_spiderRow(channel));
+      }
+    }
+    return ListView(
+      padding: const EdgeInsets.only(bottom: 24),
+      children: rows,
+    );
+  }
+
+  /// R76：蜘蛛频道行（与 _channelRow 同款；logo 取条目 pic，
+  /// remarks 有则小字明示，解析中行尾转圈）。
+  Widget _spiderRow(_SpiderChannel channel) {
+    final item = channel.item;
+    final resolving = _resolvingId != null && _resolvingId == item.id;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 3, 16, 3),
+      child: GestureDetector(
+        onTap: () => unawaited(_playSpider(channel)),
+        child: GlassSurface(
+          borderRadius: const BorderRadius.all(Radius.circular(14)),
+          tintOpacity: 0.32,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Row(
+            children: [
+              _spiderLogo(item.pic),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      item.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style:
+                          const TextStyle(color: Colors.white, fontSize: 15),
+                    ),
+                    if (item.remarks.isNotEmpty)
+                      Text(
+                        item.remarks,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: Colors.white38, fontSize: 12),
+                      ),
+                  ],
+                ),
+              ),
+              if (resolving)
+                const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(
+                      color: AppTheme.pink, strokeWidth: 2),
+                )
+              else
+                const Icon(Icons.play_circle_fill,
+                    color: AppTheme.pink, size: 24),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _spiderLogo(String pic) {
+    const fallback = Icon(Icons.live_tv, color: Colors.white54, size: 20);
+    if (pic.isEmpty ||
+        !(pic.startsWith('http://') || pic.startsWith('https://'))) {
+      return const SizedBox(width: 36, height: 36, child: fallback);
+    }
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(8),
+      child: Image.network(
+        pic,
+        width: 36,
+        height: 36,
+        fit: BoxFit.cover,
+        errorBuilder: (context, error, stackTrace) =>
+            const SizedBox(width: 36, height: 36, child: fallback),
       ),
     );
   }
@@ -594,4 +1089,22 @@ class _LivePageState extends State<LivePage> {
       ),
     );
   }
+}
+
+/// R76：蜘蛛直播站的一个频道（category 条目或列表频道转换）。
+class _SpiderChannel {
+  const _SpiderChannel({
+    required this.item,
+    required this.group,
+    this.headers = const <String, String>{},
+  });
+
+  /// 频道条目（id 为蜘蛛 detail 入参，或列表形态下的直链）。
+  final VideoItem item;
+
+  /// 分组（home 分类名 / m3u group-title）；无分组为空串。
+  final String group;
+
+  /// 列表形态的频道级请求头（蜘蛛形态为空，play 结果自带）。
+  final Map<String, String> headers;
 }

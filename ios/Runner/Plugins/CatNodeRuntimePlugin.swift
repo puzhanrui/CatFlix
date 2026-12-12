@@ -17,6 +17,11 @@ final class CatNodeRuntimePlugin: NSObject, FlutterPlugin {
 
     private let lock = NSLock()
     private var launchGuard = false
+    /// R76：最近一次启动的 tmpDir，diagnosticLog 据此读对
+    /// node-stdout.log 路径（旧版读 NSTemporaryDirectory，
+    /// 与实际落点 Application Support/nodejs 不一致，宿主
+    /// stdout 永远进不了诊断报告，死亡原因无从查起）。
+    private var lastTmpDir: String = ""
     private var diagnosticLines: [String] = []
     private let diagLock = NSLock()
 
@@ -69,6 +74,7 @@ final class CatNodeRuntimePlugin: NSObject, FlutterPlugin {
             return true
         }
         launchGuard = true
+        lastTmpDir = tmpDir
         lock.unlock()
 
         let thread = Thread { [weak self] in
@@ -161,7 +167,13 @@ final class CatNodeRuntimePlugin: NSObject, FlutterPlugin {
             }
             free(arg0); free(argRequire); free(arg1); free(arg2); free(arg3); free(arg4)
             dlclose(handle)
-            self.diag("node_start 返回 \(result)")
+            self.diag("node_start 返回 \(result)（宿主已退出）")
+            // R76：node_start 返回即宿主已死，必须释放启动闩锁，
+            // 否则 Dart 侧自愈重启永远被「已受理」假放行、/ping
+            // 永不通。注意 NodeMobile 官方注明引擎退出后同进程
+            // 重启不受支持——再次 start 是尽力恢复，成败由 Dart
+            // 侧 /ping 判定，失败给用户可读文案请重开 App。
+            self.releaseLaunchGuard()
         }
         thread.name = "catflix.node"
         thread.stackSize = 8 * 1024 * 1024
@@ -210,7 +222,13 @@ final class CatNodeRuntimePlugin: NSObject, FlutterPlugin {
     private func diagnosticLog() -> String {
         diagLock.lock(); defer { diagLock.unlock() }
         var out = diagnosticLines.joined(separator: "\n")
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: NSTemporaryDirectory() + "/node-stdout.log")) {
+        lock.lock()
+        let tmpDir = lastTmpDir
+        lock.unlock()
+        let stdoutPath = tmpDir.isEmpty
+            ? NSTemporaryDirectory() + "/node-stdout.log"
+            : (tmpDir as NSString).appendingPathComponent("node-stdout.log")
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: stdoutPath)) {
             out += "\n--- node stdout ---\n" + (String(data: data, encoding: .utf8) ?? "")
         }
         return out

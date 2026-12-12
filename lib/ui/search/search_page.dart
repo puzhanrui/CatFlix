@@ -21,6 +21,7 @@ class SearchPage extends StatefulWidget {
     required this.store,
     this.onTapItem,
     this.initialKeyword,
+    this.initialSiteKey,
   });
 
   final Store store;
@@ -30,6 +31,14 @@ class SearchPage extends StatefulWidget {
   /// 搜索框并自动执行一次搜索；为空/不传时行为与旧版完全一致
   ///（落地页 = 搜索历史，不自动搜）。
   final String? initialKeyword;
+
+  /// R76：初始作用域站点（平台表点站进来）。非空时左栏预选该站、
+  /// 该站强制进搜索池（searchable=0 的浏览型站如音乐站也搜）、
+  /// 搜索后保持该站筛选（点左栏「全部」可看全源结果）。
+  /// 此前平台表点站不带站点进来，用户看到的是通用搜索页，
+  /// 与点的站毫无关系（R75 真机视频实证）。为空时行为与旧版
+  /// 完全一致（全源搜索、左栏默认「全部」）。
+  final String? initialSiteKey;
 
   @override
   State<SearchPage> createState() => _SearchPageState();
@@ -58,13 +67,45 @@ class _SearchPageState extends State<SearchPage> {
   /// _sites（含 searchable=0 的配置站/豆瓣首页等），总数 96；而收集器内部
   /// buildSearchPool 过滤后是 95——录屏里「全部（50/96）」与「已匹配 86/95」
   /// 两套数字互相打架，且点左栏的配置站永远筛不出结果。此处统一走池。
-  List<Site> get _pool => _collector.buildSearchPool(_sites);
+  /// R76：作用域站点强制入池（见 MatchCollector.buildSearchPool），
+  /// 左栏与 fan-out 同传 forceIncludeKey，口径仍一致。
+  List<Site> get _pool => _collector.buildSearchPool(_sites,
+      forceIncludeKey: widget.initialSiteKey);
+
+  /// R76：作用域站点对象（initialSiteKey 在当前站点清单里找到
+  /// 才算数；换源后站点消失则为 null，页面退回通用搜索口径，
+  /// 不拿旧站名冒充）。
+  Site? get _scopedSite {
+    final key = widget.initialSiteKey;
+    if (key == null || key.isEmpty) return null;
+    for (final s in _sites) {
+      if (s.key == key) return s;
+    }
+    return null;
+  }
 
   @override
   void initState() {
     super.initState();
     _client = NodeCatClient(manager: _managerForSearch());
     widget.store.addListener(_onStoreChanged);
+    // R76：平台表点站的作用域落地——左栏预选该站。站点不在
+    // 当前清单（换源竞态/清单未就绪）时退回「全部」并记日志，
+    // 不预选一个左栏里不存在的 key（结果区会筛成空白）。
+    final scopeKey = widget.initialSiteKey;
+    if (scopeKey != null && scopeKey.isNotEmpty) {
+      final scoped = _scopedSite;
+      if (scoped != null) _selectedKey = scopeKey;
+      AppLogger.instance.info(
+        '[stage=search-scope] siteKey=$scopeKey found=${scoped != null} '
+        'kind=${scoped?.kind.name ?? 'unknown'} '
+        'searchable=${scoped?.searchable} '
+        'inPool=${_pool.any((s) => s.key == scopeKey)} '
+        'pool=${_pool.length}',
+        screen: '搜索',
+        operation: 'scope',
+      );
+    }
     _loadHistory();
     // R53：带片名进来（首页封面点击）——填入搜索框，首帧后自动搜。
     // 推迟到 post-frame：_submit 内部 setState + 记历史，不在
@@ -137,11 +178,23 @@ class _SearchPageState extends State<SearchPage> {
     final kw = keyword.trim();
     if (kw.isEmpty) return;
     _rememberKeyword(kw);
-    AppLogger.instance.info('搜索开始 kw=$kw 源池=${_sites.length}', screen: '搜索', operation: 'submit');
+    AppLogger.instance.info(
+        '搜索开始 kw=$kw 源池=${_sites.length} '
+        'scope=${widget.initialSiteKey ?? 'all'} selected=$_selectedKey',
+        screen: '搜索',
+        operation: 'submit');
     final serial = ++_searchSerial; // 代次 +1，迟到回调作废。
     setState(() {
       _searched = true;
-      _selectedKey = 'all';
+      // R76：作用域搜索保持左栏选中站（旧版每次提交重置「全部」，
+      // 平台表点站进来搜完又变全源，正是用户看到的错误结果）；
+      // 无作用域时保持旧版重置行为。选中站在池中已消失（换源）
+      // 时退回「全部」，不筛出空白。
+      if (widget.initialSiteKey == null ||
+          (_selectedKey != 'all' &&
+              !_pool.any((s) => s.key == _selectedKey))) {
+        _selectedKey = 'all';
+      }
       _progress = const SearchProgress(searched: 0, total: 0, found: 0);
     });
     _consume(kw, serial);
@@ -155,6 +208,8 @@ class _SearchPageState extends State<SearchPage> {
       fetcher: (site) => _client.search(site, kw),
       serial: serial,
       currentSerial: () => _searchSerial,
+      // R76：作用域站强制入池（与左栏 _pool 同口径）。
+      forceIncludeKey: widget.initialSiteKey,
     )) {
       if (serial != _searchSerial) continue; // 旧词结果丢弃（S08），旧词也不记日志。
       if (!mounted) return;
@@ -176,6 +231,22 @@ class _SearchPageState extends State<SearchPage> {
         screen: '搜索',
         operation: 'done',
       );
+      // R76：作用域站本轮命中数单独记一条——音乐站等浏览型站
+      // search 是否真返回内容，靠这条定性（0 命中且全源有命中
+      // 说明该站 search 不可用，下一轮改走 home/category 浏览）。
+      final scopeKey = widget.initialSiteKey;
+      if (scopeKey != null && scopeKey.isNotEmpty) {
+        final scopedHits =
+            _progress.entries.where((e) => e.siteKey == scopeKey).length;
+        AppLogger.instance.info(
+          '[stage=search-scope-result] siteKey=$scopeKey '
+          'kind=${_scopedSite?.kind.name ?? 'unknown'} '
+          'scopedEntries=$scopedHits totalFound=${_progress.found} '
+          'searched=${_progress.searched}/${_progress.total}',
+          screen: '搜索',
+          operation: 'scope-result',
+        );
+      }
     }
   }
 
@@ -187,8 +258,44 @@ class _SearchPageState extends State<SearchPage> {
     return map;
   }
 
+  /// R76：作用域横幅——明示当前在哪个站里搜、结果按该站筛选，
+  /// 搜完点左栏「全部」可看全源。无作用域不渲染，通用搜索
+  /// 落地页与旧版一致。
+  Widget _scopeBanner(Site scoped) {
+    final kindText = switch (scoped.kind) {
+      SiteKind.music => '音乐站',
+      SiteKind.live => '直播站',
+      SiteKind.vod => '站点',
+    };
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 2, 14, 6),
+      child: Row(
+        children: [
+          Icon(
+            scoped.kind == SiteKind.music
+                ? Icons.music_note
+                : Icons.storefront_outlined,
+            size: 16,
+            color: Theme.of(context).colorScheme.primary,
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              '当前$kindText：${scoped.displayName}'
+              '${_searched ? '（左栏点「全部」看全源结果）' : ''}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 13),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final scoped = _scopedSite;
     return Scaffold(
       // R27：对齐 MiraPlay——去掉单独占一整行的大标题 AppBar「搜索」，
       // 搜索框直接顶到页首（胶囊形、深色填充），结果区多出一行高度。
@@ -204,8 +311,16 @@ class _SearchPageState extends State<SearchPage> {
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
             child: TextField(
               controller: _controller,
+              // R76：点站进来即聚焦输入（用户意图明确是在该站搜）；
+              // 带片名自动搜/通用入口不聚焦，与旧版一致不遮结果。
+              autofocus: scoped != null &&
+                  (widget.initialKeyword?.trim().isEmpty ?? true),
               decoration: InputDecoration(
-                hintText: '请输入影片名称',
+                hintText: scoped?.kind == SiteKind.music
+                    ? '请输入歌曲 / 专辑名称'
+                    : scoped != null
+                        ? '在「${scoped.displayName}」中搜索'
+                        : '请输入影片名称',
                 prefixIcon: const Icon(Icons.search),
                 filled: true,
                 fillColor: Theme.of(context).cardColor,
@@ -228,6 +343,7 @@ class _SearchPageState extends State<SearchPage> {
               onSubmitted: _submit,
             ),
           ),
+          if (scoped != null) _scopeBanner(scoped),
           if (_searched)
             // MiraPlay 帧30/37：左侧源菜单 + 右侧视频海报网格。
             Expanded(
@@ -265,8 +381,14 @@ class _SearchPageState extends State<SearchPage> {
   /// 无历史时回退到旧版一行提示文案，不留大片空白误导。
   Widget _historyView(BuildContext context) {
     if (_history.isEmpty) {
+      final scoped = _scopedSite;
       return Center(
-        child: Text('输入片名，全源并发搜索', style: Theme.of(context).textTheme.bodyMedium),
+        child: Text(
+          scoped != null
+              ? '输入关键词，搜索「${scoped.displayName}」'
+              : '输入片名，全源并发搜索',
+          style: Theme.of(context).textTheme.bodyMedium,
+        ),
       );
     }
     return SingleChildScrollView(

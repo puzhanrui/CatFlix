@@ -25,6 +25,10 @@ class EngineBootstrap {
   final SourceManager _manager;
   bool _bootstrapped = false;
 
+  /// R76：ensureReady 单飞——冷启动恢复与手动换源并发调用时
+  /// 合并，避免资产刷新并发写同一文件、宿主重复启动判定。
+  Future<String?>? _readyFuture;
+
   /// 用资产字节覆盖落地文件（仅当 sha256 不同）。
   ///
   /// v64-R9：修复升级场景下旧垫片常驻 tmpDir 导致新 cat-compat.js 永不生效的问题。
@@ -60,8 +64,33 @@ class EngineBootstrap {
   }
 
   /// 确保引擎就绪，返回工作目录 tmpDir（后续 deploySource 写入此目录）。
-  Future<String?> ensureReady() async {
-    if (_bootstrapped) return _manager.tmpDir;
+  /// R76：已 bootstrap 不再无条件放行——宿主可能已在空闲期
+  /// 死亡（真机 16:22 正常、16:30 /load 连接被拒），每次
+  /// ensureReady 先经 SourceManager.ensureHostAlive 复检，
+  /// 死了就重启自愈，重启失败才返回 null 给可读错误。
+  Future<String?> ensureReady() {
+    final pending = _readyFuture;
+    if (pending != null) return pending;
+    late final Future<String?> fut;
+    fut = _ensureReadyInternal().whenComplete(() {
+      if (identical(_readyFuture, fut)) _readyFuture = null;
+    });
+    _readyFuture = fut;
+    return fut;
+  }
+
+  Future<String?> _ensureReadyInternal() async {
+    if (_bootstrapped) {
+      final alive = await _manager.ensureHostAlive(reason: 'ensureReady');
+      if (alive) return _manager.tmpDir;
+      AppLogger.instance.error(
+        '引擎宿主已停止且自动重启失败[stage=node-host-restart-fail]，'
+        '请完全关闭 App 后重新打开',
+        screen: '源管理',
+        operation: 'bootstrap',
+      );
+      return null;
+    }
     try {
       final support = await getApplicationSupportDirectory();
       final tmpDir = '${support.path}/nodejs';

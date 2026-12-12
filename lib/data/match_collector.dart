@@ -15,13 +15,22 @@ class MatchCollector {
   MatchCollector();
 
   /// 搜索池隔离（S06）：排除 searchable=0 / 配置站 / 冷却源，全量 node 源兜底。
-  List<Site> buildSearchPool(List<Site> all, {Set<String>? cooldownKeys}) {
+  ///
+  /// R76：[forceIncludeKey] 为平台表点站进来的作用域站点——用户
+  /// 明确点了这个站，即使它 searchable=0（如浏览型音乐站）也
+  /// 必须进池被搜、出现在左栏，否则作用域搜索对该站必空。
+  /// 只豁免 searchable/站名两条过滤，冷却与空 key 仍排除；
+  /// 全源通用搜索不传此参，池口径与旧版完全一致。
+  List<Site> buildSearchPool(List<Site> all,
+      {Set<String>? cooldownKeys, String? forceIncludeKey}) {
     final cooling = cooldownKeys ?? const <String>{};
     return all.where((s) {
-      if (!s.isSearchable) return false;
+      if (s.key.isEmpty) return false;
       if (cooling.contains(s.key)) return false;
+      if (forceIncludeKey != null && s.key == forceIncludeKey) return true;
+      if (!s.isSearchable) return false;
       if (s.name.contains('配置') || s.name.contains('中心')) return false;
-      return s.key.isNotEmpty;
+      return true;
     }).toList();
   }
 
@@ -58,8 +67,10 @@ class MatchCollector {
     Set<String> cooldownKeys = const {},
     int serial = 0,
     int Function()? currentSerial,
+    String? forceIncludeKey,
   }) async* {
-    final pool = buildSearchPool(sites, cooldownKeys: cooldownKeys);
+    final pool = buildSearchPool(sites,
+        cooldownKeys: cooldownKeys, forceIncludeKey: forceIncludeKey);
     final total = pool.length;
     final buckets = <String, List<VideoItem>>{};
     var searched = 0;

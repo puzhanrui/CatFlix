@@ -13,6 +13,12 @@ dependencies:
   flutter:
     sdk: flutter
 
+  # R76：文本选择工具栏中文化（复制/全选/粘贴/剪切等）。SDK 自带包，
+  # 不从 pub.dev 拉取；其 intl 精确 pin 为 0.20.2（Flutter 3.44），
+  # 与下方既有 intl: ^0.20.2 约束一致，解析无冲突。
+  flutter_localizations:
+    sdk: flutter
+
   # MPV 播放器（Q2）：R29 升至当前稳定线。
   # 旧版精确锁定 1.1.11/1.2.5 的原因（Flutter 3.16.9 时期）：^1.1.11 会升到 1.2.x、
   # ^1.2.5 会升到 1.3.x 并引入 web ^1.1.0，与旧 flutter_test(web 0.3.0) 冲突（CI 实证）。
