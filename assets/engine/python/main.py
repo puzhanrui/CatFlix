@@ -109,6 +109,15 @@ def _handle(request):
     if op == 'release':
         runner.release(request['key'])
         return ''
+    # R75：服务型 PY 直播源（独立 HTTP 服务脚本）启停/状态，
+    # 见 runner.service_start。argv 由 Dart 按脚本自带约定拼。
+    if op == 'svcStart':
+        return runner.service_start(request['key'], request['path'],
+                                    request.get('argv', []))
+    if op == 'svcStop':
+        return runner.service_stop(request['key'])
+    if op == 'svcStatus':
+        return runner.service_status(request['key'])
     raise ValueError('unknown op %s' % op)
 
 

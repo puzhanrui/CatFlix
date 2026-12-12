@@ -1698,6 +1698,12 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
       return '源站拒绝访问（403/401），可能有防盗链或需要特定请求头';
     }
     if (has(r'\b404\b')) return '流地址不存在（404），频道地址可能已失效';
+    // R75：服务型 PY 直播源频道暂无数据回 503（脚本上游
+    // 拉取中/失效），与普通 5xx 区分给可读提示；直播序列
+    // 已依次试完直连/代理/AV，结论即稍后重试或换频道。
+    if (has(r'\b503\b')) {
+      return '频道暂无数据（503），上游拉取中或已失效，稍后重试或换个频道';
+    }
     if (has(r'\b50[0-9]\b')) return '源站服务器错误（5xx），稍后再试';
     if (text.contains('-1003') ||
         text.contains('dns') ||

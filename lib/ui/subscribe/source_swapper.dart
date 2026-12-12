@@ -894,18 +894,36 @@ class SourceSwapper {
     // 远程 .py spider 冷启动恢复时 requireCachedFile 保持
     // false——允许下载落地缓存（配置形态必须联网重建构成，
     // 见 restoreConfigSubset 口径注释）。
-    final site = await activatePythonSource(
+    // R75：激活层按形态分流——蜘蛛型单站点，服务型启动脚本
+    // 服务并验活 /all.m3u（见 python_service_source）。
+    final result = await activatePythonSource(
         entry: entry, pyRef: pyRef, shouldAbort: shouldAbort);
     subscriptions.setActive(entry.id);
+    // R75：形态落盘供资源卡片标注（服务型显示「PY 直播」）。
+    subscriptions.setEntryPyShape(
+        entry.id, result.isService ? 'service' : 'spider');
     // R54：直播构成整体替换（配置提取或清空，见 _finishSwap 同口径）。
     // R55：构成快照（单 PY 站 + 配置直播数）。
-    final extract = liveExtract ?? const LiveExtract();
+    // R75：服务型把本机 /all.m3u 并入构成（配置 spider 为
+    // 服务脚本时配置提取的直播一并保留，不互相覆盖）。
+    final baseExtract = liveExtract ?? const LiveExtract();
+    final extract = result.isService
+        ? LiveExtract(
+            sources: <LiveSourceEntry>[
+              result.liveSource!,
+              ...baseExtract.sources
+                  .where((s) => s.url != result.liveSource!.url),
+            ],
+            jarLiveCount: baseExtract.jarLiveCount,
+            jarLiveNames: baseExtract.jarLiveNames,
+          )
+        : baseExtract;
     await LiveRegistry.instance.replaceForEntry(
       entryId: entry.id,
       entryName: entry.name,
       extract: extract,
       composition: SourceComposition(
-        total: 1,
+        total: result.isService ? 0 : 1,
         py: 1,
         js: 0,
         live: extract.sources.length,
@@ -913,12 +931,14 @@ class SourceSwapper {
         api: 0,
         other: 0,
         jarLive: extract.jarLiveCount,
-        enabledNames: <String>[site.name],
+        enabledNames: <String>[result.site?.name ?? entry.name],
         fetchedAt: DateTime.now().millisecondsSinceEpoch,
       ),
     );
-    // R31：PY 源同样记站点计数（单站点），与 JS 路径一致。
-    _recordSiteCounts(subscriptions, entry.id, <Site>[site]);
+    // R31：PY 源同样记站点计数（单站点），与 JS 路径一致；
+    // R75 服务型无点播站点，记 0 诚实呈现。
+    _recordSiteCounts(subscriptions, entry.id,
+        result.site == null ? const <Site>[] : <Site>[result.site!]);
     // R41：Python 版本只留日志，不进 UI 文案；成功提示走黑药丸。
     AppLogger.instance.info(
       'PY 源已启用 Python ${PythonBridge.instance.pythonVersion}',
@@ -929,7 +949,13 @@ class SourceSwapper {
     // 站点已切换却返回 false 让调用方以为失败。
     // R55：无 UI 恢复（context 为空）不弹提示。
     if (context != null && context.mounted) {
-      showSourceSwitchedToast(context, entry.name);
+      if (result.isService) {
+        // R75：与直播直给源同文案口径（频道数为验活实测）。
+        showAppToast(
+            context, '已切换到 ${entry.name}（直播 ${result.channelCount} 个频道）');
+      } else {
+        showSourceSwitchedToast(context, entry.name);
+      }
     }
     return true;
   }

@@ -3,10 +3,12 @@ import 'dart:io';
 
 import '../api/python_spider_client.dart';
 import '../core/logging/app_logger.dart';
+import '../core/models/live_source.dart';
 import '../core/models/site.dart';
 import '../data/subscription_manager.dart';
 import '../data/subscription_script_cache.dart';
 import 'python_bridge.dart';
+import 'python_service_source.dart';
 import 'runtime.dart';
 
 /// R48：PY 源激活失败（带 stage，调用方 toast/日志原样带出，
@@ -14,12 +16,34 @@ import 'runtime.dart';
 class PythonSourceActivationException implements Exception {
   const PythonSourceActivationException(this.stage, this.message);
 
-  /// python-download / python-file / python-runtime / python-init
+  /// python-download / python-file / python-runtime / python-init /
+  /// python-shape / py-service-*
   final String stage;
   final String message;
 
   @override
   String toString() => '[$stage] $message';
+}
+
+/// R75：PY 激活结果。蜘蛛型 [site] 非空（单站点清单已写
+/// Store）；服务型 [liveSource] 非空（服务已启动就绪、
+/// /all.m3u 已验活出频道，站点清单已清空诚实呈现，直播
+/// 构成登记由调用方 replaceForEntry 完成——与直播直给源
+/// 同口径）。[shape] 供调用方落盘条目形态标记（卡片标注）。
+class PythonActivationResult {
+  const PythonActivationResult({
+    required this.shape,
+    this.site,
+    this.liveSource,
+    this.channelCount = 0,
+  });
+
+  final PyShapeInfo shape;
+  final Site? site;
+  final LiveSourceEntry? liveSource;
+  final int channelCount;
+
+  bool get isService => shape.shape == PySourceShape.service;
 }
 
 /// R48：PY 源激活共用链（资源页换源与冷启动恢复共用一份，
@@ -46,7 +70,14 @@ class PythonSourceActivationException implements Exception {
 /// 源保持 R28 的按 URL md5 派生，不改老 key。
 /// 调用方负责订阅侧 setActive / 站点计数 / toast（换源）或
 /// 日志（冷启动恢复）。
-Future<Site> activatePythonSource({
+///
+/// R75 形态分流（文件校验后、probe 前静态识别，见
+/// classifyPySourceText）：蜘蛛型走上述既有链；服务型
+/// （HTTP 服务脚本）走 PythonServiceSource 启动 + /health
+/// 就绪 + /all.m3u 验活，站点清单清空、标 active，直播
+/// 构成由调用方登记；两种都不是给可读错误（列缺失特征），
+/// 不再把服务脚本塞进蜘蛛 init 验活报含糊失败。
+Future<PythonActivationResult> activatePythonSource({
   required SubscriptionEntry entry,
   required String pyRef,
   bool requireCachedFile = false,
@@ -93,11 +124,39 @@ Future<Site> activatePythonSource({
         'python-file', 'PY 源文件是空的，请删除后重新导入');
   }
 
+  // R75：形态静态识别（只读文本不执行）。unknown 在 probe
+  // 前就给可读错误，不把不明脚本塞进蜘蛛 init 含糊失败。
+  final shape = await classifyPyFile(path);
+  AppLogger.instance.info(
+    'PY 源形态识别[stage=python-shape] name=${entry.name} '
+    '${shape.summary}',
+    screen: '订阅',
+    operation: 'pythonActivate',
+  );
+  if (shape.shape == PySourceShape.unknown) {
+    throw PythonSourceActivationException(
+      'python-shape',
+      '这个 .py 既不是 Spider 蜘蛛源（无 class Spider / '
+          'homeContent 等模块函数），也不是 HTTP 服务型直播源'
+          '（无 HTTPServer + serve_forever），无法启用。'
+          '特征：${shape.summary}',
+    );
+  }
+
   final bridge = PythonBridge.instance;
   if (!await bridge.probe()) {
     throw PythonSourceActivationException(
       'python-runtime',
       'PY 运行时启动失败：${bridge.lastProbeDetail}',
+    );
+  }
+
+  if (shape.shape == PySourceShape.service) {
+    return _activatePyService(
+      entry: entry,
+      path: path,
+      shape: shape,
+      shouldAbort: shouldAbort,
     );
   }
 
@@ -149,5 +208,67 @@ Future<Site> activatePythonSource({
   AppRuntime.instance.store.setSites(<Site>[site]);
   AppRuntime.instance.store.setActiveSource(entry.id);
   AppRuntime.instance.store.setActiveSourceName(entry.name);
-  return site;
+  return PythonActivationResult(shape: shape, site: site);
+}
+
+/// R75：服务型 PY 源激活——启动脚本服务（不改源文件）、
+/// /health 就绪、/all.m3u 拉频道验活；成功后站点清单清空
+/// （无点播站点，诚实呈现，与直播直给源同口径）并标
+/// active，直播构成登记由调用方完成。任一步失败停服并
+/// 抛带 stage 错误，保持当前源不变。
+Future<PythonActivationResult> _activatePyService({
+  required SubscriptionEntry entry,
+  required String path,
+  required PyShapeInfo shape,
+  bool Function()? shouldAbort,
+}) async {
+  final manager = PythonServiceSource.instance;
+  final LiveSourceEntry liveSource;
+  try {
+    liveSource = await manager.start(
+      entryId: entry.id,
+      entryName: entry.name,
+      path: path,
+      shape: shape,
+    );
+  } on PythonServiceException catch (e) {
+    throw PythonSourceActivationException(e.stage, e.message);
+  }
+  final int channelCount;
+  try {
+    channelCount = await verifyPyServicePlaylist(liveSource);
+  } catch (e) {
+    await manager.stop(reason: '/all.m3u 验活失败');
+    AppLogger.instance.error(
+      '服务型 PY 源频道验活失败[stage=py-service-playlist] '
+      'name=${entry.name} $e',
+      screen: '订阅',
+      operation: 'pythonActivate',
+    );
+    throw PythonSourceActivationException(
+      'py-service-playlist',
+      '服务已启动但 /all.m3u 没拉到频道：$e',
+    );
+  }
+  // 冷启动恢复用：启动/验活期间用户已手动换源则停服跳过，
+  // 不覆盖用户选择、不留无主服务。
+  if (shouldAbort != null && shouldAbort()) {
+    await manager.stop(reason: '用户已手动换源');
+    throw const PythonSourceActivationException(
+        'python-restore', '用户已手动换源，跳过 PY 冷启动恢复');
+  }
+  AppRuntime.instance.store.setSites(const <Site>[]);
+  AppRuntime.instance.store.setActiveSource(entry.id);
+  AppRuntime.instance.store.setActiveSourceName(entry.name);
+  AppLogger.instance.info(
+    '服务型 PY 源激活通过[stage=py-service-ok] name=${entry.name} '
+    'channels=$channelCount playlist=${liveSource.url}',
+    screen: '订阅',
+    operation: 'pythonActivate',
+  );
+  return PythonActivationResult(
+    shape: shape,
+    liveSource: liveSource,
+    channelCount: channelCount,
+  );
 }

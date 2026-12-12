@@ -52,6 +52,11 @@ class SubscriptionEntry {
   /// 推导，双向兼容（老版本读到多出的键自动忽略）。
   String? kind;
 
+  /// R75：PY 源形态标记（'spider' / 'service'）。导入时静态
+  /// 识别或激活成功时写入，资源卡片据此标注「PY 直播」；
+  /// 未识别/老数据为 null，卡片保持普通 PY 标注不猜测。
+  String? pyShape;
+
   bool get isLocal => localDir != null && localDir!.isNotEmpty;
 
   /// R57：条目的有效类型——显式 [kind] 优先，其次本地入口
@@ -90,6 +95,7 @@ class SubscriptionEntry {
     this.localKind,
     this.localMd5,
     this.kind,
+    this.pyShape,
   }) : id = id ?? const Uuid().v4();
 
   /// 从地址派生可读名称（照 v63：优先路径末段去 .md5/.js，否则 host）。
@@ -132,6 +138,7 @@ class SubscriptionEntry {
         // 远程 HTML 源的 kind 随备份带走；本地 HTML 与其它
         // 本地源同口径不进备份，见 backup_service）。
         if (kind != null) 'kind': kind,
+        if (pyShape != null) 'pyShape': pyShape,
       };
 
   factory SubscriptionEntry.fromJson(Map<String, dynamic> json) => SubscriptionEntry(
@@ -147,6 +154,7 @@ class SubscriptionEntry {
         localKind: json['localKind']?.toString(),
         localMd5: json['localMd5']?.toString(),
         kind: json['kind']?.toString(),
+        pyShape: json['pyShape']?.toString(),
       );
 }
 
@@ -382,6 +390,7 @@ class SubscriptionManager extends ChangeNotifier {
     required String localDir,
     required String localKind,
     required String localMd5,
+    String? pyShape,
   }) {
     if (_entries.any((e) => e.id == id || e.address == address)) return null;
     final entry = SubscriptionEntry(
@@ -395,6 +404,7 @@ class SubscriptionManager extends ChangeNotifier {
       // R57：本地 HTML 同步写显式 kind（与 localKind 一致，
       // effectiveKind 任一路径都判 html）。
       kind: localKind == 'html' ? 'html' : null,
+      pyShape: pyShape,
     );
     _entries.add(entry);
     _persist();
@@ -552,5 +562,18 @@ class SubscriptionManager extends ChangeNotifier {
     _activeId = id;
     _persist();
     notifyListeners();
+  }
+
+  /// R75：写入 PY 源形态标记（导入识别/激活成功时调用，
+  /// 卡片标注「PY 直播」的数据源）。值不变不落盘不通知。
+  void setEntryPyShape(String id, String? shape) {
+    for (final entry in _entries) {
+      if (entry.id != id) continue;
+      if (entry.pyShape == shape) return;
+      entry.pyShape = shape;
+      _persist();
+      notifyListeners();
+      return;
+    }
   }
 }

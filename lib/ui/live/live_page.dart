@@ -10,6 +10,7 @@ import '../../core/models/play_result.dart';
 import '../../data/live_registry.dart';
 import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
+import '../../engine/python_service_source.dart';
 import '../subscribe/source_swapper.dart';
 import '../../player/play_url_guard.dart';
 import '../../player/player_session.dart';
@@ -44,6 +45,11 @@ class _LivePageState extends State<LivePage> {
 
   /// R55：构成重新拉取（当前源全链换源）进行中。
   bool _refetching = false;
+
+  /// R75：服务型 PY 源本页已自动重启过一次（防重启循环；
+  /// 手动重启入口不受此限）。
+  bool _autoRestartedService = false;
+  bool _restartingService = false;
   String? _error;
   List<LiveChannel> _channels = const <LiveChannel>[];
 
@@ -80,9 +86,82 @@ class _LivePageState extends State<LivePage> {
     return sources[_sourceIndex.clamp(0, sources.length - 1)];
   }
 
+  /// R75：服务型 PY 源进页先健康检查。服务崩了/冷启动恢复
+  /// 未完成（构成里是旧端口）时自动重启一次：管理器有记录
+  /// 走 restartCurrent（新端口重新登记构成），无记录走全链
+  /// 换源重建。重启成功后构成通知触发本页重拉，这里返回
+  /// true 表示本次 _load 已被重启接管。自动重启仍失败则
+  /// 落回正常拉取报错 + 手动重启入口，不循环。
+  Future<bool> _ensurePyServiceHealthy(LiveSourceEntry source) async {
+    if (source.origin != 'py-service') return false;
+    final manager = PythonServiceSource.instance;
+    if (manager.manages(_registry.entryId) &&
+        manager.running &&
+        await manager.checkHealth()) {
+      return false;
+    }
+    if (_autoRestartedService || _restartingService) return false;
+    _autoRestartedService = true;
+    AppLogger.instance.warn(
+      '服务型 PY 源不健康，自动重启一次[stage=py-service-auto-restart] '
+      'entry=${_registry.entryName} manages='
+      '${manager.manages(_registry.entryId)} running=${manager.running}',
+      screen: '直播',
+      operation: 'pyService',
+    );
+    return _restartPyService(manual: false);
+  }
+
+  /// R75：重启服务型 PY 源（自动一次/手动入口共用）。
+  Future<bool> _restartPyService({required bool manual}) async {
+    if (_restartingService) return false;
+    _restartingService = true;
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
+    try {
+      final manager = PythonServiceSource.instance;
+      var ok = false;
+      if (manager.manages(_registry.entryId)) {
+        ok = await manager.restartCurrent();
+      }
+      if (!ok) {
+        // 无服务记录（冷启动恢复未完成/失败）：全链换源重建，
+        // 激活链会重新启动服务并登记新端口构成。
+        await _refetchComposition();
+        ok = manager.manages(_registry.entryId) && manager.running;
+      }
+      if (ok && manual && mounted) {
+        showAppToast(context, '直播服务已重启');
+      }
+      return ok;
+    } catch (e) {
+      AppLogger.instance.error(
+        '服务型 PY 源重启失败[stage=py-service-restart] $e',
+        screen: '直播',
+        operation: 'pyService',
+      );
+      if (mounted) {
+        setState(() {
+          _channels = const <LiveChannel>[];
+          _error = '直播服务重启失败：$e';
+          _loading = false;
+        });
+      }
+      return true; // 错误已呈现，本次加载到此为止。
+    } finally {
+      _restartingService = false;
+    }
+  }
+
   Future<void> _load({required bool force}) async {
     final source = _currentSource;
     if (source == null) return;
+    if (await _ensurePyServiceHealthy(source)) return;
+    if (!mounted) return;
     setState(() {
       _loading = true;
       _error = null;
@@ -386,12 +465,21 @@ class _LivePageState extends State<LivePage> {
       );
     }
     if (_error != null) {
+      // R75：服务型 PY 源失败给「重启服务」入口（普通源保持
+      // 重试拉取）；右上刷新键仍可只重试拉取。
+      final isPyService = _currentSource?.origin == 'py-service';
       return EmptyState(
         icon: Icons.cloud_off_outlined,
         title: '频道列表拉取失败',
-        message: _error!,
-        actionLabel: '重试',
-        onAction: () => unawaited(_load(force: true)),
+        message: isPyService
+            ? '${_error!}\n本机直播服务可能已停止，点重启服务重新拉起。'
+            : _error!,
+        actionLabel: _restartingService
+            ? '重启中…'
+            : (isPyService ? '重启服务' : '重试'),
+        onAction: () => unawaited(isPyService
+            ? _restartPyService(manual: true)
+            : _load(force: true)),
       );
     }
     // R56：搜索/分组计数都按同名多线路合并后的频道算，

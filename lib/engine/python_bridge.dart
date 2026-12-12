@@ -55,6 +55,11 @@ class PythonBridge {
   static const String opNetProxy = 'netProxy';
   static const String opRelease = 'release';
 
+  /// R75：服务型 PY 直播源启停/状态（runner.service_*）。
+  static const String opSvcStart = 'svcStart';
+  static const String opSvcStop = 'svcStop';
+  static const String opSvcStatus = 'svcStatus';
+
   /// runner.call 支持的 method（runner.py method 表）。
   static const Set<String> methods = <String>{
     'home', 'homeVideo', 'category', 'detail', 'search', 'player', 'live',
@@ -251,6 +256,58 @@ class PythonBridge {
   /// op=release：释放某 key 的蜘蛛实例（源 destroy）。
   Future<void> releaseSpider(String key) async {
     await _sendRaw(<String, dynamic>{'op': opRelease, 'key': key});
+  }
+
+  /// R75 op=svcStart：在宿主线程里按 __main__ 运行服务型脚本
+  /// 原件（argv 注入端口与脚本自带开关，不改源文件）。返回
+  /// runner 状态 Map（state/alive/port/captured/error/logTail）。
+  /// 宿主侧最长阻塞等捕获 server 实例 8 秒，故超时放宽到 15 秒。
+  Future<Map<String, dynamic>> startService({
+    required String key,
+    required String path,
+    required List<String> argv,
+  }) async {
+    final resp = await call(<String, dynamic>{
+      'op': opSvcStart,
+      'key': key,
+      'path': path,
+      'argv': argv,
+    }).timeout(const Duration(seconds: 15));
+    return _serviceResult(resp, 'svcStart');
+  }
+
+  /// R75 op=svcStop：停服（捕获到 server 实例才真停，见
+  /// runner.service_stop）；返回 stopped/state/error。
+  Future<Map<String, dynamic>> stopService(String key) async {
+    final resp = await call(<String, dynamic>{
+      'op': opSvcStop,
+      'key': key,
+    }).timeout(const Duration(seconds: 10));
+    return _serviceResult(resp, 'svcStop');
+  }
+
+  /// R75 op=svcStatus：服务状态与脚本日志尾（print 捕获）。
+  Future<Map<String, dynamic>> serviceStatus(String key) async {
+    final resp = await call(<String, dynamic>{
+      'op': opSvcStatus,
+      'key': key,
+    }).timeout(const Duration(seconds: 10));
+    return _serviceResult(resp, 'svcStatus');
+  }
+
+  Map<String, dynamic> _serviceResult(
+      Map<String, dynamic>? resp, String op) {
+    if (resp == null) {
+      throw PythonRuntimeUnavailable('PY 运行时不可用：$op 无响应');
+    }
+    if (resp['ok'] != true) {
+      throw PythonCallException(
+          (resp['error'] ?? '$op failed').toString());
+    }
+    final result = resp['result'];
+    return result is Map
+        ? Map<String, dynamic>.from(result)
+        : <String, dynamic>{};
   }
 
   Future<dynamic> _sendRaw(Map<String, dynamic> request) async {

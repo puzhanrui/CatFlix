@@ -17,6 +17,7 @@ import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
 import 'add_html_source_sheet.dart';
 import 'source_swapper.dart';
+import '../../engine/python_service_source.dart';
 import '../../engine/runtime.dart';
 import '../../widgets/theme.dart';
 import 'subscription_page.dart';
@@ -803,6 +804,9 @@ class _SourcesPageState extends State<SourcesPage> {
               // R55：删的若是直播构成所属条目，清空构成+构成
               // 缓存，不留已删源的直播胶囊。
               unawaited(LiveRegistry.instance.clearForDeletedEntry(entry.id));
+              // R75：删的若是服务型 PY 源，停服并忘记服务记录
+              // （构成清空监听也会停服，这里确保记录一并清）。
+              unawaited(PythonServiceSource.instance.forget(entry.id));
               // R57：删的若是当前 HTML 源，媒体页退出网页整页
               // 回普通首页（持久化 active 已由 deleteEntry 落
               // 到首条，但运行时未激活，切换 sheet 会明示
@@ -1920,15 +1924,20 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 副文案：类型 · host（如「MD5 · 9280.kstore.space」），对齐
   /// biecuile 卡片的「TVBox · 潇洒」二级信息位。
   String _subLine(SubscriptionEntry entry, SubscriptionKind kind) {
+    // R75：服务型 PY 源卡片形态与普通 PY 一致，副文案标注
+    // 直播（形态来自导入识别/激活落盘，未识别不猜）。
+    final kindText = entry.pyShape == 'service' && kind == SubscriptionKind.py
+        ? 'PY 直播'
+        : _kindName(kind);
     // R47：本地源副文案显示本地导入 + 类型（合成 address 无 host）。
-    if (entry.isLocal) return '${_kindName(kind)} · 本地导入';
+    if (entry.isLocal) return '$kindText · 本地导入';
     var host = '';
     try {
       host = Uri.parse(entry.address).host;
     } catch (_) {
       host = '';
     }
-    return host.isEmpty ? _kindName(kind) : '${_kindName(kind)} · $host';
+    return host.isEmpty ? kindText : '$kindText · $host';
   }
 
   /// 延迟文案（对齐 biecuile 配色）：<500ms 绿、500ms–2s 橙、

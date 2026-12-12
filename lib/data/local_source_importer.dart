@@ -10,6 +10,7 @@ import '../core/logging/app_logger.dart';
 import 'local_source_store.dart';
 import 'subscription_manager.dart';
 import 'subscription_script_cache.dart';
+import '../engine/python_service_source.dart';
 
 /// R47：本地导入结果。added 为新注册条目；notes 为逐条的
 /// 跳过/报错说明（人话，UI 直接 toast）；cancelled 表示用户在
@@ -475,6 +476,22 @@ class LocalSourceImporter {
         await _deleteQuietly(entryDir);
         return null;
       }
+      // R75：PY 入口导入期静态识别形态（只读文本不执行），
+      // 服务型条目卡片即标注「PY 直播」，不等首次激活；
+      // unknown 不拒绝导入，激活时给可读错误（与 JSON
+      // 无 spider 同口径，导入期不替用户下结论）。
+      String? pyShape;
+      if (kind == 'py') {
+        final info = await classifyPyFile('${entryDir.path}/$entryRel');
+        if (info.shape == PySourceShape.service) pyShape = 'service';
+        if (info.shape == PySourceShape.spider) pyShape = 'spider';
+        AppLogger.instance.info(
+          '本地 PY 导入形态识别[stage=python-shape] '
+          'name=${candidate.displayName} ${info.summary}',
+          screen: '订阅',
+          operation: 'localImport',
+        );
+      }
       final entry = manager.addLocalEntry(
         id: id,
         name: candidate.displayName,
@@ -482,6 +499,7 @@ class LocalSourceImporter {
         localDir: '${LocalSourceStore.rootName}/$id',
         localKind: kind,
         localMd5: contentMd5,
+        pyShape: pyShape,
       );
       if (entry == null) {
         notes.add('「${candidate.displayName}」注册失败，已跳过');

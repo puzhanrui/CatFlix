@@ -634,17 +634,51 @@ Future<bool> _restorePythonSourceIfNeeded(SubscriptionEntry entry) async {
     return true;
   }
   try {
-    final site = await activatePythonSource(
+    final result = await activatePythonSource(
       entry: entry,
       pyRef: ref,
       requireCachedFile: !entry.isLocal,
       shouldAbort: userAlreadySwapped,
     );
-    AppLogger.instance.info(
-      '冷启动恢复成功[stage=python]：${entry.id} 站点 ${site.key}（${site.name}）',
-      screen: '启动',
-      operation: 'restoreSource',
-    );
+    if (result.isService) {
+      // R75：服务型冷启动自动拉起（激活链已启动服务并验活
+      // 频道）。端口每次重选，必须用新端口 URL 重新登记
+      // 直播构成，覆盖持久化构成里的旧端口地址，否则直播
+      // 页拉的是上个进程的死端口。
+      final prefs = await SharedPreferences.getInstance();
+      SubscriptionManager(prefs).setEntryPyShape(entry.id, 'service');
+      await LiveRegistry.instance.replaceForEntry(
+        entryId: entry.id,
+        entryName: entry.name,
+        extract:
+            LiveExtract(sources: <LiveSourceEntry>[result.liveSource!]),
+        composition: SourceComposition(
+          total: 0,
+          py: 1,
+          js: 0,
+          live: 1,
+          jar: 0,
+          api: 0,
+          other: 0,
+          enabledNames: <String>[entry.name],
+          fetchedAt: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+      AppLogger.instance.info(
+        '冷启动恢复成功[stage=py-service]：${entry.id} '
+        '服务已拉起 channels=${result.channelCount} '
+        'playlist=${result.liveSource!.url}',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+    } else {
+      AppLogger.instance.info(
+        '冷启动恢复成功[stage=python]：${entry.id} '
+        '站点 ${result.site!.key}（${result.site!.name}）',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+    }
   } on PythonSourceActivationException catch (e) {
     AppLogger.instance.error(
       '冷启动恢复失败[stage=${e.stage}]：${entry.id} ${e.message}',
