@@ -20,11 +20,17 @@ import 'qr_code.dart';
 /// 红线（R72 教训 + 用户 2026-12-12 强调）：卡片名称、地址、
 /// 二维码内容以源自身下发为准，App 只读取呈现、点击跳转，
 /// 不自己拼造、不写死任何源的端口/路径。发现顺序：
-/// 1. 源 /config JSON：卡片形态列表（name/title + url/link）、
-///    danmu/music/config 类字段、music 桶与各站点 api/ext 里的
-///    地址——源给了就用源地址生成二维码；
+/// 1. 源 /config JSON：卡片形态列表（name/title + url/link/
+///    homeUrl）、danmu/music/config 类字段、music 桶与各站点
+///    homeUrl/api/ext 里的地址——源给了就用源地址生成二维码。
+///    R80：type=7 网页源的入口字段是 homeUrl（UZN 规范），
+///    按站名/kind 定类纳入，不看值里有没有 music 字样；
+///    api=/spider/webpage/7/<id> 是 POST 派发前缀，GET 它
+///    派生候选全 404 是预期，旧派生探活已删；
 /// 2. 源配置页 HTML（detectConfigPath 命中的 /website 或 /）
-///    及其同源脚本包：扫 danmu/music 上下文里的地址；
+///    及其同源脚本包：全量抽路径引用后按模块段/相邻 title
+///    分类，候选经差分探活（对照必然不存在路径 + 配置页
+///    指纹）才出卡，无证据不出卡；
 /// 3. 仍无「通用配置」地址时才降级定位源自带配置页本身：
 ///    端口 = SourceManager.activePort（源 /load 上报的实际
 ///    端口，帧里 2333/2335 两会话不一致正是动态端口）、
@@ -688,11 +694,11 @@ class _SourceDiscovery {
       );
 
   Future<({List<_QrCard> cards, List<String> missing})> run() async {
-    // 1) /config：卡片列表 / danmu·music·config 字段 / 站点 ext。
+    // 1) /config：卡片列表 / danmu·music·config 字段 / 站点 homeUrl·ext。
     final fromConfig = await _fromConfig();
-    // 1b) R78：站点池身份关联扫描（kind 定类 + 该站 ext/api）。
-    final fromSites = _fromSites();
-    // 2) 配置页 HTML + 同源脚本：danmu/music 上下文地址。
+    // 1b) 站点池身份关联扫描（kind 定类 + 该站 homeUrl/ext/api）。
+    final fromSites = await _fromSites();
+    // 2) 配置页 HTML + 同源脚本：全收集路径引用后分类+差分探活。
     final fromWebsite = await _fromWebsite();
     // 3) 合并：config 优先，website 补缺；通用配置仍缺时
     //    降级定位源自带配置页（activePort + 实测路径）。
@@ -706,10 +712,14 @@ class _SourceDiscovery {
     for (final entry in fromSites.entries) {
       byKind.putIfAbsent(entry.key, () => entry.value);
     }
-    // 1c) R78：音乐卡仍缺且有网页型音乐站时，探活源自己声明
-    // 的 api 入口是否为 HTML 页，是才出卡（不拼造路径）。
+    // 1c) R80：音乐卡仍缺时，POST type=7 音乐站 api/home
+    // {filter:true} 看响应有没有 url/homeUrl 字段；再对源
+    // 声明的 api 原样 GET 差分一探。旧 /spider/webpage 派生
+    // 候选（去段/补 index.html/换形态共 9 个）已删——R79
+    // 真机全 404 json，定性为 POST 派发前缀无 GET 路由，
+    // 再探只是刷日志。
     if (!byKind.containsKey('music')) {
-      final probed = await _probeMusicSiteApi();
+      final probed = await _probeMusicSiteDeclared();
       if (probed != null) byKind['music'] = probed;
     }
     if (!byKind.containsKey('general')) {
@@ -785,6 +795,41 @@ class _SourceDiscovery {
   }) =>
       _tryMakeCard(name: name, rawUrl: rawUrl, origin: origin)!;
 
+  /// R80：源声明入口（homeUrl / POST home 返回的 url）的
+  /// 相对形态按源服务根解析：/x 原样、x/y → /x/y、./x → /x、
+  /// #/route → /#/route（相对根的 hash 路由）；绝对 URL 原样。
+  String _normalizeDeclared(String raw) {
+    var v = raw.trim().replaceAll(r'\/', '/');
+    if (v.startsWith('http://') || v.startsWith('https://')) return v;
+    if (v.startsWith('/')) return v;
+    if (v.startsWith('./')) v = v.substring(2);
+    return '/$v';
+  }
+
+  /// R80：homeUrl 形态日志串（存在性+相对/绝对/hash+段数+
+  /// 是否同端口），不记原文（可能带 id/token）。
+  String _declaredForm(String raw) {
+    final v = raw.trim();
+    if (v.isEmpty) return 'homeUrl=absent';
+    if (v.startsWith('http://') || v.startsWith('https://')) {
+      final uri = Uri.tryParse(v);
+      final segs =
+          uri?.path.split('/').where((s) => s.isNotEmpty).length ?? 0;
+      final samePort = uri != null && uri.hasPort && uri.port == port;
+      final loopback = uri != null &&
+          (uri.host == '127.0.0.1' || uri.host == 'localhost');
+      return 'homeUrl=present form=absolute segs=$segs '
+          'samePort=$samePort loopback=$loopback';
+    }
+    final form = v.startsWith('#')
+        ? 'hash'
+        : v.startsWith('/')
+            ? 'relative'
+            : 'relative-noslash';
+    final segs = v.split('/').where((s) => s.isNotEmpty).length;
+    return 'homeUrl=present form=$form segs=$segs samePort=true';
+  }
+
   /// 分类：按字段路径/名称/地址内容判定属于哪张卡。
   /// 返回 'general' | 'danmu' | 'music' | null（无法判定不猜）。
   String? _classify(String context, String value) {
@@ -815,8 +860,42 @@ class _SourceDiscovery {
         _ => '通用配置',
       };
 
-  /// 读源 /config 并递归扫描。日志记录顶层 keys 与命中字段
-  /// 路径（host:port/path），真机一跑就知道源下发了什么。
+  /// R80：声明入口出卡前校验。外部 https 地址源已声明、
+  /// 直用（探活可能被对方站点策略挡，挡了不等于入口假）；
+  /// 本机/相对形态（拼 activePort 后）差分探活通过才出卡
+  /// ——本地 HTML 型 homeUrl 形如 /spider/webpage/7/<id>/web，
+  /// 缺 /web 后缀的形态探活自然拒绝，不出假卡。
+  Future<_QrCard?> _validatedDeclaredCard({
+    required String name,
+    required String rawUrl,
+    required String origin,
+  }) async {
+    final uri = rawUrl.startsWith('/')
+        ? Uri.tryParse('http://127.0.0.1:$port$rawUrl')
+        : Uri.tryParse(rawUrl);
+    if (uri == null) return null;
+    final host = uri.host.toLowerCase();
+    final isLocal = host == '127.0.0.1' || host == 'localhost';
+    if (!isLocal) {
+      return _tryMakeCard(name: name, rawUrl: rawUrl, origin: origin);
+    }
+    // hash 路由与同文档，服务器指纹必然相同，按声明出卡。
+    if (rawUrl.contains('#/')) {
+      return _tryMakeCard(name: name, rawUrl: rawUrl, origin: origin);
+    }
+    final result =
+        await _probeCandidate(uri, declared: true, evidence: origin);
+    if (!result.ok) return null;
+    return _tryMakeCard(
+      name: name,
+      rawUrl: result.resolvedUrl ?? rawUrl,
+      origin: origin,
+    );
+  }
+
+  /// 读源 /config 并递归扫描。日志记录逐桶 keys（含 video
+  /// 非 sites 键、color）与命中字段路径，真机一跑就知道
+  /// 源下发了什么、homeUrl 到底有没有下发。
   Future<Map<String, _QrCard>> _fromConfig() async {
     final out = <String, _QrCard>{};
     final body = await _getText(
@@ -837,40 +916,63 @@ class _SourceDiscovery {
     if (decoded is Map) {
       _log('[stage=config-qr-config] topKeys='
           '${decoded.keys.map((k) => k.toString()).join(',')}');
-      // R78：各桶形态留证（music 卡缺失定性用）：只记 keys、
-      // sites 条数与站点字段形态（api 是蜘蛛端点还是地址、
-      // ext 类型/keys），不记凭据与完整地址。
-      for (final bucket in const ['music', 'read', 'comic', 'pan']) {
-        final value = decoded[bucket];
+      // R80：逐桶 keys 全记（video 的非 sites 键如
+      // danmuSearchUrl/homePageUrl、color 数组长度都在内），
+      // 不再只看 music/read/comic/pan 四桶。
+      var type7Logged = 0;
+      decoded.forEach((bucketKey, value) {
+        final bucket = bucketKey.toString();
         if (value is Map) {
-          final sites = value['sites'];
+          final bucketSites = value['sites'];
           _log('[stage=config-qr-bucket] bucket=$bucket '
               'keys=${value.keys.map((k) => k.toString()).join(',')} '
-              'sites=${sites is List ? sites.length : 'none'}');
-          if (bucket == 'music' && sites is List) {
-            for (final site in sites.take(4)) {
+              'sites=${bucketSites is List ? bucketSites.length : 'none'}');
+          if (bucketSites is List) {
+            for (final site in bucketSites) {
               if (site is! Map) continue;
               final api = site['api']?.toString() ?? '';
-              final ext = site['ext'];
-              _log('[stage=config-qr-bucket] musicSite '
-                  'name=${site['name']} type=${site['type']} '
-                  'apiKind=${api.contains('/spider/') ? 'spider' : (api.startsWith('http') ? 'url' : 'other')} '
-                  'extKind=${ext is Map ? 'map:${ext.keys.map((k) => k.toString()).join(',')}' : ext.runtimeType}');
+              final isType7 = site['type']?.toString() == '7' ||
+                  api.contains('/webpage/');
+              // type=7 站字段键名清单：homeUrl 有没有下发
+              // 一眼可见（只记键名与形态，不记值）。
+              if (isType7 && type7Logged < 8) {
+                type7Logged++;
+                _log('[stage=config-qr-bucket] type7Site bucket=$bucket '
+                    'name=${site['name']} type=${site['type']} '
+                    'keys=${site.keys.map((k) => k.toString()).join(',')} '
+                    '${_declaredForm(site['homeUrl']?.toString() ?? '')}');
+              }
+              if (bucket == 'music') {
+                final ext = site['ext'];
+                _log('[stage=config-qr-bucket] musicSite '
+                    'name=${site['name']} type=${site['type']} '
+                    'keys=${site.keys.map((k) => k.toString()).join(',')} '
+                    'apiKind=${api.contains('/spider/') ? 'spider' : (api.startsWith('http') ? 'url' : 'other')} '
+                    'extKind=${ext is Map ? 'map:${ext.keys.map((k) => k.toString()).join(',')}' : ext.runtimeType} '
+                    '${_declaredForm(site['homeUrl']?.toString() ?? '')}');
+              }
             }
           }
+        } else if (value is List) {
+          _log('[stage=config-qr-bucket] bucket=$bucket '
+              'kind=list len=${value.length}');
         } else if (value != null) {
           _log('[stage=config-qr-bucket] bucket=$bucket '
               'kind=${value.runtimeType}');
         }
-      }
+      });
     }
     final hits = <String>[];
+    // R80：homeUrl 候选先收集，walk 后差分校验再出卡
+    // （本地形态），校验通过优先于 ext 命中。
+    final pendingHome =
+        <({String kind, String name, String url, String fieldPath})>[];
     void consider(String kind, String name, String rawUrl, String origin,
         String fieldPath) {
       if (out.containsKey(kind)) return;
-      // 蜘蛛端点（/spider/...）是站内调用接口，不是可扫码打开
-      // 的服务页，不当卡片地址（音乐/弹幕蜘蛛 api 含关键词也
-      // 不例外）。
+      // 蜘蛛端点（/spider/...）是 POST 派发接口，不是可扫码
+      // 打开的服务页，不当卡片地址。homeUrl 声明入口不走
+      // 这里（pendingHome 差分校验后出卡，见下）。
       if (rawUrl.contains('/spider/')) return;
       final card = _tryMakeCard(name: name, rawUrl: rawUrl, origin: origin);
       if (card == null) return;
@@ -880,22 +982,51 @@ class _SourceDiscovery {
 
     void walk(Object? node, String path) {
       if (node is Map) {
-        // 卡片形态：{name/title/label, url/link/href/address}
+        // 卡片形态：{name/title/label, url/link/href/address/homeUrl}
         final name = _firstString(node, const ['name', 'title', 'label']);
-        final url =
-            _firstString(node, const ['url', 'link', 'href', 'address']);
-        if (name != null && url != null && _looksLikeAddress(url)) {
-          final kind = _classify('$path $name', url) ?? 'extra:$name';
-          consider(kind, name, url, 'config-cards', path);
+        final urlEntry = _firstStringEntry(
+            node, const ['url', 'link', 'href', 'address', 'homeUrl']);
+        if (name != null &&
+            urlEntry != null &&
+            _looksLikeAddress(urlEntry.value)) {
+          if (urlEntry.key == 'homeUrl') {
+            // R80：homeUrl 是站点网页入口，只在能按站名/路径
+            // 定类时出卡（不进 extra，避免普通 type7 站被
+            // 当成配置卡片）；不看值里有没有 music 字样。
+            final kind = _classify('$path $name', '');
+            if (kind != null &&
+                !pendingHome.any((e) => e.kind == kind)) {
+              pendingHome.add((
+                kind: kind,
+                name: name,
+                url: _normalizeDeclared(urlEntry.value),
+                fieldPath: '$path.homeUrl',
+              ));
+            }
+          } else {
+            final kind =
+                _classify('$path $name', urlEntry.value) ?? 'extra:$name';
+            consider(kind, name, urlEntry.value, 'config-cards', path);
+          }
         }
-        // R78：站点形态 {name, api, ext} 按站名定类，再扫该站
-        // 自己的 api/ext 地址——旧逻辑只看字段路径与地址内容，
-        // 音乐站 ext 里的地址若不带 music 字样就认不出归属
-        // （Apple Music 卡缺失主因）。api 是蜘蛛端点仍被
-        // consider 挡下，只认源给的真实服务地址。
-        if (name != null && (node.containsKey('api') || node.containsKey('ext'))) {
+        // 站点形态 {name, api, ext, homeUrl} 按站名/桶路径定类，
+        // 再扫该站自己的 homeUrl（优先，源声明入口）/ext/api。
+        if (name != null &&
+            (node.containsKey('api') ||
+                node.containsKey('ext') ||
+                node.containsKey('homeUrl'))) {
           final kind = _classify('$path $name', '');
           if (kind != null) {
+            final homeUrl = node['homeUrl']?.toString() ?? '';
+            if (homeUrl.trim().isNotEmpty &&
+                !pendingHome.any((e) => e.kind == kind)) {
+              pendingHome.add((
+                kind: kind,
+                name: name,
+                url: _normalizeDeclared(homeUrl),
+                fieldPath: '$path.homeUrl',
+              ));
+            }
             void scanSiteValue(Object? value, String field) {
               if (value is String) {
                 for (final candidate in _extractAddresses(value)) {
@@ -923,6 +1054,9 @@ class _SourceDiscovery {
         }
       } else if (node is String) {
         // 字符串字段：本身是地址，或 ext 类 JSON 串里嵌地址。
+        // homeUrl 字段已在站点形态里按定类处理，这里跳过，
+        // 防按值内容误定类/蜘蛛否决干扰。
+        if (path.endsWith('.homeUrl') || path == 'homeUrl') return;
         for (final candidate in _extractAddresses(node)) {
           final kind = _classify(path, candidate);
           if (kind == null) continue;
@@ -932,14 +1066,31 @@ class _SourceDiscovery {
     }
 
     walk(decoded, '');
+    for (final pending in pendingHome) {
+      final card = await _validatedDeclaredCard(
+        name: pending.name,
+        rawUrl: pending.url,
+        origin: 'config-homeurl',
+      );
+      if (card != null) {
+        out[pending.kind] = card;
+        hits.add('${pending.kind}<-${pending.fieldPath} ${card.logAddr}');
+      }
+    }
     _log('[stage=config-qr-config] hits=${hits.isEmpty ? 'none' : hits.join(' | ')}');
     return out;
   }
 
-  String? _firstString(Map<dynamic, dynamic> map, List<String> keys) {
+  String? _firstString(Map<dynamic, dynamic> map, List<String> keys) =>
+      _firstStringEntry(map, keys)?.value;
+
+  ({String key, String value})? _firstStringEntry(
+      Map<dynamic, dynamic> map, List<String> keys) {
     for (final key in keys) {
       final value = map[key];
-      if (value is String && value.trim().isNotEmpty) return value.trim();
+      if (value is String && value.trim().isNotEmpty) {
+        return (key: key, value: value.trim());
+      }
     }
     return null;
   }
@@ -948,7 +1099,9 @@ class _SourceDiscovery {
     final v = value.trim();
     return v.startsWith('http://') ||
         v.startsWith('https://') ||
-        v.startsWith('/');
+        v.startsWith('/') ||
+        v.startsWith('#/') ||
+        RegExp(r'^[A-Za-z0-9_\-\.]+(/[A-Za-z0-9_\-\.]+)+/?$').hasMatch(v);
   }
 
   /// 从字符串里抽地址：整串即地址，或内嵌的 http(s) URL
@@ -961,21 +1114,22 @@ class _SourceDiscovery {
     if (_looksLikeAddress(trimmed) && !trimmed.contains(' ')) {
       out.add(trimmed);
     }
-    for (final match
-        in RegExp(r'https?://[^\s"<>\\]+').allMatches(text)) {
+    for (final match in RegExp(r'https?://[^\s"<>\\]+').allMatches(text)) {
       final url = match.group(0)!;
       if (!out.contains(url)) out.add(url);
     }
     return out;
   }
 
-  /// R78：站点池身份关联扫描。旧逻辑只扫 /config 字符串、
-  /// 不看兄弟字段 name，音乐站 ext 里的地址不带 music 字样
-  /// 就认不出归属。这里按站点 kind 定类，扫该站自己的
-  /// ext（JSON 串先解码）与 api；蜘蛛端点仍不当卡片地址。
-  Map<String, _QrCard> _fromSites() {
+  /// 站点池身份关联扫描。按站点 kind 定类，优先该站
+  /// homeUrl（R80，源声明网页入口，不看值内容），再扫
+  /// ext（JSON 串先解码）与 api；蜘蛛端点仍不当卡片地址
+  /// （homeUrl 声明例外）。type=7/音乐站无论是否出卡都
+  /// 记形态日志，homeUrl 下发与否真机可查。
+  Future<Map<String, _QrCard>> _fromSites() async {
     final out = <String, _QrCard>{};
     var musicSites = 0;
+    var type7Sites = 0;
     for (final site in sites) {
       final kind = switch (site.kind) {
         SiteKind.music => 'music',
@@ -984,72 +1138,96 @@ class _SourceDiscovery {
           _classify(site.fullName, '') == 'danmu' ? 'danmu' : null,
       };
       if (site.kind == SiteKind.music) musicSites++;
-      if (kind == null || out.containsKey(kind)) continue;
-      final candidates = <String>[];
-      void collect(Object? value) {
-        if (value is String) {
-          candidates.addAll(_extractAddresses(value));
-          // 无前导斜杠的相对路径（源给的站内入口形态）。
-          final t = value.trim();
-          if (RegExp(r'^[A-Za-z0-9_\-\.]+(/[A-Za-z0-9_\-\.]+)+/?$')
-              .hasMatch(t)) {
-            candidates.add('/$t');
-          }
-          try {
-            collect(jsonDecode(value));
-          } catch (_) {
-            // 非 JSON 串，忽略。
-          }
-        } else if (value is Map) {
-          for (final v in value.values) {
-            collect(v);
-          }
-        } else if (value is List) {
-          for (final v in value) {
-            collect(v);
+      if (site.isWebpage) type7Sites++;
+      final worthLog =
+          site.isWebpage || site.kind == SiteKind.music || kind != null;
+      if (kind == null || out.containsKey(kind)) {
+        if (worthLog) {
+          _log('[stage=config-qr-site-scan] kind=${kind ?? 'none'} '
+              'type=${site.type} siteKind=${site.kind.name} '
+              'appleName=${site.fullName.toLowerCase().contains('apple')} '
+              '${_declaredForm(site.homeUrl)} '
+              'apiForm=${site.api.contains('/spider/') ? 'spider' : (site.api.startsWith('http') ? 'url' : 'other')} '
+              'extLen=${site.ext.length} '
+              'hit=${kind != null && out.containsKey(kind)}');
+        }
+        continue;
+      }
+      // 1) homeUrl 优先：源声明入口，相对按 activePort 解析
+      // （_tryMakeCard 对 / 路径拼本机端口），绝对原样。
+      if (site.homeUrl.trim().isNotEmpty) {
+        final card = await _validatedDeclaredCard(
+          name: site.fullName.isEmpty ? _defaultName(kind) : site.fullName,
+          rawUrl: _normalizeDeclared(site.homeUrl),
+          origin: 'site-homeurl',
+        );
+        if (card != null) out[kind] = card;
+      }
+      // 2) ext/api 里的真实服务地址（蜘蛛端点排除）。
+      if (!out.containsKey(kind)) {
+        final candidates = <String>[];
+        void collect(Object? value) {
+          if (value is String) {
+            candidates.addAll(_extractAddresses(value));
+            final t = value.trim();
+            if (RegExp(r'^[A-Za-z0-9_\-\.]+(/[A-Za-z0-9_\-\.]+)+/?$')
+                .hasMatch(t)) {
+              candidates.add('/$t');
+            }
+            try {
+              collect(jsonDecode(value));
+            } catch (_) {
+              // 非 JSON 串，忽略。
+            }
+          } else if (value is Map) {
+            for (final v in value.values) {
+              collect(v);
+            }
+          } else if (value is List) {
+            for (final v in value) {
+              collect(v);
+            }
           }
         }
-      }
 
-      collect(site.ext);
-      collect(site.api);
-      for (final candidate in candidates) {
-        if (candidate.contains('/spider/')) continue;
-        final card = _tryMakeCard(
-          name: site.fullName.isEmpty ? _defaultName(kind) : site.fullName,
-          rawUrl: candidate,
-          origin: 'site-ext',
-        );
-        if (card != null) {
-          out[kind] = card;
-          break;
+        collect(site.ext);
+        collect(site.api);
+        for (final candidate in candidates) {
+          if (candidate.contains('/spider/')) continue;
+          final card = _tryMakeCard(
+            name: site.fullName.isEmpty ? _defaultName(kind) : site.fullName,
+            rawUrl: candidate,
+            origin: 'site-ext',
+          );
+          if (card != null) {
+            out[kind] = card;
+            break;
+          }
         }
       }
       _log('[stage=config-qr-site-scan] kind=$kind type=${site.type} '
+          'siteKind=${site.kind.name} '
           'appleName=${site.fullName.toLowerCase().contains('apple')} '
+          '${_declaredForm(site.homeUrl)} '
           'apiForm=${site.api.contains('/spider/') ? 'spider' : (site.api.startsWith('http') ? 'url' : 'other')} '
           'apiSegs=${site.api.split('/').where((s) => s.isNotEmpty).length} '
           'keyInApi=${site.key.isNotEmpty && site.api.contains(site.key)} '
-          'extLen=${site.ext.length} candidates=${candidates.length} '
-          'hit=${out.containsKey(kind)}');
+          'extLen=${site.ext.length} hit=${out.containsKey(kind)}');
     }
     _log('[stage=config-qr-site-scan] musicSites=$musicSites '
-        'hits=${out.keys.join(',')}');
+        'type7Sites=$type7Sites hits=${out.keys.join(',')}');
     return out;
   }
 
-  /// R79：音乐站网页入口探活。R78 只探 type=7/webpage 站的
-  /// api 原样与尾斜杠、只认 200+HTML 且不记形态，真机两源
-  /// 均未出卡且无从定性（豆儿 type=7 api=/spider/webpage/7/
-  /// <id> 两探 html=false；唐三 6 个 type=3 音乐站被
-  /// isWebpage 门槛整批跳过、一条探活日志都没有）。
-  /// 现：全部音乐站按「站名含 Apple Music → webpage 型 →
-  /// 其余」优先序探；候选以站点 api 形态为据派生（见
-  /// [_musicProbeCandidates]），不写死端口；判定接受真实
-  /// 网页响应（见 [_probeHtml]），派生候选另须正文带
-  /// apple/music/音乐标记，防 SPA 兜底把任意路径都回配置
-  /// 页壳误认成音乐页。仍探不到不画假卡。卡名用站点原名。
-  Future<_QrCard?> _probeMusicSiteApi() async {
+  /// R80：音乐卡仍缺时的声明入口探活（派生候选已删净）：
+  /// 1. type=7 音乐站 POST api/home {filter:true}（蜘蛛
+  ///    派发正道），只记响应顶层键名；含 url/homeUrl 字段
+  ///    （顶层或一层嵌套）则按声明入口解析出卡；
+  /// 2. 音乐站 api 原样 GET 差分一探（声明入口若真是网页
+  ///    则出卡，404 json 自然拒绝）。
+  /// 优先序：站名含 Apple Music → webpage 型 → 其余；
+  /// 有 Apple Music 站时不拿其它音乐站顶卡名。
+  Future<_QrCard?> _probeMusicSiteDeclared() async {
     final music = sites.where((s) => s.kind == SiteKind.music).toList();
     if (music.isEmpty) return null;
     int rank(Site s) {
@@ -1057,106 +1235,121 @@ class _SourceDiscovery {
       if (name.contains('apple music') || name.contains('applemusic')) {
         return 0;
       }
-      if (s.type == 7 ||
-          s.key.toLowerCase().contains('webpage') ||
-          s.api.contains('/webpage/')) {
-        return 1;
-      }
+      if (s.isWebpage || s.api.contains('/webpage/')) return 1;
       return 2;
     }
 
-    // 稳定排序：同级保持源下发顺序（List.sort 不保证稳定，
-    // 带原始下标作次序键）。
     final ordered = <({int rank, int index, Site site})>[
       for (var i = 0; i < music.length; i++)
         (rank: rank(music[i]), index: i, site: music[i]),
     ]..sort((a, b) =>
         a.rank != b.rank ? a.rank.compareTo(b.rank) : a.index.compareTo(b.index));
-    // 有 Apple Music 站名时只探它与 webpage 型站，避免拿
-    // 其它音乐站的页面顶 Apple Music 卡名；没有才全探。
     final hasApple = ordered.any((e) => e.rank == 0);
-    for (final entry in ordered) {
-      if (hasApple && entry.rank == 2) continue;
-      final site = entry.site;
-      for (final candidate in _musicProbeCandidates(site)) {
-        final result = await _probeHtml(
-          candidate.path,
-          declared: candidate.declared,
+    final targets = <Site>[
+      for (final e in ordered)
+        if (!hasApple || e.rank != 2) e.site,
+    ];
+    // 1) POST home（仅 type=7 网页源，api 是派发前缀）。
+    for (final site in targets) {
+      if (!site.isWebpage) continue;
+      final card = await _postMusicHome(site);
+      if (card != null) return card;
+    }
+    // 2) api 原样 GET 差分一探。
+    for (final site in targets) {
+      final api = site.api.trim();
+      if (api.isEmpty) continue;
+      final uri = api.startsWith('http://') || api.startsWith('https://')
+          ? Uri.tryParse(api)
+          : Uri.tryParse(
+              'http://127.0.0.1:$port${api.startsWith('/') ? api : '/$api'}');
+      if (uri == null) continue;
+      final result = await _probeCandidate(uri, declared: true);
+      if (result.ok) {
+        return _tryMakeCard(
+          name: site.fullName.isEmpty ? 'Apple Music' : site.fullName,
+          rawUrl: result.resolvedUrl ?? uri.toString(),
+          origin: 'site-api-probe',
         );
-        if (result.ok) {
-          return _tryMakeCard(
-            name: site.fullName.isEmpty ? 'Apple Music' : site.fullName,
-            rawUrl: result.resolvedPath ?? candidate.path,
-            origin: 'site-api-probe',
-          );
-        }
       }
     }
     return null;
   }
 
-  /// 探活候选路径：declared=源 api 原样声明的入口；
-  /// 其余按 api 段形态派生（蜘蛛 api 通式 /spider/{key}/
-  /// {type}，见 node_cat_client._spiderUri；网页型实测形态
-  /// /spider/webpage/{type}/{id}）。派生只重组源给的段
-  /// （key/type/id），不引入新词段、不写死端口。
-  List<({String path, bool declared})> _musicProbeCandidates(Site site) {
-    final out = <({String path, bool declared})>[];
-    final seen = <String>{};
-    void add(String path, bool declared) {
-      if (path.isEmpty || !path.startsWith('/')) return;
-      if (seen.add(path)) out.add((path: path, declared: declared));
-    }
-
-    // api 可能是站内路径，也可能是绝对 URL（取其 path）。
+  /// POST {api}/home {filter:true}：只记 status + 顶层键名
+  /// 形态；url/homeUrl 字段按声明入口出卡，不记值原文。
+  Future<_QrCard?> _postMusicHome(Site site) async {
     var api = site.api.trim();
-    if (api.startsWith('http://') || api.startsWith('https://')) {
-      final uri = Uri.tryParse(api);
-      if (uri == null) return out;
-      api = uri.path;
+    if (api.isEmpty) return null;
+    if (!api.startsWith('http://') && !api.startsWith('https://')) {
+      api = 'http://127.0.0.1:$port${api.startsWith('/') ? api : '/$api'}';
     }
-    if (!api.startsWith('/')) return out;
-    add(api, true);
-    if (!api.endsWith('/')) add('$api/', true);
-
-    final segments =
-        api.split('/').where((s) => s.isNotEmpty).toList(growable: false);
-    final type = site.type?.toString() ?? '';
-    if (segments.length >= 2 && segments[0] == 'spider') {
-      final second = segments[1];
-      if (second == 'webpage' && segments.length >= 4) {
-        // /spider/webpage/{type}/{id...}：去 type 段、
-        // 补 index.html、去 id 段（由近及远）。
-        final rest = segments.sublist(3).join('/');
-        add('/spider/webpage/$rest', false);
-        add('/spider/webpage/${segments[2]}/$rest/index.html', false);
-        add('/spider/webpage/${segments[2]}', false);
-        add('/spider/webpage/${segments[2]}/', false);
-      } else if (second != 'webpage') {
-        // 普通蜘蛛站 /spider/{key}/{type}：换成网页型形态
-        // /spider/webpage/{type}/{key} 与去 type 段形态。
-        final segType = segments.length >= 3 ? segments[2] : type;
-        if (segType.isNotEmpty) {
-          add('/spider/webpage/$segType/$second', false);
+    final uri = Uri.parse('${api.replaceAll(RegExp(r'/+$'), '')}/home');
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 3);
+    try {
+      final request =
+          await client.postUrl(uri).timeout(const Duration(seconds: 3));
+      request.headers.contentType =
+          ContentType('application', 'json', charset: 'utf-8');
+      request.write(jsonEncode(const <String, dynamic>{'filter': true}));
+      final response =
+          await request.close().timeout(const Duration(seconds: 5));
+      final bytes = <int>[];
+      await for (final chunk in response.timeout(const Duration(seconds: 5))) {
+        bytes.addAll(chunk);
+        if (bytes.length > 512 * 1024) break;
+      }
+      final text = utf8.decode(bytes, allowMalformed: true);
+      Object? decoded;
+      try {
+        decoded = jsonDecode(text);
+      } catch (_) {
+        decoded = null;
+      }
+      String? declaredUrl;
+      var topKeys = 'none';
+      if (decoded is Map) {
+        topKeys = decoded.keys.map((k) => k.toString()).join(',');
+        for (final key in const ['homeUrl', 'url']) {
+          final v = decoded[key];
+          if (v is String && v.trim().isNotEmpty) {
+            declaredUrl = v.trim();
+            break;
+          }
         }
-        add('/spider/webpage/$second', false);
-        add('/spider/$second', false);
-        add('/spider/$second/', false);
+        if (declaredUrl == null) {
+          // 一层嵌套（如 {data:{url:...}}）同样认。
+          for (final v in decoded.values) {
+            if (v is! Map) continue;
+            for (final key in const ['homeUrl', 'url']) {
+              final inner = v[key];
+              if (inner is String && inner.trim().isNotEmpty) {
+                declaredUrl = inner.trim();
+                break;
+              }
+            }
+            if (declaredUrl != null) break;
+          }
+        }
       }
+      _log('[stage=config-qr-site-home-post] type=${site.type} '
+          'status=${response.statusCode} bytes=${bytes.length} '
+          'topKeys=$topKeys '
+          '${declaredUrl == null ? 'declaredUrl=absent' : _declaredForm(declaredUrl)}');
+      if (declaredUrl == null) return null;
+      return _tryMakeCard(
+        name: site.fullName.isEmpty ? 'Apple Music' : site.fullName,
+        rawUrl: _normalizeDeclared(declaredUrl),
+        origin: 'site-home-post',
+      );
+    } catch (e) {
+      _log('[stage=config-qr-site-home-post] type=${site.type} '
+          'reason=error-${e.runtimeType}');
+      return null;
+    } finally {
+      client.close(force: true);
     }
-    // key 未出现在 api 里时，补 key 形态候选（key 只认
-    // 安全段字符，防拼出怪路径）。
-    final key = site.key.trim();
-    if (key.isNotEmpty &&
-        !api.contains(key) &&
-        RegExp(r'^[A-Za-z0-9_\-\.]+$').hasMatch(key)) {
-      if (type.isNotEmpty) {
-        add('/spider/webpage/$type/$key', false);
-        add('/spider/$key/$type', false);
-      }
-      add('/spider/webpage/$key', false);
-    }
-    return out;
   }
 
   /// 日志用路径形态：长 id 段（≥16 位十六进制/字母数字）
@@ -1166,36 +1359,40 @@ class _SourceDiscovery {
       .map((s) => RegExp(r'^[A-Za-z0-9]{16,}$').hasMatch(s) ? '<id>' : s)
       .join('/');
 
-  /// 源配置页正文指纹（_fromWebsite 填）：探活响应与配置页
-  /// 完全一致 = SPA 兜底壳，不是音乐页，拒绝。
-  int _configPageBytes = -1;
-  String _configPageHead = '';
+  // ---------- R80 差分探活 ----------
 
-  /// GET 本机源服务路径探活。判定（R79 放宽，R78 只认
-  /// 200 且 ctype 含 html 或正文以 doctype/<html 开头）：
-  /// - 带浏览器 Accept/UA 请求（网页型蜘蛛可能按 UA/Accept
-  ///   分流，Dart 默认 */* 可能拿到 JSON）；
-  /// - 跟随重定向，终点为同机网页则接受，卡片地址用终点
-  ///   路径（源自己跳转到的地址）；
-  /// - 200 且（ctype 含 html 或正文前 8KB 含 html 标记）
-  ///   接受——正文标记不再要求在开头（注释/BOM/script
-  ///   开头的壳也算）；
-  /// - declared 入口 401/403 且正文为 html 接受（真实网页
-  ///   需登录，应用内 WebView 可走登录；派生候选不放宽）；
-  /// - 派生候选另须正文含 apple/music/音乐标记；
-  /// - 与源配置页正文完全一致拒绝（SPA 兜底壳）。
-  /// 每探一条形态日志：路径（抹 id）/status/ctype/重定向
-  /// 数/终点形态/正文形态/字节数/判定，不记正文内容。
-  Future<({bool ok, String? resolvedPath})> _probeHtml(
-    String path, {
-    required bool declared,
-  }) async {
+  /// 配置页指纹（_fromWebsite 填）：候选与之同指纹 =
+  /// SPA 兜底壳，不是目标页，拒绝。
+  _Fingerprint? _configFingerprint;
+
+  /// 对照指纹缓存（key=对照 URL）：同前缀只探一次。
+  final Map<String, _Fingerprint?> _controlCache =
+      <String, _Fingerprint?>{};
+
+  /// 必然不存在的同前缀对照路径：/website/<模块>/... 换
+  /// 模块段（区分模块是否存在）；其余换末段。
+  Uri _controlUri(Uri candidate) {
+    final segs =
+        candidate.path.split('/').where((s) => s.isNotEmpty).toList();
+    const token = 'catflix-nonexistent-probe';
+    if (segs.length >= 3 && segs[0] == 'website') {
+      segs[1] = token;
+    } else if (segs.isNotEmpty) {
+      segs[segs.length - 1] = token;
+    } else {
+      segs.add(token);
+    }
+    return candidate.replace(path: '/${segs.join('/')}');
+  }
+
+  /// GET 抓指纹：字节数 + 头部 512 + script src 集合 +
+  /// status/ctype/html 标记/musicMark（仅日志）。
+  Future<_Fingerprint?> _fetchFingerprint(Uri uri) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 3);
     try {
-      final request = await client
-          .getUrl(Uri.parse('http://127.0.0.1:$port$path'))
-          .timeout(const Duration(seconds: 3));
+      final request =
+          await client.getUrl(uri).timeout(const Duration(seconds: 3));
       request.headers.set(HttpHeaders.acceptHeader,
           'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8');
       request.headers.set(HttpHeaders.userAgentHeader,
@@ -1205,99 +1402,157 @@ class _SourceDiscovery {
       request.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
       final response =
           await request.close().timeout(const Duration(seconds: 3));
-      final status = response.statusCode;
-      final ctype = response.headers.contentType?.mimeType ?? '';
-      final redirects = response.redirects;
       final bytes = <int>[];
-      await for (final chunk
-          in response.timeout(const Duration(seconds: 3))) {
+      await for (final chunk in response.timeout(const Duration(seconds: 3))) {
         bytes.addAll(chunk);
         if (bytes.length > 1024 * 1024) break;
       }
-      final head = utf8.decode(
-        bytes.take(8192).toList(),
-        allowMalformed: true,
+      final text = utf8.decode(bytes, allowMalformed: true);
+      final lower = text.toLowerCase();
+      final head = text.length > 512 ? text.substring(0, 512) : text;
+      final headLower =
+          lower.length > 8192 ? lower.substring(0, 8192) : lower;
+      final hasHtmlMark = headLower.contains('<!doctype html') ||
+          headLower.contains('<html') ||
+          headLower.contains('<head') ||
+          headLower.contains('<body');
+      final scripts = RegExp(r'''<script[^>]+src=["']([^"']+)["']''')
+          .allMatches(text)
+          .map((m) => m.group(1)!)
+          .toSet();
+      String? resolvedUrl;
+      if (response.redirects.isNotEmpty) {
+        final last = response.redirects.last.location;
+        if (last.host == uri.host && (last.port == uri.port || !last.hasPort)) {
+          resolvedUrl = uri.replace(path: last.path).toString();
+        }
+      }
+      return _Fingerprint(
+        status: response.statusCode,
+        ctype: response.headers.contentType?.mimeType ?? '',
+        bytes: bytes.length,
+        head: head,
+        scripts: scripts,
+        isHtml: (response.headers.contentType?.mimeType ?? '')
+                .contains('html') ||
+            hasHtmlMark,
+        musicMark: lower.contains('apple') ||
+            lower.contains('music') ||
+            text.contains('音乐'),
+        redirects: response.redirects.length,
+        resolvedUrl: resolvedUrl,
       );
-      final lower = head.toLowerCase();
-      final hasHtmlMark = lower.contains('<!doctype html') ||
-          lower.contains('<html') ||
-          lower.contains('<head') ||
-          lower.contains('<body');
-      final bodyForm = bytes.isEmpty
-          ? 'empty'
-          : hasHtmlMark
-              ? 'html'
-              : lower.trimLeft().startsWith('{') ||
-                      lower.trimLeft().startsWith('[')
-                  ? 'json'
-                  : 'other';
-      final isHtml = ctype.contains('html') || hasHtmlMark;
-      final sameAsConfig = _configPageBytes >= 0 &&
-          bytes.length == _configPageBytes &&
-          head.startsWith(_configPageHead) &&
-          _configPageHead.isNotEmpty;
-      final hasMusicMark = lower.contains('apple') ||
-          lower.contains('music') ||
-          head.contains('音乐');
-      // 重定向终点：同机同端口才用作卡片地址。
-      String? resolvedPath;
-      if (redirects.isNotEmpty) {
-        final last = redirects.last.location;
-        if ((last.host == '127.0.0.1' || last.host == 'localhost') &&
-            (last.port == port || !last.hasPort)) {
-          resolvedPath = last.path.isEmpty ? '/' : last.path;
-        }
-      }
-      final String reason;
-      final bool ok;
-      if (sameAsConfig) {
-        ok = false;
-        reason = 'same-as-config-page';
-      } else if (!isHtml) {
-        ok = false;
-        reason = 'not-html';
-      } else if (status == 200) {
-        if (!declared && !hasMusicMark) {
-          ok = false;
-          reason = 'derived-no-music-mark';
-        } else {
-          ok = true;
-          reason = redirects.isEmpty ? 'ok' : 'ok-redirected';
-        }
-      } else if (declared && (status == 401 || status == 403)) {
-        ok = true;
-        reason = 'ok-auth-html';
-      } else {
-        ok = false;
-        reason = 'status-$status';
-      }
-      _log('[stage=config-qr-site-probe] path=${_redactPath(path)} '
-          'declared=$declared status=$status ctype=${ctype.isEmpty ? 'none' : ctype} '
-          'redirects=${redirects.length} '
-          'final=${resolvedPath == null ? 'same' : _redactPath(resolvedPath)} '
-          'body=$bodyForm bytes=${bytes.length} '
-          'musicMark=$hasMusicMark html=$ok reason=$reason');
-      return (ok: ok, resolvedPath: ok ? resolvedPath : null);
-    } catch (e) {
-      _log('[stage=config-qr-site-probe] path=${_redactPath(path)} '
-          'declared=$declared html=false reason=error-${e.runtimeType}');
-      return (ok: false, resolvedPath: null);
+    } catch (_) {
+      return null;
     } finally {
       client.close(force: true);
     }
   }
 
-  /// 读源配置页 HTML 及其同源脚本包，扫 danmu/music/配置
-  /// 上下文里的地址。/website 本身是源的配置页（帧实证：
-  /// 登录/设置/同步/备份 + 网盘 Tab），不是二维码页；这里
-  /// 只找它下发/引用的服务地址，找不到就如实记 none。
-  ConfigPathProbe? _probeCache;
+  /// 差分判定：先探同前缀必然不存在路径取对照指纹；候选
+  /// 与对照或配置页同指纹拒绝（SPA 兜底/不存在模块）；
+  /// 不同指纹 + 200 + HTML 出卡。declared 入口 401/403
+  /// 且 HTML 且指纹不同也接受（真实网页需登录）。
+  /// musicMark 只记日志，不再当门槛（R79 派生候选靠它
+  /// 防误认，现差分指纹已能区分）。
+  Future<({bool ok, String? resolvedUrl})> _probeCandidate(
+    Uri uri, {
+    required bool declared,
+    String evidence = '',
+  }) async {
+    final controlUri = _controlUri(uri);
+    final controlKey = controlUri.toString();
+    if (!_controlCache.containsKey(controlKey)) {
+      _controlCache[controlKey] = await _fetchFingerprint(controlUri);
+      final c = _controlCache[controlKey];
+      _log('[stage=config-qr-control-probe] '
+          'path=${_redactPath(controlUri.path)} '
+          'status=${c?.status ?? 'error'} bytes=${c?.bytes ?? -1} '
+          'html=${c?.isHtml ?? false} scripts=${c?.scripts.length ?? -1}');
+    }
+    final control = _controlCache[controlKey];
+    final fp = await _fetchFingerprint(uri);
+    if (fp == null) {
+      _log('[stage=config-qr-candidate-probe] '
+          'path=${_redactPath(uri.path)} declared=$declared '
+          'evidence=$evidence html=false reason=error');
+      return (ok: false, resolvedUrl: null);
+    }
+    final sameAsControl = control != null && fp.sameAs(control);
+    final sameAsConfig =
+        _configFingerprint != null && fp.sameAs(_configFingerprint!);
+    final String reason;
+    final bool ok;
+    if (sameAsControl) {
+      ok = false;
+      reason = 'same-as-control';
+    } else if (sameAsConfig) {
+      ok = false;
+      reason = 'same-as-config-page';
+    } else if (!fp.isHtml) {
+      ok = false;
+      reason = 'not-html';
+    } else if (fp.status == 200) {
+      ok = true;
+      reason = fp.redirects == 0 ? 'ok' : 'ok-redirected';
+    } else if (declared && (fp.status == 401 || fp.status == 403)) {
+      ok = true;
+      reason = 'ok-auth-html';
+    } else {
+      ok = false;
+      reason = 'status-${fp.status}';
+    }
+    _log('[stage=config-qr-candidate-probe] '
+        'path=${_redactPath(uri.path)} declared=$declared '
+        'evidence=$evidence status=${fp.status} '
+        'ctype=${fp.ctype.isEmpty ? 'none' : fp.ctype} '
+        'redirects=${fp.redirects} bytes=${fp.bytes} '
+        'scripts=${fp.scripts.length} musicMark=${fp.musicMark} '
+        'html=$ok reason=$reason');
+    return (ok: ok, resolvedUrl: ok ? fp.resolvedUrl : null);
+  }
+
+  // ---------- R80 website 全收集后分类 ----------
 
   /// 配置页路径探测只做一次（website 扫描与通用配置降级共用）。
+  ConfigPathProbe? _probeCache;
+
   Future<ConfigPathProbe> _probeConfigPath() async {
     return _probeCache ??= await SourceProbe().detectConfigPath(port);
   }
 
+  /// 模块段/路径段/title 分类（website 专用词表：含单独
+  /// apple 与音乐，R79 词表缺这两项）。
+  String? _classifyEvidence(String text) {
+    final lower = text.toLowerCase();
+    if (lower.contains('danmu') ||
+        lower.contains('dandan') ||
+        text.contains('弹幕')) {
+      return 'danmu';
+    }
+    if (lower.contains('music') ||
+        lower.contains('apple') ||
+        text.contains('音乐')) {
+      return 'music';
+    }
+    return null;
+  }
+
+  bool _isAssetPath(String path) {
+    final lower = path.toLowerCase().split('?').first.split('#').first;
+    return const <String>[
+      '.js', '.css', '.png', '.jpg', '.jpeg', '.gif', '.svg',
+      '.ico', '.woff', '.woff2', '.ttf', '.map', '.json',
+    ].any(lower.endsWith);
+  }
+
+  /// 读源配置页 HTML 及其同源脚本包，全量抽路径引用
+  /// （/website/<模块>/fe、/<模块>/setting、hash 路由、
+  /// path/title 相邻对、绝对地址），统计 /website/ 模块段
+  /// 清单记日志；按模块段/相邻 title/路径段分类为
+  /// danmu/music 候选，差分探活通过才出卡。页面只给出
+  /// 模块名、无完整页面路径时，才按同构形态补
+  /// /website/<m>/fe、/website/<m>/setting 探活。
   Future<Map<String, _QrCard>> _fromWebsite() async {
     final out = <String, _QrCard>{};
     final probe = await _probeConfigPath();
@@ -1314,101 +1569,214 @@ class _SourceDiscovery {
       _log('[stage=config-qr-website] $pagePath unreadable');
       return out;
     }
-    // R79：记配置页正文字节数+头部指纹，供音乐探活识别
-    // SPA 兜底壳（任意路径都回同一配置页）。
-    _configPageBytes = utf8.encode(html).length;
-    _configPageHead = html.length > 512 ? html.substring(0, 512) : html;
-    final hits = <String>[];
-    void scan(String text, String origin) {
-      for (final found in _scanContextAddresses(text)) {
-        if (out.containsKey(found.kind)) continue;
-        if (found.url.contains('/spider/')) continue;
-        // 防脚本包里无关上下文误认：绝对地址只认本机/私网
-        // 服务（源下发的弹幕/音乐服务在本机），相对路径只认
-        // 路径本身带 danmu/music/apple 段的。
-        final lowerUrl = found.url.toLowerCase();
-        final selfKeyword = lowerUrl.contains('danmu') ||
-            lowerUrl.contains('dandan') ||
-            lowerUrl.contains('music') ||
-            lowerUrl.contains('apple');
-        if (found.url.startsWith('/')) {
-          if (!selfKeyword) continue;
-        } else {
-          final host = Uri.tryParse(found.url)?.host.toLowerCase() ?? '';
-          final localService = host == '127.0.0.1' ||
-              host == 'localhost' ||
-              host.startsWith('192.168.') ||
-              host.startsWith('10.') ||
-              RegExp(r'^172\.(1[6-9]|2\d|3[01])\.').hasMatch(host);
-          if (!localService && !selfKeyword) continue;
-        }
-        final card = _tryMakeCard(
-          name: _defaultName(found.kind),
-          rawUrl: found.url,
-          origin: origin,
-        );
-        if (card == null) continue;
-        out[found.kind] = card;
-        hits.add('${found.kind}<-$origin ${card.logAddr}');
-      }
-    }
-
-    scan(html, 'website-html');
-    // 同源脚本包（SPA 的地址常在 JS 里）：最多 6 个、限大小
-    // （R78 由 2 放宽，music 地址可能在后续 chunk）。
+    // 配置页指纹：差分探活识别 SPA 兜底壳。
+    _configFingerprint = _Fingerprint(
+      status: 200,
+      ctype: 'text/html',
+      bytes: utf8.encode(html).length,
+      head: html.length > 512 ? html.substring(0, 512) : html,
+      scripts: RegExp(r'''<script[^>]+src=["']([^"']+)["']''')
+          .allMatches(html)
+          .map((m) => m.group(1)!)
+          .toSet(),
+      isHtml: true,
+      musicMark: false,
+      redirects: 0,
+      resolvedUrl: null,
+    );
+    final texts = <({String text, String origin})>[
+      (text: html, origin: 'website-html'),
+    ];
+    // 同源脚本包（SPA 路由表常在 JS 里）：最多 6 个、限
+    // 大小，全量扫（不再两卡齐了就停，模块清单要全）。
     final scriptSrcs = RegExp(r'''<script[^>]+src=["']([^"']+)["']''')
         .allMatches(html)
         .map((m) => m.group(1)!)
         .take(6)
         .toList();
+    var scriptsFetched = 0;
     for (final src in scriptSrcs) {
-      if (out.containsKey('danmu') && out.containsKey('music')) break;
       final uri = Uri.parse('http://127.0.0.1:$port$pagePath').resolve(src);
       if (uri.host != '127.0.0.1' || uri.port != port) continue;
       final js = await _getText(uri, maxBytes: 1024 * 1024);
-      if (js != null) scan(js, 'website-js');
-    }
-    _log('[stage=config-qr-website] path=$pagePath '
-        'htmlBytes=${html.length} scripts=${scriptSrcs.length} '
-        'hits=${hits.isEmpty ? 'none' : hits.join(' | ')}');
-    return out;
-  }
-
-  /// 在文本里找关键词（danmu/弹幕/music/apple）上下文窗口内
-  /// 的地址。窗口外/无上下文的地址不猜归属。
-  List<({String kind, String url})> _scanContextAddresses(String text) {
-    final out = <({String kind, String url})>[];
-    final lower = text.toLowerCase();
-    const keywords = <String, String>{
-      'danmu': 'danmu',
-      'dandan': 'danmu',
-      '弹幕': 'danmu',
-      'apple music': 'music',
-      'applemusic': 'music',
-      'music': 'music',
-    };
-    keywords.forEach((keyword, kind) {
-      var from = 0;
-      while (true) {
-        final index = lower.indexOf(keyword, from);
-        if (index < 0) break;
-        from = index + keyword.length;
-        final start = index - 160 < 0 ? 0 : index - 160;
-        final end =
-            index + 200 > text.length ? text.length : index + 200;
-        final window = text.substring(start, end);
-        for (final candidate in _extractAddresses(window)) {
-          // 站内相对路径也可能是源给的服务入口（如 /danmu）。
-          out.add((kind: kind, url: candidate));
-        }
-        for (final match
-            in RegExp(r'''["'](/[A-Za-z0-9_\-/]+)["']''').allMatches(window)) {
-          final path = match.group(1)!;
-          if (path.length > 1) out.add((kind: kind, url: path));
-        }
-        if (out.length > 24) return;
+      if (js != null) {
+        scriptsFetched++;
+        texts.add((text: js, origin: 'website-js'));
       }
+    }
+
+    // 全收集：模块段计数 + 候选（kind/url/evidence/origin）。
+    final moduleCounts = <String, int>{};
+    final candidates =
+        <({String kind, String url, String evidence, String origin, int score})>[];
+    final seenCandidate = <String>{};
+    void addCandidate(String kind, String url, String evidence, String origin,
+        int score) {
+      if (url.contains('/spider/')) return;
+      if (!seenCandidate.add('$kind|$url')) return;
+      candidates.add((
+        kind: kind,
+        url: url,
+        evidence: evidence,
+        origin: origin,
+        score: score,
+      ));
+    }
+
+    int pathScore(String path) {
+      // 页面形态优先：/fe、/setting 结尾 > hash 路由 >
+      // 短路径 > 深层 api 形态。
+      if (path.endsWith('/fe') || path.endsWith('/setting')) return 0;
+      if (path.contains('#/')) return 1;
+      final segs = path.split('/').where((s) => s.isNotEmpty).length;
+      return 2 + segs;
+    }
+
+    for (final entry in texts) {
+      final text = entry.text.replaceAll(r'\/', '/');
+      // /website/<模块>/ 段清单（见过的模块全记，不只 hits）。
+      for (final m in RegExp(r"/website/([A-Za-z][A-Za-z0-9_-]*)(?=[/\s\"'#?])")
+          .allMatches(text)) {
+        final module = m.group(1)!.toLowerCase();
+        moduleCounts[module] = (moduleCounts[module] ?? 0) + 1;
+      }
+      // path/title 相邻对（路由表形态，两种键序）。
+      final pairPatterns = <RegExp>[
+        RegExp(
+            r'''(?:path|route|href|url)\s*:\s*["']([^"']+)["'][^}]{0,160}?(?:title|name|label)\s*:\s*["']([^"']+)["']'''),
+        RegExp(
+            r'''(?:title|name|label)\s*:\s*["']([^"']+)["'][^}]{0,160}?(?:path|route|href|url)\s*:\s*["']([^"']+)["']'''),
+      ];
+      for (var i = 0; i < pairPatterns.length; i++) {
+        for (final m in pairPatterns[i].allMatches(text)) {
+          final path = i == 0 ? m.group(1)! : m.group(2)!;
+          final title = i == 0 ? m.group(2)! : m.group(1)!;
+          final kind = _classifyEvidence(title) ?? _classifyEvidence(path);
+          if (kind == null || _isAssetPath(path)) continue;
+          final url = path.startsWith('#')
+              ? '$pagePath$path'
+              : path.startsWith('/')
+                  ? path
+                  : '$pagePath#/${path.replaceAll(RegExp(r'^\./'), '')}';
+          addCandidate(kind, url, 'title-pair', entry.origin, pathScore(url));
+        }
+      }
+      // 引号内站内路径（含 query/hash/点号段）。
+      for (final m in RegExp(
+              r'''["'`](/(?:[A-Za-z0-9_\-./~%]+)(?:\?[^"'`\s]*)?(?:#[^"'`\s]*)?)["'`]''')
+          .allMatches(text)) {
+        final path = m.group(1)!;
+        if (path.length <= 1 || _isAssetPath(path)) continue;
+        if (path == pagePath || path == '/website' || path == '/website/') {
+          continue;
+        }
+        final kind = _classifyEvidence(path);
+        if (kind == null) continue;
+        addCandidate(kind, path, 'path-segment', entry.origin, pathScore(path));
+      }
+      // hash 路由（#/music 形态，相对配置页 SPA）。
+      for (final m
+          in RegExp(r'''["'`](#/[A-Za-z0-9_\-/]+)["'`]''').allMatches(text)) {
+        final route = m.group(1)!;
+        final kind = _classifyEvidence(route);
+        if (kind == null) continue;
+        addCandidate(kind, '$pagePath$route', 'hash-route', entry.origin, 1);
+      }
+      // 绝对地址：按地址内容分类，本机/私网服务的才收
+      // （防脚本包里无关外链误认）。
+      for (final url in _extractAddresses(text)) {
+        if (!url.startsWith('http://') && !url.startsWith('https://')) {
+          continue;
+        }
+        if (_isAssetPath(url)) continue;
+        final kind = _classifyEvidence(url);
+        if (kind == null) continue;
+        final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+        final localService = host == '127.0.0.1' ||
+            host == 'localhost' ||
+            host.startsWith('192.168.') ||
+            host.startsWith('10.') ||
+            RegExp(r'^172\.(1[6-9]|2\d|3[01])\.').hasMatch(host);
+        if (!localService) continue;
+        addCandidate(kind, url, 'absolute-url', entry.origin, 3);
+      }
+    }
+
+    // 模块名同构补全：模块段能定类、但没有该模块的完整
+    // 页面路径（/website/<m>/fe|setting 或模块根）时，
+    // 才补 /website/<m>/fe、/website/<m>/setting 探活。
+    moduleCounts.forEach((module, count) {
+      final kind = _classifyEvidence(module);
+      if (kind == null) return;
+      final hasPagePath = candidates.any((c) =>
+          c.kind == kind &&
+          (c.url == '/website/$module/fe' ||
+              c.url == '/website/$module/setting' ||
+              c.url == '/website/$module' ||
+              c.url == '/website/$module/'));
+      if (hasPagePath) return;
+      addCandidate(
+          kind, '/website/$module/fe', 'module-synth', 'website-html', 0);
+      addCandidate(kind, '/website/$module/setting', 'module-synth',
+          'website-html', 0);
     });
+
+    final moduleSummary = (moduleCounts.entries.toList()
+          ..sort((a, b) => b.value.compareTo(a.value)))
+        .map((e) => '${e.key}x${e.value}')
+        .join(',');
+    _log('[stage=config-qr-website] path=$pagePath '
+        'htmlBytes=${html.length} scripts=$scriptsFetched/${scriptSrcs.length} '
+        'modules=${moduleSummary.isEmpty ? 'none' : moduleSummary} '
+        'candidates=${candidates.length}');
+
+    // 差分探活出卡：每类按 score 序探，首个通过即出卡；
+    // hash 路由与配置页同文档，服务器指纹必然相同，按
+    // 源自带路由表证据直接出卡（不探）。
+    candidates.sort((a, b) => a.score.compareTo(b.score));
+    final hits = <String>[];
+    for (final kind in const ['danmu', 'music']) {
+      var probed = 0;
+      for (final c in candidates.where((c) => c.kind == kind)) {
+        if (out.containsKey(kind)) break;
+        if (c.url.contains('#/')) {
+          final card = _tryMakeCard(
+            name: _defaultName(kind),
+            rawUrl: c.url,
+            origin: c.origin,
+          );
+          if (card != null) {
+            out[kind] = card;
+            hits.add('$kind<-${c.origin}/${c.evidence} ${card.logAddr}');
+            _log('[stage=config-qr-candidate-probe] '
+                'path=${_redactPath(c.url)} evidence=${c.evidence} '
+                'html=true reason=hash-route-evidence');
+          }
+          continue;
+        }
+        if (probed >= 6) break; // 每类探活上限，防候选刷屏拖慢页面
+        probed++;
+        final uri = c.url.startsWith('http')
+            ? Uri.tryParse(c.url)
+            : Uri.tryParse('http://127.0.0.1:$port${c.url}');
+        if (uri == null) continue;
+        final result =
+            await _probeCandidate(uri, declared: false, evidence: c.evidence);
+        if (result.ok) {
+          final card = _tryMakeCard(
+            name: _defaultName(kind),
+            rawUrl: result.resolvedUrl ?? c.url,
+            origin: c.origin,
+          );
+          if (card != null) {
+            out[kind] = card;
+            hits.add('$kind<-${c.origin}/${c.evidence} ${card.logAddr}');
+          }
+        }
+      }
+    }
+    _log('[stage=config-qr-website] '
+        'hits=${hits.isEmpty ? 'none' : hits.join(' | ')}');
     return out;
   }
 
@@ -1446,4 +1814,36 @@ class _SourceDiscovery {
       client.close(force: true);
     }
   }
+}
+
+/// R80：页面指纹（差分探活）：字节数 + 头部 + script src
+/// 集合三者全同才算同指纹。
+class _Fingerprint {
+  const _Fingerprint({
+    required this.status,
+    required this.ctype,
+    required this.bytes,
+    required this.head,
+    required this.scripts,
+    required this.isHtml,
+    required this.musicMark,
+    required this.redirects,
+    required this.resolvedUrl,
+  });
+
+  final int status;
+  final String ctype;
+  final int bytes;
+  final String head;
+  final Set<String> scripts;
+  final bool isHtml;
+  final bool musicMark;
+  final int redirects;
+  final String? resolvedUrl;
+
+  bool sameAs(_Fingerprint other) =>
+      bytes == other.bytes &&
+      head == other.head &&
+      scripts.length == other.scripts.length &&
+      scripts.containsAll(other.scripts);
 }

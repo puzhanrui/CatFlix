@@ -164,6 +164,7 @@ Future<SubsetJsOutcome> deploySubsetJsSites({
           type: 3,
           ext: site.ext,
           jar: site.jar,
+          homeUrl: site.homeUrl,
         ));
         workerIds.add(workerId);
         AppLogger.instance.info(

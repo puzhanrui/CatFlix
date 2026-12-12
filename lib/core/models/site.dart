@@ -46,6 +46,14 @@ class Site {
   /// R28：站点 jar 地址（TVBox 配置格式 `spider` 字段拆分或独立 jar 字段），透传保留。
   final String jar;
 
+  /// R80：type=7（HTML 网页源）的网页入口（UZN 规范
+  /// `homeUrl`，只在 type=7 生效，见 R38-修改说明）。
+  /// 相对形态（/website/... 等）按源服务动态端口解析，
+  /// 绝对 URL 原样。R79 前 fromJson/toJson 丢弃此字段，
+  /// 豆儿 Apple Music 站（type=7）的网页入口在站点池
+  /// 一层就没了，配置卡发现只能靠猜路径。空串=源未下发。
+  final String homeUrl;
+
   const Site({
     required this.key,
     required this.name,
@@ -55,7 +63,35 @@ class Site {
     this.typeText = '',
     this.ext = '',
     this.jar = '',
+    this.homeUrl = '',
   });
+
+  /// R80：HTML 网页源（type=7）：api 是 POST 派发前缀，
+  /// 网页入口看 [homeUrl]，GET api 不是页面。
+  bool get isWebpage => type == 7;
+
+  Site copyWith({
+    String? key,
+    String? name,
+    String? api,
+    int? searchable,
+    int? type,
+    String? typeText,
+    String? ext,
+    String? jar,
+    String? homeUrl,
+  }) =>
+      Site(
+        key: key ?? this.key,
+        name: name ?? this.name,
+        api: api ?? this.api,
+        searchable: searchable ?? this.searchable,
+        type: type ?? this.type,
+        typeText: typeText ?? this.typeText,
+        ext: ext ?? this.ext,
+        jar: jar ?? this.jar,
+        homeUrl: homeUrl ?? this.homeUrl,
+      );
 
   bool get isSearchable => searchable != 0;
 
@@ -193,7 +229,22 @@ class Site {
       // R28：ext 可能是字符串或 JSON 对象/数组，统一存原始串供蜘蛛 init 透传。
       ext: _extToString(json['ext']),
       jar: (json['jar'] ?? '').toString(),
+      // R80：homeUrl 原样保留（相对/绝对不加工，解析在用处）。
+      // 同类字段兜底：type=7 站个别源把入口写在 url/home，
+      // homeUrl 缺失时才认（非 type7 的 url 语义不一，不抢）。
+      homeUrl: _homeUrlOf(json),
     );
+  }
+
+  static String _homeUrlOf(Map<String, dynamic> json) {
+    final homeUrl = (json['homeUrl'] ?? '').toString().trim();
+    if (homeUrl.isNotEmpty) return homeUrl;
+    if (int.tryParse((json['type'] ?? '').toString()) != 7) return '';
+    for (final key in const ['url', 'home']) {
+      final v = (json[key] ?? '').toString().trim();
+      if (v.isNotEmpty) return v;
+    }
+    return '';
   }
 
   static String _extToString(dynamic value) {
@@ -217,6 +268,7 @@ class Site {
         'type': typeText.isNotEmpty ? typeText : type,
         if (ext.isNotEmpty) 'ext': ext,
         if (jar.isNotEmpty) 'jar': jar,
+        if (homeUrl.isNotEmpty) 'homeUrl': homeUrl,
       };
 
   @override

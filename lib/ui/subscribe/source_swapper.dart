@@ -851,23 +851,44 @@ class SourceSwapper {
     // 地址读缓存自证同时跑；判定语义与 R38 完全一致——
     // 远程 md5 已知时只有与它一致的字节才部署，服务端
     // 换了新版（md5 不同且缓存无此版）仍走完整链。
-    final remoteFuture = descriptor.md5Url != null
-        ? _fetchMd5File(
-            descriptor.md5Url!,
-            timeout: AppConfig.cacheProbeTimeout,
-          )
-        : Future<_Md5Fetch?>.value(null);
+    // R80 分段计时：cache-probe 总耗时拆 remote-md5 /
+    // local-read 两段记日志，真机可定性 501–1450ms 是
+    // 网络 RTT 还是本地 IO（swap-load 引擎段不动）。
+    final remoteSw = Stopwatch()..start();
+    var remoteMs = -1;
+    final remoteFuture = (descriptor.md5Url != null
+            ? _fetchMd5File(
+                descriptor.md5Url!,
+                timeout: AppConfig.cacheProbeTimeout,
+              )
+            : Future<_Md5Fetch?>.value(null))
+        .then((value) {
+      remoteMs = remoteSw.elapsedMilliseconds;
+      return value;
+    });
+    final localSw = Stopwatch()..start();
     final local = await _cache.readEntry(entry.address);
     // 伴生 config 伴存读取也与远程探针并行（本地 IO 先行）。
     final localConfigFuture = local != null
         ? _cache.readConfig(local.md5)
         : Future<Uint8List?>.value(null);
+    final localConfig = await localConfigFuture;
+    final localMs = localSw.elapsedMilliseconds;
+    // R80：无伴存且本地有缓存（大概率命中）时，伴生
+    // config 远程取与 md5 探针剩余等待并行投机启动，
+    // 不再等命中判定后串行多一个 RTT（旧版最坏再等
+    // configCompanionTimeout 6s）。未命中时这次投机
+    // GET 作废，完整链照常自取（小文件，fail-soft）。
+    final speculativeConfigFuture = (local != null && localConfig == null)
+        ? _tryFetchSourceConfig(descriptor.jsUrl ?? entry.address)
+        : null;
     final remote = await remoteFuture;
     final remoteMd5 = (remote != null && remote.ok) ? remote.md5 : null;
     // .md5 订阅：远程 md5 取不到/内容无效 = 校验链断裂，走完整链
     // （完整链会硬失败，不在此静默部署缓存字节）。
     if (descriptor.kind == SubscriptionKind.md5 && remoteMd5 == null) {
-      _logCacheProbe(probeSw, entry, 'miss-md5-unreachable');
+      _logCacheProbe(probeSw, entry, 'miss-md5-unreachable',
+          detail: 'remoteMd5Ms=$remoteMs localReadMs=$localMs');
       return null;
     }
     Uint8List? bytes;
@@ -877,14 +898,16 @@ class SourceSwapper {
       if (local != null && local.md5 == remoteMd5 && local.bytes.isNotEmpty) {
         bytes = local.bytes;
         cachedMd5 = local.md5;
-        configFuture = localConfigFuture;
+        configFuture =
+            Future<Uint8List?>.value(localConfig);
       } else {
         // 本地最新一份不是远程版本：再按远程 md5 直查缓存
         // 文件（索引 address 与订阅地址不一致时仍可能命中）。
         final verified = await _cache.readVerified(remoteMd5);
         if (verified == null || verified.isEmpty) {
           // 服务端换了新版，走完整链下载，不部署旧字节。
-          _logCacheProbe(probeSw, entry, 'miss-server-updated');
+          _logCacheProbe(probeSw, entry, 'miss-server-updated',
+            detail: 'remoteMd5Ms=$remoteMs localReadMs=$localMs');
           return null;
         }
         bytes = verified;
@@ -895,19 +918,24 @@ class SourceSwapper {
       // 远程 .md5 根本取不到（.js 订阅尽力校验）：退回按
       // 地址读最新一份自证字节（已并行读好）。
       if (local == null || local.bytes.isEmpty) {
-        _logCacheProbe(probeSw, entry, 'miss-no-cache');
+        _logCacheProbe(probeSw, entry, 'miss-no-cache',
+          detail: 'remoteMd5Ms=$remoteMs localReadMs=$localMs');
         return null;
       }
       bytes = local.bytes;
       cachedMd5 = local.md5;
-      configFuture = localConfigFuture;
+      configFuture = Future<Uint8List?>.value(localConfig);
     }
-    // 伴生 config：有伴存直接用；没有才远程取一次（fail-soft）。
+    // 伴生 config：有伴存直接用；没有用投机并行取的结果
+    // （R80，已与 md5 探针并行在飞）；投机未启动才串行取。
     var configBytes = await configFuture;
-    configBytes ??= await _tryFetchSourceConfig(
-      descriptor.jsUrl ?? entry.address,
-    );
-    _logCacheProbe(probeSw, entry, 'hit');
+    configBytes ??= speculativeConfigFuture != null
+        ? await speculativeConfigFuture
+        : await _tryFetchSourceConfig(
+            descriptor.jsUrl ?? entry.address,
+          );
+    _logCacheProbe(probeSw, entry, 'hit',
+        detail: 'remoteMd5Ms=$remoteMs localReadMs=$localMs');
     AppLogger.instance.info(
       '换源缓存命中[stage=cache-hit]：md5=$cachedMd5，跳过 JS 下载'
       '${configBytes != null ? '，伴生 config 已就绪' : '，无伴生 config'}',
@@ -923,10 +951,11 @@ class SourceSwapper {
   }
 
   /// R79：缓存探针耗时日志（点选到命中/未命中判定）。
-  void _logCacheProbe(Stopwatch sw, SubscriptionEntry entry, String result) {
+  void _logCacheProbe(Stopwatch sw, SubscriptionEntry entry, String result,
+      {String detail = ''}) {
     AppLogger.instance.info(
       '阶段耗时[stage=swap-timing] cache-probe ${sw.elapsedMilliseconds}ms '
-      'entryId=${entry.id} result=$result',
+      'entryId=${entry.id} result=$result $detail',
       screen: '订阅',
       operation: 'swapTiming',
     );
@@ -1365,6 +1394,7 @@ class SourceSwapper {
             ext: _resolveSubsetExt(site0.ext,
                 configUrl: configUrl, localBaseDir: localBaseDir),
             jar: site0.jar,
+            homeUrl: site0.homeUrl,
           ));
           break;
         case 'js':
@@ -1398,6 +1428,7 @@ class SourceSwapper {
               ext: _resolveSubsetExt(site0.ext,
                   configUrl: configUrl, localBaseDir: localBaseDir),
               jar: site0.jar,
+            homeUrl: site0.homeUrl,
             ),
             ref: ref,
           ));

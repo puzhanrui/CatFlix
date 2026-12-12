@@ -14,6 +14,7 @@ import '../../core/models/video_item.dart';
 import '../../data/cache_store.dart' show CacheStore;
 import '../../data/live_registry.dart';
 import '../../data/store.dart';
+import '../../engine/runtime.dart';
 import '../../widgets/cached_cover_image.dart';
 import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
@@ -64,7 +65,7 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R79';
+const String kDiagVersion = 'v64-R80';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -662,6 +663,45 @@ class _HomePageState extends State<HomePage> {
               // 进搜索必空；用户视频 our-config.mp4 的问题）。
               // R76：音乐站豁免——searchable=0 的音乐站也要进
               // 作用域搜索（强制入池），不被配置判定截走。
+              // R80：type=7 网页源（如豆儿 baseset webPages 的
+              // Apple Music 站）点按直达源声明的 homeUrl
+              // WebView——api 是 POST 派发前缀，进作用域搜索
+              // 搜不到网页内容。外部 https 原样，相对形态拼
+              // 源服务动态端口（activePort，不写死）。端口
+              // 未就绪时不拼假地址，落回下方既有路由。
+              if (site.isWebpage && site.homeUrl.trim().isNotEmpty) {
+                final raw = site.homeUrl.trim();
+                final port = AppRuntime.instance.manager.activePort;
+                String? url;
+                if (raw.startsWith('http://') ||
+                    raw.startsWith('https://')) {
+                  url = raw;
+                } else if (port > 0) {
+                  var path = raw.replaceAll(r'\/', '/');
+                  if (!path.startsWith('/')) {
+                    if (path.startsWith('./')) path = path.substring(2);
+                    path = '/$path';
+                  }
+                  url = 'http://127.0.0.1:$port$path';
+                }
+                AppLogger.instance.info(
+                  '[stage=home-platform-webpage-site] siteKey=${site.key} '
+                  'kind=${site.kind.name} '
+                  'homeUrlForm=${raw.startsWith('http') ? 'absolute' : 'relative'} '
+                  'port=$port routed=${url != null}',
+                  screen: '首页',
+                  operation: 'home-platform-sheet',
+                );
+                if (url != null) {
+                  Navigator.of(context).push(MaterialPageRoute<void>(
+                    builder: (_) => ConfigPage(
+                      initialUrl: url,
+                      title: site.fullName.isEmpty ? null : site.fullName,
+                    ),
+                  ));
+                  return;
+                }
+              }
               if (!site.isMusicSite && ConfigPage.isConfigSite(site)) {
                 AppLogger.instance.info(
                   '[stage=home-platform-config-site] siteKey=${site.key}',

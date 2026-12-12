@@ -7,6 +7,8 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../core/logging/app_logger.dart';
+
 /// R79：封面磁盘缓存图片（媒体页 hero + 栏目卡专用起步）。
 ///
 /// 背景：TMDB/豆瓣封面此前全走 NetworkImage，无磁盘缓存，
@@ -174,6 +176,46 @@ class _CoverDiskCache {
 
   bool _pruning = false;
 
+  // R80：封面缓存聚合计数（真机核对冷启动命中率用）。
+  // 节流：累计 20 次事件或距上次日志 ≥10s 才记一条
+  // stage 日志，不逐图刷屏；只记计数，不记 URL。
+  int _statHitFresh = 0;
+  int _statHitStale = 0;
+  int _statMissDownloaded = 0;
+  int _statFailed = 0;
+  int _statPending = 0;
+  DateTime? _statLastLog;
+
+  void _stat(String kind) {
+    switch (kind) {
+      case 'hitFresh':
+        _statHitFresh++;
+      case 'hitStale':
+        _statHitStale++;
+      case 'missDownloaded':
+        _statMissDownloaded++;
+      default:
+        _statFailed++;
+    }
+    _statPending++;
+    final now = DateTime.now();
+    final last = _statLastLog;
+    if (_statPending < 20 &&
+        last != null &&
+        now.difference(last) < const Duration(seconds: 10)) {
+      return;
+    }
+    _statPending = 0;
+    _statLastLog = now;
+    AppLogger.instance.info(
+      '[stage=cover-cache] hitFresh=$_statHitFresh '
+      'hitStale=$_statHitStale missDownloaded=$_statMissDownloaded '
+      'failed=$_statFailed',
+      screen: '媒体',
+      operation: 'cover-cache',
+    );
+  }
+
   Future<Directory> _cacheDir() {
     final dir = _dir;
     if (dir != null) return Future<Directory>.value(dir);
@@ -220,8 +262,10 @@ class _CoverDiskCache {
         if (bytes.isNotEmpty && _looksLikeImage(bytes)) {
           final age = DateTime.now().difference(await file.lastModified());
           if (age < _freshFor) {
+            _stat('hitFresh');
             return _CoverLoadResult(bytes: bytes);
           }
+          _stat('hitStale');
           // 过期：先显缓存，后台刷新写盘。
           return _CoverLoadResult(
             bytes: bytes,
@@ -233,7 +277,11 @@ class _CoverDiskCache {
         await _deleteQuietly(file);
       }
       final fresh = await _downloadAndStore(url, headers, file);
-      if (fresh.bytes != null) return _CoverLoadResult(bytes: fresh.bytes);
+      if (fresh.bytes != null) {
+        _stat('missDownloaded');
+        return _CoverLoadResult(bytes: fresh.bytes);
+      }
+      _stat('failed');
       // 错误对象带 HTTP 状态码（调用方日志沿用旧
       // NetworkImageLoadException 的 statusCode 诊断口径）。
       return _CoverLoadResult(error: fresh.error ?? 'cover download failed');
