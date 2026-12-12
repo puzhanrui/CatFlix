@@ -10,13 +10,17 @@ import '../../core/app_toast.dart';
 import '../../core/channels/native_play_channel.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/models/play_result.dart';
+import '../../danmu/danmu_client.dart';
+import '../../danmu/danmu_store.dart';
 import '../../data/store.dart';
 import '../../player/media_badge.dart';
 import '../../player/orientation_sensor.dart';
 import '../../player/play_settings.dart';
+import '../../player/player_controls_channel.dart';
 import '../../player/player_session.dart';
 import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
+import 'danmu_overlay.dart';
 
 /// R43：播放页全功能 + 小窗停靠。
 ///
@@ -288,9 +292,12 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
 /// 加载/缓冲指示：转圈 + 真实下载速度（MPV cache-speed 属性）；
 /// 速率取不到时显示缓冲进度百分比或「缓冲中」，绝不编造 KB/s。
 class _LoadingOverlay extends StatelessWidget {
-  const _LoadingOverlay({required this.session});
+  const _LoadingOverlay({required this.session, this.osdScale = 1.0});
 
   final PlayerSession session;
+
+  /// R73 续轮屏显大小：转圈与网速/缓冲文字随设置缩放。
+  final double osdScale;
 
   @override
   Widget build(BuildContext context) {
@@ -311,10 +318,14 @@ class _LoadingOverlay extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          const CircularProgressIndicator(color: Colors.white),
+          SizedBox.square(
+            dimension: 36 * osdScale,
+            child: const CircularProgressIndicator(color: Colors.white),
+          ),
           const SizedBox(height: 10),
           Text(label,
-              style: const TextStyle(color: Colors.white70, fontSize: 13)),
+              style: TextStyle(
+                  color: Colors.white70, fontSize: 13 * osdScale)),
         ],
       ),
     );
@@ -904,12 +915,60 @@ class _PlayerPageState extends State<PlayerPage>
   Timer? _seekFlashTimer;
   double _pullDownDy = 0;
 
+  // ---- R73 续轮手势状态（音量/亮度/换集/长按倍速） ----
+  /// 垂直拖动起点与累计位移；模式按起点横向三分区定：
+  /// 左/右区 = 音量或亮度（设置「播放手势位置」决定哪边
+  /// 是哪个），中央区 = 下拉小窗/上下滑动换集。
+  Offset? _dragStartPos;
+  double _dragDyTotal = 0;
+  String _dragMode = 'none'; // none / volume / brightness / center
+  double? _dragStartValue;
+  double? _currentVolume;
+  double? _currentBrightness;
+
+  /// 拖动期间最大同时触点数（双指滑动换集判定）。
+  final Set<int> _activePointers = <int>{};
+  int _maxPointersDuringDrag = 0;
+
+  /// 中央提示药丸（音量/亮度/倍速/换集反馈）。
+  String? _hudText;
+  Timer? _hudTimer;
+
+  /// 长按倍速：按下前倍速、当前长按倍速、是否已右滑固定。
+  double? _longPressPrevRate;
+  double _longPressCurrentRate = 2.0;
+  bool _longPressLocked = false;
+  Offset? _longPressStartPos;
+
+  /// 进入播放页前屏幕亮度与是否改过（退出恢复，避免把
+  /// 播放亮度带到全 App）。
+  double? _entryBrightness;
+  bool _brightnessChanged = false;
+
   /// 单击按下时控件是否可见（onTapDown 即时显示 / onTap 隐藏
   /// 的判定依据，见手势层注释）。
   bool _tapDownWasVisible = true;
 
   /// sheet 打开期间不自动隐藏控件（关闭后 _poke 恢复计时）。
   bool _sheetOpen = false;
+
+  // ---- R73 弹幕状态 ----
+  /// 本次播放弹幕开关（初始取设置「默认显示弹幕」，播放中
+  /// 临时开关不回写设置）。
+  bool _danmuOn = DanmuStore.instance.defaultShow;
+  List<DanmuComment> _danmuComments = const <DanmuComment>[];
+
+  /// 当前片名|集名 key 与已完成加载的 key（换集即变，触发
+  /// 重新匹配；弹幕关时只记 key 不请求，开时再补加载）。
+  String _danmuKey = '';
+  String _danmuLoadedKey = '';
+  int _danmuGen = 0;
+
+  /// 弹幕小提示（未匹配/未配置/已加载条数），顶部小药丸
+  /// 短暂显示，不挡画面、不进控件显隐逻辑。
+  String? _danmuHint;
+  Timer? _danmuHintTimer;
+  bool _danmuNoSourceHintShown = false;
 
   // ---- R44 重力旋转状态机 ----
   static const OrientationSensor _sensor = OrientationSensor();
@@ -964,6 +1023,15 @@ class _PlayerPageState extends State<PlayerPage>
     }
     _session.beginFullscreen();
     _session.addListener(_onSessionChanged);
+    // R73 续轮播放亮度：各资源记住的 > 设置固定值 > 跟随
+    // 系统（不动）。进入前亮度先记下，dispose 恢复。
+    unawaited(_applyEntryBrightness());
+    unawaited(PlayerControlsChannel.getVolume().then((value) {
+      if (mounted) _currentVolume = value;
+    }));
+    // 首帧后再匹配弹幕（提示药丸要 setState，避开 initState）。
+    WidgetsBinding.instance
+        .addPostFrameCallback((_) => _maybeLoadDanmu());
     WidgetsBinding.instance.addObserver(this);
     PlaySettings.instance.addListener(_onPlaySettingsChanged);
     _armHideTimer();
@@ -1013,6 +1081,14 @@ class _PlayerPageState extends State<PlayerPage>
   void dispose() {
     _hideTimer?.cancel();
     _seekFlashTimer?.cancel();
+    _danmuHintTimer?.cancel();
+    _hudTimer?.cancel();
+    // R73 续轮：退出恢复进入前亮度（只在改过时）。
+    if (_brightnessChanged && _entryBrightness != null) {
+      unawaited(
+          PlayerControlsChannel.setBrightness(_entryBrightness!));
+    }
+    _danmuGen++;
     _session.removeListener(_onSessionChanged);
     WidgetsBinding.instance.removeObserver(this);
     PlaySettings.instance.removeListener(_onPlaySettingsChanged);
@@ -1033,6 +1109,8 @@ class _PlayerPageState extends State<PlayerPage>
 
   void _onSessionChanged() {
     if (!mounted) return;
+    // R73：换集/换片（title/episodeName 变化）重新匹配弹幕。
+    _maybeLoadDanmu();
     if (!_session.isPlaying) {
       // 暂停/加载/错误：控件常显，不自动隐藏。
       _hideTimer?.cancel();
@@ -1049,6 +1127,78 @@ class _PlayerPageState extends State<PlayerPage>
       _armHideTimer();
     }
     setState(() {});
+  }
+
+  /// R73 当前集号：集名解析优先（第12集/EP12），解析不出
+  /// 用集列表下标+1，电影/无集上下文为 1。
+  int get _danmuEpisode {
+    final parsed = DanmuClient.parseEpisodeNumber(_session.episodeName);
+    if (parsed != null) return parsed;
+    if (_session.currentEpisodePos >= 0) {
+      return _session.currentEpisodePos + 1;
+    }
+    return 1;
+  }
+
+  /// R73 弹幕加载入口（进页 / 换集 / 手动开弹幕时调）：
+  /// 直播不挂弹幕；弹幕关时不请求；按源顺序匹配、匹配到
+  /// 即停（DanmuClient 内部），同集重复进走内存缓存。
+  void _maybeLoadDanmu() {
+    final key = '${_session.title}|${_session.episodeName ?? ''}';
+    if (key != _danmuKey) {
+      _danmuKey = key;
+      _danmuGen++;
+      if (_danmuComments.isNotEmpty) {
+        _danmuComments = const <DanmuComment>[];
+      }
+    }
+    if (_session.isLive || !_danmuOn) return;
+    if (_danmuLoadedKey == key) return;
+    _danmuLoadedKey = key;
+    if (DanmuStore.instance.enabledSources.isEmpty) {
+      if (!_danmuNoSourceHintShown) {
+        _danmuNoSourceHintShown = true;
+        _showDanmuHint('未配置弹幕源（设置 → 播放 → 弹幕源）');
+      }
+      return;
+    }
+    final gen = _danmuGen;
+    final title = _session.title;
+    final episode = _danmuEpisode;
+    unawaited(() async {
+      final result = await DanmuClient.instance
+          .fetchForPlayback(title: title, episode: episode);
+      if (!mounted || gen != _danmuGen) return;
+      if (result == null || result.comments.isEmpty) {
+        setState(() => _danmuComments = const <DanmuComment>[]);
+        _showDanmuHint('未匹配到弹幕');
+      } else {
+        setState(() => _danmuComments = result.comments);
+        _showDanmuHint('已加载弹幕 ${result.comments.length} 条');
+      }
+    }());
+  }
+
+  void _showDanmuHint(String text) {
+    _danmuHintTimer?.cancel();
+    if (mounted) setState(() => _danmuHint = text);
+    _danmuHintTimer = Timer(const Duration(milliseconds: 3500), () {
+      if (mounted) setState(() => _danmuHint = null);
+    });
+  }
+
+  void _toggleDanmu() {
+    _poke();
+    setState(() => _danmuOn = !_danmuOn);
+    if (_danmuOn) {
+      // 手动开弹幕且当前无弹幕：补一次匹配（关时换过集、
+      // 从未加载、或上次未匹配到都重试，用户主动开即重试）。
+      if (_danmuComments.isEmpty &&
+          DanmuStore.instance.enabledSources.isNotEmpty) {
+        _danmuLoadedKey = '';
+      }
+      _maybeLoadDanmu();
+    }
   }
 
   void _armHideTimer() {
@@ -1088,6 +1238,219 @@ class _PlayerPageState extends State<PlayerPage>
     _seekFlashTimer = Timer(const Duration(milliseconds: 700), () {
       if (mounted) setState(() => _seekFlash = null);
     });
+  }
+
+  /// R73 续轮：进入播放页应用播放亮度（各资源记住的优先，
+  /// 其次设置固定值，跟随系统不动）。原生取不到亮度时整段
+  /// 无动作，不假装已调。
+  Future<void> _applyEntryBrightness() async {
+    final entry = await PlayerControlsChannel.getBrightness();
+    if (!mounted || entry == null) return;
+    _entryBrightness = entry;
+    _currentBrightness = entry;
+    final settings = PlaySettings.instance;
+    final target = settings.resourceBrightnessFor(_session.ownerKey) ??
+        (settings.playbackBrightness >= 0
+            ? settings.playbackBrightness
+            : null);
+    if (target == null || (target - entry).abs() < 0.01) return;
+    final ok = await PlayerControlsChannel.setBrightness(target);
+    if (ok && mounted) {
+      _currentBrightness = target;
+      _brightnessChanged = true;
+      AppLogger.instance.info(
+          '[stage=playback-brightness] applied='
+          '${(target * 100).round()}% entry=${(entry * 100).round()}%',
+          screen: '播放',
+          operation: 'brightness');
+    }
+  }
+
+  void _showHud(String text) {
+    _hudTimer?.cancel();
+    if (mounted) setState(() => _hudText = text);
+    _hudTimer = Timer(const Duration(milliseconds: 900), () {
+      if (mounted) setState(() => _hudText = null);
+    });
+  }
+
+  /// R73 续轮垂直拖动开始：按起点横向三分区定模式。左/右区
+  /// 音量/亮度（设置决定左右），中央区下拉小窗/滑动换集。
+  /// 锁屏时手势层整体禁用（build 处传 null），不到这里。
+  void _onVerticalDragStart(DragStartDetails details) {
+    _dragStartPos = details.localPosition;
+    _dragDyTotal = 0;
+    _pullDownDy = 0;
+    _maxPointersDuringDrag = _activePointers.length;
+    final width = MediaQuery.sizeOf(context).width;
+    final x = details.localPosition.dx;
+    if (x < width / 3 || x > width * 2 / 3) {
+      final leftSide = x < width / 3;
+      final volumeLeft =
+          PlaySettings.instance.gestureSides == 'volumeLeft';
+      _dragMode = (leftSide == volumeLeft) ? 'volume' : 'brightness';
+      _dragStartValue =
+          _dragMode == 'volume' ? _currentVolume : _currentBrightness;
+      // 起始值未知（原生还没回）时异步补取，补到前拖动
+      // 不生效，绝不拿猜测值乱调系统音量/亮度。
+      if (_dragStartValue == null) {
+        final mode = _dragMode;
+        unawaited(() async {
+          final value = mode == 'volume'
+              ? await PlayerControlsChannel.getVolume()
+              : await PlayerControlsChannel.getBrightness();
+          if (!mounted || value == null) return;
+          if (mode == 'volume') {
+            _currentVolume = value;
+          } else {
+            _currentBrightness = value;
+            _entryBrightness ??= value;
+          }
+          if (_dragMode == mode && _dragStartValue == null) {
+            _dragStartValue = value;
+          }
+        }());
+      }
+    } else {
+      _dragMode = 'center';
+      _dragStartValue = null;
+    }
+  }
+
+  void _onVerticalDragUpdate(DragUpdateDetails details) {
+    _dragDyTotal += details.delta.dy;
+    if (_activePointers.length > _maxPointersDuringDrag) {
+      _maxPointersDuringDrag = _activePointers.length;
+    }
+    if (_dragMode == 'center') {
+      _pullDownDy = _dragDyTotal;
+      return;
+    }
+    final start = _dragStartValue;
+    if (start == null) return;
+    // 全屏高滑动约调满量程：上滑增大、下滑减小。
+    final height = MediaQuery.sizeOf(context).height;
+    final value =
+        (start - _dragDyTotal / (height * 0.8)).clamp(0.0, 1.0).toDouble();
+    if (_dragMode == 'volume') {
+      if (_currentVolume != null &&
+          (value - _currentVolume!).abs() < 0.01) {
+        return;
+      }
+      _currentVolume = value;
+      unawaited(PlayerControlsChannel.setVolume(value));
+      _showHud('音量 ${(value * 100).round()}%');
+    } else if (_dragMode == 'brightness') {
+      if (_currentBrightness != null &&
+          (value - _currentBrightness!).abs() < 0.01) {
+        return;
+      }
+      _currentBrightness = value;
+      _brightnessChanged = true;
+      unawaited(PlayerControlsChannel.setBrightness(value));
+      _showHud('亮度 ${(value * 100).round()}%');
+    }
+  }
+
+  void _onVerticalDragEnd(DragEndDetails details) {
+    final mode = _dragMode;
+    final dy = _dragDyTotal;
+    _dragMode = 'none';
+    _dragStartPos = null;
+    _dragStartValue = null;
+    _dragDyTotal = 0;
+    _pullDownDy = 0;
+    if (mode == 'brightness' && _currentBrightness != null) {
+      // 各资源记住自己调过的亮度（设置行副文案）。
+      unawaited(PlaySettings.instance.setResourceBrightness(
+          _session.ownerKey, _currentBrightness!));
+      return;
+    }
+    if (mode != 'center') return;
+    final settings = PlaySettings.instance;
+    // 上下滑动换集优先于下拉小窗：上滑下一集、下滑上一集。
+    // 双指模式开启时单指不换集（只保留下拉小窗原手势）。
+    if (settings.swipeEpisode &&
+        !_session.isLive &&
+        _session.hasEpisodes &&
+        dy.abs() > 60 &&
+        (!settings.twoFingerSwipeEpisode ||
+            _maxPointersDuringDrag >= 2)) {
+      if (dy < 0) {
+        if (_session.hasNext) {
+          _showHud('下一集');
+          unawaited(
+              _session.switchEpisode(_session.currentEpisodePos + 1));
+        } else {
+          _showHud('已是最后一集');
+        }
+      } else {
+        if (_session.hasPrev) {
+          _showHud('上一集');
+          unawaited(
+              _session.switchEpisode(_session.currentEpisodePos - 1));
+        } else {
+          _showHud('已是第一集');
+        }
+      }
+      _poke();
+      return;
+    }
+    if (dy > 90 && _session.canDock) _dockAndPop();
+  }
+
+  /// R73 续轮长按倍速：长按加速到设置值，上滑提高、下滑
+  /// 降低（每 60pt 一档 0.5x），右滑超 70pt 后松手固定，
+  /// 否则松手恢复长按前倍速。直播无倍速语义，不触发。
+  void _onLongPressStart(LongPressStartDetails details) {
+    if (_session.isLive) return;
+    _longPressPrevRate = _session.rate;
+    _longPressCurrentRate = PlaySettings.instance.longPressRate;
+    _longPressLocked = false;
+    _longPressStartPos = details.localPosition;
+    unawaited(_session.setRate(_longPressCurrentRate));
+    _showHud('${_fmtRate(_longPressCurrentRate)}x');
+  }
+
+  void _onLongPressMoveUpdate(LongPressMoveUpdateDetails details) {
+    final start = _longPressStartPos;
+    if (start == null || _longPressPrevRate == null) return;
+    final offset = details.localPosition - start;
+    if (offset.dx > 70 && !_longPressLocked) {
+      _longPressLocked = true;
+      _showHud('已固定 ${_fmtRate(_longPressCurrentRate)}x');
+      return;
+    }
+    final steps = (-offset.dy / 60).floor();
+    final rate = (PlaySettings.instance.longPressRate + steps * 0.5)
+        .clamp(0.5, 4.0)
+        .toDouble();
+    if ((rate - _longPressCurrentRate).abs() > 0.01) {
+      _longPressCurrentRate = rate;
+      unawaited(_session.setRate(rate));
+      _showHud(_longPressLocked
+          ? '已固定 ${_fmtRate(rate)}x'
+          : '${_fmtRate(rate)}x');
+    }
+  }
+
+  void _onLongPressEnd(LongPressEndDetails details) {
+    final prev = _longPressPrevRate;
+    _longPressPrevRate = null;
+    _longPressStartPos = null;
+    if (prev == null) return;
+    if (!_longPressLocked) {
+      unawaited(_session.setRate(prev));
+    }
+    _longPressLocked = false;
+  }
+
+  void _onLongPressCancel() {
+    final prev = _longPressPrevRate;
+    _longPressPrevRate = null;
+    _longPressStartPos = null;
+    _longPressLocked = false;
+    if (prev != null) unawaited(_session.setRate(prev));
   }
 
   Future<void> _close() async {
@@ -1518,58 +1881,122 @@ class _PlayerPageState extends State<PlayerPage>
           fit: StackFit.expand,
           children: [
             PlayerSurface(session: _session),
+            // R73 弹幕层：画面之上、控件之下，IgnorePointer
+            // 不挡手势；横竖屏共用（尺寸随 Stack 全屏）。
+            if (!_session.isLive)
+              Positioned.fill(
+                child: DanmuOverlay(
+                  session: _session,
+                  comments: _danmuComments,
+                  visible: _danmuOn,
+                ),
+              ),
+            if (_danmuHint != null)
+              IgnorePointer(
+                child: Align(
+                  alignment: Alignment.topCenter,
+                  child: Padding(
+                    padding: EdgeInsets.only(
+                        top: MediaQuery.paddingOf(context).top + 64),
+                    child: GlassSurface(
+                      borderRadius: BorderRadius.circular(16),
+                      tintOpacity: 0.45,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 6),
+                      child: Text(_danmuHint!,
+                          style: const TextStyle(
+                              color: Colors.white, fontSize: 13)),
+                    ),
+                  ),
+                ),
+              ),
             // 手势层：单击显隐、双击左右半屏 ±10s、下拉进小窗。
             // R44：控件渐变层已 IgnorePointer（见 _controlsOverlay），
             // 点顶/底带空白也能落到这里显隐，不再被渐变黑带吞掉。
             // 显示不等双击判定：onTapDown 时若隐藏立即显示；
             // onTap 只处理「按下时可见 -> 隐藏」；双击时 onTap
             // 不触发（手势竞技场落败），seek 不误隐藏控件。
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTapDown: _locked
-                  ? null
-                  : (_) {
-                      _tapDownWasVisible = _controlsVisible;
-                      if (!_controlsVisible) _poke();
-                    },
-              onTap: _locked
-                  ? null
-                  : () {
-                      if (_tapDownWasVisible && _controlsVisible) {
-                        _hideTimer?.cancel();
-                        _hideTimer = null;
-                        setState(() => _controlsVisible = false);
-                      } else {
+            // R73 续轮：Listener 只数触点（双指滑动换集判定），
+            // translucent 不抢手势竞技场。
+            Listener(
+              behavior: HitTestBehavior.translucent,
+              onPointerDown: (event) =>
+                  _activePointers.add(event.pointer),
+              onPointerUp: (event) =>
+                  _activePointers.remove(event.pointer),
+              onPointerCancel: (event) =>
+                  _activePointers.remove(event.pointer),
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTapDown: _locked
+                    ? null
+                    : (_) {
+                        _tapDownWasVisible = _controlsVisible;
+                        if (!_controlsVisible) _poke();
+                      },
+                onTap: _locked
+                    ? null
+                    : () {
+                        if (_tapDownWasVisible && _controlsVisible) {
+                          _hideTimer?.cancel();
+                          _hideTimer = null;
+                          setState(() => _controlsVisible = false);
+                        } else {
+                          _poke();
+                        }
+                      },
+                onDoubleTapDown:
+                    _locked ? null : (d) => _doubleTapPos = d.localPosition,
+                // R54：直播双击不 seek（无进度语义）。
+                onDoubleTap: (_locked || _session.isLive)
+                    ? null
+                    : () {
+                        final width = MediaQuery.sizeOf(context).width;
+                        final left = (_doubleTapPos?.dx ?? width) < width / 2;
+                        unawaited(_session.seekBy(
+                            Duration(seconds: left ? -10 : 10)));
+                        _flashSeek(left, left ? '-10s' : '+10s');
                         _poke();
-                      }
-                    },
-              onDoubleTapDown:
-                  _locked ? null : (d) => _doubleTapPos = d.localPosition,
-              // R54：直播双击不 seek（无进度语义）。
-              onDoubleTap: (_locked || _session.isLive)
-                  ? null
-                  : () {
-                      final width = MediaQuery.sizeOf(context).width;
-                      final left = (_doubleTapPos?.dx ?? width) < width / 2;
-                      unawaited(_session.seekBy(
-                          Duration(seconds: left ? -10 : 10)));
-                      _flashSeek(left, left ? '-10s' : '+10s');
-                      _poke();
-                    },
-              onVerticalDragUpdate: (_locked || !_session.canDock)
-                  ? null
-                  : (d) => _pullDownDy += d.delta.dy,
-              onVerticalDragEnd: (_locked || !_session.canDock)
-                  ? null
-                  : (_) {
-                      final dy = _pullDownDy;
-                      _pullDownDy = 0;
-                      if (dy > 90) _dockAndPop();
-                    },
-              child: const SizedBox.expand(),
+                      },
+                // R73 续轮：垂直拖动分区——左/右区音量/亮度，
+                // 中央区下拉小窗/上下滑动换集（见 _onVerticalDrag*）。
+                onVerticalDragStart:
+                    _locked ? null : _onVerticalDragStart,
+                onVerticalDragUpdate:
+                    _locked ? null : _onVerticalDragUpdate,
+                onVerticalDragEnd: _locked ? null : _onVerticalDragEnd,
+                // R73 续轮长按倍速（直播不触发，方法内守卫）。
+                onLongPressStart: _locked ? null : _onLongPressStart,
+                onLongPressMoveUpdate:
+                    _locked ? null : _onLongPressMoveUpdate,
+                onLongPressEnd: _locked ? null : _onLongPressEnd,
+                onLongPressCancel: _locked ? null : _onLongPressCancel,
+                child: const SizedBox.expand(),
+              ),
             ),
             if (_showLoading(_session) && !_locked)
-              IgnorePointer(child: _LoadingOverlay(session: _session)),
+              IgnorePointer(
+                  child: _LoadingOverlay(
+                      session: _session,
+                      osdScale: PlaySettings.instance.osdScale)),
+            // R73 续轮中央提示药丸（音量/亮度/倍速/换集）。
+            if (_hudText != null)
+              IgnorePointer(
+                child: Center(
+                  child: GlassSurface(
+                    borderRadius: BorderRadius.circular(20),
+                    tintOpacity: 0.45,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 16, vertical: 9),
+                    child: Text(_hudText!,
+                        style: TextStyle(
+                            color: Colors.white,
+                            fontSize:
+                                16 * PlaySettings.instance.osdScale,
+                            fontWeight: FontWeight.bold)),
+                  ),
+                ),
+              ),
             if (_seekFlash != null)
               IgnorePointer(
                 child: Align(
@@ -1693,7 +2120,9 @@ class _PlayerPageState extends State<PlayerPage>
     // 旧实现只给 minimumSize，IconButton 默认 tapTarget 填充
     // 会把 44/40 钮实际撑回约 48，缩小不生效；图标随钮同比
     // 缩放（48->24、44->22、40->20）。
-    final iconSize = size >= 48 ? 24.0 : size / 2;
+    // R73 续轮屏显大小：圆钮与图标随设置缩放。
+    size = size * PlaySettings.instance.osdScale;
+    final iconSize = size >= 48 ? 24.0 * PlaySettings.instance.osdScale : size / 2;
     Widget button = SizedBox.square(
       dimension: size,
       child: GlassSurface(
@@ -1761,6 +2190,8 @@ class _PlayerPageState extends State<PlayerPage>
     required double iconSize,
     bool showDot = false,
   }) {
+    // R73 续轮屏显大小：裸图标随设置缩放，热区仍 44。
+    iconSize = iconSize * PlaySettings.instance.osdScale;
     Widget button = SizedBox.square(
       dimension: 44,
       child: IconButton(
@@ -1832,7 +2263,8 @@ class _PlayerPageState extends State<PlayerPage>
                 : dimmed
                     ? Colors.white38
                     : Colors.white,
-            fontSize: 14,
+            // R73 续轮屏显大小。
+            fontSize: 14 * PlaySettings.instance.osdScale,
             fontWeight: selected ? FontWeight.bold : FontWeight.normal,
             shadows: const <Shadow>[
               Shadow(offset: Offset(0, 1), blurRadius: 4, color: Colors.black87),
@@ -1841,6 +2273,156 @@ class _PlayerPageState extends State<PlayerPage>
         ),
       ),
     );
+  }
+
+  /// R73 续轮：可布局操作按钮（倍速/字幕/弹幕/比例/画面/
+  /// 信息/投屏/小窗）。样式设置决定文字还是图标；图标模式
+  /// 下倍速钮带当前倍速小字、选中态粉色，与文字模式同义。
+  Widget _actionButton({
+    required String label,
+    required IconData icon,
+    required VoidCallback onPressed,
+    bool selected = false,
+    bool dimmed = false,
+    String? badge,
+  }) {
+    if (PlaySettings.instance.buttonStyle != 'icon') {
+      return _textButton(
+        badge == null ? label : '$label $badge',
+        selected: selected,
+        dimmed: dimmed,
+        onPressed: onPressed,
+      );
+    }
+    final osd = PlaySettings.instance.osdScale;
+    final color = selected
+        ? const Color(0xFFFF4D6D)
+        : dimmed
+            ? Colors.white38
+            : Colors.white;
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: onPressed,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 20 * osd,
+              color: color,
+              shadows: const <Shadow>[
+                Shadow(
+                    offset: Offset(0, 1),
+                    blurRadius: 4,
+                    color: Colors.black87),
+              ],
+            ),
+            if (badge != null) ...[
+              const SizedBox(width: 3),
+              Text(
+                badge,
+                style: TextStyle(
+                  color: color,
+                  fontSize: 12 * osd,
+                  fontWeight:
+                      selected ? FontWeight.bold : FontWeight.normal,
+                  shadows: const <Shadow>[
+                    Shadow(
+                        offset: Offset(0, 1),
+                        blurRadius: 4,
+                        color: Colors.black87),
+                  ],
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// R73 续轮：按「播放页按钮布局」设置生成某位置（top/
+  /// bottom）的操作按钮行，顺序即设置顺序，hidden 不渲染。
+  /// 直播隐藏倍速/弹幕、无宿主隐藏小窗的既有规则不变。
+  List<Widget> _layoutButtons(String place) {
+    final buttons = <Widget>[];
+    for (final item in PlaySettings.instance.buttonLayout) {
+      if (item.place != place) continue;
+      final widget = switch (item.id) {
+        'rate' => _session.isLive
+            ? null
+            : _actionButton(
+                label: '倍速',
+                icon: Icons.speed,
+                badge: _session.rate == 1.0
+                    ? null
+                    : '${_fmtRate(_session.rate)}x',
+                selected: _session.rate != 1.0,
+                onPressed: () {
+                  unawaited(_openSheet(
+                      () => _showRateSheet(context, _session)));
+                },
+              ),
+        'subtitle' => _actionButton(
+            label: '字幕',
+            icon: Icons.subtitles_outlined,
+            onPressed: () {
+              unawaited(
+                  _openSheet(() => _showTracksSheet(context, _session)));
+            },
+          ),
+        'danmu' => _session.isLive
+            ? null
+            : _actionButton(
+                label: '弹幕',
+                icon: Icons.chat_bubble_outline,
+                selected: _danmuOn,
+                dimmed: !_danmuOn,
+                onPressed: _toggleDanmu,
+              ),
+        'fit' => _actionButton(
+            label: '比例',
+            icon: Icons.aspect_ratio,
+            onPressed: () {
+              unawaited(
+                  _openSheet(() => _showFitSheet(context, _session)));
+            },
+          ),
+        'picture' => _actionButton(
+            label: '画面',
+            icon: Icons.tune,
+            onPressed: () {
+              unawaited(
+                  _openSheet(() => _showPictureSheet(context, _session)));
+            },
+          ),
+        'info' => _actionButton(
+            label: '信息',
+            icon: Icons.info_outline,
+            onPressed: () {
+              unawaited(
+                  _openSheet(() => _showInfoSheet(context, _session)));
+            },
+          ),
+        'airplay' => _actionButton(
+            label: '投屏',
+            icon: Icons.airplay,
+            onPressed: () => unawaited(_showAirPlay()),
+          ),
+        'dock' => !_session.canDock
+            ? null
+            : _actionButton(
+                label: '小窗',
+                icon: Icons.picture_in_picture_alt,
+                onPressed: _dockAndPop,
+              ),
+        _ => null,
+      };
+      if (widget != null) buttons.add(widget);
+    }
+    return buttons;
   }
 
   List<String> _badgeLabels() {
@@ -1939,9 +2521,11 @@ class _PlayerPageState extends State<PlayerPage>
                                 titleLine,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   color: Colors.white,
-                                  fontSize: 16,
+                                  // R73 续轮屏显大小。
+                                  fontSize:
+                                      16 * PlaySettings.instance.osdScale,
                                   fontWeight: FontWeight.bold,
                                   shadows: <Shadow>[
                                     Shadow(
@@ -1953,8 +2537,11 @@ class _PlayerPageState extends State<PlayerPage>
                               ),
                               if (resolution != null)
                                 Text(resolution,
-                                    style: const TextStyle(
-                                        color: Colors.white70, fontSize: 12)),
+                                    style: TextStyle(
+                                        color: Colors.white70,
+                                        fontSize: 12 *
+                                            PlaySettings
+                                                .instance.osdScale)),
                               if (labels.isNotEmpty)
                                 Padding(
                                   padding: const EdgeInsets.only(top: 4),
@@ -2009,6 +2596,9 @@ class _PlayerPageState extends State<PlayerPage>
                                 onPressed: () => unawaited(_markOutro()),
                                 onLongPress: () => unawaited(_clearOutro())),
                           ],
+                          // R73 续轮：布局设为顶栏的操作按钮接在
+                          // 固定行之后（本行可横向滚动）。
+                          ..._layoutButtons('top'),
                           ],
                       ),
                     ),
@@ -2170,8 +2760,10 @@ class _PlayerPageState extends State<PlayerPage>
                     Row(
                       children: [
                         Text(_fmtClock(_session.position),
-                            style: const TextStyle(
-                                color: Colors.white, fontSize: 14)),
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontSize:
+                                    14 * PlaySettings.instance.osdScale)),
                         const SizedBox(width: 24),
                         Expanded(
                           child: SizedBox(
@@ -2210,8 +2802,10 @@ class _PlayerPageState extends State<PlayerPage>
                         ),
                         const SizedBox(width: 24),
                         Text(_fmtClock(_session.duration),
-                            style: const TextStyle(
-                                color: Colors.white, fontSize: 14)),
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontSize:
+                                    14 * PlaySettings.instance.osdScale)),
                       ],
                     ),
                   Row(
@@ -2337,63 +2931,17 @@ class _PlayerPageState extends State<PlayerPage>
                       ),
                     ],
                   ),
+                  // R73 续轮：底栏操作按钮按「播放页按钮布局」
+                  // 设置渲染（顺序/顶底/隐藏 + 文字/图标样式）；
+                  // 默认布局与 R73 前一致（倍速/字幕/弹幕/比例/
+                  // 画面/信息/投屏/小窗），本行可横向滚动不裁切。
                   Center(
                     child: SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        // R54：直播锁定 1.0，隐藏倍速钮。
-                        if (!_session.isLive)
-                          _textButton(
-                          _session.rate == 1.0
-                              ? '倍速'
-                              : '倍速 ${_fmtRate(_session.rate)}x',
-                          selected: _session.rate != 1.0,
-                          onPressed: () {
-                            unawaited(_openSheet(
-                                () => _showRateSheet(context, _session)));
-                          },
-                        ),
-                        _textButton('字幕', onPressed: () {
-                          unawaited(
-                              _openSheet(() => _showTracksSheet(context, _session)));
-                        }),
-                        _textButton('比例', onPressed: () {
-                          unawaited(
-                              _openSheet(() => _showFitSheet(context, _session)));
-                        }),
-                        _textButton('画面', onPressed: () {
-                          unawaited(
-                              _openSheet(() => _showPictureSheet(context, _session)));
-                        }),
-                        _textButton('信息', onPressed: () {
-                          unawaited(
-                              _openSheet(() => _showInfoSheet(context, _session)));
-                        }),
-                        _textButton('投屏',
-                            onPressed: () => unawaited(_showAirPlay())),
-                        // R46：小窗图标在投屏右侧（参考视频底栏
-                        // 顺序 …信息/投屏/小窗/选集；选集在上一行
-                        // 右侧，414pt 竖屏单行放不下，保留 R44
-                        // 两行布局，本行可横向滚动不裁切）。
-                        if (_session.canDock)
-                          IconButton(
-                            icon: const Icon(
-                                Icons.picture_in_picture_alt,
-                                color: Colors.white,
-                                size: 22),
-                            tooltip: '小窗播放',
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 8, vertical: 5),
-                            // R48：36 -> 32；R49：32 -> 26，
-                            // 与文字钮同步收紧帮进度条下移。
-                            constraints: const BoxConstraints(
-                                minWidth: 40, minHeight: 26),
-                            onPressed: _dockAndPop,
-                          ),
-                        ],
+                        children: _layoutButtons('bottom'),
                       ),
                     ),
                   ),

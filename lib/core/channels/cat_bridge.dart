@@ -169,16 +169,21 @@ class CatBridge {
   /// [forceDirect] 为 true 时原生不代理，原 URL + headers 返回
   /// proxied=false / transport='direct' / reason='forceDirect'
   /// （直连对照/代理故障绕行用）。任何降级都带 reason，不静默。
+  /// [stripAds] 为 true 时原生在 playlist 改写时过滤插播广告
+  /// 片段组（R73 续轮设置 → 播放 → 去除 m3u8 插播广告；
+  /// 仅点播传 true，直播与 fm 网关不传）。
   Future<PreparedPlay> prepare(
     String url,
     Map<String, String> headers, {
     bool forceDirect = false,
+    bool stripAds = false,
   }) async {
     try {
       final r = await _play.invokeMethod<Map<dynamic, dynamic>>('prepare', <String, dynamic>{
         'url': url,
         'headers': headers,
         'forceDirect': forceDirect,
+        'stripAds': stripAds,
       });
       if (r == null) {
         return PreparedPlay(

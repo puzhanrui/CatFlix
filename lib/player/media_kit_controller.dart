@@ -143,6 +143,16 @@ class MediaKitController {
     }
 
     await setBounded('hwdec', settings.hwdec ? 'auto' : 'no');
+    // R73 续轮内核设置：缓冲大小（0 = 跟随内核默认，不下发）
+    // 与磁盘缓存。属性下发失败只记日志（MpvProps 内部），
+    // 不阻断播放；是否被当前 mpv 构建接受看日志
+    // stage=mpv-prop-set-failed。
+    if (settings.mpvBufferMb > 0) {
+      await setBounded('demuxer-max-bytes',
+          (settings.mpvBufferMb * 1024 * 1024).toString());
+    }
+    await setBounded(
+        'cache-on-disk', settings.mpvDiskCache ? 'yes' : 'no');
     if (settings.brightness != 0) {
       await setBounded('brightness', settings.brightness.toString());
     }

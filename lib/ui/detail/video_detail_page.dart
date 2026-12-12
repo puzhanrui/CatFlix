@@ -184,6 +184,14 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
 
   bool _isPlayingEpisode = false;
 
+  /// R73 续轮：上次打开播放是否小窗（详情页点选集设置）。
+  /// 失败自动换线路时沿用同一形态，不突然跳全屏/小窗。
+  bool _lastOpenDocked = false;
+
+  /// R73 续轮：详情滚动控制器，小窗点选集后滚回顶部让
+  /// 停靠窗可见（选集列表通常在页面下方）。
+  final ScrollController _scrollController = ScrollController();
+
   // ---- R34：biecuile 详情页纯 UI 状态，均不参与 generation/session 探测与播放逻辑 ----
   bool _descExpanded = false; // 简介展开/收起
   int _selectedLine = 0; // 当前线路（info.lines 下标）
@@ -234,6 +242,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     // 真停止会话。停靠窗宿主就是本页，页面没了会话无处停靠，
     // 继续播只会音频泄漏且失败回调指向已销毁页面；用户从详情
     // 返回列表即视为结束观看，与旧版退出播放页停播一致。
+    _scrollController.dispose();
     if (_sessionMine) PlayerSession.instance.stop();
     // R41/R42：收掉本页残留的提示药丸（视频实证：播放失败的报错条
     // 跟随页面返回、盖在搜索页底部一直不消失）。提示挂在根
@@ -778,6 +787,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             child: NotificationListener<ScrollNotification>(
               onNotification: _onScrollNotification,
               child: CustomScrollView(
+                controller: _scrollController,
                 // R43：弹性滚动让顶部下拉有真实负偏移，下拉进
                 // 小窗的手势与提示才成立（内容不足一屏也可拉）。
                 physics: const BouncingScrollPhysics(
@@ -1709,6 +1719,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                   widget.target.siteKey,
                   ep,
                   totalEpisodes: sorted.length,
+                  fromEpisodeTap: true,
                 ),
               );
             },
@@ -1843,6 +1854,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           widget.target.siteKey,
           ep,
           totalEpisodes: totalEpisodes,
+          fromEpisodeTap: true,
         ),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -3418,6 +3430,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     String siteKey,
     DetailEpisode ep, {
     int? totalEpisodes,
+    bool fromEpisodeTap = false,
   }) async {
     final result =
         await _resolveEpisode(line, siteKey, ep, totalEpisodes: totalEpisodes);
@@ -3430,6 +3443,12 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       episodeIndex: ep.index,
       episodeName: ep.name,
       totalEpisodes: totalEpisodes,
+      // R73 续轮详情页点选集：仅选集列表/方块点按走设置
+      // （小窗/全屏）；大播放按钮、一键播放、自动换线路的
+      // 形态由各自入口决定（换线路沿用上次形态，见
+      // _tryNextLine 传 fromEpisodeTap 时的 _lastOpenDocked）。
+      docked: fromEpisodeTap &&
+          PlaySettings.instance.detailEpisodeTap == 'dock',
       episodeContext: episodes.length > 1
           ? _episodeContextFor(line, siteKey, episodes, ep,
               totalEpisodes: totalEpisodes)
@@ -3481,6 +3500,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     String? episodeName,
     int? totalEpisodes,
     EpisodeContext? episodeContext,
+    bool docked = false,
   }) {
     // R42：空地址绝不进播放器（黑屏转圈且无错误原因）。
     if (line.url.isEmpty) {
@@ -3561,10 +3581,20 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     // 详情页按「自动换线路」偏好试下一条同源线路（_tryNextLine）；
     // 集号取失败当刻的当前集（用户可能已切集），不是打开时的集。
     final session = PlayerSession.instance;
+    // R73 续轮：小窗形态仅手机竖屏详情页有宿主语义；宽屏
+    // （平板横屏等 ≥600pt）点了就全屏，与设置行副文案一致。
+    final wantDocked =
+        docked && MediaQuery.sizeOf(context).width < 600;
+    _lastOpenDocked = wantDocked;
     if (session.active &&
         session.sessionKey == sessionKey &&
         session.phase != PlayerPhase.error) {
-      unawaited(_expandSession());
+      // 同集已在播：小窗形态只恢复停靠窗不展开，全屏形态展开。
+      if (wantDocked && session.dockState != DockState.fullscreen) {
+        session.showDock();
+      } else {
+        unawaited(_expandSession());
+      }
       return;
     }
     session.start(
@@ -3575,6 +3605,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       episodeName: episodeName,
       episodeContext: episodeContext,
       canDock: true,
+      startDocked: wantDocked,
       onPlaybackFailed: (_) {
         final ctx = episodeContext;
         final pos = session.currentEpisodePos;
@@ -3586,6 +3617,22 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         _tryNextLine(line, siteKey, episodeIndex: failedIndex);
       },
     );
+    if (wantDocked) {
+      // 小窗播放：不 push 全屏页，详情页顶部停靠窗即宿主
+      // （build 按 dockState 渲染 DockedPlayerView）；展开
+      // 全屏走停靠窗全屏钮/细条，与既有停靠流一致。
+      AppLogger.instance.info(
+          '[stage=open-player-docked] site=$siteKey '
+          'episodeIndex=$episodeIndex 小窗播放',
+          screen: '详情',
+          operation: 'open-player');
+      if (_scrollController.hasClients) {
+        unawaited(_scrollController.animateTo(0,
+            duration: const Duration(milliseconds: 350),
+            curve: Curves.easeOut));
+      }
+      return;
+    }
     session.beginFullscreen();
     Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) => PlayerPage.session(session),
@@ -3641,6 +3688,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       siteKey,
       targetEp,
       totalEpisodes: eps.length,
+      // 自动换线路沿用上次打开形态（小窗失败换线仍小窗）。
+      fromEpisodeTap: _lastOpenDocked,
     );
   }
 }

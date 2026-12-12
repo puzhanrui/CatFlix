@@ -20,6 +20,8 @@ import 'mpv_props.dart';
 import 'native_hls_safety.dart';
 import 'play_settings.dart';
 import 'play_url_guard.dart';
+import 'player_controls_channel.dart';
+import 'short_preload.dart';
 import 'proxy_segment_monitor.dart';
 
 /// R43：播放会话阶段（控件层据此显隐转圈/错误页/播放按钮）。
@@ -129,7 +131,7 @@ class EpisodeContext {
 /// 全 App 同时只允许一个会话：新 start 先 stop 旧会话。
 /// 详情页销毁时若会话属于本标题则 stop（防音频泄漏与回调指向
 /// 已销毁页面，取舍见详情页 dispose 注释）。
-class PlayerSession extends ChangeNotifier {
+class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
   PlayerSession._() {
     // R70：分片 404 熔断：代理连续 5 次 bad_target 即停恢复梯子
     // （见 _onProxySegmentBreaker；计数枢纽见 proxy_segment_monitor）。
@@ -282,6 +284,18 @@ class PlayerSession extends ChangeNotifier {
   int _liveFlapCount = 0;
   DateTime? _liveFirstFrameAt;
 
+  // ---- R73 续轮：优先字幕 / 短剧预载状态 ----
+  /// 本次打开是否已按「优先字幕」选过轨（每集/每次打开重置，
+  /// 手动改选后轨道表再变也不覆盖）。
+  bool _subtitlePrefApplied = false;
+
+  /// 短剧预载：已预解析的下一集（pos + 地址 + 时刻）。切到
+  /// 该集且未过期（10 分钟）时复用，省一次 play 解析。
+  int _preloadedPos = -1;
+  PlayResult? _preloadedResult;
+  DateTime? _preloadedAt;
+  bool _preloading = false;
+
   // ---- R44 首帧/停滞追踪 ----
   bool _firstFrameSeenThisOpen = false;
   Duration _progressBaseline = Duration.zero;
@@ -397,6 +411,7 @@ class PlayerSession extends ChangeNotifier {
     String? episodeName,
     EpisodeContext? episodeContext,
     bool canDock = false,
+    bool startDocked = false,
     bool isLive = false,
     List<PlayResult> liveLines = const <PlayResult>[],
     void Function(String reason)? onPlaybackFailed,
@@ -429,10 +444,28 @@ class PlayerSession extends ChangeNotifier {
     _liveLineIndex = 0;
     _liveFlapCount = 0;
     _liveFirstFrameAt = null;
+    _subtitlePrefApplied = false;
+    _preloadedPos = -1;
+    _preloadedResult = null;
+    _preloadedAt = null;
+    _preloading = false;
+    // R73 续轮后台播放：开时先把音频会话设为 .playback
+    // （切后台/锁屏继续出声）；关时不动作，切后台暂停由
+    // didChangeAppLifecycleState 做。观察者 start 注册、
+    // stop 注销（重复 addObserver 同一对象无副作用）。
+    WidgetsBinding.instance.removeObserver(this);
+    WidgetsBinding.instance.addObserver(this);
+    if (PlaySettings.instance.backgroundPlayback) {
+      unawaited(PlayerControlsChannel.setBackgroundPlayback(true));
+    }
     _onPlaybackFailed = onPlaybackFailed;
     final parts = sessionKey.split('::');
     ownerKey = parts.length >= 2 ? '${parts[0]}::${parts[1]}' : sessionKey;
-    dockState = DockState.fullscreen;
+    // R73 续轮详情页点选集「小窗播放」：会话直接以停靠态
+    // 启动，详情页顶部小窗即宿主，不 push 全屏页。
+    dockState = startDocked && canDock
+        ? DockState.docked
+        : DockState.fullscreen;
     fullscreenMounted = false;
     surfaceKey = GlobalKey();
     // R46：新会话倍速取设置 → 播放 → 默认倍速（默认 1.0 不变）；
@@ -523,6 +556,12 @@ class PlayerSession extends ChangeNotifier {
       if (kernel != PlayKernel.mpv) return;
       rate = r;
       notifyListeners();
+    }));
+    // R73 续轮优先字幕：轨道表到达/变化时尝试自动选轨
+    // （每集只选一次，见 _applySubtitlePreference）。
+    _subs.add(mpv.tracksStream.listen((_) {
+      if (kernel != PlayKernel.mpv) return;
+      _applySubtitlePreference();
     }));
     _subs.add(mpv.completedStream.listen((completed) {
       if (kernel != PlayKernel.mpv || !completed) return;
@@ -768,6 +807,159 @@ class PlayerSession extends ChangeNotifier {
     }
   }
 
+  /// R73 续轮：有效请求头 = 蜘蛛 headers + 浏览器 UA 设置
+  /// 覆盖（设置非空时 User-Agent 一律用设置值，大小写变体
+  /// 先清掉防双头）。代理 prepare 与短剧预读共用；直连时
+  /// prepared.headers 即此表，MPV/AVPlayer 两路都带上。
+  Map<String, String> _effectiveHeaders(PlayResult line) {
+    final ua = PlaySettings.instance.browserUa;
+    if (ua.isEmpty) return line.headers;
+    final headers = Map<String, String>.from(line.headers)
+      ..removeWhere((key, _) => key.toLowerCase() == 'user-agent');
+    headers['User-Agent'] = ua;
+    return headers;
+  }
+
+  /// R73 续轮优先字幕：MPV 轨道表到达后按设置自动选一次。
+  /// 跟随片源不动作；关闭字幕直接选 no；中/英文优先按
+  /// language/title 关键词匹配，无匹配轨保留片源默认并日志。
+  /// AVPlayer 无轨道选择 API，本函数只在 MPV 内核被调。
+  void _applySubtitlePreference() {
+    // 未 prepared 时轨道表可能是上一集残留/空表，等打开后
+    // 的轨道事件再选，避免选轨被 open 重置吞掉。
+    if (_subtitlePrefApplied || isLive || !_prepared) return;
+    final pref = PlaySettings.instance.preferredSubtitle;
+    if (pref == 'source') return;
+    final mpv = _mpv;
+    if (mpv == null || kernel != PlayKernel.mpv) return;
+    if (pref == 'off') {
+      _subtitlePrefApplied = true;
+      unawaited(mpv.setSubtitleTrack(SubtitleTrack.no()));
+      AppLogger.instance.info('[stage=subtitle-pref] pref=off 已关闭字幕',
+          screen: '播放', operation: 'subtitle');
+      return;
+    }
+    final tracks = mpv.tracks.subtitle;
+    if (tracks.isEmpty) return; // 轨道表未到，等下一次事件
+    _subtitlePrefApplied = true;
+    final keywords = pref == 'zh'
+        ? const <String>['zh', 'chi', 'chinese', '中文', '简体', '繁体', '简中', '繁中']
+        : const <String>['en', 'eng', 'english', '英文', '英语'];
+    for (final track in tracks) {
+      final label =
+          '${track.language ?? ''} ${track.title ?? ''}'.toLowerCase();
+      if (keywords.any(label.contains)) {
+        unawaited(mpv.setSubtitleTrack(track));
+        AppLogger.instance.info(
+            '[stage=subtitle-pref] pref=$pref 已选字幕轨 id=${track.id}',
+            screen: '播放',
+            operation: 'subtitle');
+        return;
+      }
+    }
+    AppLogger.instance.info(
+        '[stage=subtitle-pref] pref=$pref 无匹配字幕轨 '
+        'tracks=${tracks.length}，保留片源默认',
+        screen: '播放',
+        operation: 'subtitle');
+  }
+
+  /// R73 续轮短剧预载：当前集不长于上限且临近结尾（剩余
+  /// ≤90s 或已过半）时，静默解析下一集并预读清单+首分片
+  /// 片段。下一集清单总时长超上限则丢弃预解析结果（当前集
+  /// 和下一集都需短于上限，与设置行副文案一致）；非 m3u8
+  /// 无法校验时长，只保留预解析地址。失败只日志，不影响
+  /// 当前播放；默认关。
+  void _maybeShortPreload(Duration pos) {
+    final settings = PlaySettings.instance;
+    if (!settings.shortPreload || isLive || _preloading) return;
+    if (!hasNext || error != null || _switchingEpisode) return;
+    final limit = Duration(minutes: settings.shortPreloadLimitMinutes);
+    if (duration <= Duration.zero || duration > limit) return;
+    final remaining = duration - pos;
+    if (remaining > const Duration(seconds: 90) &&
+        pos < duration ~/ 2) {
+      return;
+    }
+    final ctx = episodeContext;
+    if (ctx == null) return;
+    final nextPos = currentEpisodePos + 1;
+    if (_preloadedPos == nextPos && _preloadedResult != null) return;
+    _preloading = true;
+    final session = _sessionSeq;
+    unawaited(() async {
+      try {
+        final result = await ctx.resolve(nextPos, silent: true);
+        if (session != _sessionSeq || !active) return;
+        if (result == null || result.url.isEmpty) {
+          AppLogger.instance.info(
+              '[stage=short-preload] nextPos=$nextPos 预解析无地址，放弃',
+              screen: '播放',
+              operation: 'preload');
+          return;
+        }
+        final prefetched = await ShortPreload.prefetch(
+            result, _effectiveHeaders(result));
+        if (session != _sessionSeq || !active) return;
+        final playlistSeconds = prefetched.playlistSeconds;
+        if (playlistSeconds != null &&
+            playlistSeconds > limit.inSeconds) {
+          AppLogger.instance.info(
+              '[stage=short-preload] nextPos=$nextPos 下一集 '
+              '${playlistSeconds.round()}s 超上限 '
+              '${limit.inSeconds}s，丢弃预载',
+              screen: '播放',
+              operation: 'preload');
+          return;
+        }
+        _preloadedPos = nextPos;
+        _preloadedResult = result;
+        _preloadedAt = DateTime.now();
+        AppLogger.instance.info(
+            '[stage=short-preload] ready nextPos=$nextPos '
+            'bytes=${prefetched.bytesWritten} '
+            'playlistSeconds=${playlistSeconds?.round() ?? -1}',
+            screen: '播放',
+            operation: 'preload');
+      } catch (e) {
+        AppLogger.instance.warn(
+            '[stage=short-preload-failed] nextPos=$nextPos '
+            'error=${e.runtimeType}',
+            screen: '播放',
+            operation: 'preload');
+      } finally {
+        _preloading = false;
+      }
+    }());
+  }
+
+  /// R73 续轮后台播放：切后台/锁屏时，开 = 不暂停（音频
+  /// 会话 .playback + UIBackgroundModes audio 保活）；关 =
+  /// 立即暂停（不自动恢复，回前台手动点播放）。
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!active) return;
+    if (state != AppLifecycleState.paused &&
+        state != AppLifecycleState.hidden) {
+      return;
+    }
+    if (PlaySettings.instance.backgroundPlayback) {
+      AppLogger.instance.info(
+          '[stage=background-keep] 后台播放开，切后台不暂停 '
+          'kernel=${kernel.label}',
+          screen: '播放',
+          operation: 'playback');
+      return;
+    }
+    if (isPlaying) {
+      AppLogger.instance.info(
+          '[stage=background-pause] 后台播放关，切后台暂停',
+          screen: '播放',
+          operation: 'playback');
+      unawaited(pause());
+    }
+  }
+
   /// R44：一次打开尝试（手动打开与恢复梯子共用）：有界停双内核 →
   /// 按 transport 准备（proxy/direct/file）→ 内核打开并布防看门狗。
   /// 尝试的 (kernel,transport,urlGeneration) 记入已试集合，梯子
@@ -796,6 +988,9 @@ class PlayerSession extends ChangeNotifier {
       throw '[stage=open] 内核未初始化';
     }
     bool stale() => session != _sessionSeq || gen != _gen || !active;
+    // R73 续轮：每次打开重置优先字幕选轨（换集/刷新/切内核
+    // 后新流轨道表到达时重新按偏好选一次）。
+    _subtitlePrefApplied = false;
     _recoveryTriedKeys.add(_attemptKey(target, transport));
     _completedHandled = false;
     _firstFrameSeenThisOpen = false;
@@ -855,8 +1050,12 @@ class PlayerSession extends ChangeNotifier {
           result = PreparedPlay(url: line.url);
         } else {
           result = await CatBridge.instance
-              .prepare(line.url, line.headers,
-                  forceDirect: transport == _Transport.direct)
+              .prepare(line.url, _effectiveHeaders(line),
+                  forceDirect: transport == _Transport.direct,
+                  // R73 续轮去 m3u8 插播广告：仅点播经代理时
+                  // 过滤；直播清单不改（实时片段组不可删）。
+                  stripAds: !isLive &&
+                      PlaySettings.instance.stripM3u8Ads)
               // R56：直播 prepare 上限 5s（计入单步预算，防一步
               // 准备就吃掉大半总预算）；点播保持 10s。
               .timeout(Duration(seconds: isLive ? 5 : 10));
@@ -1981,6 +2180,9 @@ class PlayerSession extends ChangeNotifier {
         }
       }
     }
+    // R73 续轮短剧预载触发点（内部有全部守卫，默认关时
+    // 一行判断即返回）。
+    _maybeShortPreload(pos);
     _notifyThrottled();
   }
 
@@ -2215,7 +2417,24 @@ class PlayerSession extends ChangeNotifier {
     final gen = _gen;
     try {
       _toast('正在打开 ${ctx.episodes[pos].name}…');
-      final result = await ctx.resolve(pos);
+      // R73 续轮短剧预载复用：预解析地址未过期（10 分钟）
+      // 直接用，省一次 play 解析；用后即清，防签名过期复用。
+      PlayResult? result;
+      if (_preloadedPos == pos &&
+          _preloadedResult != null &&
+          _preloadedAt != null &&
+          DateTime.now().difference(_preloadedAt!) <
+              const Duration(minutes: 10)) {
+        result = _preloadedResult;
+        AppLogger.instance.info(
+            '[stage=short-preload] reuse pos=$pos 复用预解析地址',
+            screen: '播放',
+            operation: 'preload');
+      }
+      _preloadedPos = -1;
+      _preloadedResult = null;
+      _preloadedAt = null;
+      result ??= await ctx.resolve(pos);
       if (gen != _gen || !active) return;
       if (result == null || result.url.isEmpty) {
         AppLogger.instance.warn(
@@ -2388,6 +2607,10 @@ class PlayerSession extends ChangeNotifier {
   /// 成功播放后停止 error 为 null，不触发——与旧版 dispose 语义一致）。
   void stop() {
     if (!active) return;
+    WidgetsBinding.instance.removeObserver(this);
+    _preloadedPos = -1;
+    _preloadedResult = null;
+    _preloadedAt = null;
     _sessionSeq++;
     _gen++;
     // R44：stop 作废在途恢复并复位全部状态机标志，旧会话迟到

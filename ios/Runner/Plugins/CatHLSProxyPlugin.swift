@@ -155,6 +155,10 @@ final class CatHLSProxyServer {
     // 很小，上限抬到 256 并对相同 headers 去重共用 token。
     private var sessions: [String: [String: String]] = [:]
     private var sessionOrder: [String] = []
+    // R73 续轮去 m3u8 插播广告：开启过滤的会话 token 集
+    // （prepare 时按设置写入，playlist 改写时查）。与 headers
+    // 会话同生命周期，LRU 淘汰时同步移除。
+    private var stripAdsTokens: Set<String> = []
     private let maxSessions = 256
 
     // R70：最近一次改写 playlist 的基地址（最终 URL）+ token。
@@ -224,9 +228,14 @@ final class CatHLSProxyServer {
     /// 顺序（fm.res 同页上百次多为同一组 Referer/UA，
     /// 不去重会瞬间占满会话表）。空 headers 也注册空会话，
     /// 避免无 token 时回退到播放的全局快照带错 Cookie。
-    private func registerSession(headers: [String: String]) -> String {
+    private func registerSession(headers: [String: String],
+                                 stripAds: Bool = false) -> String {
         stateLock.lock()
-        for (existing, value) in sessions where value == headers {
+        // 去重须连 stripAds 一起比：同 headers、去广告开关
+        // 不同是两个会话，否则开关会被先注册的那份吞掉。
+        for (existing, value) in sessions
+        where value == headers
+            && stripAdsTokens.contains(existing) == stripAds {
             if let idx = sessionOrder.firstIndex(of: existing) {
                 sessionOrder.remove(at: idx)
                 sessionOrder.append(existing)
@@ -236,10 +245,12 @@ final class CatHLSProxyServer {
         }
         let token = UUID().uuidString.lowercased()
         sessions[token] = headers
+        if stripAds { stripAdsTokens.insert(token) }
         sessionOrder.append(token)
         while sessionOrder.count > maxSessions {
             let evicted = sessionOrder.removeFirst()
             sessions.removeValue(forKey: evicted)
+            stripAdsTokens.remove(evicted)
         }
         stateLock.unlock()
         return token
@@ -257,6 +268,14 @@ final class CatHLSProxyServer {
             return hit
         }
         return globalHeaders
+    }
+
+    /// 本会话是否开启去插播广告（无 token/已淘汰 = 关，
+    /// 宁可不删也不误删）。
+    private func stripAds(forToken token: String?) -> Bool {
+        guard let token = token else { return false }
+        stateLock.lock(); defer { stateLock.unlock() }
+        return stripAdsTokens.contains(token)
     }
 
     // MARK: URL 构造与解析
@@ -346,7 +365,8 @@ final class CatHLSProxyServer {
     /// 返回给 Dart 的字典：url/headers/proxied + transport/reason。
     /// forceDirect 或任何失败都原样返回真实 URL + headers 并说明
     /// reason，绝不静默降级（日志事件同步发一份，host 脱敏）。
-    func prepare(url: String, headers: [String: String], forceDirect: Bool) -> [String: Any] {
+    func prepare(url: String, headers: [String: String], forceDirect: Bool,
+                 stripAds: Bool = false) -> [String: Any] {
         func direct(_ reason: String) -> [String: Any] {
             emitLog("[stage=proxy-prepare] transport=direct reason=\(reason) host=\(URL(string: url)?.host ?? "-")")
             return ["url": url, "headers": headers, "proxied": false,
@@ -364,11 +384,11 @@ final class CatHLSProxyServer {
         setHeaders(headers)
         startIfNeeded()
         guard isReady else { return direct("proxyNotReady") }
-        let token = registerSession(headers: headers)
+        let token = registerSession(headers: headers, stripAds: stripAds)
         guard let proxied = proxyURL(for: real, token: token) else {
             return direct("proxyNotReady")
         }
-        emitLog("[stage=proxy-prepare] transport=proxy reason=ok host=\(real.host ?? "-")")
+        emitLog("[stage=proxy-prepare] transport=proxy reason=ok host=\(real.host ?? "-") stripAds=\(stripAds ? 1 : 0)")
         return ["url": proxied.absoluteString, "headers": headers, "proxied": true,
                 "transport": "proxy", "reason": "ok"]
     }
@@ -841,7 +861,19 @@ final class CatHLSProxyServer {
         lastPlaylistBase = (base: ctx.finalURL, token: ctx.token)
         stateLock.unlock()
         emitLog("[stage=proxy-segment] playlist rewritten baseHost=\(ctx.finalURL.host ?? "-")")
-        let payload = Self.rewritePlaylist(ctx.playlistBuffer, base: ctx.finalURL,
+        // R73 续轮去 m3u8 插播广告：改写前先过滤异主机短
+        // 片段组（保守规则见 stripInsertedAds）；删了多少
+        // 只记组数/片段数/秒数，不记地址。
+        var playlistData = ctx.playlistBuffer
+        if stripAds(forToken: ctx.token),
+           let stripped = Self.stripInsertedAds(playlistData,
+                                                base: ctx.finalURL) {
+            playlistData = stripped.data
+            emitLog("[stage=proxy-strip-ads] removedGroups=\(stripped.groups) "
+                + "removedSegments=\(stripped.segments) "
+                + "removedSeconds=\(Int(stripped.seconds.rounded()))")
+        }
+        let payload = Self.rewritePlaylist(playlistData, base: ctx.finalURL,
                                            token: ctx.token)
         ctx.playlistBuffer = Data()
         sendHeaders(ctx, playlistLength: payload.count)
@@ -915,6 +947,187 @@ final class CatHLSProxyServer {
     }
 
     // MARK: playlist 改写
+
+    /// R73 续轮去 m3u8 插播广告（设置 → 播放，默认开）：
+    /// 点播清单里插播的广告通常是 EXT-X-DISCONTINUITY 分隔
+    /// 的异主机短片段组（正片在主 CDN、广告在另一域名）。
+    /// 保守规则，任一不满足整份不改（返回 nil）：
+    /// - 必须是点播媒体清单（有 EXT-X-ENDLIST、无
+    ///   EXT-X-STREAM-INF 主清单标记）；
+    /// - 无 EXT-X-KEY / EXT-X-MAP / EXT-X-MEDIA（加密或
+    ///   多轨清单删组可能破坏密钥/初始化段对应关系）；
+    /// - 有 DISCONTINUITY 分组且至少两个不同分片主机；
+    /// - 只删「主机 != 主机（总时长最大者）且组时长
+    ///   <= 60 秒」的组；删除总时长超全片 20% 或片段数超
+    ///   30% 时整份放弃（多半是多 CDN 正片，不是广告）。
+    /// 同主机插播（同域名不同路径）本规则删不掉，如实保留。
+    /// 返回改写后数据与删除统计（日志只记统计不记地址）。
+    static func stripInsertedAds(
+        _ data: Data, base: URL
+    ) -> (data: Data, groups: Int, segments: Int, seconds: Double)? {
+        guard let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        let upper = text.uppercased()
+        guard upper.contains("#EXT-X-ENDLIST"),
+              upper.contains("#EXT-X-DISCONTINUITY"),
+              !upper.contains("#EXT-X-STREAM-INF"),
+              !upper.contains("#EXT-X-KEY"),
+              !upper.contains("#EXT-X-MAP"),
+              !upper.contains("#EXT-X-MEDIA") else {
+            return nil
+        }
+
+        struct Segment {
+            var lines: [String]
+            var duration: Double
+            var host: String
+        }
+        var header: [String] = []
+        var footer: [String] = []
+        var groups: [[Segment]] = []
+        var current: [Segment] = []
+        var pendingTags: [String] = []
+        var pendingDuration: Double? = nil
+        var sawSegment = false
+
+        for rawLine in text.split(separator: "\n",
+                                  omittingEmptySubsequences: false) {
+            let line = String(rawLine)
+            let trimmed = line.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("#EXT-X-DISCONTINUITY")
+                && !trimmed.hasPrefix("#EXT-X-DISCONTINUITY-SEQUENCE") {
+                if !current.isEmpty {
+                    groups.append(current)
+                    current = []
+                }
+                pendingTags = []
+                pendingDuration = nil
+                continue
+            }
+            if trimmed.hasPrefix("#EXTINF:") {
+                let value = trimmed.dropFirst("#EXTINF:".count)
+                    .split(separator: ",").first
+                pendingDuration = value.flatMap { Double($0) } ?? 0
+                pendingTags.append(line)
+                continue
+            }
+            if trimmed.hasPrefix("#") || trimmed.isEmpty {
+                if !sawSegment && pendingDuration == nil {
+                    header.append(line)
+                } else if trimmed.hasPrefix("#EXT-X-ENDLIST") {
+                    footer.append(line)
+                } else {
+                    pendingTags.append(line)
+                }
+                continue
+            }
+            // 分片 URI 行。
+            sawSegment = true
+            let host = URL(string: trimmed, relativeTo: base)?
+                .absoluteURL.host?.lowercased() ?? ""
+            current.append(Segment(
+                lines: pendingTags + [line],
+                duration: pendingDuration ?? 0,
+                host: host))
+            pendingTags = []
+            pendingDuration = nil
+        }
+        if !current.isEmpty { groups.append(current) }
+        guard groups.count >= 2 else { return nil }
+
+        func groupDuration(_ group: [Segment]) -> Double {
+            group.reduce(0) { $0 + $1.duration }
+        }
+        func groupHost(_ group: [Segment]) -> String {
+            var byHost: [String: Double] = [:]
+            for segment in group {
+                byHost[segment.host, default: 0] += segment.duration
+            }
+            return byHost.max(by: { $0.value < $1.value })?.key ?? ""
+        }
+
+        var durationByHost: [String: Double] = [:]
+        for group in groups {
+            durationByHost[groupHost(group), default: 0] +=
+                groupDuration(group)
+        }
+        guard durationByHost.count >= 2,
+              let mainHost = durationByHost
+                .max(by: { $0.value < $1.value })?.key,
+              !mainHost.isEmpty else {
+            return nil
+        }
+        let totalDuration = groups.reduce(0) { $0 + groupDuration($1) }
+        let totalSegments = groups.reduce(0) { $0 + $1.count }
+        guard totalDuration > 0, totalSegments > 0 else { return nil }
+
+        var kept: [[Segment]] = []
+        var removedGroups = 0
+        var removedSegments = 0
+        var removedSeconds = 0.0
+        var removedBeforeFirstKept = 0
+        var removedGroupsBeforeFirstKept = 0
+        for group in groups {
+            let duration = groupDuration(group)
+            if groupHost(group) != mainHost
+                && duration > 0 && duration <= 60 {
+                removedGroups += 1
+                removedSegments += group.count
+                removedSeconds += duration
+                if kept.isEmpty {
+                    removedBeforeFirstKept += group.count
+                    removedGroupsBeforeFirstKept += 1
+                }
+            } else {
+                kept.append(group)
+            }
+        }
+        guard removedGroups > 0, !kept.isEmpty,
+              removedSeconds <= totalDuration * 0.2,
+              Double(removedSegments) <= Double(totalSegments) * 0.3
+        else {
+            return nil
+        }
+
+        // 头部序号修正：删掉首组时 MEDIA-SEQUENCE /
+        // DISCONTINUITY-SEQUENCE 按删除量前移，保持编号连续。
+        var outHeader: [String] = []
+        for line in header {
+            let trimmed = line.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("#EXT-X-MEDIA-SEQUENCE:"),
+               removedBeforeFirstKept > 0,
+               let value = Int(trimmed
+                    .dropFirst("#EXT-X-MEDIA-SEQUENCE:".count)) {
+                outHeader.append(
+                    "#EXT-X-MEDIA-SEQUENCE:\(value + removedBeforeFirstKept)")
+            } else if trimmed
+                .hasPrefix("#EXT-X-DISCONTINUITY-SEQUENCE:"),
+                      removedGroupsBeforeFirstKept > 0,
+                      let value = Int(trimmed.dropFirst(
+                        "#EXT-X-DISCONTINUITY-SEQUENCE:".count)) {
+                outHeader.append("#EXT-X-DISCONTINUITY-SEQUENCE:"
+                    + "\(value + removedGroupsBeforeFirstKept)")
+            } else {
+                outHeader.append(line)
+            }
+        }
+
+        var out = outHeader
+        for (index, group) in kept.enumerated() {
+            if index > 0 { out.append("#EXT-X-DISCONTINUITY") }
+            for segment in group {
+                out.append(contentsOf: segment.lines)
+            }
+        }
+        out.append(contentsOf: footer)
+        return (data: Data(out.joined(separator: "\n").utf8),
+                groups: removedGroups,
+                segments: removedSegments,
+                seconds: removedSeconds)
+    }
 
     /// 改写嵌套 m3u8 / 分片 / AES KEY 为本地代理地址，子资源继承
     /// 同一 token。base 为重定向后的最终 URL。
@@ -1162,8 +1375,10 @@ final class CatHLSProxyPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         case "prepare":
             let url = args["url"] as? String ?? ""
             let forceDirect = args["forceDirect"] as? Bool ?? false
+            let stripAds = args["stripAds"] as? Bool ?? false
             result(CatHLSProxyServer.shared.prepare(url: url, headers: headers,
-                                                    forceDirect: forceDirect))
+                                                    forceDirect: forceDirect,
+                                                    stripAds: stripAds))
         case "proxyResource":
             // R60 fm.res 本地网关（见 proxyResource 注释）。
             let url = args["url"] as? String ?? ""
