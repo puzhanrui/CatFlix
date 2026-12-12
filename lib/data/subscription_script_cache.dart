@@ -81,15 +81,21 @@ class SubscriptionScriptCache {
     required String address,
     String? expectedMd5,
     Uint8List? configBytes,
+    // R79：调用方已自证的 md5（缓存命中路径 readVerified
+    // 刚验过）。给出时不再对数 MB 字节重算一遍 md5——
+    // 旧链路同一次换源要算三遍（readVerified、swapper
+    // 取 cachedMd5、store 再算），纯属重复 CPU。
+    String? knownMd5,
   }) async {
     final dir = await _ensureDir();
-    final actual = md5Hex(data);
+    final actual = normalizeMd5(knownMd5) ?? md5Hex(data);
     final expected = normalizeMd5(expectedMd5);
     if (expected != null && expected != actual) {
       throw ArgumentError('md5 mismatch: expected $expected, actual $actual');
     }
     final file = File('$dir/$actual.js');
-    if (!await file.exists()) await file.writeAsBytes(data, flush: true);
+    final wroteNew = !await file.exists();
+    if (wroteNew) await file.writeAsBytes(data, flush: true);
     // 伴存 config（坏 config 不影响主 js：单独 try，失败只不写伴文件）。
     if (configBytes != null && configBytes.isNotEmpty) {
       try {
@@ -105,7 +111,10 @@ class SubscriptionScriptCache {
       'size': data.length,
     };
     await _saveIndex();
-    await _evictIfNeeded();
+    // R79：无新文件写入时总量不变，跳过淘汰扫描（旧版
+    // 每次 store 都对全部缓存文件逐个 stat 求总和，缓存
+    // 命中换源白付一段串行 IO）。
+    if (wroteNew) await _evictIfNeeded();
     return file.path;
   }
 
@@ -149,7 +158,13 @@ class SubscriptionScriptCache {
   /// key 规则与 store 完全一致：索引以 md5 为 key、value.address 记录订阅地址，
   /// 字节落在 {md5}.js。同一地址曾缓存多份时按 ts 由新到旧尝试，返回第一份
   /// md5 自证通过的字节；无缓存或全部坏数据返回 null（调用方不得联网下载）。
-  Future<Uint8List?> read(String address) async {
+  Future<Uint8List?> read(String address) async =>
+      (await readEntry(address))?.bytes;
+
+  /// R79：同 [read]，但连同自证通过的 md5 一并返回——
+  /// 换源缓存短路要拿它与远程 .md5 比对、再传给 store
+  /// 免重算，旧版调用方只能对数 MB 字节再算一遍 md5。
+  Future<({Uint8List bytes, String md5})?> readEntry(String address) async {
     await _ensureDir();
     final candidates = _index.entries.where((entry) {
       final value = entry.value;
@@ -164,7 +179,9 @@ class SubscriptionScriptCache {
       });
     for (final candidate in candidates) {
       final bytes = await readVerified(candidate.key);
-      if (bytes != null) return bytes;
+      if (bytes != null) {
+        return (bytes: bytes, md5: normalizeMd5(candidate.key) ?? candidate.key);
+      }
     }
     return null;
   }

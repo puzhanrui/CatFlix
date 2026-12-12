@@ -552,9 +552,18 @@ class SourceProbe {
     _ConfigAttempt? last;
     while (true) {
       attempts++;
+      // R79：单次尝试按距硬上限的剩余时间封顶——旧版
+      // 在 29s 发起的尝试还能再等满 10s，总等待越过
+      // 30s 上限到 ~40s，转圈无明确上限。
+      final remaining = maxDeadline.difference(DateTime.now());
+      final attemptTimeout = remaining < AppConfig.configProbeTimeout
+          ? (remaining > Duration.zero
+              ? remaining
+              : const Duration(milliseconds: 1))
+          : AppConfig.configProbeTimeout;
       last = await _fetchConfigAttempt(
         port,
-        timeout: AppConfig.configProbeTimeout,
+        timeout: attemptTimeout,
       );
       if (last.outcome == ConfigProbeOutcome.ready) {
         return _diagnosis(

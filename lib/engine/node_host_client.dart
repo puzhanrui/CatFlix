@@ -73,16 +73,32 @@ class NodeHostClient {
 
   Uri _uri(String path) => Uri.parse('$_baseUrl$path');
 
+  /// R79：最近一次 [pingOnce] 是否因连接被拒/重置失败（宿主
+  /// 进程确定不在），与超时（宿主可能只是忙）区分。调用方
+  /// 据此跳过「再确认一轮」的等待——被拒是即时且确定的，
+  /// 不必像超时那样给宿主留出喘息时间。
+  bool lastPingRefused = false;
+
   /// 唯一宿主存活探针：轮询 /ping，1s 间隔，总 10s。
+  /// R79：单次尝试超时按剩余预算封顶、间隔延迟同样封顶，
+  /// 总等待不越过 [totalTimeout]——旧版单次尝试固定 5s，
+  /// 连接挂起（非被拒）时一次尝试就能把 2.5s 的重启预算
+  /// 拖到 5s+，快速失败无从谈起。
   Future<bool> ping({Duration? totalTimeout, Duration? interval}) async {
     final limit = totalTimeout ?? AppConfig.pingTotalTimeout;
     final step = interval ?? AppConfig.pingInterval;
     final deadline = DateTime.now().add(limit);
-    while (DateTime.now().isBefore(deadline)) {
+    while (true) {
+      final remaining = deadline.difference(DateTime.now());
+      if (remaining <= Duration.zero) return false;
       try {
+        final attemptTimeout =
+            remaining < AppConfig.controlTimeout
+                ? remaining
+                : AppConfig.controlTimeout;
         final resp = await _client
             .get(_uri('/ping'), headers: _headers)
-            .timeout(AppConfig.controlTimeout);
+            .timeout(attemptTimeout);
         if (resp.statusCode == 200) {
           final body = jsonDecode(resp.body) as Map<String, dynamic>;
           if (body['ok'] == true) return true;
@@ -94,21 +110,25 @@ class NodeHostClient {
       } catch (_) {
         // 忽略单次失败。
       }
-      await Future<void>.delayed(step);
+      final left = deadline.difference(DateTime.now());
+      if (left <= Duration.zero) return false;
+      await Future<void>.delayed(step < left ? step : left);
     }
-    return false;
   }
 
   /// R76：单次 /ping 探活（不轮询），供自愈判定「宿主是否真死」
   /// 与 ensureReady 的已启动复检。短超时，活着时毫秒级返回。
+  /// R79：失败时同步刷新 [lastPingRefused]。
   Future<bool> pingOnce({Duration timeout = const Duration(seconds: 2)}) async {
     try {
       final resp =
           await _client.get(_uri('/ping'), headers: _headers).timeout(timeout);
+      lastPingRefused = false;
       if (resp.statusCode != 200) return false;
       final body = jsonDecode(resp.body) as Map<String, dynamic>;
       return body['ok'] == true;
-    } catch (_) {
+    } catch (e) {
+      lastPingRefused = isHostDownError(e);
       return false;
     }
   }
@@ -146,11 +166,14 @@ class NodeHostClient {
   }
 
   /// 卸载 Worker：POST /unload -> worker.terminate()，无残留。
-  Future<bool> unload(String id) async {
+  /// R79：[timeout] 可收紧——换源成功路径在快照发出前 await
+  /// unload(旧)，宿主挂起时旧版固定 5s 会把「已切换」提示
+  /// 一并拖住；该路径传 2s，超时只记失败不回滚（新源已提交）。
+  Future<bool> unload(String id, {Duration? timeout}) async {
     try {
       final resp = await _client
           .post(_uri('/unload'), headers: _headers, body: jsonEncode({'id': id}))
-          .timeout(AppConfig.controlTimeout);
+          .timeout(timeout ?? AppConfig.controlTimeout);
       final ok = resp.statusCode == 200;
       if (ok) _workers.remove(id);
       return ok;

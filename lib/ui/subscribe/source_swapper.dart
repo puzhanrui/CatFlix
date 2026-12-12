@@ -21,6 +21,7 @@ import '../../data/subscription_script_cache.dart';
 import '../../engine/python_bridge.dart';
 import '../../engine/python_source_activation.dart';
 import '../../engine/runtime.dart';
+import '../../engine/source_manager.dart';
 import '../../engine/subset_js_deployer.dart';
 
 /// 切源成功提示（对标 biecuile 资源页底部的黑药丸「已切换到 唐三」）。
@@ -81,49 +82,86 @@ class SourceSwapper {
   /// 7. 全程阶段标签 stage（download/md5/cache/engine/deploy/load/
   ///    verify/config/python）：失败时 SnackBar 与 AppLogger 都带
   ///    「[stage=…]」，用户回传原文即可定位，不再只有一句笼统失败。
+  /// R79：stage → 转圈旁阶段文案。资源页卡片与媒体页
+  /// 「切换资源」弹层行共用（两处都走本链 onProgress）。
+  static String progressLabelForStage(String stage) {
+    switch (stage) {
+      case 'cache':
+        return '读取缓存…';
+      case 'download':
+        return '下载源脚本…';
+      case 'md5':
+        return '校验脚本…';
+      case 'engine':
+        return '启动引擎…';
+      case 'deploy':
+        return '部署源文件…';
+      case 'config':
+        return '读取配置…';
+      case 'local':
+        return '读取本地源…';
+      case 'python':
+        return '启动 Python 源…';
+      case 'live':
+        return '拉取直播列表…';
+      case 'html':
+        return '打开网页源…';
+      default:
+        return '切换中…';
+    }
+  }
+
   Future<bool> swap(
     BuildContext context,
     SubscriptionEntry entry,
-    SubscriptionManager subscriptions,
-  ) async {
+    SubscriptionManager subscriptions, {
+    // R79：阶段文案回调（转圈旁显示当前步骤）；不传则
+    // 行为与旧版一致（冷启动恢复等无 UI 入口）。
+    void Function(String)? onProgress,
+  }) async {
     // B5：换源进行中忽略重复点击，避免并发事务；真正串行由 SourceManager 保证。
     if (_swapping || AppRuntime.instance.manager.isSwapping) return false;
     _swapping = true;
     var stage = 'classify';
+    final totalSw = Stopwatch()..start();
+    // R79：setStage 同时驱动 stage 标签与 UI 阶段文案，
+    // 下游各分支拿到的都是这一个闭包，文案全链一致。
+    void setStage(String s) {
+      stage = s;
+      onProgress?.call(progressLabelForStage(s));
+    }
+
+    onProgress?.call(progressLabelForStage(stage));
     try {
       // R57：远程 HTML 网页源（显式 kind 或 .html/.htm
       // 地址）不跑 Node/PY 换源链，登记为当前源后媒体页
       // 整页显示网页。本地 HTML 走下方本地分支校验主副本
       // 后同样登记。
       if (!entry.isLocal && entry.isHtml) {
-        stage = 'html';
+        setStage('html');
         return await _swapToHtml(context, entry, subscriptions);
       }
       // R47：本地导入源走本地分支（读主副本字节部署，不联网
       // 下载、不走缓存短路的远程 md5 探针）。
       if (entry.isLocal) {
-        stage = 'local';
-        return await _swapLocal(context, entry, subscriptions, (s) {
-          stage = s;
-        });
+        setStage('local');
+        return await _swapLocal(context, entry, subscriptions, setStage);
       }
       final descriptor = SubscriptionDescriptor.classify(entry.address);
 
       if (descriptor.kind == SubscriptionKind.py) {
-        stage = 'python';
+        setStage('python');
         return await _swapToPython(context, entry, descriptor, subscriptions);
       }
       // R54：m3u/txt 直播列表直加源，换源即登记为直播源。
       if (descriptor.kind == SubscriptionKind.live) {
-        stage = 'live';
+        setStage('live');
         return await _swapToLive(context, entry, subscriptions);
       }
       if (descriptor.kind == SubscriptionKind.json) {
-        stage = 'config';
+        setStage('config');
         return await _swapToJsonConfig(
-            context, entry, descriptor, subscriptions, (s) {
-          stage = s;
-        });
+            context, entry, descriptor, subscriptions, setStage);
       }
 
       // R38 O1：缓存短路——该地址之前换成功过，缓存里已有 md5 自证的字节，
@@ -134,18 +172,30 @@ class SourceSwapper {
       // 不比对服务端的陈旧 trade-off 由此消除）；远程 .md5 取不到时
       // .js 订阅退回按地址读最新一份缓存，.md5 订阅走完整链（完整链里
       // .md5 取不到会硬失败）。见 [_tryCachedSwap]。
+      // R79：宿主已死闩锁时先快速判定——ensureReady 内只
+      // 做 500ms /ping 复检（活着则解闩继续换源），仍死
+      // 立即抛明确文案，不再先等远程 .md5 探针/下载才
+      // 在引擎阶段失败（日志里重试 5 次每次 13–15s）。
+      if (AppRuntime.instance.manager.hostDeadLatched) {
+        setStage('engine');
+        final ready = await AppRuntime.instance.bootstrap.ensureReady();
+        if (ready == null &&
+            AppRuntime.instance.manager.hostDeadLatched) {
+          throw SourceManager.hostDeadMessage;
+        }
+      }
+      setStage('cache');
       final cached = await _tryCachedSwap(
         context,
         entry,
         descriptor,
         subscriptions,
-        (s) {
-          stage = s;
-        },
+        setStage,
+        onProgress: onProgress,
       );
       if (cached != null) return cached;
 
-      stage = 'download';
+      setStage('download');
       final jsUrl = descriptor.jsUrl ?? entry.address;
       // R38 O2：JS、.md5、伴生 config 三路并发取（只比较 md5 时才需要
       // JS 字节，取本身互不依赖）；三路取完再进 _finishSwap。最坏下载
@@ -162,7 +212,7 @@ class SourceSwapper {
 
       String? expectedMd5;
       if (md5Future != null) {
-        stage = 'md5';
+        setStage('md5');
         final md5Result = await md5Future;
         if (descriptor.kind == SubscriptionKind.md5) {
           // 直给 .md5 地址：校验文件拿不到/内容无效 = 校验链断裂，直接中止。
@@ -183,9 +233,8 @@ class SourceSwapper {
       return await _finishSwap(context, entry, bytes, subscriptions,
           expectedMd5: expectedMd5,
           configBytes: configBytes,
-          setStage: (s) {
-            stage = s;
-          });
+          setStage: setStage,
+          onProgress: onProgress);
     } catch (e) {
       if (!context.mounted) return false;
       AppLogger.instance.error('换源失败[stage=$stage]: $e',
@@ -194,6 +243,14 @@ class SourceSwapper {
       return false;
     } finally {
       _swapping = false;
+      // R79：换源全链总耗时（点选到成功/失败提示），与
+      // manager 的 swap-timing 分段日志对照读。
+      AppLogger.instance.info(
+        '阶段耗时[stage=swap-timing] swap-chain '
+        '${totalSw.elapsedMilliseconds}ms entryId=${entry.id} stage=$stage',
+        screen: '订阅',
+        operation: 'swapTiming',
+      );
     }
   }
 
@@ -636,24 +693,49 @@ class SourceSwapper {
     void Function(String)? setStage,
     LiveExtract? configLiveExtract,
     bool Function()? shouldAbort,
+    // R79：manager 内部阶段文案（部署/启动/拉取站点）回调；
+    // 与 setStage 的粗阶段文案互补，manager 文案更细、优先显示。
+    void Function(String)? onProgress,
+    // R79：调用方已自证的字节 md5（缓存命中），store 不重算。
+    String? knownMd5,
     // R41：cacheHit 参数已删——成功提示不再区分缓存命中与否（统一黑药丸
     // 「已切换到 X」）；缓存命中只留日志（见 _tryCachedSwap 的
     // stage=cache-hit 日志）。
   }) async {
-    setStage?.call('cache');
-    // 校验后落盘（Y02：坏数据不落盘）。md5 mismatch 在此抛错，stage=cache。
+    setStage?.call('engine');
+    // R79：缓存落盘与引擎就绪互不依赖，并行跑——旧版串行
+    // store（md5 + 写文件 + 索引）后才探活/启动引擎，命中
+    // 路径白等一段 IO。ensureReady 永不抛错（失败回 null），
+    // store 抛错时它仍在后台跑完，无未处理异常。
+    // 校验后落盘（Y02：坏数据不落盘）。md5 mismatch 在此抛错。
     // R38 合并（用户 R36/R37 修复，供应侧）：伴存 index.config.js，
     // 冷启动恢复时按同一 md5 读出；R36 抽链时丢了这一路，R38 补回。
-    await _cache.store(
+    final finishSw = Stopwatch()..start();
+    final storeFuture = _cache.store(
         data: bytes,
         address: entry.address,
         expectedMd5: expectedMd5,
-        configBytes: configBytes);
-
-    setStage?.call('engine');
+        configBytes: configBytes,
+        knownMd5: knownMd5);
     // 首次换源前启动引擎（H05：仅此刻触碰 Node，非启动期）。
-    final ready = await AppRuntime.instance.bootstrap.ensureReady();
-    if (ready == null) throw '引擎启动失败（Node 宿主未就绪，详情见日志中心 bootstrap 条目）';
+    final readyFuture = AppRuntime.instance.bootstrap.ensureReady();
+    await storeFuture;
+    final ready = await readyFuture;
+    AppLogger.instance.info(
+      '阶段耗时[stage=swap-timing] finish-store-engine '
+      '${finishSw.elapsedMilliseconds}ms entryId=${entry.id} '
+      'ready=${ready != null}',
+      screen: '订阅',
+      operation: 'swapTiming',
+    );
+    if (ready == null) {
+      // R79：宿主已死闩锁时文案直说杀 App 重开，不再给
+      // 「详情见日志」让用户反复点换源重试。
+      if (AppRuntime.instance.manager.hostDeadLatched) {
+        throw SourceManager.hostDeadMessage;
+      }
+      throw '引擎启动失败（Node 宿主未就绪，详情见日志中心 bootstrap 条目）';
+    }
 
     // R55：冷启动恢复提交前判定——下载/缓存落盘期间用户已手动
     // 换源则中止，绝不覆盖用户选择（缓存已落盘无害，下次可用）。
@@ -664,7 +746,8 @@ class SourceSwapper {
     final manager = AppRuntime.instance.manager;
     // R38 合并：把伴生 config 作为 start(config) 入参传给引擎，
     // 修 smdl 缺 config 崩溃（用户 R36/R37 修复，供应侧）。
-    final result = await manager.swap(entry.id, bytes, configBytes: configBytes);
+    final result = await manager.swap(entry.id, bytes,
+        configBytes: configBytes, onProgress: onProgress);
     // R55：context 为空 = 无 UI 冷启动恢复，成功照常提交标记；
     // 手动换源页面中途关闭的旧语义（返回 false）保持不变。
     if (context != null && !context.mounted) return false;
@@ -735,7 +818,9 @@ class SourceSwapper {
   ///
   /// R38 追加（用户要求「缓存要真的生效」）：按「先取远程 .md5 → 再按
   /// 该 md5 读缓存自证」走，不再只按地址读最新一份。
-  /// 1. 先取远程 .md5 文件（32 字节，[AppConfig.cacheProbeTimeout] 6s，
+  /// R79：远程探针与本地缓存读取并行（语义不变，见函数体），
+  /// 探针超时 6s → 3s（[AppConfig.cacheProbeTimeout]）。
+  /// 1. 先取远程 .md5 文件（32 字节，[AppConfig.cacheProbeTimeout] 3s，
   ///    超时即认为取不到；js/md5 两种订阅的 classify 都给出 md5Url，
   ///    .js 的是派生的 `<js>.md5`）。
   /// 2. 取到 md5 → `readVerified(md5)`：命中即服务端没变，直接进
@@ -757,41 +842,72 @@ class SourceSwapper {
     SubscriptionEntry entry,
     SubscriptionDescriptor descriptor,
     SubscriptionManager subscriptions,
-    void Function(String) setStage,
-  ) async {
-    String? remoteMd5;
-    if (descriptor.md5Url != null) {
-      final remote = await _fetchMd5File(
-        descriptor.md5Url!,
-        timeout: AppConfig.cacheProbeTimeout,
-      );
-      if (remote.ok) remoteMd5 = remote.md5;
-      // .md5 订阅：远程 md5 取不到/内容无效 = 校验链断裂，走完整链
-      // （完整链会硬失败，不在此静默部署缓存字节）。
-      if (descriptor.kind == SubscriptionKind.md5 && remoteMd5 == null) {
-        return null;
-      }
+    void Function(String) setStage, {
+    void Function(String)? onProgress,
+  }) async {
+    final probeSw = Stopwatch()..start();
+    // R79 并行：远程 .md5 探针（网络，旧版串行等它等满
+    // 才开始读本地缓存，点选到命中日志约 3s）与本地按
+    // 地址读缓存自证同时跑；判定语义与 R38 完全一致——
+    // 远程 md5 已知时只有与它一致的字节才部署，服务端
+    // 换了新版（md5 不同且缓存无此版）仍走完整链。
+    final remoteFuture = descriptor.md5Url != null
+        ? _fetchMd5File(
+            descriptor.md5Url!,
+            timeout: AppConfig.cacheProbeTimeout,
+          )
+        : Future<_Md5Fetch?>.value(null);
+    final local = await _cache.readEntry(entry.address);
+    // 伴生 config 伴存读取也与远程探针并行（本地 IO 先行）。
+    final localConfigFuture = local != null
+        ? _cache.readConfig(local.md5)
+        : Future<Uint8List?>.value(null);
+    final remote = await remoteFuture;
+    final remoteMd5 = (remote != null && remote.ok) ? remote.md5 : null;
+    // .md5 订阅：远程 md5 取不到/内容无效 = 校验链断裂，走完整链
+    // （完整链会硬失败，不在此静默部署缓存字节）。
+    if (descriptor.kind == SubscriptionKind.md5 && remoteMd5 == null) {
+      _logCacheProbe(probeSw, entry, 'miss-md5-unreachable');
+      return null;
     }
     Uint8List? bytes;
     String? cachedMd5;
+    Future<Uint8List?>? configFuture;
     if (remoteMd5 != null) {
-      bytes = await _cache.readVerified(remoteMd5);
-      if (bytes != null && bytes.isNotEmpty) cachedMd5 = remoteMd5;
-    }
-    if (bytes == null || bytes.isEmpty) {
-      // 远程 md5 已知但缓存无此版本：服务端换了新版，走完整链下载，
-      // 不部署缓存里的旧版本字节（O1 初版 .js 订阅的陈旧 trade-off
-      // 就堵在这里）。只有远程 .md5 根本取不到时才退回按地址读。
-      if (remoteMd5 != null) return null;
-      bytes = await _cache.read(entry.address);
-      if (bytes == null || bytes.isEmpty) return null;
-      cachedMd5 = SubscriptionScriptCache.md5Hex(bytes);
+      if (local != null && local.md5 == remoteMd5 && local.bytes.isNotEmpty) {
+        bytes = local.bytes;
+        cachedMd5 = local.md5;
+        configFuture = localConfigFuture;
+      } else {
+        // 本地最新一份不是远程版本：再按远程 md5 直查缓存
+        // 文件（索引 address 与订阅地址不一致时仍可能命中）。
+        final verified = await _cache.readVerified(remoteMd5);
+        if (verified == null || verified.isEmpty) {
+          // 服务端换了新版，走完整链下载，不部署旧字节。
+          _logCacheProbe(probeSw, entry, 'miss-server-updated');
+          return null;
+        }
+        bytes = verified;
+        cachedMd5 = remoteMd5;
+        configFuture = _cache.readConfig(remoteMd5);
+      }
+    } else {
+      // 远程 .md5 根本取不到（.js 订阅尽力校验）：退回按
+      // 地址读最新一份自证字节（已并行读好）。
+      if (local == null || local.bytes.isEmpty) {
+        _logCacheProbe(probeSw, entry, 'miss-no-cache');
+        return null;
+      }
+      bytes = local.bytes;
+      cachedMd5 = local.md5;
+      configFuture = localConfigFuture;
     }
     // 伴生 config：有伴存直接用；没有才远程取一次（fail-soft）。
-    var configBytes = await _cache.readConfig(cachedMd5!);
+    var configBytes = await configFuture;
     configBytes ??= await _tryFetchSourceConfig(
       descriptor.jsUrl ?? entry.address,
     );
+    _logCacheProbe(probeSw, entry, 'hit');
     AppLogger.instance.info(
       '换源缓存命中[stage=cache-hit]：md5=$cachedMd5，跳过 JS 下载'
       '${configBytes != null ? '，伴生 config 已就绪' : '，无伴生 config'}',
@@ -801,14 +917,26 @@ class SourceSwapper {
     return await _finishSwap(context, entry, bytes, subscriptions,
         expectedMd5: cachedMd5,
         configBytes: configBytes,
-        setStage: setStage);
+        setStage: setStage,
+        onProgress: onProgress,
+        knownMd5: cachedMd5);
+  }
+
+  /// R79：缓存探针耗时日志（点选到命中/未命中判定）。
+  void _logCacheProbe(Stopwatch sw, SubscriptionEntry entry, String result) {
+    AppLogger.instance.info(
+      '阶段耗时[stage=swap-timing] cache-probe ${sw.elapsedMilliseconds}ms '
+      'entryId=${entry.id} result=$result',
+      screen: '订阅',
+      operation: 'swapTiming',
+    );
   }
 
   /// .md5 文件一次取回的结果（R38 O2 并行取用）：ok=false 表示网络错/
   /// 超时/非 200；ok=true 时 md5 可能仍为 null（内容里无 32 位 hex）。
   /// 本方法永不抛错，调用方按订阅 kind 决定硬失败还是尽力而为。
   /// [timeout] 默认 [AppConfig.sourceDownloadTimeout]（O2 并行取用）；
-  /// 缓存探针（_tryCachedSwap）传 [AppConfig.cacheProbeTimeout]（6s），
+  /// 缓存探针（_tryCachedSwap）传 [AppConfig.cacheProbeTimeout]（3s），
   /// 32 字节小文件不应等 30s。
   Future<_Md5Fetch> _fetchMd5File(String url, {Duration? timeout}) async {
     try {

@@ -65,6 +65,10 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 全局锁，语义与 R30 一致。
   String? _swappingId;
 
+  /// R79：换源阶段文案（读取缓存/启动引擎/拉取站点…），
+  /// 显示在正在换源卡片的副文案位置，转圈不再干等。
+  String? _swapStage;
+
   /// R31 呈现状态：类型筛选（null=全部）、名称搜索、排序方式、
   /// 站点总览展开、正在测速的条目集合、打开页自动测速只跑一次。
   SubscriptionKind? _typeFilter;
@@ -198,6 +202,7 @@ class _SourcesPageState extends State<SourcesPage> {
     setState(() {
       _swapping = true;
       _swappingId = entry.id;
+      _swapStage = '切换中…';
     });
     try {
       final ok = await _swapTo(entry);
@@ -212,6 +217,7 @@ class _SourcesPageState extends State<SourcesPage> {
         setState(() {
           _swapping = false;
           _swappingId = null;
+          _swapStage = null;
         });
       }
     }
@@ -840,7 +846,11 @@ class _SourcesPageState extends State<SourcesPage> {
   Future<bool> _swapTo(SubscriptionEntry entry) async {
     final subs = _subscriptions;
     if (subs == null) return false;
-    return _swapper.swap(context, entry, subs);
+    return _swapper.swap(context, entry, subs, onProgress: (label) {
+      if (mounted && _swapStage != label) {
+        setState(() => _swapStage = label);
+      }
+    });
   }
 
   void _rename(SubscriptionEntry entry) {
@@ -1837,7 +1847,10 @@ class _SourcesPageState extends State<SourcesPage> {
               ),
               const SizedBox(height: 2),
               Text(
-                active ? '当前使用' : _subLine(entry, kind),
+                // R79：换源中副文案换阶段文案（卡片高度不变）。
+                swappingThis
+                    ? (_swapStage ?? '切换中…')
+                    : (active ? '当前使用' : _subLine(entry, kind)),
                 style: TextStyle(
                   fontSize: 11,
                   color: active ? Colors.blue : Colors.grey,

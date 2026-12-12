@@ -112,14 +112,19 @@ class CatBridge {
     required String hostJsPath,
   }) async {
     try {
+      // R79：原生调用加超时上限——旧版 invokeMethod 无
+      // 超时，原生侧挂起时换源转圈无上限。start 含 dlopen，
+      // 15s 足够；超时按未受理处理，走死闩/快速失败文案。
       final r = await _engine.invokeMethod<bool>('start', <String, dynamic>{
         'controlPort': controlPort,
         'token': token,
         'tmpDir': tmpDir,
         'hostJsPath': hostJsPath,
-      });
+      }).timeout(const Duration(seconds: 15));
       return r ?? false;
     } on PlatformException catch (_) {
+      return false;
+    } on TimeoutException {
       return false;
     }
   }
@@ -132,13 +137,16 @@ class CatBridge {
     required String tmpDir,
   }) async {
     try {
+      // R79：同 engineStart，部署写文件加 15s 上限防无限转圈。
       return await _engine.invokeMethod<String>('deploySource', <String, dynamic>{
         'id': id,
         'bytes': bytes,
         'tmpDir': tmpDir,
         if (configBytes != null) 'configBytes': configBytes,
-      });
+      }).timeout(const Duration(seconds: 15));
     } on PlatformException catch (_) {
+      return null;
+    } on TimeoutException {
       return null;
     }
   }
@@ -146,11 +154,14 @@ class CatBridge {
   /// engine/deleteSourceDir：unload 后清理目录。
   Future<bool> deleteSourceDir(String id, {required String tmpDir}) async {
     try {
+      // R79：删目录在换源成功路径上 await，5s 上限防拖住提示。
       return await _engine.invokeMethod<bool>('deleteSourceDir', {
         'id': id,
         'tmpDir': tmpDir,
-      }) ?? false;
+      }).timeout(const Duration(seconds: 5)) ?? false;
     } on PlatformException catch (_) {
+      return false;
+    } on TimeoutException {
       return false;
     }
   }

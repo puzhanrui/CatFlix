@@ -83,6 +83,10 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
   bool _swapping = false;
   String? _swappingId;
 
+  /// R79：换源阶段文案，显示在正在换源行的副文案位置
+  /// （与资源页卡片同一链 onProgress，文案一致）。
+  String? _swapStage;
+
   @override
   void initState() {
     super.initState();
@@ -149,12 +153,19 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
     setState(() {
       _swapping = true;
       _swappingId = entry.id;
+      _swapStage = '切换中…';
     });
-    final ok = await _swapper.swap(context, entry, subs);
+    final ok = await _swapper.swap(context, entry, subs,
+        onProgress: (label) {
+      if (mounted && _swapStage != label) {
+        setState(() => _swapStage = label);
+      }
+    });
     if (!mounted) return;
     setState(() {
       _swapping = false;
       _swappingId = null;
+      _swapStage = null;
     });
     if (ok) {
       // R57：切到 HTML 后确保落在媒体页整页显示网页。
@@ -490,12 +501,15 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      notActivated
-                          ? '未激活 · 点按重新激活'
-                          : _subLine(entry),
+                      // R79：换源中副文案换阶段文案（行高不变）。
+                      swappingThis
+                          ? (_swapStage ?? '切换中…')
+                          : (notActivated
+                              ? '未激活 · 点按重新激活'
+                              : _subLine(entry)),
                       style: TextStyle(
                           fontSize: 13,
-                          color: notActivated
+                          color: (swappingThis || notActivated)
                               ? AppTheme.pink
                               : Colors.grey),
                       maxLines: 1,

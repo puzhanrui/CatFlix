@@ -146,6 +146,22 @@ class SourceManager {
   Future<bool>? _restartFuture;
   int _restartCount = 0;
 
+  /// R79：宿主已死闩锁。真机日志（19:42 闲置约 6 分钟后
+  /// Node 宿主已死）：同进程 node_start 已受理、跳过二次
+  /// dlopen，重启本就无效（NodeMobile 引擎退出后同进程
+  /// 重启不受支持），旧版却每次点换源都重付「探活 3s +
+  /// 重启等待 10s」，用户重试 5 次每次转圈 13–15s。
+  /// 现首次重启失败即置闩：之后每次进入只做一次 500ms
+  /// /ping 复检（宿主若其实活着/迟到起来，复检通过即
+  /// 解闩继续），不通立即失败并给明确文案，不再等 10s。
+  bool _hostDeadLatched = false;
+
+  /// 宿主已死且同进程重启无效（UI 文案判定用）。
+  bool get hostDeadLatched => _hostDeadLatched;
+
+  /// R79：宿主已死时的统一用户文案（换源 toast 与日志共用）。
+  static const String hostDeadMessage = '引擎已停止，请完全关闭 App 后重新打开';
+
   /// 冷启动：dlopen NodeMobile + 轮询 /ping。首屏零 Node（H05）由 UI 控制何时调用。
   /// R76：已启动不再无条件返回 true——先探活，宿主已死则走
   /// 重启自愈（旧版 _started 一次性闩锁，宿主死后每次换源都
@@ -156,7 +172,12 @@ class SourceManager {
   }) {
     _tmpDir = tmpDir;
     _hostJsPath = hostJsPath;
-    if (_started) return ensureHostAlive(reason: 'ensureStarted');
+    // R79：已置死闩时不再走首启链（首启 /ping 预算 10s，
+    // 每点一次换源重付一次正是日志里的 13–15s 转圈）；
+    // ensureHostAlive 内只做 500ms 复检后快速失败。
+    if (_started || _hostDeadLatched) {
+      return ensureHostAlive(reason: 'ensureStarted');
+    }
     final pending = _startFuture;
     if (pending != null) return pending;
     late final Future<bool> fut;
@@ -183,7 +204,15 @@ class SourceManager {
     final alive = await _host.ping();
     _started = alive;
     if (!alive) {
-      AppLogger.instance.error('宿主 /ping 未就绪', screen: '源管理', operation: 'ping');
+      // R79：首启 10s 仍不通同样置闩——后续换源只做
+      // 500ms 复检（宿主迟到起来时复检可解闩），不再
+      // 每次重付首启的 10s 等待。
+      _hostDeadLatched = true;
+      AppLogger.instance.error(
+        '宿主 /ping 未就绪[stage=node-host-dead-latch]，$hostDeadMessage',
+        screen: '源管理',
+        operation: 'ping',
+      );
     }
     return alive;
   }
@@ -193,26 +222,53 @@ class SourceManager {
   /// 不通才重启。换源前（EngineBootstrap.ensureReady）与业务
   /// 请求失败后都走这里，重启单飞合并。
   Future<bool> ensureHostAlive({required String reason}) async {
+    final sw = Stopwatch()..start();
     if (!_started) {
       // 从未首启（无留存参数）不擅自拉起；首启过但重启失败
       // 时允许再次尝试重启，否则一次失败后换源被永久挡在
       // ensureReady 门外、连 /load 自愈都走不到。
+      // R79：已置死闩时 _restartHost 内只做 500ms 复检
+      // 后快速失败，不再每次重付重启等待。
       if (_hostJsPath.isEmpty) return false;
-      return _restartHost(reason);
+      final ok = await _restartHost(reason);
+      _logStageMs('ensure-host-alive', sw, 'reason=$reason ok=$ok');
+      return ok;
     }
-    // 3s 轮询确认：宿主事件循环被源同步 JS 短暂占满时 /ping
-    // 会迟到，单次探活假阴性只会多一次无害重载，但仍尽量避免。
-    final alive = await _host.ping(
-      totalTimeout: const Duration(seconds: 3),
-      interval: const Duration(milliseconds: 500),
-    );
-    if (alive) return true;
+    // R79：探活改单次快探——活着时毫秒级返回（换源命中
+    // 路径每次都走这里，旧版 3s 轮询首探成功同样快，但
+    // 宿主已死时要把 3s 轮询等满才进重启）。连接被拒是
+    // 确定性死亡信号（lastPingRefused），直接进重启；
+    // 只有超时类失败（宿主可能被源同步 JS 短暂占满）才
+    // 隔 300ms 再确认一次，避免假阴性误杀活宿主。
+    if (await _host.pingOnce(timeout: const Duration(milliseconds: 800))) {
+      _logStageMs('ensure-host-alive', sw, 'reason=$reason ok=true');
+      return true;
+    }
+    if (!_host.lastPingRefused) {
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      if (await _host.pingOnce(timeout: const Duration(milliseconds: 800))) {
+        _logStageMs('ensure-host-alive', sw, 'reason=$reason ok=true');
+        return true;
+      }
+    }
     AppLogger.instance.warn(
       'Node 宿主 /ping 不通[stage=node-host-dead] reason=$reason，尝试重启',
       screen: '源管理',
       operation: 'hostHeal',
     );
-    return _restartHost(reason);
+    final ok = await _restartHost(reason);
+    _logStageMs('ensure-host-alive', sw, 'reason=$reason ok=$ok');
+    return ok;
+  }
+
+  /// R79：阶段耗时日志（换源全链各阶段 ms，下次真机日志
+  /// 可直接读出慢在哪一段，不再靠时间戳相减猜）。
+  void _logStageMs(String stage, Stopwatch sw, String detail) {
+    AppLogger.instance.info(
+      '阶段耗时[stage=swap-timing] $stage ${sw.elapsedMilliseconds}ms $detail',
+      screen: '源管理',
+      operation: 'swapTiming',
+    );
   }
 
   /// R76：重启 Node 宿主（单飞合并并发请求）。
@@ -228,6 +284,37 @@ class SourceManager {
   }
 
   Future<bool> _restartHostInternal(String reason) async {
+    // R79：死闩已置——同进程重启已证无效，不再重复
+    // engineStart + 长等。只做一次 500ms /ping 复检：
+    // 宿主若其实还活着（探活假阴性）或迟到起来，复检
+    // 通过即解闩、按已启动继续；不通立即失败（总等待
+    // ≤500ms，被拒时近乎即时），文案由调用方透出
+    // hostDeadMessage。
+    if (_hostDeadLatched) {
+      final sw = Stopwatch()..start();
+      final alive =
+          await _host.pingOnce(timeout: const Duration(milliseconds: 500));
+      if (alive) {
+        _hostDeadLatched = false;
+        _started = true;
+        AppLogger.instance.info(
+          'Node 宿主复检通过、死闩解除[stage=node-host-latch-clear] '
+          'reason=$reason',
+          screen: '源管理',
+          operation: 'hostHeal',
+        );
+      } else {
+        AppLogger.instance.warn(
+          'Node 宿主已死闩锁中[stage=node-host-dead-latch] '
+          'reason=$reason，快速失败，$hostDeadMessage',
+          screen: '源管理',
+          operation: 'hostHeal',
+        );
+      }
+      _logStageMs('host-restart-latched', sw, 'reason=$reason ok=$alive');
+      return alive;
+    }
+    final sw = Stopwatch()..start();
     _started = false;
     _activeWorkerAlive = false;
     _host.clearWorkers();
@@ -262,9 +349,18 @@ class SourceManager {
       );
       return false;
     }
-    final alive = await _host.ping();
+    // R79：重启等待从 10s 压到 2.5s（间隔 200ms）——
+    // 原生侧 node_start 已受理即跳过二次 dlopen，同进程
+    // 重启若有效，宿主 listen 是毫秒级的事；2.5s 不通
+    // 即引擎已退出、重启无效，再等只是转圈。首启仍用
+    // 10s（dlopen + 引擎冷启 legitimately 慢）。
+    final alive = await _host.ping(
+      totalTimeout: const Duration(milliseconds: 2500),
+      interval: const Duration(milliseconds: 200),
+    );
     _started = alive;
     if (alive) {
+      _hostDeadLatched = false;
       AppLogger.instance.info(
         'Node 宿主重启成功[stage=node-host-restart-ok] attempt=$_restartCount',
         screen: '源管理',
@@ -274,14 +370,17 @@ class SourceManager {
       // NodeMobile 官方注明引擎退出后同进程重启不受支持；若
       // node_start 已返回，这里 /ping 仍不通即属该情形，只能
       // 请用户完全关闭 App 重开——文案与日志都如实说明。
+      // R79：置死闩，之后每次换源只做 500ms 复检快速失败。
+      _hostDeadLatched = true;
       AppLogger.instance.error(
         'Node 宿主重启后 /ping 仍不通[stage=node-host-restart-fail] '
-        'attempt=$_restartCount（引擎可能已退出，同进程重启不受支持，'
-        '需完全关闭 App 后重新打开）',
+        'attempt=$_restartCount（引擎可能已退出，同进程重启不受支持）'
+        '，$hostDeadMessage',
         screen: '源管理',
         operation: 'hostHeal',
       );
     }
+    _logStageMs('host-restart', sw, 'reason=$reason ok=$alive');
     return alive;
   }
 
@@ -306,7 +405,7 @@ class SourceManager {
     );
     // /ping 还通说明只是瞬时抖动（控制口在、单请求被重置），
     // 不重启宿主，直接重试一次。
-    if (await _host.pingOnce(timeout: const Duration(seconds: 1))) {
+    if (await _host.pingOnce(timeout: const Duration(milliseconds: 600))) {
       loaded = await _host.load(id, dir);
       AppLogger.instance.info(
         '/load 瞬时失败重试[stage=node-host-retry] context=$context '
@@ -319,9 +418,10 @@ class SourceManager {
     }
     final restarted = await _restartHost('load-refused:$context');
     if (!restarted) {
+      // R79：文案与死闩路径统一，用户一眼知道要杀 App 重开，
+      // 不再反复点换源重试。
       return Result<int>.fail(
-        'Node 宿主已停止且自动重启失败，请完全关闭 App 后重新打开再换源'
-        '（原始错误：$firstError）',
+        '$hostDeadMessage（原始错误：$firstError）',
       );
     }
     loaded = await _host.load(id, dir);
@@ -333,9 +433,9 @@ class SourceManager {
       operation: 'hostHeal',
     );
     if (loaded.isFail && _host.lastLoadHostDown) {
+      _hostDeadLatched = true;
       return Result<int>.fail(
-        'Node 宿主重启后仍无法连接，请完全关闭 App 后重新打开再换源'
-        '（原始错误：${loaded.error}）',
+        '$hostDeadMessage（原始错误：${loaded.error}）',
       );
     }
     return loaded;
@@ -352,7 +452,11 @@ class SourceManager {
   Future<bool> _healActiveWorkerInternal(String reason) async {
     if (_activeId.isEmpty) return false;
     if (!_started && _hostJsPath.isEmpty) return false;
-    if (_started && _activeWorkerAlive && await _host.pingOnce()) return true;
+    if (_started &&
+        _activeWorkerAlive &&
+        await _host.pingOnce(timeout: const Duration(milliseconds: 800))) {
+      return true;
+    }
     AppLogger.instance.warn(
       'active Worker 自愈开始[stage=node-host-heal] reason=$reason '
       'activeId=$_activeId oldPort=$_activePort',
@@ -431,16 +535,22 @@ class SourceManager {
   }
 
   /// 首次加载（无旧源）：deploy → /load → 验活 → 提交。
-  Future<SwapResult> loadFirst(String id, Uint8List bytes, {Uint8List? configBytes}) {
+  Future<SwapResult> loadFirst(String id, Uint8List bytes,
+      {Uint8List? configBytes, void Function(String)? onProgress}) {
     return _enqueueSwap(
-      () => _swapInternal(id, bytes, configBytes: configBytes, isFirst: true),
+      () => _swapInternal(id, bytes,
+          configBytes: configBytes, isFirst: true, onProgress: onProgress),
     );
   }
 
   /// 换源：先启新验活，后 unload 旧；失败保留旧源。串行执行（B5）。
-  Future<SwapResult> swap(String id, Uint8List bytes, {Uint8List? configBytes}) {
+  /// R79：[onProgress] 回报阶段文案（部署/启动/拉取站点），
+  /// UI 转圈旁显示，用户能看出卡在哪一步而非干等。
+  Future<SwapResult> swap(String id, Uint8List bytes,
+      {Uint8List? configBytes, void Function(String)? onProgress}) {
     return _enqueueSwap(
-      () => _swapInternal(id, bytes, configBytes: configBytes, isFirst: false),
+      () => _swapInternal(id, bytes,
+          configBytes: configBytes, isFirst: false, onProgress: onProgress),
     );
   }
 
@@ -449,7 +559,9 @@ class SourceManager {
     Uint8List bytes, {
     Uint8List? configBytes,
     required bool isFirst,
+    void Function(String)? onProgress,
   }) async {
+    final totalSw = Stopwatch()..start();
     final oldId = _activeId;
     // 同一 id 重复 /load 宿主直接返回已有 ready（cat_host.js:42-43），
     // 这里视为幂等成功，不再重复部署。
@@ -486,12 +598,16 @@ class SourceManager {
     // 1) 字节级搬运到新目录（红线 R2：不改 index.js 内容）。
     // R30：以下各阶段失败的 error 一律带阶段前缀（deploy/load/verify），
     // UI 与日志据此定位，不再只有一句笼统的「换源失败」。
+    // R79：每阶段回报文案 + 记耗时 ms（stage=swap-timing）。
+    onProgress?.call('部署源文件…');
+    var stageSw = Stopwatch()..start();
     final dir = await _bridge.deploySource(
       id,
       bytes,
       configBytes: configBytes,
       tmpDir: _tmpDir,
     );
+    _logStageMs('swap-deploy', stageSw, 'id=$id ok=${dir != null}');
     if (dir == null || dir.isEmpty) {
       AppLogger.instance.error('换源失败[deploy]: deploySource 未返回目录', screen: '源管理', operation: 'swap');
       return SwapResult(
@@ -503,7 +619,10 @@ class SourceManager {
     // 2) /load(新)，旧 Worker 此刻仍在服务。
     // R76：走自愈包装——宿主已死（连接被拒）时重启宿主后
     // 重试一次，不再三次手动换源三次被拒。
+    onProgress?.call('启动源服务…');
+    stageSw = Stopwatch()..start();
     final loaded = await _loadWithHeal(id, dir, context: 'swap');
+    _logStageMs('swap-load', stageSw, 'id=$id ok=${!loaded.isFail}');
     if (loaded.isFail) {
       AppLogger.instance.error('换源失败[load]: ${loaded.error}', screen: '源管理', operation: 'swap');
       return SwapResult(ok: false, oldId: oldId, newId: id, error: 'load: ${loaded.error ?? 'load fail'}');
@@ -516,10 +635,14 @@ class SourceManager {
     // R35：configReady 返回诊断而非 bool——失败时日志与 error 必须
     // 带上判据（HTTP 状态/响应预览/原始-解析站点数），否则下一次
     // 失败仍无法定位。回滚语义不变：unload 新源，保持旧 active。
+    onProgress?.call('拉取站点清单…');
+    stageSw = Stopwatch()..start();
     final diagnosis = await _probe.configReady(newPort);
+    _logStageMs('swap-verify', stageSw,
+        'id=$id ready=${diagnosis.ready} attempts=${diagnosis.attempts}');
     if (!diagnosis.ready) {
       // 失败分支：unload 新源，保持旧 active，绝不进 SafeMode。
-      await _host.unload(id);
+      await _host.unload(id, timeout: const Duration(seconds: 2));
       // R76：同源重载失败时被 unload 的就是 active Worker 本人，
       // 失效标记同步置 false，下次业务/换源走自愈重载。
       if (id == oldId) _activeWorkerAlive = false;
@@ -560,7 +683,7 @@ class SourceManager {
     // 阶段失败处理：回滚新源、保持旧 active 与旧站点清单不动
     // （与 v63 SourceSwapGuard.mayReplaceSources 同语义）。
     if (newSites.isEmpty) {
-      await _host.unload(id);
+      await _host.unload(id, timeout: const Duration(seconds: 2));
       if (id == oldId) _activeWorkerAlive = false;
       await _bridge.deleteSourceDir(id, tmpDir: _tmpDir);
       AppLogger.instance.error(
@@ -584,8 +707,10 @@ class SourceManager {
     _generation++;
 
     // 5) 验活成功后 unload 旧源（100ms 内），保证失败时旧源一直活着。
+    // R79：unload 超时收紧到 2s——新源已提交，宿主挂起时
+    // 不能让旧源卸载把快照/「已切换」提示拖住 5s。
     if (!isFirst && oldId.isNotEmpty && oldId != id) {
-      await _host.unload(oldId);
+      await _host.unload(oldId, timeout: const Duration(seconds: 2));
       await _bridge.deleteSourceDir(oldId, tmpDir: _tmpDir);
     }
 
@@ -601,6 +726,7 @@ class SourceManager {
       liveExtract: _liveExtract,
     ));
     unawaited(_probe.detectConfigPath(newPort));
+    _logStageMs('swap-total', totalSw, '$oldId->$id sites=${_sites.length}');
     AppLogger.instance.info(
       '换源成功 $oldId -> $id @ $newPort, sites=${_sites.length}',
       screen: '源管理', operation: 'swap',

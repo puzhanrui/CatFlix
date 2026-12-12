@@ -14,6 +14,7 @@ import '../../core/models/video_item.dart';
 import '../../data/cache_store.dart' show CacheStore;
 import '../../data/live_registry.dart';
 import '../../data/store.dart';
+import '../../widgets/cached_cover_image.dart';
 import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 import '../config/config_page.dart';
@@ -63,7 +64,7 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R78';
+const String kDiagVersion = 'v64-R79';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -958,24 +959,21 @@ class _HomePageState extends State<HomePage> {
                   child: Container(
                     color: const Color(0xFF1C1C22),
                     child: item.pic.isNotEmpty
-                        ? Image.network(item.pic, fit: BoxFit.cover,
+                        // R79：磁盘缓存封面——冷启动先显缓存图
+                        // 不等网络；headers/占位/圆角（外层
+                        // ClipRRect）/失败日志与旧版一致。
+                        ? CachedCoverImage(
+                            url: item.pic,
+                            fit: BoxFit.cover,
                             headers: picHeadersFor(item.pic),
-                            loadingBuilder: (_, child, progress) => progress == null
-                                ? child
-                                : const Center(
-                                    child: Icon(Icons.movie_rounded,
-                                        color: Colors.white24, size: 28)),
+                            placeholder: const Center(
+                                child: Icon(Icons.movie_rounded,
+                                    color: Colors.white24, size: 28)),
                             // R38 F4：失败只记 host + 错误对象（不记完整 URL，
                             // 避免把带参地址写进日志）；可见兜底不变，仍是灰图标。
-                            // R40 P4：显式记 statusCode（NetworkImageLoadException
-                            // 自带），下次失败一行即分得出是 UA/Referer 问题
-                            //（403/418）还是别的码。
-                            errorBuilder: (_, Object e, __) {
-                              final statusCode = e is NetworkImageLoadException
-                                  ? e.statusCode
-                                  : null;
+                            errorBuilder: (_, Object e) {
                               AppLogger.instance.error(
-                                '[douban-poster] 首页栏目卡片加载失败 host=${Uri.tryParse(item.pic)?.host ?? '?'} statusCode=${statusCode ?? '?'} error=$e',
+                                '[douban-poster] 首页栏目卡片加载失败 host=${Uri.tryParse(item.pic)?.host ?? '?'} error=$e',
                                 screen: '首页',
                                 operation: 'poster',
                               );

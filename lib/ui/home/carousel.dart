@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/logging/app_logger.dart';
 import '../../core/models/video_item.dart';
+import '../../widgets/cached_cover_image.dart';
 
 /// R27：豆瓣图床防盗链需 Referer，否则轮播大图 403 只剩灰占位（录屏实证）。
 /// 与 home_page.dart 的 picHeadersFor 同规则（两文件互相 import 会成环，
@@ -264,18 +265,18 @@ class _HeroCarouselState extends State<HeroCarousel> {
         fit: StackFit.expand,
         children: [
           if (pic.isNotEmpty)
-            Image.network(pic, fit: BoxFit.cover,
+            // R79：磁盘缓存封面——冷启动先显缓存图不等网络；
+            // headers/占位/失败日志与旧 Image.network 一致。
+            CachedCoverImage(
+                url: pic,
+                fit: BoxFit.cover,
                 headers: _picHeaders(pic),
-                loadingBuilder: (_, child, progress) =>
-                    progress == null ? child : _fallback(),
+                placeholder: _fallback(),
                 // R38 F4：失败只记 host + 错误对象（不记完整 URL）；
                 // 可见兜底不变，仍是灰色影片图标。
-                // R40 P4：显式记 statusCode，见 home_page.dart 同款注释。
-                errorBuilder: (_, Object e, __) {
-                  final statusCode =
-                      e is NetworkImageLoadException ? e.statusCode : null;
+                errorBuilder: (_, Object e) {
                   AppLogger.instance.error(
-                    '[douban-poster] Hero 海报加载失败 host=${Uri.tryParse(pic)?.host ?? '?'} statusCode=${statusCode ?? '?'} error=$e',
+                    '[douban-poster] Hero 海报加载失败 host=${Uri.tryParse(pic)?.host ?? '?'} error=$e',
                     screen: '首页',
                     operation: 'poster',
                   );

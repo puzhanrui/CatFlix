@@ -275,40 +275,77 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: const Color(0xFF141416),
+      backgroundColor: Colors.black,
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
       builder: (sheetCtx) {
         final address = card.qrUrl ?? card.localUrl;
         return SafeArea(
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+            padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                // R79 形态对齐 biecuile 底单帧：顶部抓手条、
+                // 标题左 + 深灰圆底关闭 X 右。
+                Center(
+                  child: Container(
+                    width: 36,
+                    height: 5,
+                    decoration: BoxDecoration(
+                      color: Colors.white24,
+                      borderRadius: BorderRadius.circular(2.5),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
                 Row(
                   children: [
                     Expanded(
                       child: Text(
                         card.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
-                          fontSize: 17,
-                          fontWeight: FontWeight.w600,
+                          fontSize: 20,
+                          fontWeight: FontWeight.w700,
                           color: Colors.white,
                         ),
                       ),
                     ),
-                    IconButton(
-                      icon: const Icon(Icons.close, color: Colors.white54),
-                      onPressed: () => Navigator.pop(sheetCtx),
+                    GestureDetector(
+                      onTap: () => Navigator.pop(sheetCtx),
+                      child: Container(
+                        width: 32,
+                        height: 32,
+                        decoration: const BoxDecoration(
+                          color: Color(0xFF2C2C2E),
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(Icons.close,
+                            size: 16, color: Colors.white70),
+                      ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 8),
-                Center(child: _qrOrPlaceholder(card, 168)),
-                const SizedBox(height: 14),
+                const SizedBox(height: 16),
+                // 白卡 150 见方圆角 16，内含码 116（含静区，
+                // 模块本体约 91~95）居中；旧版 144 方码无外卡。
+                Center(
+                  child: Container(
+                    width: 150,
+                    height: 150,
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    alignment: Alignment.center,
+                    child: _qrOrPlaceholder(card, 116),
+                  ),
+                ),
+                const SizedBox(height: 12),
                 SelectableText(
                   address,
                   textAlign: TextAlign.center,
@@ -329,16 +366,20 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
                   style: FilledButton.styleFrom(
                     backgroundColor: AppTheme.pink,
                     foregroundColor: Colors.white,
-                    minimumSize: const Size.fromHeight(48),
+                    minimumSize: const Size.fromHeight(46),
                     shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
+                      borderRadius: BorderRadius.circular(14),
                     ),
                   ),
                   onPressed: () {
                     Navigator.pop(sheetCtx);
                     _openInApp(card);
                   },
-                  child: const Text('在应用里打开'),
+                  child: const Text(
+                    '在应用里打开',
+                    style:
+                        TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                  ),
                 ),
                 const SizedBox(height: 10),
                 _sheetSecondaryButton(
@@ -369,13 +410,16 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
       style: FilledButton.styleFrom(
         backgroundColor: const Color(0xFF33101F),
         foregroundColor: AppTheme.pink,
-        minimumSize: const Size.fromHeight(48),
+        minimumSize: const Size.fromHeight(46),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: BorderRadius.circular(14),
         ),
       ),
       onPressed: onPressed,
-      child: Text(label),
+      child: Text(
+        label,
+        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+      ),
     );
   }
 
@@ -438,55 +482,92 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
           : _error != null && _cards.isEmpty
               ? _errorBody()
               : ListView(
-                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
+                  // R79 形态对齐（biecuile IMG_3853 量测，414pt）：
+                  // 独立页保留大码 + 标题 + 地址结构（不做首页
+                  // 轮播渐隐改造）——大码封顶 220、标题 28 粗体
+                  // 居中、地址 20 粗体左对齐可换行；下方高白卡
+                  // 横滑（见 _cardTile），左对齐起始、第三张露
+                  // 出边缘提示可滑。横向内边距由各区块自带
+                  // （20），横滑行才能贴右缘露出下一张。
+                  padding: const EdgeInsets.fromLTRB(0, 10, 0, 24),
                   children: [
                     if (top != null) ...[
-                      Center(child: _qrOrPlaceholder(top, 232)),
-                      const SizedBox(height: 16),
-                      Text(
-                        top.name,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.w700,
-                          color: Colors.white,
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 20),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Center(
+                              child: _qrOrPlaceholder(
+                                top,
+                                (MediaQuery.sizeOf(context).width * 0.54)
+                                    .clamp(188.0, 220.0)
+                                    .toDouble(),
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                            Text(
+                              top.name,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                fontSize: 28,
+                                fontWeight: FontWeight.w700,
+                                color: Colors.white,
+                              ),
+                            ),
+                            const SizedBox(height: 14),
+                            SelectableText(
+                              top.qrUrl ?? top.localUrl,
+                              textAlign: TextAlign.left,
+                              style: const TextStyle(
+                                fontSize: 20,
+                                fontWeight: FontWeight.w700,
+                                height: 1.3,
+                                color: Colors.white,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              top.qrUrl != null
+                                  ? '同一 Wi-Fi 下的设备扫码即可打开'
+                                  : '未获取到局域网地址，扫码不可用，可点下方卡片在应用里打开',
+                              textAlign: TextAlign.left,
+                              style: const TextStyle(
+                                  fontSize: 12, color: Colors.white38),
+                            ),
+                          ],
                         ),
                       ),
-                      const SizedBox(height: 8),
-                      SelectableText(
-                        top.qrUrl ?? top.localUrl,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                            fontSize: 14, color: Colors.white70),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        top.qrUrl != null
-                            ? '同一 Wi-Fi 下的设备扫码即可打开'
-                            : '未获取到局域网地址，扫码不可用，可点下方卡片在应用里打开',
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                            fontSize: 12, color: Colors.white38),
-                      ),
-                      const SizedBox(height: 28),
+                      const SizedBox(height: 18),
                     ],
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        for (var i = 0; i < _cards.length; i++) ...[
-                          if (i > 0) const SizedBox(width: 12),
-                          Expanded(child: _cardTile(_cards[i])),
-                        ],
-                      ],
+                    // 高白卡横滑：卡 130 宽 + 间距 12，左内边距
+                    // 20 起排；414 宽第三张露出约 110、375 宽
+                    // 露出约 71，均提示可滑且不溢出。两卡时同
+                    // 尺寸左排不放大；源多给卡片继续横滑。
+                    SizedBox(
+                      // 卡 190 + 间距 8 + 卡名行高约 20，留 6 余量
+                      // 防字体行高差异溢出。
+                      height: 224,
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        padding: const EdgeInsets.symmetric(horizontal: 20),
+                        itemCount: _cards.length,
+                        separatorBuilder: (_, __) =>
+                            const SizedBox(width: 12),
+                        itemBuilder: (_, index) => _cardTile(_cards[index]),
+                      ),
                     ),
                     if (_missing.isNotEmpty) ...[
-                      const SizedBox(height: 24),
-                      Text(
-                        '源未下发：${_missing.join('、')}'
-                        '（已查源 /config 与配置页，未下发的项不拼地址）',
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                            fontSize: 12, color: Colors.white38),
+                      const SizedBox(height: 16),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 20),
+                        child: Text(
+                          '源未下发：${_missing.join('、')}'
+                          '（已查源 /config 与配置页，未下发的项不拼地址）',
+                          textAlign: TextAlign.left,
+                          style: const TextStyle(
+                              fontSize: 11, color: Colors.white38),
+                        ),
                       ),
                     ],
                   ],
@@ -494,36 +575,65 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
     );
   }
 
+  /// 高白卡：130×190、圆角 16，QR 本体约 96 在卡内垂直
+  /// 居中偏上（QrCodeView 122 含 4 模块静区，模块本体
+  /// 约 96；顶距 30 使本体上边距约 43、下边距约 51）；
+  /// 卡名 14 在卡下方左对齐。无局域网地址时白卡内灰字
+  /// 占位说明，不画假码。
   Widget _cardTile(_QrCard card) {
     return GestureDetector(
       onTap: () => _showCardSheet(card),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          // 三卡时约 122pt；卡少时封顶 168，避免单卡撑满屏宽。
-          final width =
-              constraints.maxWidth > 168 ? 168.0 : constraints.maxWidth;
-          return Center(
-            child: SizedBox(
-              width: width,
-              child: Column(
-                children: [
-                  _qrOrPlaceholder(card, width),
-                  const SizedBox(height: 8),
-                  Text(
-                    card.name,
-                    textAlign: TextAlign.center,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style:
-                        const TextStyle(fontSize: 13, color: Colors.white),
-                  ),
-                ],
+      child: SizedBox(
+        width: 130,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: 130,
+              height: 190,
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(4, 30, 4, 0),
+                child: _cardQr(card),
               ),
             ),
-          );
-        },
+            const SizedBox(height: 8),
+            Text(
+              card.name,
+              textAlign: TextAlign.left,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 14, color: Colors.white),
+            ),
+          ],
+        ),
       ),
     );
+  }
+
+  Widget _cardQr(_QrCard card) {
+    final url = card.qrUrl;
+    if (url == null) {
+      return const SizedBox(
+        width: 122,
+        height: 122,
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(Icons.wifi_off, size: 34, color: Colors.black26),
+            SizedBox(height: 8),
+            Text(
+              '未获取到局域网地址',
+              style: TextStyle(fontSize: 12, color: Colors.black45),
+            ),
+          ],
+        ),
+      );
+    }
+    return QrCodeView(data: url, size: 122);
   }
 
   Widget _errorBody() {
@@ -916,7 +1026,10 @@ class _SourceDiscovery {
         }
       }
       _log('[stage=config-qr-site-scan] kind=$kind type=${site.type} '
+          'appleName=${site.fullName.toLowerCase().contains('apple')} '
           'apiForm=${site.api.contains('/spider/') ? 'spider' : (site.api.startsWith('http') ? 'url' : 'other')} '
+          'apiSegs=${site.api.split('/').where((s) => s.isNotEmpty).length} '
+          'keyInApi=${site.key.isNotEmpty && site.api.contains(site.key)} '
           'extLen=${site.ext.length} candidates=${candidates.length} '
           'hit=${out.containsKey(kind)}');
     }
@@ -925,23 +1038,55 @@ class _SourceDiscovery {
     return out;
   }
 
-  /// R78：网页型音乐站（type=7 / key 含 webpage）的 api 是源
-  /// 自己声明的入口；GET 探活确认 200 且为 HTML 才生成卡片，
-  /// 返回 JSON/404 不出卡、只记形态。不拼造任何路径。
+  /// R79：音乐站网页入口探活。R78 只探 type=7/webpage 站的
+  /// api 原样与尾斜杠、只认 200+HTML 且不记形态，真机两源
+  /// 均未出卡且无从定性（豆儿 type=7 api=/spider/webpage/7/
+  /// <id> 两探 html=false；唐三 6 个 type=3 音乐站被
+  /// isWebpage 门槛整批跳过、一条探活日志都没有）。
+  /// 现：全部音乐站按「站名含 Apple Music → webpage 型 →
+  /// 其余」优先序探；候选以站点 api 形态为据派生（见
+  /// [_musicProbeCandidates]），不写死端口；判定接受真实
+  /// 网页响应（见 [_probeHtml]），派生候选另须正文带
+  /// apple/music/音乐标记，防 SPA 兜底把任意路径都回配置
+  /// 页壳误认成音乐页。仍探不到不画假卡。卡名用站点原名。
   Future<_QrCard?> _probeMusicSiteApi() async {
-    for (final site in sites) {
-      if (site.kind != SiteKind.music) continue;
-      final isWebpage = site.type == 7 || site.key.contains('webpage');
-      if (!isWebpage) continue;
-      final api = site.api.trim();
-      if (!api.startsWith('/')) continue;
-      for (final path in <String>[api, if (!api.endsWith('/')) '$api/']) {
-        final ok = await _probeHtml(path);
-        _log('[stage=config-qr-site-probe] path=$path html=$ok');
-        if (ok) {
+    final music = sites.where((s) => s.kind == SiteKind.music).toList();
+    if (music.isEmpty) return null;
+    int rank(Site s) {
+      final name = s.fullName.toLowerCase();
+      if (name.contains('apple music') || name.contains('applemusic')) {
+        return 0;
+      }
+      if (s.type == 7 ||
+          s.key.toLowerCase().contains('webpage') ||
+          s.api.contains('/webpage/')) {
+        return 1;
+      }
+      return 2;
+    }
+
+    // 稳定排序：同级保持源下发顺序（List.sort 不保证稳定，
+    // 带原始下标作次序键）。
+    final ordered = <({int rank, int index, Site site})>[
+      for (var i = 0; i < music.length; i++)
+        (rank: rank(music[i]), index: i, site: music[i]),
+    ]..sort((a, b) =>
+        a.rank != b.rank ? a.rank.compareTo(b.rank) : a.index.compareTo(b.index));
+    // 有 Apple Music 站名时只探它与 webpage 型站，避免拿
+    // 其它音乐站的页面顶 Apple Music 卡名；没有才全探。
+    final hasApple = ordered.any((e) => e.rank == 0);
+    for (final entry in ordered) {
+      if (hasApple && entry.rank == 2) continue;
+      final site = entry.site;
+      for (final candidate in _musicProbeCandidates(site)) {
+        final result = await _probeHtml(
+          candidate.path,
+          declared: candidate.declared,
+        );
+        if (result.ok) {
           return _tryMakeCard(
             name: site.fullName.isEmpty ? 'Apple Music' : site.fullName,
-            rawUrl: path,
+            rawUrl: result.resolvedPath ?? candidate.path,
             origin: 'site-api-probe',
           );
         }
@@ -950,31 +1095,193 @@ class _SourceDiscovery {
     return null;
   }
 
-  /// GET 本机源服务路径，200 且 content-type 为 HTML（或正文
-  /// 以 HTML 形态开头）返回 true。只记形态不记内容。
-  Future<bool> _probeHtml(String path) async {
+  /// 探活候选路径：declared=源 api 原样声明的入口；
+  /// 其余按 api 段形态派生（蜘蛛 api 通式 /spider/{key}/
+  /// {type}，见 node_cat_client._spiderUri；网页型实测形态
+  /// /spider/webpage/{type}/{id}）。派生只重组源给的段
+  /// （key/type/id），不引入新词段、不写死端口。
+  List<({String path, bool declared})> _musicProbeCandidates(Site site) {
+    final out = <({String path, bool declared})>[];
+    final seen = <String>{};
+    void add(String path, bool declared) {
+      if (path.isEmpty || !path.startsWith('/')) return;
+      if (seen.add(path)) out.add((path: path, declared: declared));
+    }
+
+    // api 可能是站内路径，也可能是绝对 URL（取其 path）。
+    var api = site.api.trim();
+    if (api.startsWith('http://') || api.startsWith('https://')) {
+      final uri = Uri.tryParse(api);
+      if (uri == null) return out;
+      api = uri.path;
+    }
+    if (!api.startsWith('/')) return out;
+    add(api, true);
+    if (!api.endsWith('/')) add('$api/', true);
+
+    final segments =
+        api.split('/').where((s) => s.isNotEmpty).toList(growable: false);
+    final type = site.type?.toString() ?? '';
+    if (segments.length >= 2 && segments[0] == 'spider') {
+      final second = segments[1];
+      if (second == 'webpage' && segments.length >= 4) {
+        // /spider/webpage/{type}/{id...}：去 type 段、
+        // 补 index.html、去 id 段（由近及远）。
+        final rest = segments.sublist(3).join('/');
+        add('/spider/webpage/$rest', false);
+        add('/spider/webpage/${segments[2]}/$rest/index.html', false);
+        add('/spider/webpage/${segments[2]}', false);
+        add('/spider/webpage/${segments[2]}/', false);
+      } else if (second != 'webpage') {
+        // 普通蜘蛛站 /spider/{key}/{type}：换成网页型形态
+        // /spider/webpage/{type}/{key} 与去 type 段形态。
+        final segType = segments.length >= 3 ? segments[2] : type;
+        if (segType.isNotEmpty) {
+          add('/spider/webpage/$segType/$second', false);
+        }
+        add('/spider/webpage/$second', false);
+        add('/spider/$second', false);
+        add('/spider/$second/', false);
+      }
+    }
+    // key 未出现在 api 里时，补 key 形态候选（key 只认
+    // 安全段字符，防拼出怪路径）。
+    final key = site.key.trim();
+    if (key.isNotEmpty &&
+        !api.contains(key) &&
+        RegExp(r'^[A-Za-z0-9_\-\.]+$').hasMatch(key)) {
+      if (type.isNotEmpty) {
+        add('/spider/webpage/$type/$key', false);
+        add('/spider/$key/$type', false);
+      }
+      add('/spider/webpage/$key', false);
+    }
+    return out;
+  }
+
+  /// 日志用路径形态：长 id 段（≥16 位十六进制/字母数字）
+  /// 抹成 <id>，不把源的站点 id 抄进日志。
+  String _redactPath(String path) => path
+      .split('/')
+      .map((s) => RegExp(r'^[A-Za-z0-9]{16,}$').hasMatch(s) ? '<id>' : s)
+      .join('/');
+
+  /// 源配置页正文指纹（_fromWebsite 填）：探活响应与配置页
+  /// 完全一致 = SPA 兜底壳，不是音乐页，拒绝。
+  int _configPageBytes = -1;
+  String _configPageHead = '';
+
+  /// GET 本机源服务路径探活。判定（R79 放宽，R78 只认
+  /// 200 且 ctype 含 html 或正文以 doctype/<html 开头）：
+  /// - 带浏览器 Accept/UA 请求（网页型蜘蛛可能按 UA/Accept
+  ///   分流，Dart 默认 */* 可能拿到 JSON）；
+  /// - 跟随重定向，终点为同机网页则接受，卡片地址用终点
+  ///   路径（源自己跳转到的地址）；
+  /// - 200 且（ctype 含 html 或正文前 8KB 含 html 标记）
+  ///   接受——正文标记不再要求在开头（注释/BOM/script
+  ///   开头的壳也算）；
+  /// - declared 入口 401/403 且正文为 html 接受（真实网页
+  ///   需登录，应用内 WebView 可走登录；派生候选不放宽）；
+  /// - 派生候选另须正文含 apple/music/音乐标记；
+  /// - 与源配置页正文完全一致拒绝（SPA 兜底壳）。
+  /// 每探一条形态日志：路径（抹 id）/status/ctype/重定向
+  /// 数/终点形态/正文形态/字节数/判定，不记正文内容。
+  Future<({bool ok, String? resolvedPath})> _probeHtml(
+    String path, {
+    required bool declared,
+  }) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 3);
     try {
       final request = await client
           .getUrl(Uri.parse('http://127.0.0.1:$port$path'))
           .timeout(const Duration(seconds: 3));
+      request.headers.set(HttpHeaders.acceptHeader,
+          'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8');
+      request.headers.set(HttpHeaders.userAgentHeader,
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) '
+          'AppleWebKit/605.1.15 (KHTML, like Gecko) '
+          'Version/15.0 Mobile/15E148 Safari/604.1');
+      request.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
       final response =
           await request.close().timeout(const Duration(seconds: 3));
+      final status = response.statusCode;
       final ctype = response.headers.contentType?.mimeType ?? '';
-      var head = '';
+      final redirects = response.redirects;
+      final bytes = <int>[];
       await for (final chunk
           in response.timeout(const Duration(seconds: 3))) {
-        head += utf8.decode(chunk, allowMalformed: true);
-        if (head.length > 512) break;
+        bytes.addAll(chunk);
+        if (bytes.length > 1024 * 1024) break;
       }
-      if (response.statusCode != 200) return false;
-      if (ctype.contains('html')) return true;
-      final trimmed = head.trimLeft().toLowerCase();
-      return trimmed.startsWith('<!doctype html') ||
-          trimmed.startsWith('<html');
-    } catch (_) {
-      return false;
+      final head = utf8.decode(
+        bytes.take(8192).toList(),
+        allowMalformed: true,
+      );
+      final lower = head.toLowerCase();
+      final hasHtmlMark = lower.contains('<!doctype html') ||
+          lower.contains('<html') ||
+          lower.contains('<head') ||
+          lower.contains('<body');
+      final bodyForm = bytes.isEmpty
+          ? 'empty'
+          : hasHtmlMark
+              ? 'html'
+              : lower.trimLeft().startsWith('{') ||
+                      lower.trimLeft().startsWith('[')
+                  ? 'json'
+                  : 'other';
+      final isHtml = ctype.contains('html') || hasHtmlMark;
+      final sameAsConfig = _configPageBytes >= 0 &&
+          bytes.length == _configPageBytes &&
+          head.startsWith(_configPageHead) &&
+          _configPageHead.isNotEmpty;
+      final hasMusicMark = lower.contains('apple') ||
+          lower.contains('music') ||
+          head.contains('音乐');
+      // 重定向终点：同机同端口才用作卡片地址。
+      String? resolvedPath;
+      if (redirects.isNotEmpty) {
+        final last = redirects.last.location;
+        if ((last.host == '127.0.0.1' || last.host == 'localhost') &&
+            (last.port == port || !last.hasPort)) {
+          resolvedPath = last.path.isEmpty ? '/' : last.path;
+        }
+      }
+      final String reason;
+      final bool ok;
+      if (sameAsConfig) {
+        ok = false;
+        reason = 'same-as-config-page';
+      } else if (!isHtml) {
+        ok = false;
+        reason = 'not-html';
+      } else if (status == 200) {
+        if (!declared && !hasMusicMark) {
+          ok = false;
+          reason = 'derived-no-music-mark';
+        } else {
+          ok = true;
+          reason = redirects.isEmpty ? 'ok' : 'ok-redirected';
+        }
+      } else if (declared && (status == 401 || status == 403)) {
+        ok = true;
+        reason = 'ok-auth-html';
+      } else {
+        ok = false;
+        reason = 'status-$status';
+      }
+      _log('[stage=config-qr-site-probe] path=${_redactPath(path)} '
+          'declared=$declared status=$status ctype=${ctype.isEmpty ? 'none' : ctype} '
+          'redirects=${redirects.length} '
+          'final=${resolvedPath == null ? 'same' : _redactPath(resolvedPath)} '
+          'body=$bodyForm bytes=${bytes.length} '
+          'musicMark=$hasMusicMark html=$ok reason=$reason');
+      return (ok: ok, resolvedPath: ok ? resolvedPath : null);
+    } catch (e) {
+      _log('[stage=config-qr-site-probe] path=${_redactPath(path)} '
+          'declared=$declared html=false reason=error-${e.runtimeType}');
+      return (ok: false, resolvedPath: null);
     } finally {
       client.close(force: true);
     }
@@ -1007,6 +1314,10 @@ class _SourceDiscovery {
       _log('[stage=config-qr-website] $pagePath unreadable');
       return out;
     }
+    // R79：记配置页正文字节数+头部指纹，供音乐探活识别
+    // SPA 兜底壳（任意路径都回同一配置页）。
+    _configPageBytes = utf8.encode(html).length;
+    _configPageHead = html.length > 512 ? html.substring(0, 512) : html;
     final hits = <String>[];
     void scan(String text, String origin) {
       for (final found in _scanContextAddresses(text)) {

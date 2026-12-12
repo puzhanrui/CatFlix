@@ -80,12 +80,19 @@ class EngineBootstrap {
   }
 
   Future<String?> _ensureReadyInternal() async {
+    final sw = Stopwatch()..start();
     if (_bootstrapped) {
       final alive = await _manager.ensureHostAlive(reason: 'ensureReady');
+      AppLogger.instance.info(
+        '阶段耗时[stage=swap-timing] ensure-ready ${sw.elapsedMilliseconds}ms '
+        'ok=$alive',
+        screen: '源管理',
+        operation: 'swapTiming',
+      );
       if (alive) return _manager.tmpDir;
       AppLogger.instance.error(
         '引擎宿主已停止且自动重启失败[stage=node-host-restart-fail]，'
-        '请完全关闭 App 后重新打开',
+        '${SourceManager.hostDeadMessage}',
         screen: '源管理',
         operation: 'bootstrap',
       );
@@ -103,18 +110,22 @@ class EngineBootstrap {
       // "if (!exists)" 判定为 false 不覆盖，真机一直跑旧引擎——R34 的
       // probeSites 多端口修复因此从未在真机生效，豆儿换源仍 verify 失败。
       final hostFile = File('$tmpDir/cat_host.js');
-      await _refreshAssetIfChanged('assets/engine/cat_host.js', hostFile);
+      // R79：三份资产刷新互不依赖，并行跑（各自 rootBundle
+      // 读 + sha256 比对），首启少等两段串行 IO。
       // v64-R9：垫片按字节 hash 比对刷新。旧版升级时 tmpDir 里残留的旧垫片
       // 会因 "if (!exists)" 永不更新，导致 R8 新 cat-compat.js 从未在真机生效。
       // 现每次 ensureReady 比对 sha256，不同则覆盖；相同则零写入。
-      await _refreshAssetIfChanged(
-        'assets/engine/engine-boot.js',
-        File('$tmpDir/engine-boot.js'),
-      );
-      await _refreshAssetIfChanged(
-        'assets/engine/$kCatCompatFileName',
-        File('$tmpDir/$kCatCompatFileName'),
-      );
+      await Future.wait(<Future<void>>[
+        _refreshAssetIfChanged('assets/engine/cat_host.js', hostFile),
+        _refreshAssetIfChanged(
+          'assets/engine/engine-boot.js',
+          File('$tmpDir/engine-boot.js'),
+        ),
+        _refreshAssetIfChanged(
+          'assets/engine/$kCatCompatFileName',
+          File('$tmpDir/$kCatCompatFileName'),
+        ),
+      ]);
 
       final ok = await _manager.ensureStarted(
         tmpDir: tmpDir,
