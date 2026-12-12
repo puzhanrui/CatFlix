@@ -38,6 +38,8 @@
 		<key>NSAllowsArbitraryLoadsInWebContent</key>
 		<true/>
 	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>读取本机局域网地址，生成配置二维码供同一 Wi-Fi 下的设备扫码打开源配置页。</string>
 	<key>UIRequiredDeviceCapabilities</key>
 	<array>
 		<string>arm64</string>

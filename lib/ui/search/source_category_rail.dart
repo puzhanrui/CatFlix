@@ -75,9 +75,12 @@ class _SourceCategoryRailState extends State<SourceCategoryRail> {
                 selectedKey == 'all', () => onSelect('all'));
           }
           final site = sites[index - 1];
+          // R77：左栏显示源自带全名（「盘」玩偶），不再剥
+          // 前缀另画橙色小角标（与 biecuile 站点下拉一致，
+          // 也省 116pt 窄栏宽度）。
           return _tile(
-            site.displayName,
-            site.categoryPrefix,
+            site.fullName,
+            '',
             countsByKey[site.key] ?? 0,
             selectedKey == site.key,
             () => onSelect(site.key),

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -6,7 +7,6 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path_provider/path_provider.dart';
 
-import '../core/app_toast.dart';
 import '../core/channels/cat_bridge.dart';
 import '../core/config/app_config.dart';
 import '../core/logging/app_logger.dart';
@@ -80,6 +80,15 @@ typedef _LiveStep = ({
   PlayKernel kernel,
   _Transport transport,
   String stepLabel,
+});
+
+/// R77：本地（loopback）直播清单预热结果。ok=清单 200 且
+/// 有可用分片/变体；hint=可读失败归类（503 暂无数据/清单
+/// 格式/连不上本地服务），序列全失败时进错误层文案。
+typedef _LiveProbeOutcome = ({
+  bool ok,
+  String? hint,
+  Duration elapsed,
 });
 
 /// 集数上下文里的一集（名称用于标题/选集面板/徽章解析，
@@ -284,6 +293,17 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
   int _liveFlapCount = 0;
   DateTime? _liveFirstFrameAt;
 
+  /// R77：本地清单预热给出的可读失败归类（如 503 暂无
+  /// 数据+上游错误摘要）。序列全失败时 _finalizeFailure
+  /// 优先用它，而不是 mpv 笼统的 Failed to open；序列
+  /// 开始/成功/新会话时清空。
+  String? _liveFailureHint;
+
+  /// R77：本序列预热已确认清单正常（200+分片）的线路
+  /// URL。此后步失败若是 Failed to open，归类为分片
+  /// 拉取失败，与清单 503/格式问题区分。
+  final Set<String> _liveProbeOkUrls = <String>{};
+
   // ---- R73 续轮：优先字幕 / 短剧预载状态 ----
   /// 本次打开是否已按「优先字幕」选过轨（每集/每次打开重置，
   /// 手动改选后轨道表再变也不覆盖）。
@@ -313,9 +333,69 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
 
   String get _libraryKey => ownerKey;
 
+  /// R77 修复（R76 真机日志定性）：旧实现把
+  /// rootMessengerKey.currentContext 传给 showAppToast，
+  /// 内部 ScaffoldMessenger.of(ctx) 必抛错——该 context
+  /// 是 ScaffoldMessenger 元素本身，不在其
+  /// _ScaffoldMessengerScope 之下（scope 是它的后代），
+  /// of() 只向上找祖先。直播序列在 mpv-direct 失败日志
+  /// 后紧接着 _toast('正在换传输方式…')，抛错穿透
+  /// _runLiveSequence，mpv-proxy/avplayer 步永不执行，
+  /// phase 卡 loading 直到用户退出（CCTV-1 失败后 4.2s、
+  /// CCTV-6 失败后 9.2s 均无下一步日志，与此吻合）。
+  /// 改为经 currentState 直接 showSnackBar（药丸形态与
+  /// app_toast 一致：透明外层+居中深色圆角），且全程
+  /// try/catch：提示失败只记 stage 日志，绝不杀播放序列。
   void _toast(String message, {bool isError = false}) {
-    final ctx = rootMessengerKey.currentContext;
-    if (ctx != null) showAppToast(ctx, message, isError: isError);
+    try {
+      final messenger = rootMessengerKey.currentState;
+      if (messenger == null) return;
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Container(
+                constraints: const BoxConstraints(maxWidth: 520),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                decoration: BoxDecoration(
+                  color: const Color(0xE61C1C1E),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(
+                    color: isError
+                        ? const Color(0x73FF6B6B)
+                        : const Color(0x14FFFFFF),
+                  ),
+                ),
+                child: Text(
+                  message,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 14,
+                    height: 1.3,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          padding: EdgeInsets.zero,
+          behavior: SnackBarBehavior.floating,
+          margin: const EdgeInsets.fromLTRB(24, 0, 24, 92),
+          duration: Duration(seconds: isError ? 3 : 2),
+        ),
+      );
+    } catch (e) {
+      AppLogger.instance.warn(
+          '[stage=toast-failed] 提示显示失败（不影响播放序列）：'
+          '${e.runtimeType}',
+          screen: '播放',
+          operation: 'playback');
+    }
   }
 
 
@@ -444,6 +524,8 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
     _liveLineIndex = 0;
     _liveFlapCount = 0;
     _liveFirstFrameAt = null;
+    _liveFailureHint = null;
+    _liveProbeOkUrls.clear();
     _subtitlePrefApplied = false;
     _preloadedPos = -1;
     _preloadedResult = null;
@@ -1267,10 +1349,19 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
     // R56：直播错误层给可读归类 + 换频道/线路提示（原文
     // stage/诊断词仍在上方日志；归类不了时 _classifyLiveError
     // 带脱敏原文）。点播文案不变。
+    // R77 回放增补：回放按点播进会话（isLive=false），靠
+    // sessionKey 前缀 catchup::/catchup-spider:: 识别，失败
+    // 文案区分「回放可能已过期/源不支持该日期」与普通点播失败。
+    final isCatchup = !isLive &&
+        (sessionKey.startsWith('catchup::') ||
+            sessionKey.startsWith('catchup-spider::'));
     error = isLive
-        ? '直播播放失败：${_classifyLiveError(clean)}。'
+        ? '直播播放失败：${_liveFailureHint ?? _classifyLiveError(clean)}。'
             '换个频道/线路试试，或点重试。'
-        : '播放失败：$clean';
+        : isCatchup
+            ? '回放播放失败：回放可能已过期，或源不支持该日期。'
+                '换个日期/频道试试，或点重试。（$clean）'
+            : '播放失败：$clean';
     phase = PlayerPhase.error;
     notifyListeners();
     final mpv = _mpv;
@@ -1424,7 +1515,12 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
     _switchingKernel = true;
     final sequenceStart = DateTime.now();
     const totalBudget = Duration(seconds: 30);
-    final deadline = sequenceStart.add(totalBudget);
+    // R77：本地清单预热耗时不吃步预算——预热后 deadline
+    // 顺延同等时长（总墙钟封顶 75s），步序/单步 cap 不变。
+    var deadline = sequenceStart.add(totalBudget);
+    _liveFailureHint = null;
+    _liveProbeOkUrls.clear();
+    final probedUrls = <String>{};
     // 借用恢复记账字段给 _finalizeFailure 日志（attempts/
     // tried/windowElapsed 语义一致），首帧后推进 >5s 由
     // _onPosition 既有逻辑清空。
@@ -1483,6 +1579,33 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
               screen: '播放',
               operation: 'live');
           continue;
+        }
+        // R77：本地（loopback）清单先预热再进内核。服务型
+        // PY 源首拉在请求线程内同步拉上游，失败回 503
+        // 纯文本——mpv 撞 503 直接 Failed to open 且不重试
+        // 清单（R76 实证 300~400ms 快速失败，失败 URL host
+        // =127.0.0.1 即清单本身，非 CDN 分片）。预热 GET
+        // 吸收首拉耗时/503 重试，清单就绪后 mpv 再打开
+        // 即命中源内缓存。普通远程直播/m3u 不预热，行为
+        // 与旧版完全一致。每条线路每序列只预热一次。
+        if (_isLoopbackPlaylist(line) && !probedUrls.contains(line.url)) {
+          probedUrls.add(line.url);
+          final probe = await _probeLoopbackLivePlaylist(line, stale);
+          if (stale() || error != null) return;
+          final extended = deadline.add(probe.elapsed);
+          final wallCap = sequenceStart.add(const Duration(seconds: 75));
+          deadline = extended.isAfter(wallCap) ? wallCap : extended;
+          if (probe.ok) {
+            _liveProbeOkUrls.add(line.url);
+          } else if (probe.hint != null) {
+            _liveFailureHint ??= probe.hint;
+          }
+          AppLogger.instance.info(
+              '[stage=live-playlist-probe-done] ok=${probe.ok} '
+              'elapsed=${probe.elapsed.inMilliseconds}ms '
+              'step=${step.stepLabel} 继续步序',
+              screen: '播放',
+              operation: 'live');
         }
         final remaining = deadline.difference(DateTime.now());
         if (remaining <= Duration.zero) {
@@ -1574,6 +1697,7 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
         }
         stepDecided = true;
         if (failure == null) {
+          _liveFailureHint = null;
           // 首帧已确认即视为打开成功：open future 可能迟于
           // 首帧返回（甚至迟到超时抛错），不能让 _prepared/
           // phase 卡在 loading；迟到结果由上方 handler 兜底。
@@ -1589,22 +1713,50 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
               operation: 'live');
           return;
         }
-        lastReason = failure;
+        // R77：预热已确认清单正常时，Failed to open 只可能
+        // 是分片/流拉取失败，单独归类，不与清单 503 混谈。
+        lastReason = (_liveProbeOkUrls.contains(line.url) &&
+                failure.toLowerCase().contains('failed to open'))
+            ? '[stage=live-segment-failed] 清单已确认正常，'
+                '分片拉取失败：$failure'
+            : failure;
         AppLogger.instance.warn(
             '[stage=live-transport-failed] step=${step.stepLabel} '
             'line=${step.lineIndex + 1}/${lines.length} '
             'elapsed=${DateTime.now().difference(attemptStart).inMilliseconds}ms '
-            'classified=${_classifyLiveError(_sanitizeReason(failure))} '
-            'reason=${_sanitizeReason(failure)}',
+            'classified=${_classifyLiveError(_sanitizeReason(lastReason))} '
+            'reason=${_sanitizeReason(lastReason)}',
             screen: '播放',
             operation: 'live');
-        if (!toasted && stepPos < steps.length - 1) {
-          toasted = true;
-          _toast(lines.length > 1 ? '直播连接失败，正在换线路…' : '直播连接失败，正在换传输方式…');
+        // R77：失败后立即推进下一步（poll 200ms 内已取走
+        // pending 失败，不等 watchdog、不被 recovery 挂起
+        // 堵住）；advance 日志明示推进，toast 已改永不抛错。
+        if (stepPos < steps.length - 1) {
+          AppLogger.instance.info(
+              '[stage=live-transport-advance] from=${step.stepLabel} '
+              'next=${steps[stepPos + 1].stepLabel} 立即推进',
+              screen: '播放',
+              operation: 'live');
+          if (!toasted) {
+            toasted = true;
+            _toast(lines.length > 1 ? '直播连接失败，正在换线路…' : '直播连接失败，正在换传输方式…');
+          }
         }
       }
       if (stale() || error != null) return;
       _finalizeFailure(lastKernel, lastReason);
+    } catch (e) {
+      // R77：序列内任何未预期抛错（旧版 toast 抛错即此类）
+      // 都给可读结论，绝不静默死在 loading 黑屏。
+      if (!stale() && error == null) {
+        AppLogger.instance.warn(
+            '[stage=live-transport-error] 直播序列异常：'
+            '${_sanitizeReason(e.toString())}',
+            screen: '播放',
+            operation: 'live');
+        _finalizeFailure(
+            kernel, '[stage=live-transport-error] ${_sanitizeReason(e.toString())}');
+      }
     } finally {
       if (token == _liveDriveGen) {
         _liveDriving = false;
@@ -1676,6 +1828,241 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
     return Duration(milliseconds: capMs);
   }
 
+  /// R77：是否本地服务清单（loopback http(s) + .m3u8/.m3u）。
+  /// 只有这类线路走预热——服务型 PY 源的频道清单即此形态；
+  /// 远程直播源不预热，避免多一跳请求改变既有行为/时序。
+  bool _isLoopbackPlaylist(PlayResult line) {
+    final uri = Uri.tryParse(line.url);
+    if (uri == null) return false;
+    if (uri.scheme != 'http' && uri.scheme != 'https') return false;
+    const loopback = <String>{'127.0.0.1', 'localhost', '::1'};
+    if (!loopback.contains(uri.host.toLowerCase())) return false;
+    final path = uri.path.toLowerCase();
+    return path.endsWith('.m3u8') || path.endsWith('.m3u');
+  }
+
+  /// R77：本地频道清单预热/诊断（点播进内核前）。
+  ///
+  /// 源形态（ysp-live.py 静态推断）：GET /<slug>.m3u8 时
+  /// ensure_channel 在请求线程内同步首拉上游（JCE POST+
+  /// 清单 GET，或 bkliveinfo+清单），成功回 200
+  /// application/vnd.apple.mpegurl：滑动窗口清单（最近
+  /// 15 片、绝对 CDN 分片 URL、无 #EXT-X-ENDLIST、带
+  /// MEDIA-SEQUENCE/PROGRAM-DATE-TIME），后台每 10s 刷新；
+  /// 失败回 503 纯文本「频道 X 暂无数据 (上游错误), 请
+  /// 稍后重试」，无 Retry-After。并发首拉时后到请求因
+  /// _starting 直接吃 503。mpv 撞 503 即 Failed to open
+  /// 且不重试清单，故预热在此吸收：单次 GET 上限 20s
+  /// （容同步首拉），503/网络错误按 Retry-After（有则
+  /// 用，封顶 5s）或 1.5/3/5s 退避重试，总预算 30s，
+  /// 期间 toast「频道准备中」。预热成功后源内已有缓存
+  /// 分片+刷新线程，mpv 打开即 200。预热全失败仍继续
+  /// 步序（proxy/av 不被堵），hint 进最终错误文案。
+  /// 诊断日志只记状态码/字节/Content-Type/首行/分片
+  /// 形态计数与分片 host，绝不记签名 URL；503 正文的
+  /// 上游错误摘要脱敏截断后记 errSnippet（定位上游
+  /// 为何拉不到的关键证据）。
+  Future<_LiveProbeOutcome> _probeLoopbackLivePlaylist(
+      PlayResult line, bool Function() stale) async {
+    final started = DateTime.now();
+    final uri = Uri.parse(line.url);
+    const maxAttempts = 4;
+    final probeDeadline = started.add(const Duration(seconds: 30));
+    String? hint;
+    var toasted = false;
+    var finished = false;
+    // 首拉同步阻塞（上游慢）超 3s 先给「频道准备中」，
+    // 不让用户对着转圈猜；预热已结束则不弹。
+    unawaited(Future<void>.delayed(const Duration(seconds: 3), () {
+      if (!finished && !toasted && !stale()) {
+        toasted = true;
+        _toast('频道准备中，正在等待上游数据…');
+      }
+    }));
+    for (var attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (stale()) break;
+      final remaining = probeDeadline.difference(DateTime.now());
+      if (remaining <= Duration.zero) break;
+      final attemptTimeout = remaining > const Duration(seconds: 20)
+          ? const Duration(seconds: 20)
+          : remaining;
+      final attemptStart = DateTime.now();
+      final result =
+          await _fetchLivePlaylistOnce(uri, line, attemptTimeout);
+      final status = result.status;
+      final body = result.body;
+      // 清单形态统计（只计数/host，不记完整分片 URL）。
+      var firstLine = '';
+      var segCount = 0;
+      var absCount = 0;
+      var relCount = 0;
+      var variantCount = 0;
+      var hasEndlist = false;
+      final segHosts = <String>{};
+      for (final raw in body.split('\n')) {
+        final text = raw.trim();
+        if (text.isEmpty) continue;
+        if (firstLine.isEmpty) firstLine = text;
+        if (text.startsWith('#EXT-X-STREAM-INF')) variantCount++;
+        if (text.startsWith('#EXT-X-ENDLIST')) hasEndlist = true;
+        if (text.startsWith('#')) continue;
+        segCount++;
+        if (text.startsWith('http://') || text.startsWith('https://')) {
+          absCount++;
+          final host = Uri.tryParse(text)?.host ?? '';
+          if (host.isNotEmpty && segHosts.length < 3) segHosts.add(host);
+        } else {
+          relCount++;
+        }
+      }
+      final isPlaylist = firstLine.startsWith('#EXTM3U');
+      final ok = status == 200 &&
+          isPlaylist &&
+          (segCount > 0 || variantCount > 0);
+      // 503 正文上游错误摘要：取括号内内容，脱敏截断。
+      var errSnippet = '';
+      if (status != 200 && body.isNotEmpty) {
+        final match = RegExp(r'\(([^)]*)\)').firstMatch(body);
+        errSnippet = _sanitizeReason(match?.group(1) ?? body);
+        if (errSnippet.length > 100) {
+          errSnippet = '${errSnippet.substring(0, 97)}…';
+        }
+      }
+      AppLogger.instance.info(
+          '[stage=live-playlist-probe] attempt=$attempt/$maxAttempts '
+          'host=${uri.host} status=${status ?? 'net-error'} '
+          'bytes=${body.length} ctype=${result.contentType ?? '-'} '
+          'firstLine=${isPlaylist ? '#EXTM3U' : _sanitizeReason(firstLine.length > 40 ? firstLine.substring(0, 40) : firstLine)} '
+          'segs=$segCount abs=$absCount rel=$relCount '
+          'variants=$variantCount endlist=$hasEndlist '
+          'segHosts=${segHosts.join(',')} '
+          'elapsed=${DateTime.now().difference(attemptStart).inMilliseconds}ms'
+          '${errSnippet.isEmpty ? '' : ' errSnippet=$errSnippet'}'
+          '${result.error == null ? '' : ' error=${result.error}'}',
+          screen: '播放',
+          operation: 'live');
+      if (ok) {
+        finished = true;
+        return (
+          ok: true,
+          hint: null,
+          elapsed: DateTime.now().difference(started),
+        );
+      }
+      // 失败归类 + 是否重试。
+      final bool retryable;
+      Duration delay;
+      if (status == 503) {
+        hint = '频道暂无数据（503，上游拉取中或已失效'
+            '${errSnippet.isEmpty ? '' : '：$errSnippet'}）';
+        retryable = true;
+        final retryAfter = result.retryAfterSeconds;
+        delay = retryAfter != null
+            ? Duration(seconds: retryAfter.clamp(1, 5).toInt())
+            : Duration(milliseconds: const <int>[1500, 3000, 5000][attempt >= 3 ? 2 : attempt - 1]);
+      } else if (status == 404) {
+        hint = '频道地址不存在（404），本地服务无此频道';
+        retryable = false;
+        delay = Duration.zero;
+      } else if (status == 200) {
+        hint = '频道清单格式异常（${isPlaylist ? '无可用分片' : '首行非 #EXTM3U'}），源暂不可播';
+        retryable = attempt < 2;
+        delay = const Duration(seconds: 2);
+      } else if (status == null) {
+        hint = '连不上本地频道服务（${result.error ?? '网络错误'}）';
+        retryable = true;
+        delay = Duration(milliseconds: const <int>[1500, 3000, 5000][attempt >= 3 ? 2 : attempt - 1]);
+      } else {
+        hint = '频道清单请求失败（HTTP $status）'
+            '${errSnippet.isEmpty ? '' : '：$errSnippet'}';
+        retryable = status >= 500;
+        delay = const Duration(seconds: 2);
+      }
+      if (!retryable || attempt >= maxAttempts || stale()) break;
+      if (!toasted) {
+        toasted = true;
+        _toast('频道准备中，正在等待上游数据…');
+      }
+      AppLogger.instance.info(
+          '[stage=live-playlist-probe-retry] attempt=$attempt '
+          'status=${status ?? 'net-error'} '
+          'delayMs=${delay.inMilliseconds} 后重试预热',
+          screen: '播放',
+          operation: 'live');
+      final untilDeadline = probeDeadline.difference(DateTime.now());
+      if (untilDeadline <= Duration.zero) break;
+      await Future<void>.delayed(
+          delay > untilDeadline ? untilDeadline : delay);
+    }
+    finished = true;
+    return (
+      ok: false,
+      hint: hint,
+      elapsed: DateTime.now().difference(started),
+    );
+  }
+
+  /// R77：预热单次 GET（整体超时封顶，响应体封顶 512KB
+  /// 防异常大清单；请求头用线路有效头，与内核打开一致）。
+  Future<
+      ({
+        int? status,
+        String body,
+        String? contentType,
+        int? retryAfterSeconds,
+        String? error,
+      })> _fetchLivePlaylistOnce(
+      Uri uri, PlayResult line, Duration timeout) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 5);
+    try {
+      return await (() async {
+        final request = await client.getUrl(uri);
+        _effectiveHeaders(line).forEach((key, value) {
+          final lower = key.toLowerCase();
+          if (lower == 'host' || lower == 'content-length') return;
+          request.headers.set(key, value);
+        });
+        request.headers.set(HttpHeaders.acceptHeader,
+            'application/vnd.apple.mpegurl,*/*');
+        final response = await request.close();
+        final bytes = <int>[];
+        await for (final chunk in response) {
+          bytes.addAll(chunk);
+          if (bytes.length > 512 * 1024) break;
+        }
+        final retryAfter =
+            int.tryParse(response.headers.value('retry-after') ?? '');
+        return (
+          status: response.statusCode,
+          body: utf8.decode(bytes, allowMalformed: true),
+          contentType: response.headers.contentType?.mimeType,
+          retryAfterSeconds: retryAfter,
+          error: null,
+        );
+      })()
+          .timeout(timeout);
+    } on TimeoutException {
+      return (
+        status: null,
+        body: '',
+        contentType: null,
+        retryAfterSeconds: null,
+        error: 'timeout ${timeout.inSeconds}s',
+      );
+    } catch (e) {
+      return (
+        status: null,
+        body: '',
+        contentType: null,
+        retryAfterSeconds: null,
+        error: '${e.runtimeType}: ${_sanitizeReason(e.toString())}',
+      );
+    } finally {
+      client.close(force: true);
+    }
+  }
+
   /// R56：直播失败原因归类为可读中文（输入须已脱敏）。
   /// 归类不了诚实带原文，绝不编造原因。-1022/-1200 见
   /// _runLiveSequence 诊断注释：ATS 已放行，不归因 ATS。
@@ -1727,6 +2114,15 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
     }
     if (text.contains('early-completed') || text.contains('stall')) {
       return '直播流中断';
+    }
+    // R77：预热确认清单正常后的失败 = 分片层问题，与
+    // 清单 503/格式异常分开给文案。
+    if (text.contains('live-segment-failed') ||
+        text.contains('分片拉取失败')) {
+      return '清单正常，但分片拉取失败（CDN 拒绝或地址过期）';
+    }
+    if (text.contains('清单格式异常') || text.contains('无可用分片')) {
+      return '频道清单格式异常（无可用分片），源暂不可播';
     }
     if (text.contains('failed to open')) {
       return '打不开流地址（源站拒绝或地址失效）';

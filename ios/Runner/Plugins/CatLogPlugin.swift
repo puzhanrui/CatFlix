@@ -70,6 +70,13 @@ final class CatLogPlugin: NSObject, FlutterPlugin {
         let shareChannel = FlutterMethodChannel(name: "catflix/share",
                                                 binaryMessenger: registrar.messenger())
         registrar.addMethodCallDelegate(instance, channel: shareChannel)
+        // R77：配置二维码页「用浏览器打开」通道（Dart 侧
+        // ConfigQrPage 调 'catflix/open_url' 的 openUrl；
+        // 工程无 url_launcher 依赖，借本插件注册新通道，
+        // 免新增 Swift 文件改工程引用。iOS 15 兼容）。
+        let openUrlChannel = FlutterMethodChannel(name: "catflix/open_url",
+                                                  binaryMessenger: registrar.messenger())
+        registrar.addMethodCallDelegate(instance, channel: openUrlChannel)
         instance.installCrashHandlers()
     }
 
@@ -115,6 +122,20 @@ final class CatLogPlugin: NSObject, FlutterPlugin {
             }
             presenter.present(activity, animated: true)
             result(true)
+        case "openUrl":
+            // R77：系统浏览器打开 http(s) 地址（配置二维码页
+            // 局域网地址等）。只放行 http/https，其余回 false，
+            // Dart 侧降级为复制地址并提示，不假装已打开。
+            guard let urlString = args["url"] as? String,
+                  let url = URL(string: urlString),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                result(false)
+                return
+            }
+            UIApplication.shared.open(url, options: [:]) { success in
+                result(success)
+            }
         default:
             result(FlutterMethodNotImplemented)
         }

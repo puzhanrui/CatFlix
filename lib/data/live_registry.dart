@@ -368,7 +368,11 @@ class LiveRegistry extends ChangeNotifier {
     AppLogger.instance.info(
       '频道列表解析完成[stage=live-parse] name=${source.name} '
       'bytes=${text.length} channels=${channels.length} '
-      'groups=${channels.map((c) => c.group).toSet().length}',
+      'groups=${channels.map((c) => c.group).toSet().length} '
+      // R77 回放增补：catchup 支持数/总数定性（ysp-live 等
+      // 无 catchup 声明的源为 0，UI 不画回看胶囊）。
+      'catchup=${channels.where((c) => c.hasCatchup).length}'
+      '/${channels.length}',
       screen: '直播',
       operation: 'fetchChannels',
     );

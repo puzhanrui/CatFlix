@@ -478,7 +478,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           ..addAll(detailInfo.resources);
         final group = MatchGroup(
           siteKey: site.key,
-          siteName: site.displayName,
+          siteName: site.fullName,
           results: <PlayResult>[],
         );
         if (_groups.isEmpty) {
@@ -701,13 +701,13 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             if (_groups.isEmpty) {
               _groups.add(MatchGroup(
                 siteKey: site.key,
-                siteName: site.displayName,
+                siteName: site.fullName,
                 results: played,
               ));
             } else {
               _groups[0] = MatchGroup(
                 siteKey: site.key,
-                siteName: site.displayName,
+                siteName: site.fullName,
                 results: played,
               );
             }

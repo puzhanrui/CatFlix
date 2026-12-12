@@ -187,7 +187,7 @@ class _MatchResourcesPageState extends State<MatchResourcesPage> {
         apply(() {
           _groups.add(MatchGroup(
             siteKey: site.key,
-            siteName: site.displayName,
+            siteName: site.fullName,
             results: lines,
           ));
           session.collectedLines += lines.length;

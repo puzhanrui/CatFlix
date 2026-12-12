@@ -26,7 +26,17 @@ import '../../engine/source_probe.dart';
 ///   （iOS WKWebView 默认数据存储）在应用内多个 controller 间共享，
 ///   页面自身的会话 Cookie 在刷新/重进后仍在——真机复核见 R72 说明。
 class ConfigPage extends StatefulWidget {
-  const ConfigPage({super.key});
+  const ConfigPage({super.key, this.initialUrl, this.title});
+
+  /// R77：直达地址（配置二维码页的弹幕服务 / Apple Music 卡片
+  /// 「在应用里打开」用）。非空时跳过源端口探测，直接 WebView
+  /// 加载该地址（本机服务用 127.0.0.1 形态，不依赖 Wi-Fi）；
+  /// 为空时走既有流程：heal → detectConfigPath → 源自带配置页。
+  final String? initialUrl;
+
+  /// R77：直达模式的标题（如「弹幕服务」「Apple Music」）；
+  /// 为空时标题「配置」。
+  final String? title;
 
   /// 源站点清单里的「配置」站：点按应开本页（源自带配置页），
   /// 而不是进空搜索页（搜索池本就按 searchable=0 剔除它们，
@@ -73,6 +83,27 @@ class _ConfigPageState extends State<ConfigPage> {
   /// 日志只记源名/端口/路径/状态码/错误码，不记 URL 全文、Cookie、
   /// 凭据、响应体。
   Future<void> _start() async {
+    // R77 直达模式：地址已由二维码页探测确认，不再探源端口；
+    // 日志只记 host:port/path，不记 query（可能带凭据）。
+    final direct = widget.initialUrl;
+    if (direct != null && direct.isNotEmpty) {
+      final uri = Uri.tryParse(direct);
+      _sourceName = AppRuntime.instance.store.activeSourceName;
+      _port = uri?.port ?? 0;
+      AppLogger.instance.info(
+        '[stage=config-open] direct title=${widget.title ?? ''} '
+        'host=${uri?.host ?? ''} port=$_port path=${uri?.path ?? ''}',
+        screen: '配置',
+        operation: 'config-page',
+      );
+      setState(() {
+        _loading = true;
+        _error = null;
+        _probeResult = null;
+      });
+      _openDirect(direct, uri?.path ?? '/');
+      return;
+    }
     _port = AppRuntime.instance.manager.activePort;
     _sourceName = AppRuntime.instance.store.activeSourceName;
     AppLogger.instance.info(
@@ -126,9 +157,14 @@ class _ConfigPageState extends State<ConfigPage> {
     _openUrl(probe.path!);
   }
 
-  /// 建 controller 并加载 http://127.0.0.1:<port><path>。
+  /// R77 直达模式入口：加载完整地址，[pathForLog] 只进日志。
+  void _openDirect(String url, String pathForLog) =>
+      _openUrl(pathForLog, fullUrl: url);
+
+  /// 建 controller 并加载 http://127.0.0.1:<port><path>；
+  /// [fullUrl] 非空时加载该完整地址（R77 直达模式）。
   /// [fallback] 为真时是失败态里用户点的「仍要打开」手动兜底。
-  void _openUrl(String path, {bool fallback = false}) {
+  void _openUrl(String path, {bool fallback = false, String? fullUrl}) {
     AppLogger.instance.info(
       '[stage=config-load] source=$_sourceName port=$_port path=$path'
       '${fallback ? ' fallback' : ''}',
@@ -165,12 +201,13 @@ class _ConfigPageState extends State<ConfigPage> {
             if (!mounted) return;
             setState(() {
               _loading = false;
-              _error = '源配置页加载失败（错误码 ${error.errorCode}），请重试';
+              _error =
+                  '${widget.initialUrl != null ? '页面' : '源配置页'}加载失败（错误码 ${error.errorCode}），请重试';
             });
           },
         ),
       )
-      ..loadRequest(Uri.parse('http://127.0.0.1:$_port$path'));
+      ..loadRequest(Uri.parse(fullUrl ?? 'http://127.0.0.1:$_port$path'));
     setState(() {
       _loading = true;
       _error = null;
@@ -184,7 +221,7 @@ class _ConfigPageState extends State<ConfigPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('配置'),
+        title: Text(widget.title ?? '配置'),
         actions: [
           IconButton(
             icon: const Icon(Icons.refresh),
@@ -201,13 +238,13 @@ class _ConfigPageState extends State<ConfigPage> {
               controller: _controller!,
             ),
           if (_loading)
-            const Center(
+            Center(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  CircularProgressIndicator(),
-                  SizedBox(height: 12),
-                  Text('正在打开源配置页…'),
+                  const CircularProgressIndicator(),
+                  const SizedBox(height: 12),
+                  Text(widget.initialUrl != null ? '正在打开…' : '正在打开源配置页…'),
                 ],
               ),
             ),

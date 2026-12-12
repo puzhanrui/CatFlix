@@ -1400,7 +1400,7 @@ class _SourcesPageState extends State<SourcesPage> {
               s.isPython ? Icons.code : Icons.javascript,
               size: 20,
             ),
-            title: Text(s.displayName,
+            title: Text(s.fullName,
                 maxLines: 1, overflow: TextOverflow.ellipsis),
             subtitle:
                 Text(s.key, maxLines: 1, overflow: TextOverflow.ellipsis),

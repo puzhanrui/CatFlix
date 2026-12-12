@@ -44,13 +44,35 @@ class VideoItem {
     this.heroPic = '',
   }) : groupKey = groupKey ?? title;
 
+  static String _firstNonEmpty(
+      Map<String, dynamic> json, List<String> keys) {
+    for (final key in keys) {
+      final value = (json[key] ?? '').toString().trim();
+      if (value.isNotEmpty) return value;
+    }
+    return '';
+  }
+
   factory VideoItem.fromJson(Map<String, dynamic> json, {String siteKey = '', String categoryPrefix = ''}) {
     final title = (json['title'] ?? json['name'] ?? json['vod_name'] ?? '').toString();
     return VideoItem(
       id: (json['id'] ?? json['vod_id'] ?? '').toString(),
       title: title,
       pic: (json['pic'] ?? json['cover'] ?? json['vod_pic'] ?? '').toString(),
-      remarks: (json['remarks'] ?? json['note'] ?? json['year'] ?? json['vod_remarks'] ?? '').toString(),
+      // R77 回放增补：vod_remarks 提前——它是 TVBox 标准附注字段
+      // （直播站靠它标「直播源/回看 日期」），旧链把它排在 year
+      // 之后被年份遮蔽，直播次级胶囊永远看不到回看标记。取首个
+      // 非空值；影响评估：搜索卡/详情副文案显示的本就是源附注，
+      // vod_remarks 优先更贴源意；豆瓣评分靠 remarks 数字解析处
+      // （详情/首页）源若同时给 vod_remarks 非数字 + remarks 数字，
+      // 评分芯片可能不显（详情有 detail remarks 兜底），属可接受
+      // 取舍，换直播回看标记可见。
+      remarks: _firstNonEmpty(json, const <String>[
+        'vod_remarks',
+        'remarks',
+        'note',
+        'year',
+      ]),
       siteKey: siteKey,
       categoryPrefix: categoryPrefix,
       year: (json['year'] ?? '').toString(),

@@ -253,7 +253,8 @@ class _SearchPageState extends State<SearchPage> {
   Map<String, String> get _siteNames {
     final map = <String, String>{};
     for (final s in _sites) {
-      map[s.key] = s.displayName.isEmpty ? s.name : s.displayName;
+      // R77：结果卡源名浮层保留源自带前缀。
+      map[s.key] = s.fullName.isEmpty ? s.key : s.fullName;
     }
     return map;
   }
@@ -281,7 +282,7 @@ class _SearchPageState extends State<SearchPage> {
           const SizedBox(width: 6),
           Expanded(
             child: Text(
-              '当前$kindText：${scoped.displayName}'
+              '当前$kindText：${scoped.fullName}'
               '${_searched ? '（左栏点「全部」看全源结果）' : ''}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
@@ -319,7 +320,7 @@ class _SearchPageState extends State<SearchPage> {
                 hintText: scoped?.kind == SiteKind.music
                     ? '请输入歌曲 / 专辑名称'
                     : scoped != null
-                        ? '在「${scoped.displayName}」中搜索'
+                        ? '在 ${scoped.fullName} 中搜索'
                         : '请输入影片名称',
                 prefixIcon: const Icon(Icons.search),
                 filled: true,
@@ -385,7 +386,7 @@ class _SearchPageState extends State<SearchPage> {
       return Center(
         child: Text(
           scoped != null
-              ? '输入关键词，搜索「${scoped.displayName}」'
+              ? '输入关键词，搜索 ${scoped.fullName}'
               : '输入片名，全源并发搜索',
           style: Theme.of(context).textTheme.bodyMedium,
         ),

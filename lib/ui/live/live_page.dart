@@ -19,10 +19,20 @@ import '../subscribe/source_swapper.dart';
 import '../../player/play_url_guard.dart';
 import '../../player/player_session.dart';
 import '../../widgets/empty_state.dart';
-import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 import '../player/player_page.dart';
 
+/// R77：直播页改 biecuile 分类标签 + 卡片网格（帧 f085-f088：
+/// 标题「直」直播 → 大字分类标签横排 → 次级胶囊（全部/…）→
+/// 3 列红色海报卡，组名居中、橙色角标、频道名在卡下）。
+/// 数据映射：registry 模式一级标签 = 直播源（ysp-live 服务型
+/// PY 源 / m3u 源名），次级胶囊 = 全部 + 频道分组；蜘蛛模式
+/// 一级标签 = home 分类（央视频/YueChan/…），次级胶囊 =
+/// 全部 + 频道 remarks（源给才有）。海报有 tvg-logo/pic 真图
+/// 用真图，无图用分组色占位 + 组名文字，不造假图。搜索框
+/// 保留在顶部，输入时跨分组全量匹配当前源/站。点播、合并
+/// 线路、重启服务、构成重拉等既有链路不变，只换列表呈现。
+///
 /// R54：直播频道列表页（biecuile 风格：黑底、毛玻璃胶囊、紧凑行）。
 ///
 /// 结构：顶部返回 + 标题（当前源名）→ 直播源胶囊行（虎牙/斗鱼/
@@ -60,6 +70,26 @@ class _LivePageState extends State<LivePage> {
   final TextEditingController _search = TextEditingController();
   String _query = '';
   int _sourceIndex = 0;
+
+  /// R77：registry 模式次级分组筛选（null = 全部；分组来自
+  /// m3u group-title / txt #genre#，无分组源不画次级标签）。
+  String? _groupFilter;
+
+  /// R77：蜘蛛模式一级分类标签选中的分组（home 分类名，
+  /// 如央视频；null/失效时取首个分组，与 biecuile 进页默认
+  /// 停在首个分类一致）。搜索时忽略本筛选全站匹配。
+  String? _spiderGroup;
+
+  /// R77：蜘蛛模式次级标签筛选（频道 remarks，如源给的
+  /// 「直播源/回看 日期」；null = 全部。remarks 无区分度时
+  /// 不画次级标签，不编造回看等源未给的分类）。
+  String? _spiderRemark;
+
+  /// R77 回放增补：m3u catchup 回看日期选择（null = 直播；
+  /// 0 = 今天、1 = 昨天…）。仅当前源/站有 catchup 频道时
+  /// 画日期胶囊行（ysp-live 等未声明 catchup 的源不画，
+  /// 不画假回放）；换源/切源时重置回直播。
+  int? _catchupDaysAgo;
   bool _loading = false;
 
   /// R55：构成重新拉取（当前源全链换源）进行中。
@@ -121,6 +151,8 @@ class _LivePageState extends State<LivePage> {
     // 换源后构成变化：回到第一个直播源重新拉频道。
     setState(() {
       _sourceIndex = 0;
+      _groupFilter = null;
+      _catchupDaysAgo = null;
       _channels = const <LiveChannel>[];
       _error = null;
     });
@@ -286,6 +318,7 @@ class _LivePageState extends State<LivePage> {
         screen: '直播',
         operation: 'spiderLoad',
       );
+      _logSpiderShape(site, channels);
       setState(() {
         _spiderChannels = channels;
         _loading = false;
@@ -312,7 +345,7 @@ class _LivePageState extends State<LivePage> {
   Future<List<_SpiderChannel>> _loadSpiderListChannels(Site site,
       {required bool force}) async {
     final entry = LiveSourceEntry(
-      name: site.displayName,
+      name: site.fullName,
       url: site.api,
       origin: 'site',
     );
@@ -328,6 +361,11 @@ class _LivePageState extends State<LivePage> {
           ),
           group: c.group,
           headers: c.headers,
+          // R77 回放增补：api=m3u 形态透传 catchup，回看
+          // 日期胶囊与 registry 模式同一套。
+          catchup: c.catchup,
+          catchupSource: c.catchupSource,
+          catchupDays: c.effectiveCatchupDays,
         ),
     ];
   }
@@ -356,7 +394,8 @@ class _LivePageState extends State<LivePage> {
               await _spiderClient.category(site, cls.typeId, page: page);
           out.addAll(<_SpiderChannel>[
             for (final item in result.list)
-              _SpiderChannel(item: item, group: cls.typeName),
+              _SpiderChannel(
+                  item: item, group: cls.typeName, typeId: cls.typeId),
           ]);
           if (page >= result.pageCount || result.list.isEmpty) break;
         }
@@ -399,29 +438,186 @@ class _LivePageState extends State<LivePage> {
     return channels;
   }
 
-  /// R76：点蜘蛛频道——解析流地址后进现有播放器（isLive）。
+  /// R77 回放增补：回看/日期形态判定（只判形态不猜内容）。
+  static final RegExp _dateLikePattern = RegExp(
+      r'\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}|\d{1,2}月\d{1,2}日');
+
+  static bool _hasCatchupWord(String text) =>
+      text.contains('回看') || text.contains('回放');
+
+  static bool _looksDateLike(String text) =>
+      _dateLikePattern.hasMatch(text);
+
+  /// R77 回放增补：蜘蛛直播站形态摘要日志（只记形态计数，
+  /// 不记频道名/地址）。回看形态未定性，靠本日志区分：
+  /// 分类名/remarks 含回看词或日期（独立条目形态）、
+  /// remarks 去重数（次级胶囊区分度）；detail 多集/回看
+  /// flag 形态见 _playSpider 的 live-detail-shape。
+  void _logSpiderShape(Site site, List<_SpiderChannel> channels) {
+    final groups = channels.map((c) => c.group).toSet();
+    final remarks = channels
+        .map((c) => c.item.remarks.trim())
+        .where((r) => r.isNotEmpty)
+        .toSet();
+    AppLogger.instance.info(
+      '蜘蛛直播形态[stage=live-spider-shape] siteKey=${site.key} '
+      'channels=${channels.length} groups=${groups.length} '
+      'groupCatchupWord=${groups.where(_hasCatchupWord).length} '
+      'groupDateLike=${groups.where(_looksDateLike).length} '
+      'remarksDistinct=${remarks.length} '
+      'remarksCatchupWord=${remarks.where(_hasCatchupWord).length} '
+      'remarksDateLike=${remarks.where(_looksDateLike).length} '
+      'm3uCatchup=${channels.where((c) => c.hasCatchup).length}',
+      screen: '直播',
+      operation: 'spiderLoad',
+    );
+  }
+
+  /// R77 回放增补：集是否回看集判定（写清口径）：
+  /// flag 含回看/回放、集名含回看/回放或日期形态 → 回看集
+  /// （isLive:false 点播形态，可拖动/断点）；集名含「直播」
+  /// → 直播集（isLive:true）；其余多集线路的集按回看集
+  /// 处理（节目单形态），单集非回看线保持直播。
+  bool _isCatchupEpisode(DetailLine line, DetailEpisode episode) {
+    if (_hasCatchupWord(line.flag) ||
+        _hasCatchupWord(episode.name) ||
+        _looksDateLike(episode.name)) {
+      return true;
+    }
+    if (episode.name.contains('直播')) return false;
+    return line.episodes.length > 1;
+  }
+
+  /// R77 回放增补：detail 多集/回看 flag 时的集/日期选择
+  /// 底单（集名列表原样展示，flag 与集名拼标题；选中后
+  /// play(site, flag, episode.token) 原样传）。取消返回 null。
+  Future<_SpiderEpChoice?> _pickSpiderEpisode(
+      _SpiderChannel channel, List<DetailLine> detailLines) {
+    final choices = <_SpiderEpChoice>[
+      for (final line in detailLines)
+        for (final episode in line.episodes)
+          _SpiderEpChoice(
+            line: line,
+            episode: episode,
+            isCatchup: _isCatchupEpisode(line, episode),
+          ),
+    ];
+    return showModalBottomSheet<_SpiderEpChoice>(
+      context: context,
+      backgroundColor: AppTheme.darkSurface,
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        return SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.of(sheetContext).size.height * 0.62,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+                  child: Text(
+                    '${channel.item.title} · 选择直播/回看',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+                Flexible(
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: choices.length,
+                    itemBuilder: (context, index) {
+                      final choice = choices[index];
+                      final epName = choice.episode.name.trim().isEmpty
+                          ? '第${choice.episode.index + 1}集'
+                          : choice.episode.name.trim();
+                      final flag = choice.line.flag.trim();
+                      return ListTile(
+                        dense: true,
+                        title: Text(
+                          flag.isEmpty ? epName : '$flag · $epName',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              color: Colors.white, fontSize: 15),
+                        ),
+                        trailing: Text(
+                          choice.isCatchup ? '回看' : '直播',
+                          style: TextStyle(
+                            color: choice.isCatchup
+                                ? const Color(0xFFF59E0B)
+                                : Colors.white54,
+                            fontSize: 12,
+                          ),
+                        ),
+                        onTap: () =>
+                            Navigator.of(sheetContext).pop(choice),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// R76/R77：点蜘蛛频道——解析流地址后进现有播放器。
   ///
   /// 解析链：条目 id 本身是 http(s) 直链（列表形态/部分蜘蛛）
-  /// 直接播；否则 detail 取线路，逐线 play 解析（最多试 3 条
-  /// 线路，解析出的地址全交给会话自动依次试，与 registry
-  /// 模式多线路同口径）；play 失败但线路 token 本身是直链时
-  /// 回退 token 直播。detail 无线路/play 全空诚实报错，
-  /// stage 日志记线路数与结果数定性，不记地址全文。
+  /// 直接播（选了回看日期且频道声明 catchup 时走回放生成）；
+  /// 否则 detail 取线路：出现多集（episodes>1）或回看 flag
+  /// 线时弹集/日期选择底单，选中集 play 原样传 token，回看
+  /// 集 isLive:false、直播集 isLive:true（判定见
+  /// [_isCatchupEpisode]）；无多集/回看线时逐条直播线 play
+  /// 解析（最多试 3 条直播线，回看线不混入 liveLines 备选、
+  /// 也不占 take(3) 名额），解析地址全交给会话自动依次试。
+  /// 频道 remarks/分组含回看或日期（独立回看条目形态）时
+  /// 单集也按回放播（isLive:false）。play 失败但 token 本身
+  /// 是直链时回退 token。detail 形态记 live-detail-shape
+  /// 日志定性（只记形态计数）。
   Future<void> _playSpider(_SpiderChannel channel) async {
     final site = widget.spiderSite;
     if (site == null || _resolvingId != null) return;
     final item = channel.item;
+    // R77 回放增补：api=m3u 形态选了回看日期 → catchup 生成。
+    final daysAgo = _catchupDaysAgo;
+    if (daysAgo != null &&
+        channel.hasCatchup &&
+        daysAgo < channel.catchupDays) {
+      _startCatchup(
+        channelName: item.title,
+        group: channel.group,
+        liveUrl: item.id,
+        catchupType: channel.catchup,
+        template: channel.catchupSource,
+        headers: channel.headers,
+        daysAgo: daysAgo,
+        sourceName: site.fullName,
+      );
+      return;
+    }
     setState(() => _resolvingId = item.id);
     try {
       final lines = <PlayResult>[];
       var webParseOnly = 0;
       void addLine(String url, Map<String, String> headers,
-          {bool needsWebParse = false}) {
+          {bool needsWebParse = false, String flag = '直播'}) {
         if (url.isEmpty || !checkPlayUrl(url).ok) return;
         final candidate = PlayResult(
           url: url,
           headers: headers,
-          flag: '直播',
+          flag: flag,
           needsWebParse: needsWebParse,
         );
         // parse=1 的网页地址内核播不了（见 PlayResult.isWebParseOnly），
@@ -433,6 +629,13 @@ class _LivePageState extends State<LivePage> {
         if (lines.any((l) => l.url == url)) return;
         lines.add(candidate);
       }
+
+      // 独立回看条目形态：remarks/分组含回看词或日期。
+      var replay = _hasCatchupWord(item.remarks) ||
+          _hasCatchupWord(channel.group) ||
+          _looksDateLike(item.remarks);
+      var episodeLabel = site.fullName;
+      var sessionSuffix = '';
 
       if (item.id.startsWith('http://') || item.id.startsWith('https://')) {
         addLine(item.id, channel.headers);
@@ -446,24 +649,109 @@ class _LivePageState extends State<LivePage> {
           screen: '直播',
           operation: 'spiderPlay',
         );
-        for (final line in detailLines.take(3)) {
+        // R77 回放增补：detail 形态摘要（每线集数/回看 flag/
+        // 集名日期形态计数），定性回看是多集还是回看线。
+        final allEpisodes = <DetailEpisode>[
+          for (final line in detailLines) ...line.episodes,
+        ];
+        AppLogger.instance.info(
+          '蜘蛛直播详情形态[stage=live-detail-shape] '
+          'siteKey=${site.key} lines=${detailLines.length} '
+          'flagCatchupWord='
+          '${detailLines.where((l) => _hasCatchupWord(l.flag)).length} '
+          'episodesPerLine='
+          '${detailLines.map((l) => l.episodes.length).join('/')} '
+          'epNameDateLike='
+          '${allEpisodes.where((e) => _looksDateLike(e.name)).length}'
+          '/${allEpisodes.length} '
+          'epNameCatchupWord='
+          '${allEpisodes.where((e) => _hasCatchupWord(e.name)).length}',
+          screen: '直播',
+          operation: 'spiderPlay',
+        );
+        final hasMultiEpisode =
+            detailLines.any((l) => l.episodes.length > 1);
+        final hasCatchupLine =
+            detailLines.any((l) => _hasCatchupWord(l.flag));
+        if (hasMultiEpisode || hasCatchupLine) {
+          if (!mounted) return;
+          final choice = await _pickSpiderEpisode(channel, detailLines);
+          if (!mounted || choice == null) return;
+          replay = choice.isCatchup;
+          episodeLabel = choice.episode.name.trim().isEmpty
+              ? site.fullName
+              : choice.episode.name.trim();
+          sessionSuffix =
+              '::${choice.line.flag}::${choice.episode.name}';
           try {
-            final results =
-                await _spiderClient.play(site, line.flag, line.token);
+            final results = await _spiderClient.play(
+                site, choice.line.flag, choice.episode.token);
             for (final r in results) {
-              addLine(r.url, r.headers, needsWebParse: r.needsWebParse);
+              addLine(r.url, r.headers,
+                  needsWebParse: r.needsWebParse,
+                  flag: replay ? '回看' : '直播');
             }
           } catch (e) {
             AppLogger.instance.warn(
-              '蜘蛛直播线路解析失败[stage=live-spider-resolve] '
-              'siteKey=${site.key} line=${line.line} error=$e',
+              '蜘蛛回看集解析失败[stage=live-spider-resolve] '
+              'siteKey=${site.key} line=${choice.line.line} error=$e',
               screen: '直播',
               operation: 'spiderPlay',
             );
-            // token 本身是直链时回退直播，不因 play 报错整场判死。
-            if (line.token.startsWith('http://') ||
-                line.token.startsWith('https://')) {
-              addLine(line.token, const <String, String>{});
+            if (choice.episode.token.startsWith('http://') ||
+                choice.episode.token.startsWith('https://')) {
+              addLine(choice.episode.token,
+                  const <String, String>{},
+                  flag: replay ? '回看' : '直播');
+            }
+          }
+          // 直播集补其余直播线首集作备选（回看线不混入）；
+          // 回看集只播选中一条（liveLines 传了也会被会话丢弃）。
+          if (!replay) {
+            for (final line in detailLines
+                .where((l) =>
+                    l.line != choice.line.line &&
+                    !_hasCatchupWord(l.flag))
+                .take(2)) {
+              try {
+                final results =
+                    await _spiderClient.play(site, line.flag, line.token);
+                for (final r in results) {
+                  addLine(r.url, r.headers,
+                      needsWebParse: r.needsWebParse);
+                }
+              } catch (_) {
+                // 备选线失败不影响已选直播集。
+              }
+            }
+          }
+        } else {
+          // 无多集/回看线：只试直播线（回看 flag 线已在上方
+          // 底单分支处理，这里再过滤一遍保 take(3) 不被占）。
+          for (final line in detailLines
+              .where((l) => !_hasCatchupWord(l.flag))
+              .take(3)) {
+            try {
+              final results =
+                  await _spiderClient.play(site, line.flag, line.token);
+              for (final r in results) {
+                addLine(r.url, r.headers,
+                    needsWebParse: r.needsWebParse,
+                    flag: replay ? '回看' : '直播');
+              }
+            } catch (e) {
+              AppLogger.instance.warn(
+                '蜘蛛直播线路解析失败[stage=live-spider-resolve] '
+                'siteKey=${site.key} line=${line.line} error=$e',
+                screen: '直播',
+                operation: 'spiderPlay',
+              );
+              // token 本身是直链时回退直播，不因 play 报错整场判死。
+              if (line.token.startsWith('http://') ||
+                  line.token.startsWith('https://')) {
+                addLine(line.token, const <String, String>{},
+                    flag: replay ? '回看' : '直播');
+              }
             }
           }
         }
@@ -473,7 +761,7 @@ class _LivePageState extends State<LivePage> {
         AppLogger.instance.warn(
           '蜘蛛直播无可播地址[stage=live-spider-play] '
           'siteKey=${site.key} group=${channel.group} '
-          'webParseOnly=$webParseOnly',
+          'webParseOnly=$webParseOnly replay=$replay',
           screen: '直播',
           operation: 'spiderPlay',
         );
@@ -481,14 +769,16 @@ class _LivePageState extends State<LivePage> {
             context,
             webParseOnly > 0
                 ? '该频道需要网页嗅探解析，暂不支持直接播放'
-                : '该频道没有解析出可播地址',
+                : replay
+                    ? '该回看没有解析出可播地址，回放可能已过期或源不支持'
+                    : '该频道没有解析出可播地址',
             isError: true);
         return;
       }
       AppLogger.instance.info(
         '蜘蛛直播点播[stage=live-spider-play] siteKey=${site.key} '
         'channel=${item.title} group=${channel.group} '
-        'lines=${lines.length} '
+        'lines=${lines.length} replay=$replay '
         'hosts=${lines.map((l) => Uri.tryParse(l.url)?.host ?? '?').join(',')}',
         screen: '直播',
         operation: 'spiderPlay',
@@ -496,12 +786,16 @@ class _LivePageState extends State<LivePage> {
       final session = PlayerSession.instance;
       session.start(
         line: lines.first,
-        liveLines: lines,
-        sessionKey: 'live-spider::${site.key}::${channel.group}::${item.title}',
+        // 回放不传 liveLines（会话点播形态本就丢弃，只选一条）。
+        liveLines: replay ? const <PlayResult>[] : lines,
+        sessionKey: replay
+            ? 'catchup-spider::${site.key}::${channel.group}::'
+                '${item.title}$sessionSuffix'
+            : 'live-spider::${site.key}::${channel.group}::${item.title}',
         store: widget.store,
         title: item.title,
-        episodeName: site.displayName,
-        isLive: true,
+        episodeName: episodeLabel,
+        isLive: !replay,
       );
       session.beginFullscreen();
       await Navigator.of(context).push(MaterialPageRoute<void>(
@@ -608,6 +902,171 @@ class _LivePageState extends State<LivePage> {
     ));
   }
 
+  /// R77 回放增补：回看日期（daysAgo 天前，本地日期）。
+  DateTime _catchupDay(int daysAgo) {
+    final now = DateTime.now();
+    return DateTime(now.year, now.month, now.day)
+        .subtract(Duration(days: daysAgo));
+  }
+
+  String _dateText(DateTime day) =>
+      '${day.year}-${day.month.toString().padLeft(2, '0')}-'
+      '${day.day.toString().padLeft(2, '0')}';
+
+  /// R77 回放增补：回看胶囊标签（带实际日期，照 biecuile
+  /// 帧「回看 2026-12-11」形态；今/昨加口语前缀）。
+  String _catchupLabel(int daysAgo) {
+    final date = _dateText(_catchupDay(daysAgo));
+    if (daysAgo == 0) return '回看 今天 $date';
+    if (daysAgo == 1) return '回看 昨天 $date';
+    return '回看 $date';
+  }
+
+  /// R77 回放增补：当前模式 catchup 最大可回看天数
+  /// （registry 合并频道 / 蜘蛛 api=m3u 频道；0 = 无
+  /// catchup 频道，不画回看胶囊行，如 ysp-live）。
+  int get _maxCatchupDays {
+    var max = 0;
+    if (_spiderMode) {
+      for (final c in _spiderChannels) {
+        if (c.catchupDays > max) max = c.catchupDays;
+      }
+    } else {
+      for (final c in _channels) {
+        if (c.effectiveCatchupDays > max) max = c.effectiveCatchupDays;
+      }
+    }
+    return max > 7 ? 7 : max;
+  }
+
+  /// R77 回放增补：回看日期胶囊行（分组/remarks 胶囊之后）。
+  /// 仅当前源有 catchup 频道才画；标签 直播/回看 今天/
+  /// 回看 昨天…上限 catchupDays 最大值封顶 7 天。选回看后
+  /// 网格只留支持回看频道（见 _body/_spiderBody 过滤）。
+  Widget _catchupPills() {
+    if (_loading || _error != null) return const SizedBox.shrink();
+    final maxDays = _maxCatchupDays;
+    if (maxDays <= 0) return const SizedBox.shrink();
+    // 选中日期超出当前源可回看窗（换源/重拉）时回落直播。
+    final selected =
+        (_catchupDaysAgo != null && _catchupDaysAgo! < maxDays)
+            ? _catchupDaysAgo! + 1
+            : 0;
+    return _secondaryPills(
+      labels: <String>[
+        '直播',
+        for (var i = 0; i < maxDays; i++) _catchupLabel(i),
+      ],
+      selected: selected,
+      onTap: (index) {
+        setState(() => _catchupDaysAgo = index == 0 ? null : index - 1);
+        _logFilter(
+          index == 0
+              ? 'catchup:live'
+              : 'catchup:${_dateText(_catchupDay(index - 1))}',
+          0,
+        );
+      },
+    );
+  }
+
+  /// R77 回放增补：m3u catchup 回放点播（registry 与蜘蛛
+  /// api=m3u 共用）。按 catchup 类型生成 URL（见
+  /// buildCatchupUrl 业界约定），isLive:false 点播形态进
+  /// 会话（可拖动/断点），sessionKey 含日期隔离断点，
+  /// 只选一条回看线不传 liveLines。stage 日志记回放来源
+  /// m3u-catchup+日期+模板占位形态，不记完整 URL。
+  void _startCatchup({
+    required String channelName,
+    required String group,
+    required String liveUrl,
+    required String catchupType,
+    required String template,
+    required Map<String, String> headers,
+    required int daysAgo,
+    required String sourceName,
+  }) {
+    final day = _catchupDay(daysAgo);
+    final dateText = _dateText(day);
+    final url = buildCatchupUrl(
+      liveUrl: liveUrl,
+      catchupType: catchupType,
+      template: template,
+      day: day,
+    );
+    AppLogger.instance.info(
+      '回放点播[stage=live-catchup-play] source=m3u-catchup '
+      'channel=$channelName group=$group date=$dateText '
+      'type=$catchupType '
+      'placeholders=${catchupPlaceholders(template).join('/')} '
+      'host=${Uri.tryParse(url)?.host ?? '?'}',
+      screen: '直播',
+      operation: 'catchupPlay',
+    );
+    if (!checkPlayUrl(url).ok) {
+      showAppToast(context, '该频道回放地址不合法，无法播放',
+          isError: true);
+      return;
+    }
+    final session = PlayerSession.instance;
+    session.start(
+      line: PlayResult(url: url, headers: headers, flag: '回看'),
+      sessionKey:
+          'catchup::$sourceName::$group::$channelName::$dateText',
+      store: widget.store,
+      title: channelName,
+      episodeName: '回看 $dateText',
+      isLive: false,
+    );
+    session.beginFullscreen();
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => PlayerPage.session(session),
+    ));
+  }
+
+  /// R77 回放增补：registry 合并频道回看点播——选首条声明
+  /// catchup 的线路，headers 沿用合并（源级为底、频道级覆盖，
+  /// 与直播 _play 同口径）。
+  void _playCatchup(MergedLiveChannel channel, int daysAgo) {
+    final line = channel.catchupLine;
+    if (line == null) return;
+    final source = _currentSource;
+    _startCatchup(
+      channelName: channel.name,
+      group: channel.group,
+      liveUrl: line.url,
+      catchupType: line.catchup,
+      template: line.catchupSource.isNotEmpty
+          ? line.catchupSource
+          : channel.catchupSource,
+      headers: <String, String>{
+        if (source != null) ...source.requestHeaders,
+        ...line.headers,
+      },
+      daysAgo: daysAgo,
+      sourceName: source?.name ?? '',
+    );
+  }
+
+  /// R77：保序去重分组名（跳过空分组；空分组频道归「全部」）。
+  List<String> _orderedGroups(Iterable<String> groups) {
+    final seen = <String>{};
+    return <String>[
+      for (final g in groups)
+        if (g.isNotEmpty && seen.add(g)) g,
+    ];
+  }
+
+  /// R77：标签/筛选切换 stage 日志（只记模式与计数，不记地址）。
+  void _logFilter(String what, int shown) {
+    AppLogger.instance.info(
+      '直播列表筛选[stage=live-ui-filter] mode='
+      '${_spiderMode ? 'spider' : 'registry'} filter=$what shown=$shown',
+      screen: '直播',
+      operation: 'liveUiFilter',
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final sources = _registry.sources;
@@ -618,11 +1077,17 @@ class _LivePageState extends State<LivePage> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             _header(),
-            // R76：蜘蛛站模式无 lives 源胶囊/ jar 页脚（构成与
-            // 本站无关，不混显）。
-            if (!_spiderMode && sources.isNotEmpty)
-              _sourceCapsules(sources),
             _searchField(),
+            // R77：一级大字分类标签 + 次级胶囊（对标 biecuile
+            // 帧 f085：央视频/YueChan/… + 全部/直播源/回看…）。
+            // registry：一级 = 直播源，次级 = 全部 + 分组；
+            // 蜘蛛：一级 = home 分类，次级 = 全部 + remarks。
+            if (!_spiderMode && sources.isNotEmpty) _sourceTabs(sources),
+            if (!_spiderMode) _registryGroupPills(),
+            if (_spiderMode) ..._spiderTabRows(),
+            // R77 回放增补：回看日期胶囊行（分组/remarks 胶囊
+            // 之后；无 catchup 频道不画，如 ysp-live）。
+            _catchupPills(),
             Expanded(child: _spiderMode ? _spiderBody() : _body()),
             if (!_spiderMode && _registry.jarLiveCount > 0)
               Padding(
@@ -659,11 +1124,10 @@ class _LivePageState extends State<LivePage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  // R76：蜘蛛站模式标题为站名（如「直播」），
-                  // 副标题为当前源名；registry 模式与旧版一致。
-                  _spiderMode
-                      ? widget.spiderSite!.displayName
-                      : '直播',
+                  // R77：蜘蛛站模式标题为源自带全名（如「直」直播，
+                  // 保留前缀，与 biecuile 帧一致），副标题为当前
+                  // 源名；registry 模式标题「直播」+ 构成源名。
+                  _spiderMode ? widget.spiderSite!.fullName : '直播',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
@@ -705,42 +1169,34 @@ class _LivePageState extends State<LivePage> {
     );
   }
 
-  Widget _sourceCapsules(List<LiveSourceEntry> sources) {
+  /// R77：一级大字分类标签行（对标帧：选中白字粗体约 23pt，
+  /// 未选灰字约 19pt，横向滚动）。
+  Widget _primaryTabs({
+    required List<String> labels,
+    required int selected,
+    required ValueChanged<int> onTap,
+  }) {
     return SizedBox(
       height: 46,
-      child: ListView.builder(
+      child: ListView.separated(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
-        itemCount: sources.length,
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        itemCount: labels.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 20),
         itemBuilder: (context, index) {
-          final selected = index == _sourceIndex;
-          return Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: GestureDetector(
-              onTap: () {
-                if (index == _sourceIndex) return;
-                setState(() {
-                  _sourceIndex = index;
-                  _channels = const <LiveChannel>[];
-                  _error = null;
-                });
-                unawaited(_load(force: false));
-              },
-              child: GlassSurface(
-                borderRadius: const BorderRadius.all(Radius.circular(16)),
-                tintOpacity: selected ? 0.85 : 0.32,
-                tintColor: selected ? AppTheme.pink : Colors.black,
-                borderOpacity: selected ? 0.0 : 0.18,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                child: Text(
-                  sources[index].name,
-                  style: TextStyle(
-                    color: selected ? Colors.white : Colors.white70,
-                    fontSize: 14,
-                    fontWeight:
-                        selected ? FontWeight.bold : FontWeight.normal,
-                  ),
+          final isSelected = index == selected;
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => onTap(index),
+            child: Center(
+              child: Text(
+                labels[index],
+                maxLines: 1,
+                style: TextStyle(
+                  color: isSelected ? Colors.white : Colors.white54,
+                  fontSize: isSelected ? 23 : 19,
+                  fontWeight:
+                      isSelected ? FontWeight.bold : FontWeight.normal,
                 ),
               ),
             ),
@@ -748,6 +1204,177 @@ class _LivePageState extends State<LivePage> {
         },
       ),
     );
+  }
+
+  /// R77：次级胶囊行（对标帧：选中蓝底白字，未选深灰底，
+  /// 圆角约 9pt）。
+  Widget _secondaryPills({
+    required List<String> labels,
+    required int selected,
+    required ValueChanged<int> onTap,
+  }) {
+    return SizedBox(
+      height: 40,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+        itemCount: labels.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 8),
+        itemBuilder: (context, index) {
+          final isSelected = index == selected;
+          return GestureDetector(
+            onTap: () => onTap(index),
+            child: Container(
+              alignment: Alignment.center,
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+              decoration: BoxDecoration(
+                color: isSelected
+                    ? const Color(0xFF0A84FF)
+                    : AppTheme.darkChip,
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: Text(
+                labels[index],
+                maxLines: 1,
+                style: TextStyle(
+                  color: isSelected ? Colors.white : Colors.white70,
+                  fontSize: 14,
+                  fontWeight:
+                      isSelected ? FontWeight.bold : FontWeight.normal,
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  /// R77：registry 一级标签 = 直播源清单（ysp-live 服务型 PY
+  /// 源、m3u/txt 源名，构成原序）；点按切换源并重拉频道，
+  /// 与旧胶囊行同一行为，只换呈现。
+  Widget _sourceTabs(List<LiveSourceEntry> sources) {
+    return _primaryTabs(
+      labels: <String>[for (final s in sources) s.name],
+      selected: _sourceIndex.clamp(0, sources.length - 1),
+      onTap: (index) {
+        if (index == _sourceIndex) return;
+        setState(() {
+          _sourceIndex = index;
+          _groupFilter = null;
+          _catchupDaysAgo = null;
+          _channels = const <LiveChannel>[];
+          _error = null;
+        });
+        _logFilter('source', 0);
+        unawaited(_load(force: false));
+      },
+    );
+  }
+
+  /// R77：registry 次级胶囊 = 全部 + 当前源频道分组
+  /// （group-title / #genre# 保序）；无分组（如 ysp-live
+  /// 63 频道无分组）或未拉到频道时不画，不编造分组。
+  Widget _registryGroupPills() {
+    if (_loading || _error != null || _channels.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    final groups =
+        _orderedGroups(mergeLiveChannels(_channels).map((c) => c.group));
+    if (groups.isEmpty) return const SizedBox.shrink();
+    final selected =
+        _groupFilter == null ? 0 : groups.indexOf(_groupFilter!) + 1;
+    return _secondaryPills(
+      labels: <String>['全部', ...groups],
+      selected: selected < 0 ? 0 : selected,
+      onTap: (index) {
+        setState(() => _groupFilter = index == 0 ? null : groups[index - 1]);
+        _logFilter(
+          index == 0 ? 'group:all' : 'group:${groups[index - 1]}',
+          mergeLiveChannels(_channels)
+              .where((c) => _groupFilter == null || c.group == _groupFilter)
+              .length,
+        );
+      },
+    );
+  }
+
+  /// R77：蜘蛛模式两级标签。一级 = home 分类（央视频/…）；
+  /// 只有一类/无分类时一级退为站全名单标签（与标题同名，
+  /// 明示当前站，不编造分类）。次级 = 全部 + remarks 去重
+  /// （源给的「直播源/回看 日期」类标记）；remarks 为空或
+  /// 全同（无区分度）时不画次级行，种类再多也横滚画
+  /// （R77 回放增补放宽旧 >8 整行消失上限）。
+  List<Widget> _spiderTabRows() {
+    if (_loading || _error != null || _spiderChannels.isEmpty) {
+      return const <Widget>[];
+    }
+    final groups = _orderedGroups(_spiderChannels.map((c) => c.group));
+    final rows = <Widget>[];
+    if (groups.length > 1) {
+      final effective = _effectiveSpiderGroup(groups);
+      rows.add(_primaryTabs(
+        labels: groups,
+        selected: groups.indexOf(effective),
+        onTap: (index) {
+          setState(() {
+            _spiderGroup = groups[index];
+            _spiderRemark = null;
+          });
+          _logFilter(
+            'spider-group:${groups[index]}',
+            _spiderChannels.where((c) => c.group == groups[index]).length,
+          );
+        },
+      ));
+    } else {
+      rows.add(_primaryTabs(
+        labels: <String>[widget.spiderSite!.fullName],
+        selected: 0,
+        onTap: (_) {},
+      ));
+    }
+    // 次级 remarks 只取当前一级分类内的（跨分类的标记点了
+    // 会筛空当前分类）；单分类时即全站。
+    final inGroup = groups.length <= 1
+        ? _spiderChannels
+        : _spiderChannels
+            .where((c) => c.group == _effectiveSpiderGroup(groups))
+            .toList();
+    final remarks =
+        _orderedGroups(inGroup.map((c) => c.item.remarks.trim()));
+    // R77 回放增补：remarks 胶囊上限放宽——横滚行本就能装
+    // 多种标记（回看日期逐日一种时轻松超 8），旧上限会让
+    // 整行消失、回看入口跟着没。只要有区分度（>1）就画。
+    if (remarks.length > 1) {
+      final selected =
+          _spiderRemark == null ? 0 : remarks.indexOf(_spiderRemark!) + 1;
+      rows.add(_secondaryPills(
+        labels: <String>['全部', ...remarks],
+        selected: selected < 0 ? 0 : selected,
+        onTap: (index) {
+          setState(
+              () => _spiderRemark = index == 0 ? null : remarks[index - 1]);
+          _logFilter(
+            index == 0 ? 'remark:all' : 'remark:${remarks[index - 1]}',
+            _spiderChannels
+                .where((c) =>
+                    _spiderRemark == null ||
+                    c.item.remarks.trim() == _spiderRemark)
+                .length,
+          );
+        },
+      ));
+    }
+    return rows;
+  }
+
+  /// R77：蜘蛛当前生效分类（选中失效/未选时取首个分类）。
+  String _effectiveSpiderGroup(List<String> groups) {
+    final picked = _spiderGroup;
+    if (picked != null && groups.contains(picked)) return picked;
+    return groups.isEmpty ? '' : groups.first;
   }
 
   Widget _searchField() {
@@ -785,8 +1412,166 @@ class _LivePageState extends State<LivePage> {
     );
   }
 
-  /// R76：蜘蛛站模式主体——加载/失败重试/空态/按分组频道行，
-  /// 与 registry 模式同一视觉口径（分组保序、搜索按频道名过滤）。
+  /// R77：频道卡片网格（3 列适配 414pt：边距 16、列距 12，
+  /// 卡宽约 119pt；海报约 119×163 + 卡下频道名/副文案，
+  /// 对标帧 f085 比例）。
+  Widget _channelGrid(List<_LiveCardData> cards) {
+    return GridView.builder(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 24),
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: 3,
+        mainAxisSpacing: 14,
+        crossAxisSpacing: 12,
+        childAspectRatio: 0.58,
+      ),
+      itemCount: cards.length,
+      itemBuilder: (context, index) => _channelCard(cards[index]),
+    );
+  }
+
+  /// R77：单张频道卡——海报区（真图 logo/pic 优先，无图为
+  /// 分组色占位 + 组名居中 + 「直播」小字，右上橙色角标）
+  /// + 卡下频道名（居中）+ 副文案（分组/线路数/remarks）。
+  Widget _channelCard(_LiveCardData card) {
+    return GestureDetector(
+      onTap: card.onTap,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  Container(color: card.posterColor),
+                  if (card.logo.isNotEmpty &&
+                      (card.logo.startsWith('http://') ||
+                          card.logo.startsWith('https://')))
+                    Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: Image.network(
+                        card.logo,
+                        fit: BoxFit.contain,
+                        errorBuilder: (context, error, stackTrace) =>
+                            _posterText(card),
+                      ),
+                    )
+                  else
+                    _posterText(card),
+                  if (card.badge.isNotEmpty)
+                    Positioned(
+                      top: 8,
+                      right: 8,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF59E0B),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          card.badge,
+                          maxLines: 1,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 10,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (card.resolving)
+                    Container(
+                      color: Colors.black45,
+                      alignment: Alignment.center,
+                      child: const SizedBox(
+                        width: 26,
+                        height: 26,
+                        child: CircularProgressIndicator(
+                            color: Colors.white, strokeWidth: 2.5),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            card.title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.white, fontSize: 14),
+          ),
+          SizedBox(
+            height: 15,
+            child: Text(
+              card.subtitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white38, fontSize: 11),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// R77：无图海报文字（组名居中大字 + 小字，如帧「央视频 /
+  /// 直播·回看」；回看等源未给的信息不写，小字只用真实
+  /// 副文案或「直播」）。
+  Widget _posterText(_LiveCardData card) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              card.posterLabel,
+              maxLines: 1,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 22,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            card.posterSub,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: Colors.white70, fontSize: 11),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// R77：分组海报色（首组红色对标帧，其余分组依次换深色，
+  /// 无分组全红；只是占位底色，不冒充频道图）。
+  Color _posterColor(int groupIndex) {
+    const palette = <Color>[
+      Color(0xFFC8102E),
+      Color(0xFF1E40AF),
+      Color(0xFF0F766E),
+      Color(0xFF6D28D9),
+      Color(0xFFC2410C),
+      Color(0xFF15803D),
+      Color(0xFF334155),
+      Color(0xFFA21CAF),
+    ];
+    if (groupIndex < 0) return palette.first;
+    return palette[groupIndex % palette.length];
+  }
+
+  /// R76/R77：蜘蛛站模式主体——加载/失败重试/空态保留，
+  /// 频道改卡片网格；一级分类/次级 remarks/搜索三重过滤
+  /// （搜索时跨分类全站匹配）。
   Widget _spiderBody() {
     if (_loading) {
       return const Center(
@@ -802,132 +1587,63 @@ class _LivePageState extends State<LivePage> {
         onAction: () => unawaited(_loadSpider(force: true)),
       );
     }
+    final groups = _orderedGroups(_spiderChannels.map((c) => c.group));
+    final effectiveGroup = _effectiveSpiderGroup(groups);
+    // remarks 筛选失效（重拉后标记消失）时回落全部，不筛空。
+    final effectiveRemark = _spiderRemark != null &&
+            _spiderChannels
+                .any((c) => c.item.remarks.trim() == _spiderRemark)
+        ? _spiderRemark
+        : null;
     final query = _query.toLowerCase();
-    final filtered = query.isEmpty
+    // R77 回放增补：选了回看日期（api=m3u catchup 形态）时
+    // 网格只留支持回看频道，搜索也在该子集内。
+    final catchupDaysAgo =
+        (_catchupDaysAgo != null && _catchupDaysAgo! < _maxCatchupDays)
+            ? _catchupDaysAgo
+            : null;
+    final pool = catchupDaysAgo == null
         ? _spiderChannels
-        : _spiderChannels
+        : _spiderChannels.where((c) => c.hasCatchup).toList();
+    final filtered = query.isNotEmpty
+        ? pool
             .where((c) => c.item.title.toLowerCase().contains(query))
+            .toList()
+        : pool
+            .where((c) =>
+                catchupDaysAgo != null ||
+                ((groups.length <= 1 || c.group == effectiveGroup) &&
+                    (effectiveRemark == null ||
+                        c.item.remarks.trim() == effectiveRemark)))
             .toList();
     if (filtered.isEmpty) {
       return EmptyState(
         icon: Icons.search_off_outlined,
         title: _query.isEmpty ? '暂无频道' : '没有匹配「$_query」的频道',
-        message: _query.isEmpty ? '该直播站没有返回频道。' : '换个关键词试试。',
+        message: _query.isEmpty ? '该分类下没有频道。' : '换个关键词试试。',
       );
     }
-    final groups = <String, List<_SpiderChannel>>{};
-    for (final channel in filtered) {
-      final key = channel.group.isEmpty ? '全部频道' : channel.group;
-      groups.putIfAbsent(key, () => <_SpiderChannel>[]).add(channel);
-    }
-    final rows = <Widget>[];
-    for (final entry in groups.entries) {
-      rows.add(Padding(
-        padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
-        child: Row(
-          children: [
-            Expanded(
-              child: Text(
-                entry.key,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 15,
-                    fontWeight: FontWeight.bold),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              '${entry.value.length}',
-              style: const TextStyle(color: Colors.white38, fontSize: 12),
-            ),
-          ],
+    return _channelGrid(<_LiveCardData>[
+      for (final channel in filtered)
+        _LiveCardData(
+          title: channel.item.title,
+          posterLabel: channel.group.isNotEmpty
+              ? channel.group
+              : widget.spiderSite!.coreName,
+          posterSub: catchupDaysAgo == null ? '直播' : '回看',
+          badge: catchupDaysAgo != null
+              ? '回看·${_dateText(_catchupDay(catchupDaysAgo)).substring(5)}'
+              : channel.item.remarks.trim().isNotEmpty
+                  ? channel.item.remarks.trim()
+                  : '直播源',
+          subtitle: channel.group,
+          logo: channel.item.pic,
+          posterColor: _posterColor(groups.indexOf(channel.group)),
+          resolving:
+              _resolvingId != null && _resolvingId == channel.item.id,
+          onTap: () => unawaited(_playSpider(channel)),
         ),
-      ));
-      for (final channel in entry.value) {
-        rows.add(_spiderRow(channel));
-      }
-    }
-    return ListView(
-      padding: const EdgeInsets.only(bottom: 24),
-      children: rows,
-    );
-  }
-
-  /// R76：蜘蛛频道行（与 _channelRow 同款；logo 取条目 pic，
-  /// remarks 有则小字明示，解析中行尾转圈）。
-  Widget _spiderRow(_SpiderChannel channel) {
-    final item = channel.item;
-    final resolving = _resolvingId != null && _resolvingId == item.id;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 3, 16, 3),
-      child: GestureDetector(
-        onTap: () => unawaited(_playSpider(channel)),
-        child: GlassSurface(
-          borderRadius: const BorderRadius.all(Radius.circular(14)),
-          tintOpacity: 0.32,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          child: Row(
-            children: [
-              _spiderLogo(item.pic),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      item.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style:
-                          const TextStyle(color: Colors.white, fontSize: 15),
-                    ),
-                    if (item.remarks.isNotEmpty)
-                      Text(
-                        item.remarks,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            color: Colors.white38, fontSize: 12),
-                      ),
-                  ],
-                ),
-              ),
-              if (resolving)
-                const SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: CircularProgressIndicator(
-                      color: AppTheme.pink, strokeWidth: 2),
-                )
-              else
-                const Icon(Icons.play_circle_fill,
-                    color: AppTheme.pink, size: 24),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _spiderLogo(String pic) {
-    const fallback = Icon(Icons.live_tv, color: Colors.white54, size: 20);
-    if (pic.isEmpty ||
-        !(pic.startsWith('http://') || pic.startsWith('https://'))) {
-      return const SizedBox(width: 36, height: 36, child: fallback);
-    }
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(8),
-      child: Image.network(
-        pic,
-        width: 36,
-        height: 36,
-        fit: BoxFit.cover,
-        errorBuilder: (context, error, stackTrace) =>
-            const SizedBox(width: 36, height: 36, child: fallback),
-      ),
-    );
+    ]);
   }
 
   Widget _body() {
@@ -978,13 +1694,32 @@ class _LivePageState extends State<LivePage> {
       );
     }
     // R56：搜索/分组计数都按同名多线路合并后的频道算，
-    // 同一频道多条线路只占一行（行内显示线路数）。
+    // 同一频道多条线路只占一卡（副文案/角标明示线路数）。
+    // R77：搜索时跨分组匹配；无搜索时按次级分组胶囊过滤。
     final merged = mergeLiveChannels(_channels);
+    final groups = _orderedGroups(merged.map((c) => c.group));
+    // 分组筛选失效（换源/重拉后分组消失）时回落全部。
+    final effectiveFilter =
+        groups.contains(_groupFilter) ? _groupFilter : null;
     final query = _query.toLowerCase();
-    final filtered = query.isEmpty
+    // R77 回放增补：选了回看日期时网格只留支持 catchup 的
+    // 合并频道（角标「回看·日期」），搜索也在该子集内；
+    // 无 catchup 频道（如 ysp-live）日期胶囊本就不画，
+    // 这里 catchupDaysAgo 恒 null 保持直播原样。
+    final catchupDaysAgo =
+        (_catchupDaysAgo != null && _catchupDaysAgo! < _maxCatchupDays)
+            ? _catchupDaysAgo
+            : null;
+    final pool = catchupDaysAgo == null
         ? merged
-        : merged
-            .where((c) => c.name.toLowerCase().contains(query))
+        : merged.where((c) => c.hasCatchup).toList();
+    final filtered = query.isNotEmpty
+        ? pool.where((c) => c.name.toLowerCase().contains(query)).toList()
+        : pool
+            .where((c) =>
+                catchupDaysAgo != null ||
+                effectiveFilter == null ||
+                c.group == effectiveFilter)
             .toList();
     if (filtered.isEmpty) {
       return EmptyState(
@@ -993,102 +1728,79 @@ class _LivePageState extends State<LivePage> {
         message: _query.isEmpty ? '该直播源列表为空。' : '换个关键词试试。',
       );
     }
-    // 按分组保序分节；无分组归「全部频道」。
-    final groups = <String, List<MergedLiveChannel>>{};
-    for (final channel in filtered) {
-      final key = channel.group.isEmpty ? '全部频道' : channel.group;
-      groups.putIfAbsent(key, () => <MergedLiveChannel>[]).add(channel);
-    }
-    final rows = <Widget>[];
-    for (final entry in groups.entries) {
-      rows.add(Padding(
-        padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
-        child: Row(
-          children: [
-            Text(
-              entry.key,
-              style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 15,
-                  fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              '${entry.value.length}',
-              style: const TextStyle(color: Colors.white38, fontSize: 12),
-            ),
-          ],
+    final sourceName = _currentSource?.name ?? '';
+    return _channelGrid(<_LiveCardData>[
+      for (final channel in filtered)
+        _LiveCardData(
+          title: channel.name,
+          posterLabel:
+              channel.group.isNotEmpty ? channel.group : sourceName,
+          posterSub: catchupDaysAgo != null
+              ? '回看'
+              : channel.lineCount > 1
+                  ? '直播 · ${channel.lineCount} 条线路'
+                  : '直播',
+          badge: catchupDaysAgo != null
+              ? '回看·${_dateText(_catchupDay(catchupDaysAgo)).substring(5)}'
+              : channel.lineCount > 1
+                  ? '${channel.lineCount} 条线路'
+                  : '直播源',
+          subtitle: catchupDaysAgo != null
+              ? '回看 ${_dateText(_catchupDay(catchupDaysAgo))}'
+              : channel.group.isNotEmpty
+                  ? channel.group
+                  : (channel.lineCount > 1
+                      ? '${channel.lineCount} 条线路'
+                      : ''),
+          logo: channel.logo,
+          posterColor: _posterColor(groups.indexOf(channel.group)),
+          resolving: false,
+          onTap: () => catchupDaysAgo != null
+              ? _playCatchup(channel, catchupDaysAgo)
+              : _play(channel),
         ),
-      ));
-      for (final channel in entry.value) {
-        rows.add(_channelRow(channel));
-      }
-    }
-    return ListView(
-      padding: const EdgeInsets.only(bottom: 24),
-      children: rows,
-    );
+    ]);
   }
+}
 
-  Widget _channelRow(MergedLiveChannel channel) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 3, 16, 3),
-      child: GestureDetector(
-        onTap: () => _play(channel),
-        child: GlassSurface(
-          borderRadius: const BorderRadius.all(Radius.circular(14)),
-          tintOpacity: 0.32,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          child: Row(
-            children: [
-              _logo(channel),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  channel.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style:
-                      const TextStyle(color: Colors.white, fontSize: 15),
-                ),
-              ),
-              // R56：多线路明示条数（播放自动依次试，见 _play）。
-              if (channel.lineCount > 1) ...[
-                Text(
-                  '${channel.lineCount} 条线路',
-                  style:
-                      const TextStyle(color: Colors.white38, fontSize: 12),
-                ),
-                const SizedBox(width: 8),
-              ],
-              const Icon(Icons.play_circle_fill,
-                  color: AppTheme.pink, size: 24),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
+/// R77：频道卡呈现数据（registry 合并频道与蜘蛛频道统一
+/// 映射到此形态渲染网格；点播回调各自接既有链路，传参
+/// 与旧行列表完全一致）。
+class _LiveCardData {
+  const _LiveCardData({
+    required this.title,
+    required this.posterLabel,
+    required this.posterSub,
+    required this.badge,
+    required this.subtitle,
+    required this.logo,
+    required this.posterColor,
+    required this.resolving,
+    required this.onTap,
+  });
 
-  Widget _logo(MergedLiveChannel channel) {
-    const fallback = Icon(Icons.live_tv, color: Colors.white54, size: 20);
-    if (channel.logo.isEmpty ||
-        !(channel.logo.startsWith('http://') ||
-            channel.logo.startsWith('https://'))) {
-      return const SizedBox(width: 36, height: 36, child: fallback);
-    }
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(8),
-      child: Image.network(
-        channel.logo,
-        width: 36,
-        height: 36,
-        fit: BoxFit.cover,
-        errorBuilder: (context, error, stackTrace) =>
-            const SizedBox(width: 36, height: 36, child: fallback),
-      ),
-    );
-  }
+  /// 卡下频道名（如 CCTV-1高清）。
+  final String title;
+
+  /// 海报居中组名（分组名；无分组时源名/站核心名）。
+  final String posterLabel;
+
+  /// 海报小字（「直播」/「直播 · N 条线路」）。
+  final String posterSub;
+
+  /// 右上橙色角标（直播源/线路数/源给的 remarks）。
+  final String badge;
+
+  /// 卡下副文案（分组/线路数；可空，高度占位保对齐）。
+  final String subtitle;
+
+  /// tvg-logo/pic 真图地址；空或加载失败用文字占位海报。
+  final String logo;
+  final Color posterColor;
+
+  /// 蜘蛛频道解析中（海报上转圈，防连点见 _playSpider）。
+  final bool resolving;
+  final VoidCallback onTap;
 }
 
 /// R76：蜘蛛直播站的一个频道（category 条目或列表频道转换）。
@@ -1097,6 +1809,10 @@ class _SpiderChannel {
     required this.item,
     required this.group,
     this.headers = const <String, String>{},
+    this.typeId = '',
+    this.catchup = '',
+    this.catchupSource = '',
+    this.catchupDays = 0,
   });
 
   /// 频道条目（id 为蜘蛛 detail 入参，或列表形态下的直链）。
@@ -1107,4 +1823,33 @@ class _SpiderChannel {
 
   /// 列表形态的频道级请求头（蜘蛛形态为空，play 结果自带）。
   final Map<String, String> headers;
+
+  /// R77 回放增补：所属 home 分类 typeId（category 拉取时
+  /// 保留；home 推荐/列表形态为空串）。回看形态定性与后续
+  /// 按分类重拉可用，不据此编造分类。
+  final String typeId;
+
+  /// R77 回放增补：api=m3u 形态透传的 catchup 声明
+  /// （蜘蛛浏览形态恒空，回看走 remarks/detail 形态）。
+  final String catchup;
+  final String catchupSource;
+
+  /// 已封顶 7 天的展示天数（见 LiveChannel.effectiveCatchupDays）。
+  final int catchupDays;
+
+  bool get hasCatchup => catchup.isNotEmpty;
+}
+
+/// R77 回放增补：集/日期选择底单的选中项（线路 + 集 +
+/// 是否回看集，判定见 _LivePageState._isCatchupEpisode）。
+class _SpiderEpChoice {
+  const _SpiderEpChoice({
+    required this.line,
+    required this.episode,
+    required this.isCatchup,
+  });
+
+  final DetailLine line;
+  final DetailEpisode episode;
+  final bool isCatchup;
 }

@@ -17,6 +17,7 @@ import '../../data/store.dart';
 import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 import '../config/config_page.dart';
+import '../config/config_qr_page.dart';
 import '../detail/video_detail_page.dart';
 import '../live/live_page.dart';
 import '../search/search_page.dart';
@@ -62,7 +63,7 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R76';
+const String kDiagVersion = 'v64-R77';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -623,8 +624,10 @@ class _HomePageState extends State<HomePage> {
                 screen: '首页',
                 operation: 'home-platform-sheet',
               );
+              // R77：配置中心先出二维码页（源下发地址/二维码，
+              // 点卡片底单「在应用里打开」再进源自带配置页）。
               Navigator.of(context).push(MaterialPageRoute<void>(
-                builder: (_) => const ConfigPage(),
+                builder: (_) => const ConfigQrPage(),
               ));
             },
             onSelectSite: (site) {
@@ -664,8 +667,9 @@ class _HomePageState extends State<HomePage> {
                   screen: '首页',
                   operation: 'home-platform-sheet',
                 );
+                // R77：配置站同配置中心，先出二维码页。
                 Navigator.of(context).push(MaterialPageRoute<void>(
-                  builder: (_) => const ConfigPage(),
+                  builder: (_) => const ConfigQrPage(),
                 ));
                 return;
               }
@@ -1339,7 +1343,8 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                           final site =
                               sites[i - (showDoubanCell ? 1 : 0)];
                           if (site.displayName == '豆瓣|首页') {
-                            return _buildGridDoubanCell();
+                            // R77：真站点格显示源自带全名（保留「荐」等前缀）。
+                            return _buildGridDoubanCell(site: site);
                           }
                           return _buildGridSiteCell(site);
                         },
@@ -1403,7 +1408,9 @@ class _PlatformSheetState extends State<_PlatformSheet> {
             borderRadius: BorderRadius.circular(12),
           ),
           child: Text(
-            site.displayName,
+            // R77：九宫格原用 displayName 剥掉了「盘/直」等
+            // 源自带前缀（真机帧平台表只剩核心名），改全名。
+            site.fullName,
             style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
@@ -1414,7 +1421,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
   }
 
   /// 九宫格豆瓣|首页格：点按切豆瓣首页源；当前是豆瓣时右侧粉色 ✓。
-  Widget _buildGridDoubanCell() {
+  Widget _buildGridDoubanCell({Site? site}) {
     final active = widget.homeSource == 'douban';
     return Material(
       color: Colors.transparent,
@@ -1430,10 +1437,12 @@ class _PlatformSheetState extends State<_PlatformSheet> {
           ),
           child: Row(
             children: [
-              const Expanded(
+              Expanded(
                 child: Text(
-                  '豆瓣|首页',
-                  style: TextStyle(
+                  // R77：有真站点时显示其全名（含前缀），无站点
+                  // 时的合成入口格才用固定文案。
+                  site?.fullName ?? '豆瓣|首页',
+                  style: const TextStyle(
                       fontSize: 15, fontWeight: FontWeight.bold),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -1632,9 +1641,9 @@ class _PlatformSheetState extends State<_PlatformSheet> {
   /// 站点行（对标帧 b021）：名含「X」分类角标（如「盘」玩偶），
   /// 右侧 PY/JS 类型角标；无激活态，不画 ✓（见本文件头注释）。
   Widget _buildSiteRow(Site site) {
-    final prefix = site.categoryPrefix;
-    final name =
-        prefix.isEmpty ? site.displayName : '「$prefix」${site.displayName}';
+    // R77：直接显示源自带全名（旧版剥前缀再拼回，源名带
+    // 空格等写法会被改样；全名原样最贴 biecuile）。
+    final name = site.fullName;
     return Material(
       color: Colors.transparent,
       child: InkWell(

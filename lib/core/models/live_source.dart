@@ -87,6 +87,10 @@ class LiveChannel {
     this.group = '',
     this.logo = '',
     this.headers = const <String, String>{},
+    this.tvgId = '',
+    this.catchup = '',
+    this.catchupSource = '',
+    this.catchupDays = 0,
   });
 
   final String name;
@@ -99,6 +103,34 @@ class LiveChannel {
 
   /// 频道级请求头（m3u #EXTVLCOPT / url 后 |Key=Value 后缀解析）。
   final Map<String, String> headers;
+
+  /// m3u tvg-id（源给才有；回放模板不依赖它，留作定性/EPG 对齐）。
+  final String tvgId;
+
+  /// R77 回放增补：m3u catchup 类型（default/append/shift/
+  /// flussonic/fs/xc 等源原样值，小写化）；空 = 源未声明回看，
+  /// UI 不画回看入口，绝不替源编造回放。
+  final String catchup;
+
+  /// catchup-source 模板（可含 {utc}/{lutc}/{start}/{end} 等
+  /// 占位，见 [buildCatchupUrl]）；空但 [catchup] 非空时按业界
+  /// 默认拼 `?utc={utc}&lutc={lutc}`（shift 类列表常见形态）。
+  final String catchupSource;
+
+  /// 可回看天数（catchup-days，缺失回落 tvg-rec；仍缺失为 0，
+  /// UI 按 [effectiveCatchupDays] 兜底展示窗）。
+  final int catchupDays;
+
+  bool get hasCatchup => catchup.isNotEmpty;
+
+  /// 展示用回看天数：源给了天数按源（封顶 7 天画胶囊），
+  /// 声明了 catchup 但没给天数时按业界常见 7 天窗展示，
+  /// 超窗日期播放失败文案会明示可能已过期/源不支持。
+  int get effectiveCatchupDays {
+    if (!hasCatchup) return 0;
+    if (catchupDays <= 0) return 7;
+    return catchupDays > 7 ? 7 : catchupDays;
+  }
 }
 
 /// R56：同组同名频道合并后的一条（多线路）。
@@ -126,6 +158,139 @@ class MergedLiveChannel {
 
   int get lineCount => lines.length;
   LiveChannel get first => lines.first;
+
+  /// R77 回放增补：合并频道回看能力（任一线路声明 catchup
+  /// 即支持；模板取首个非空 catchup-source，天数取各线路
+  /// 最大值）。回放只选一条声明回看的线路播（见
+  /// [catchupLine]），不混直播备选线。
+  bool get hasCatchup => lines.any((c) => c.hasCatchup);
+
+  String get catchup {
+    for (final c in lines) {
+      if (c.catchup.isNotEmpty) return c.catchup;
+    }
+    return '';
+  }
+
+  String get catchupSource {
+    for (final c in lines) {
+      if (c.catchupSource.isNotEmpty) return c.catchupSource;
+    }
+    return '';
+  }
+
+  int get catchupDays {
+    var max = 0;
+    for (final c in lines) {
+      if (c.effectiveCatchupDays > max) max = c.effectiveCatchupDays;
+    }
+    return max;
+  }
+
+  /// 首条声明回看的线路（回放 URL/headers 以它为准）；
+  /// 无回看线路时为 null，UI 不应进入回放。
+  LiveChannel? get catchupLine {
+    for (final c in lines) {
+      if (c.hasCatchup) return c;
+    }
+    return null;
+  }
+}
+
+/// R77 回放增补：catchup 模板占位名清单（日志定性用，
+/// 只记占位形态不记完整 URL）。
+List<String> catchupPlaceholders(String template) {
+  final seen = <String>{};
+  return <String>[
+    for (final m in RegExp(r'\{([A-Za-z]+)(?::[^}]*)?\}').allMatches(template))
+      if (seen.add(m.group(1)!)) m.group(1)!,
+  ];
+}
+
+/// R77 回放增补：按 m3u catchup 业界约定（Kodi IPTV Simple /
+/// TiviMate 形态）生成某天回放 URL。窗口 = [day] 当天本地
+/// 00:00:00–23:59:59（今天封顶到当前时刻，不请求未来）。
+///
+/// 占位替换：`{utc}`=窗始 epoch 秒、`{lutc}`=窗末 epoch 秒、
+/// `{start}`/`{end}`=yyyyMMddHHmmss 本地时间、
+/// `{utc:Y-m-d-H-M-S}`/`{lutc:...}`=按格式串拼窗始/窗末
+/// （Y/m/d/H/M/S 分别年月日时分秒）、`{Y}{m}{d}{H}{M}{S}`=
+/// 窗始分量、`{duration}`=窗口秒数。
+///
+/// 类型语义：append = 模板拼到直播 URL 后；shift/default/
+/// flussonic/fs/xc 等 = 模板本身即回放地址（模板非 http(s)
+/// 开头时退回拼接到直播 URL 后，兼容只给 query/path 的
+/// 列表）；模板为空 = 直播 URL 拼 `?utc={utc}&lutc={lutc}`
+/// 业界默认。模板以 `?` 开头且直播 URL 已带 query 时改 `&`。
+String buildCatchupUrl({
+  required String liveUrl,
+  required String catchupType,
+  required String template,
+  required DateTime day,
+}) {
+  final start = DateTime(day.year, day.month, day.day);
+  var end = start.add(const Duration(days: 1)).subtract(
+        const Duration(seconds: 1),
+      );
+  final now = DateTime.now();
+  if (end.isAfter(now)) end = now;
+
+  String pad(int v, [int width = 2]) => v.toString().padLeft(width, '0');
+  String stamp(DateTime t) =>
+      '${pad(t.year, 4)}${pad(t.month)}${pad(t.day)}'
+      '${pad(t.hour)}${pad(t.minute)}${pad(t.second)}';
+  String format(DateTime t, String fmt) => fmt
+      .replaceAll('Y', pad(t.year, 4))
+      .replaceAll('m', pad(t.month))
+      .replaceAll('d', pad(t.day))
+      .replaceAll('H', pad(t.hour))
+      .replaceAll('M', pad(t.minute))
+      .replaceAll('S', pad(t.second));
+
+  String fill(String raw) {
+    var out = raw.replaceAllMapped(
+      RegExp(r'\{(utc|lutc):([^}]*)\}'),
+      (m) => format(m.group(1) == 'utc' ? start : end, m.group(2)!),
+    );
+    out = out
+        .replaceAll('{utc}', '${start.millisecondsSinceEpoch ~/ 1000}')
+        .replaceAll('{lutc}', '${end.millisecondsSinceEpoch ~/ 1000}')
+        .replaceAll('{start}', stamp(start))
+        .replaceAll('{end}', stamp(end))
+        .replaceAll('{duration}', '${end.difference(start).inSeconds + 1}')
+        .replaceAll('{Y}', pad(start.year, 4))
+        .replaceAll('{m}', pad(start.month))
+        .replaceAll('{d}', pad(start.day))
+        .replaceAll('{H}', pad(start.hour))
+        .replaceAll('{M}', pad(start.minute))
+        .replaceAll('{S}', pad(start.second));
+    return out;
+  }
+
+  String appendToLive(String suffix) {
+    if (suffix.startsWith('?') && liveUrl.contains('?')) {
+      return '$liveUrl&${suffix.substring(1)}';
+    }
+    return '$liveUrl$suffix';
+  }
+
+  final type = catchupType.trim().toLowerCase();
+  final tpl = template.trim();
+  if (tpl.isEmpty) {
+    return appendToLive(
+        fill('?utc={utc}&lutc={lutc}'));
+  }
+  final filled = fill(tpl);
+  if (type == 'append') {
+    return filled.startsWith('http://') || filled.startsWith('https://')
+        ? filled
+        : appendToLive(filled);
+  }
+  // shift/default/其余：模板即地址；非绝对地址退回拼接。
+  if (filled.startsWith('http://') || filled.startsWith('https://')) {
+    return filled;
+  }
+  return appendToLive(filled);
 }
 
 /// R56：按「分组 + 频道名」合并多线路，保序（首次出现位置）。
@@ -447,7 +612,35 @@ List<LiveChannel> parseLivePlaylist(String text) {
   return _parseTxt(text);
 }
 
-final RegExp _attrPattern = RegExp(r'([A-Za-z0-9_-]+)="([^"]*)"');
+/// 属性形态：`key="值"` 为主，兼容少数列表的无引号 `key=值`。
+final RegExp _attrPattern =
+    RegExp(r'''([A-Za-z0-9_-]+)=(?:"([^"]*)"|([^\s,]+))''');
+
+Map<String, String> _parseAttrs(String text) {
+  final out = <String, String>{};
+  for (final match in _attrPattern.allMatches(text)) {
+    out[match.group(1)!.toLowerCase()] =
+        (match.group(2) ?? match.group(3) ?? '').trim();
+  }
+  return out;
+}
+
+/// 引号感知逗号切分：属性值（如 catchup-source 模板）内可含
+/// 逗号，频道名分隔逗号是引号外的第一个逗号。
+int _commaOutsideQuotes(String line) {
+  var inQuotes = false;
+  for (var i = 0; i < line.length; i++) {
+    final ch = line[i];
+    if (ch == '"') inQuotes = !inQuotes;
+    if (ch == ',' && !inQuotes) return i;
+  }
+  return -1;
+}
+
+int _parseDays(String? raw) {
+  final v = int.tryParse((raw ?? '').trim());
+  return (v == null || v < 0) ? 0 : v;
+}
 
 List<LiveChannel> _parseM3u(String text) {
   final channels = <LiveChannel>[];
@@ -455,26 +648,58 @@ List<LiveChannel> _parseM3u(String text) {
   var pendingGroup = '';
   var pendingLogo = '';
   var pendingHeaders = <String, String>{};
+  var pendingTvgId = '';
+  var pendingCatchup = '';
+  var pendingCatchupSource = '';
+  var pendingCatchupDays = 0;
+  // R77 回放增补：#EXTM3U 头行全局默认（catchup/catchup-source/
+  // catchup-days/tvg-rec），频道未声明时继承。
+  var globalCatchup = '';
+  var globalCatchupSource = '';
+  var globalCatchupDays = 0;
+
+  void resetPending() {
+    pendingName = null;
+    pendingGroup = '';
+    pendingLogo = '';
+    pendingHeaders = <String, String>{};
+    pendingTvgId = '';
+    pendingCatchup = '';
+    pendingCatchupSource = '';
+    pendingCatchupDays = 0;
+  }
 
   for (final rawLine in text.split(RegExp(r'\r?\n'))) {
     final line = rawLine.trim();
     if (line.isEmpty) continue;
+    if (line.startsWith('#EXTM3U')) {
+      final attrs = _parseAttrs(line);
+      globalCatchup = (attrs['catchup'] ?? '').toLowerCase();
+      globalCatchupSource = attrs['catchup-source'] ?? '';
+      globalCatchupDays = _parseDays(attrs['catchup-days']);
+      if (globalCatchupDays == 0) {
+        globalCatchupDays = _parseDays(attrs['tvg-rec']);
+      }
+      continue;
+    }
     if (line.startsWith('#EXTINF')) {
-      final comma = line.indexOf(',');
+      final comma = _commaOutsideQuotes(line);
+      resetPending();
       pendingName =
           comma >= 0 ? line.substring(comma + 1).trim() : '';
-      pendingGroup = '';
-      pendingLogo = '';
-      pendingHeaders = <String, String>{};
-      final attrs = comma >= 0 ? line.substring(0, comma) : line;
-      for (final match in _attrPattern.allMatches(attrs)) {
-        final k = match.group(1)!.toLowerCase();
-        final v = match.group(2)!.trim();
-        if (k == 'group-title') pendingGroup = v;
-        if (k == 'tvg-logo') pendingLogo = v;
-        if (k == 'tvg-name' && (pendingName ?? '').isEmpty) {
-          pendingName = v;
-        }
+      final attrs =
+          _parseAttrs(comma >= 0 ? line.substring(0, comma) : line);
+      pendingGroup = attrs['group-title'] ?? '';
+      pendingLogo = attrs['tvg-logo'] ?? '';
+      pendingTvgId = attrs['tvg-id'] ?? '';
+      if ((pendingName ?? '').isEmpty) {
+        pendingName = attrs['tvg-name'] ?? '';
+      }
+      pendingCatchup = (attrs['catchup'] ?? '').toLowerCase();
+      pendingCatchupSource = attrs['catchup-source'] ?? '';
+      pendingCatchupDays = _parseDays(attrs['catchup-days']);
+      if (pendingCatchupDays == 0) {
+        pendingCatchupDays = _parseDays(attrs['tvg-rec']);
       }
       continue;
     }
@@ -498,7 +723,7 @@ List<LiveChannel> _parseM3u(String text) {
     // 仍收录（列表里真实存在，不编造频道名）。
     final (url, suffixHeaders) = _splitUrlHeaderSuffix(line);
     if (!_isPlayableUrl(url)) {
-      pendingName = null;
+      resetPending();
       continue;
     }
     final name = (pendingName ?? '').isNotEmpty
@@ -510,11 +735,15 @@ List<LiveChannel> _parseM3u(String text) {
       group: pendingGroup,
       logo: pendingLogo,
       headers: <String, String>{...pendingHeaders, ...suffixHeaders},
+      tvgId: pendingTvgId,
+      catchup: pendingCatchup.isNotEmpty ? pendingCatchup : globalCatchup,
+      catchupSource: pendingCatchupSource.isNotEmpty
+          ? pendingCatchupSource
+          : globalCatchupSource,
+      catchupDays:
+          pendingCatchupDays > 0 ? pendingCatchupDays : globalCatchupDays,
     ));
-    pendingName = null;
-    pendingGroup = '';
-    pendingLogo = '';
-    pendingHeaders = <String, String>{};
+    resetPending();
   }
   return channels;
 }

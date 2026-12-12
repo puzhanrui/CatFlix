@@ -81,15 +81,17 @@ class Site {
   /// 直播命中任一：type 原文含 live；api 是 m3u/txt 频道列表
   /// 地址（与 live_source.isLiveListUrl 同口径，此处内联判定
   /// 避免模型层互相 import）；站名（去「X」角标后）含「直播」
-  /// 或「轮播」；key 含独立 live 词元。注意「立播」类站名不含
-  /// 「直播」二字，不误判；「「直」多多」的直是直连角标，
-  /// displayName 已剥角标，不误判。
+  /// 或「轮播」；key 含独立 live 词元。判定看剥前缀后的
+  /// [coreName]：注意「立播」类站名不含「直播」二字，不误判；
+  /// 「直」多多的直是直连角标，核心名不含直播，不误判；
+  /// 「直」直播核心名含直播，正确判直播站。显示仍用
+  /// [fullName] 保留前缀，两者互不干扰。
   ///
   /// 音乐命中任一：type 原文含 music；站名含 music（不分大小
   /// 写）或「音乐」；key 含独立 music 词元。只认 music/音乐，
   /// 不认 apple——站名「苹果」是普通点播站，不误判。
   SiteKind get kind {
-    final name = displayName.trim();
+    final name = coreName.trim();
     if (name.contains('配置')) return SiteKind.vod;
     final typeLower = typeText.trim().toLowerCase();
     final nameLower = name.toLowerCase();
@@ -147,16 +149,37 @@ class Site {
       (code >= 0x61 && code <= 0x7a) || (code >= 0x41 && code <= 0x5a);
 
   /// VIP/聚合前缀角标（PRD S04）：从 name 中解析「直/盘/采/荐」前缀。
-  /// 例：「「盘」多多」-> categoryPrefix="盘", displayName="多多"。
+  /// 例：「「盘」多多」-> categoryPrefix="盘", coreName="多多"。
+  /// 前缀只是源自带的分类标记（直=直连、盘=网盘、采=采集、
+  /// 荐=推荐、设=配置、推=推送），本身不决定 [kind]：如
+  /// 「直」豆哔是普通点播站、「直」直播靠核心名含「直播」
+  /// 才判直播站。
   String get categoryPrefix {
-    final m = RegExp(r'^「([^」]{1,2})」').firstMatch(name);
+    final m = RegExp(r'^「([^」]{1,2})」').firstMatch(name.trim());
     return m?.group(1) ?? '';
   }
 
-  String get displayName {
-    final m = RegExp(r'^「[^」]{1,2}」\s*').firstMatch(name);
-    return m == null ? name : name.substring(m.end);
+  /// R77：显示名 = 源自带全名原样（仅去首尾空白），保留
+  /// 「荐/设/盘/直/采/推」等前缀角标。biecuile 平台表/
+  /// 站点下拉/直播标题均原样保留前缀（帧实证：「盘」TG搜²、
+  /// 「直」直播、Apple Music），旧版各显示层用 [displayName]
+  /// 把前缀剥掉，与源清单对不上。凡给人看的站名一律用本
+  /// getter；key/api 不受影响。
+  String get fullName => name.trim();
+
+  /// R77：核心名 = 剥掉「X」前缀角标后的站名，只供判定/
+  /// 匹配用（[kind]、配置站判定、「豆瓣|首页」等值匹配），
+  /// 不得直接拿去显示（会丢源自带前缀，见 [fullName]）。
+  String get coreName {
+    final trimmed = name.trim();
+    final m = RegExp(r'^「[^」]{1,2}」\s*').firstMatch(trimmed);
+    return m == null ? trimmed : trimmed.substring(m.end);
   }
+
+  /// 旧名，语义 = [coreName]（剥前缀）。保留只为既有判定
+  /// 代码（配置页 isConfigSite 等）不被迫改动；新显示代码
+  /// 禁用本 getter 显示站名，改用 [fullName]。
+  String get displayName => coreName;
 
   factory Site.fromJson(Map<String, dynamic> json) {
     return Site(
