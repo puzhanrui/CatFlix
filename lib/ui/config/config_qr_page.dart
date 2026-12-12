@@ -1635,8 +1635,9 @@ class _SourceDiscovery {
     for (final entry in texts) {
       final text = entry.text.replaceAll(r'\/', '/');
       // /website/<模块>/ 段清单（见过的模块全记，不只 hits）。
-      for (final m in RegExp(r"/website/([A-Za-z][A-Za-z0-9_-]*)(?=[/\s\"'#?])")
-          .allMatches(text)) {
+      for (final m
+          in RegExp(r'''/website/([A-Za-z][A-Za-z0-9_-]*)(?=[/\s"'#?])''')
+              .allMatches(text)) {
         final module = m.group(1)!.toLowerCase();
         moduleCounts[module] = (moduleCounts[module] ?? 0) + 1;
       }
