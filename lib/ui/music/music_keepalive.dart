@@ -136,6 +136,18 @@ class MusicKeepAlive extends ChangeNotifier
   bool _appInBackground = false;
   Timer? _foregroundReleaseTimer;
 
+  /// R91：进后台时刻与后台专用恢复。R90 前台零介入后
+  /// 静音保活改到进后台才启动，启动瞬间可能打断网页
+  /// 音频（真机：切后台就暂停），且后台探针/自愈可能
+  /// 被系统节流。进后台后 1 秒、3 秒各探针检查一次，
+  /// 被打断暂停且非用户闩锁则立即恢复，单独计数
+  /// 最多 2 次，不占前台自愈上限。_bgEntryAt 同时让
+  /// 进后台头 5 秒的暂停只走本通道，不与前台自愈
+  /// 双重恢复。
+  DateTime? _bgEntryAt;
+  final List<Timer> _bgCheckTimers = <Timer>[];
+  int _bgResumeAttempts = 0;
+
   /// R90：ct 回跳（切歌/切音质重载）时刻与上次 ct，
   /// 自愈计数按新一轮重置、visible-ct 护栏判定用。
   int _lastCt = 0;
@@ -165,23 +177,51 @@ class MusicKeepAlive extends ChangeNotifier
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (_controller == null) return;
+    // R91：inactive 是切后台前兆（上滑回桌面/切 App 先
+    // 经过它），在此预启动静音保活，把会话激活/静音
+    // 启动的打断点提前到网页音频还被系统当作前台的
+    // 时刻；下拉通知中心/控制中心也会触发 inactive，
+    // 故只预启动静音、不写 NowPlaying，回 resumed 且
+    // 未真进后台时由下方既有 2 秒防抖 foregroundRelease
+    // 释放，误启误停不打断（原生已 mixWithOthers）。
+    // 用户已主动暂停时不预启动。
+    if (state == AppLifecycleState.inactive) {
+      if (_appInBackground || !_isPlaying || _userPaused) return;
+      _log('[stage=music-keepalive] bg-prestart');
+      unawaited(() async {
+        try {
+          await _nativeChannel.invokeMethod('start');
+        } catch (e) {
+          _log('[stage=music-keepalive] native-sync-failed $e');
+        }
+      }());
+      return;
+    }
     // R90：进后台才允许原生介入（静音保活+NowPlaying
-    // 用最近探针元数据写一次）；inactive 是控制中心等
-    // 瞬态，不算进后台，避免启停抖动打断网页音频。
+    // 用最近探针元数据写一次）；inactive 瞬态只预启动
+    // 静音（R91），NowPlaying 仍只在真进后台写。
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
       if (_appInBackground) return;
       _appInBackground = true;
+      _bgEntryAt = DateTime.now();
+      _bgResumeAttempts = 0;
       _foregroundReleaseTimer?.cancel();
       _foregroundReleaseTimer = null;
       _log('[stage=music-keepalive] app-background '
           'playing=$_isPlaying');
       _nativeSyncKey = '';
       _syncNative();
+      _scheduleBgChecks(_generation, _isPlaying && !_userPaused);
       return;
     }
     if (state != AppLifecycleState.resumed) return;
     _appInBackground = false;
+    _bgEntryAt = null;
+    for (final timer in _bgCheckTimers) {
+      timer.cancel();
+    }
+    _bgCheckTimers.clear();
     _log('[stage=music-keepalive] app-resumed '
         'needsReload=$_needsReload playing=$_isPlaying');
     if (_needsReload) {
@@ -264,6 +304,74 @@ class MusicKeepAlive extends ChangeNotifier
         _log('[stage=music-keepalive] native-sync-failed $e');
       }
     }());
+  }
+
+  /// R91：进后台后 1 秒、3 秒各探针检查一次。进后台
+  /// 时在播、检查时已暂停、且非用户主动暂停闩锁，
+  /// 判定为启动保活/系统打断，立即恢复播放（后台
+  /// 专用计数最多 2 次）。进后台时本就暂停（用户
+  /// 主动暂停）不恢复。探针在后台可能被节流，故
+  /// 检查前先主动探针一次拿最新状态。
+  void _scheduleBgChecks(int generation, bool wasPlaying) {
+    for (final timer in _bgCheckTimers) {
+      timer.cancel();
+    }
+    _bgCheckTimers.clear();
+    if (!wasPlaying) return;
+    for (final seconds in const <int>[1, 3]) {
+      _bgCheckTimers.add(Timer(Duration(seconds: seconds), () {
+        if (generation != _generation ||
+            _controller == null ||
+            !_appInBackground) {
+          return;
+        }
+        unawaited(() async {
+          await _pollMetadata();
+          if (generation != _generation ||
+              _controller == null ||
+              !_appInBackground ||
+              _isPlaying ||
+              _userPaused ||
+              _bgResumeAttempts >= 2) {
+            return;
+          }
+          _bgResumeAttempts++;
+          _log('[stage=music-keepalive] bg-resume '
+              'attempt=$_bgResumeAttempts');
+          await _runPlayAudio();
+          await _pollMetadata();
+        }());
+      }));
+    }
+  }
+
+  /// 对页面 audio 元素执行 play() 并捕获 Promise 结果
+  /// 写回 window.__cfPlayResult，下次探针带回记
+  /// auto-resume-result（R89）。前台自愈与后台恢复
+  /// 共用。
+  Future<void> _runPlayAudio() async {
+    final controller = _controller;
+    if (controller == null) return;
+    try {
+      await controller.runJavaScript('''
+(function(){
+  var a=document.querySelector('audio,video');
+  if(a&&a.paused&&!a.ended){
+    try{
+      var p=a.play();
+      if(p&&p.then){
+        p.then(function(){window.__cfPlayResult='ok';},
+               function(e){window.__cfPlayResult=(e&&e.name)||'error';});
+      }else{
+        window.__cfPlayResult='ok';
+      }
+    }catch(e){
+      window.__cfPlayResult=(e&&e.name)||'error';
+    }
+  }
+})()
+''');
+    } catch (_) {}
   }
 
   /// R87：开始显示加载层并挂 8 秒兜底清除（代次守卫，
@@ -484,6 +592,13 @@ class MusicKeepAlive extends ChangeNotifier
     _foregroundReleaseTimer?.cancel();
     _foregroundReleaseTimer = null;
     _appInBackground = false;
+    // R91：关会话清后台检查计时与计数。
+    for (final timer in _bgCheckTimers) {
+      timer.cancel();
+    }
+    _bgCheckTimers.clear();
+    _bgEntryAt = null;
+    _bgResumeAttempts = 0;
     _lastCt = 0;
     _lastCtJumpAt = null;
     _clearMetadata();
@@ -666,7 +781,40 @@ function cfFindNext(){
             _autoResumeAttempts = 0;
           }
         } else if (map['ended'] != true) {
-          _maybeAutoResume(generation, ct);
+          // R91：页面内主动暂停上闩。真机 R90 前台连播
+          // 正常，但用户在网页里点暂停后被自愈拉起
+          // （「点击暂停，歌曲暂停不了」）——探针读不到
+          // 页面内点按意图，只能从 audio 事件形态判：
+          // 页面可见、前台、readyState>=3（数据够播）、
+          // ct>3、src 未变、且 pause 前无紧邻的
+          // error/stalled/emptied/loadstart（切歌/切
+          // 音质重载通常伴随这些），判定为用户主动
+          // 暂停，与迷你条/锁屏 toggle 同闩，自愈禁止
+          // 直到观察到再次播放。visible-ct>10 护栏
+          // 保留作第二道（_maybeAutoResume 内）。
+          final rs = (map['rs'] as num?)?.toInt() ?? -1;
+          if (_visible &&
+              !_appInBackground &&
+              rs >= 3 &&
+              ct > 3 &&
+              !srcChanged &&
+              _isCleanPause(audioEvents)) {
+            _userPaused = true;
+            _autoResumeTimer?.cancel();
+            _autoResumeTimer = null;
+            _log('[stage=music-keepalive] user-pause-latch '
+                'reason=inpage ct=$ct rs=$rs');
+          }
+          // R91：进后台头 5 秒的暂停只走后台专用恢复
+          // （_scheduleBgChecks），不与前台自愈双重
+          // 恢复；之后后台自停仍走既有自愈。
+          final bgEntry = _bgEntryAt;
+          final inBgEntryWindow = _appInBackground &&
+              bgEntry != null &&
+              DateTime.now().difference(bgEntry).inSeconds < 5;
+          if (!inBgEntryWindow) {
+            _maybeAutoResume(generation, ct);
+          }
         }
       }
       final hadMeta = hasMetadata;
@@ -720,6 +868,27 @@ function cfFindNext(){
     return null;
   }
 
+  /// R91：探针事件序列（名@相对秒，逗号分隔）里最后
+  /// 一个 pause 是否为「干净暂停」：其前没有紧邻的
+  /// error/stalled/emptied/loadstart。切歌/切音质重载
+  /// 的 pause 通常伴随这些事件或 src 变化，不算用户
+  /// 主动暂停；无先兆的干净 pause 在页面可见时判为
+  /// 用户在网页内点的暂停。无 pause 事件返回 false。
+  bool _isCleanPause(String audioEvents) {
+    if (audioEvents.isEmpty) return false;
+    final names = audioEvents
+        .split(',')
+        .map((e) => e.split('@').first.trim())
+        .toList();
+    final pauseIndex = names.lastIndexOf('pause');
+    if (pauseIndex < 0) return false;
+    const bad = <String>{'error', 'stalled', 'emptied', 'loadstart'};
+    for (var i = 0; i < pauseIndex; i++) {
+      if (bad.contains(names[i])) return false;
+    }
+    return true;
+  }
+
   /// R88：自停自愈（判定口径见字段注释）。用户主动
   /// 暂停闩锁中、或 3 秒内刚有 toggle/遥控意图（遥控
   /// 经 togglePlay 转发，同样记时）、或连续已恢复
@@ -763,31 +932,8 @@ function cfFindNext(){
       _lastAutoResumeAt = DateTime.now();
       _log('[stage=music-keepalive] auto-resume '
           'attempt=$_autoResumeAttempts');
-      final controller = _controller;
-      if (controller == null) return;
       unawaited(() async {
-        try {
-          await controller.runJavaScript('''
-(function(){
-  var a=document.querySelector('audio,video');
-  if(a&&a.paused&&!a.ended){
-    // R89：捕获 play() Promise 结果写回 window，
-    // 下次探针带回记 auto-resume-result。
-    try{
-      var p=a.play();
-      if(p&&p.then){
-        p.then(function(){window.__cfPlayResult='ok';},
-               function(e){window.__cfPlayResult=(e&&e.name)||'error';});
-      }else{
-        window.__cfPlayResult='ok';
-      }
-    }catch(e){
-      window.__cfPlayResult=(e&&e.name)||'error';
-    }
-  }
-})()
-''');
-        } catch (_) {}
+        await _runPlayAudio();
         await _pollMetadata();
       }());
     });

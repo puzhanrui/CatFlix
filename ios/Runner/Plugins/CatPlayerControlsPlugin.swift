@@ -166,10 +166,17 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         // R88：会话只在首次（或中断后）激活；之后切歌/
         // 元数据同步绝不重复 setCategory/setActive，避免
         // 打断 WKWebView 网页音频（自停主嫌疑）。
+        // R91：加 .mixWithOthers——静音保活与网页音频
+        // 混音共存，进后台启动静音那一刻不打断网页
+        // 正在播的声音（R90 前台零介入后启动点移到
+        // 进后台瞬间，真机表现为切后台就暂停）。
+        // 视频后台播放的 setBackgroundPlayback 不改，
+        // 避免其它 App 声音与视频重叠。
         if !sessionActivated {
             let session = AVAudioSession.sharedInstance()
             do {
-                try session.setCategory(.playback, mode: .default)
+                try session.setCategory(.playback, mode: .default,
+                                        options: [.mixWithOthers])
                 try session.setActive(true)
                 sessionActivated = true
             } catch {
