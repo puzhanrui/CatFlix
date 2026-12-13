@@ -66,7 +66,7 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R81';
+const String kDiagVersion = 'v64-R83';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -486,40 +486,101 @@ class _HomePageState extends State<HomePage> {
   /// 轮播关时单独成行保留。
   Widget _pillRow(bool isTmdb) {
     final sourceName = widget.store.activeSourceName;
-    return Row(
-      children: [
-        // R81：左胶囊（源名可很长，如 ysp-live-v20261203）必须
-        // 可收缩省略，否则把 TMDB/直播胶囊顶出屏外。Flexible
-        // 给它有界宽度，右两枚胶囊保持固有宽度完整可见。
-        Flexible(
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: _homeSourcePill(
-              label: sourceName.isNotEmpty ? sourceName : '豆儿',
-              icon: _doubanPillIcon(),
-              shrinkable: true,
-              onTap: () => _showSourceSheet(context),
-            ),
+    final leftLabel = sourceName.isNotEmpty ? sourceName : '豆儿';
+    final midLabel = isTmdb ? 'TMDB' : '豆瓣|首页';
+    final showLive = LiveRegistry.instance.showLivePill;
+    // R82：TMDB 胶囊默认屏幕水平居中（本行左右各内缩 16pt，
+    // 行内中心即屏幕中心）；左源名长时 TMDB 向右移让位，上限
+    // 卡在直播胶囊左缘-间距（无直播时卡在右缘），直播永远
+    // 完整可见；左胶囊仍可收缩省略（R81 行为保留）。三枚
+    // 胶囊宽度用与渲染同字号/字重/textScaler 的 TextPainter
+    // 实测后算术定位，不靠 Row 挤压猜位置。
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final rowWidth = constraints.maxWidth;
+        final scaler = MediaQuery.textScalerOf(context);
+        const gap = 8.0;
+        // 胶囊固有宽 = 边框 2 + 左右 padding 24 + 图标 + 间距 8
+        // + 文字宽（见 _homeSourcePill）；+1 防亚像素提前省略。
+        final leftNatural = 2 + 24 + 24 + 8 +
+            _measurePillText(leftLabel, 16, scaler) + 1;
+        final midWidth = 2 + 24 + (isTmdb ? 18 : 24) + 8 +
+            _measurePillText(midLabel, 16, scaler) + 1;
+        // 直播 pill：边框 1.6 + padding 24 + 图标 18 + 间距 6
+        // + 文字宽（见 _livePill/_pill/GlassSurface）。
+        final liveWidth = showLive
+            ? 1.6 + 24 + 18 + 6 + _measurePillText('直播', 15, scaler) + 1
+            : 0.0;
+        // TMDB 右缘上限：有直播时直播左缘-间距，无直播时行右缘。
+        final midMaxRight =
+            showLive ? rowWidth - liveWidth - gap : rowWidth;
+        final midLeftMax = midMaxRight - midWidth;
+        // 理想居中 vs 左胶囊自然宽+间距，取大者右移，再钳上限。
+        final midLeftIdeal = rowWidth / 2 - midWidth / 2;
+        final midLeft = (midLeftIdeal > leftNatural + gap
+                ? midLeftIdeal
+                : leftNatural + gap)
+            .clamp(0.0, midLeftMax > 0 ? midLeftMax : 0.0)
+            .toDouble();
+        final leftWidth =
+            (leftNatural < midLeft - gap ? leftNatural : midLeft - gap)
+                .clamp(0.0, rowWidth)
+                .toDouble();
+        return SizedBox(
+          height: 36,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Positioned(
+                left: 0,
+                width: leftWidth,
+                child: _homeSourcePill(
+                  label: leftLabel,
+                  icon: _doubanPillIcon(),
+                  shrinkable: true,
+                  onTap: () => _showSourceSheet(context),
+                ),
+              ),
+              Positioned(
+                left: midLeft,
+                child: _homeSourcePill(
+                  label: midLabel,
+                  icon: isTmdb
+                      ? const Icon(Icons.layers,
+                          color: Colors.white, size: 18)
+                      : _doubanPillIcon(),
+                  onTap: () => _showPlatformSheet(context),
+                ),
+              ),
+              // R54：当前源含直播时才出现直播入口（无直播不画
+              // 假入口）；R55 showLivePill 含构成缓存保底。
+              // 贴右缘定位，TMDB 右移上限已为它留位，永不挤出。
+              if (showLive)
+                Positioned(
+                  right: 0,
+                  child: _livePill(),
+                ),
+            ],
           ),
-        ),
-        const SizedBox(width: 8),
-        _homeSourcePill(
-          label: isTmdb ? 'TMDB' : '豆瓣|首页',
-          icon: isTmdb
-              ? const Icon(Icons.layers, color: Colors.white, size: 18)
-              : _doubanPillIcon(),
-          onTap: () => _showPlatformSheet(context),
-        ),
-        // R54：当前源含直播时才出现直播入口（无直播不画假入口）；
-        // 构成随换源/冷启动恢复由 LiveRegistry 同步。
-        // R55：showLivePill 含构成缓存保底——sources 暂时为空
-        // 但上次构成已知含直播时也显示，点进直播页重新拉取。
-        if (LiveRegistry.instance.showLivePill) ...[
-          const SizedBox(width: 8),
-          _livePill(),
-        ],
-      ],
+        );
+      },
     );
+  }
+
+  /// R82：按胶囊文字实际样式（字号/粗体/全局 textScaler）
+  /// 实测文字宽，供 _pillRow 算术定位；与 Text 渲染同引擎
+  /// 同参数，误差在亚像素级（调用方另加 1pt 余量）。
+  double _measurePillText(String text, double fontSize, TextScaler scaler) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(fontSize: fontSize, fontWeight: FontWeight.bold),
+      ),
+      textDirection: TextDirection.ltr,
+      textScaler: scaler,
+      maxLines: 1,
+    )..layout();
+    return painter.width;
   }
 
   /// R69：首页胶囊（左：当前源；右：首页平台，共用）：高 36pt、
