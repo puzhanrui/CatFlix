@@ -456,13 +456,23 @@ class BackupService {
       final currentActive = prefs.getString('subscriptions.activeId') ?? '';
       final backupActive = (map['activeResourceId'] ?? '').toString();
       if (currentActive.isEmpty && existing.isNotEmpty) {
-        final hasBackupActive =
-            existing.any((e) => (e['id'] ?? '').toString() == backupActive);
+        // R85：网页音乐永不成为当前源——备份 active 指向
+        // 音乐条目时回退首个非音乐条目；旧备份无 music
+        // 类型时行为与原来一致。
+        bool isMusicItem(Map<String, dynamic> e) =>
+            (e['kind'] ?? '').toString() == 'music';
+        final hasBackupActive = existing.any((e) =>
+            (e['id'] ?? '').toString() == backupActive && !isMusicItem(e));
+        var fallbackId = '';
+        for (final e in existing) {
+          if (!isMusicItem(e)) {
+            fallbackId = (e['id'] ?? '').toString();
+            break;
+          }
+        }
         await prefs.setString(
           'subscriptions.activeId',
-          hasBackupActive
-              ? backupActive
-              : (existing.first['id'] ?? '').toString(),
+          hasBackupActive ? backupActive : fallbackId,
         );
       }
     }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import '../../widgets/theme.dart';
 import '../detail/video_detail_page.dart';
 import '../home/home_page.dart';
 import '../music/music_keepalive.dart';
+import '../music/music_resources.dart';
 import '../my/my_page.dart';
 import '../search/search_page.dart';
 import '../../core/models/video_item.dart';
@@ -98,21 +100,17 @@ class _MainShellState extends State<MainShell> {
     return idx < 0 ? 0 : idx;
   }
 
-  /// R81：网页保活（Apple Music 等 type=7 站）切源处理——
-  /// 停并销毁。旧源服务/动态端口随换源失效，相对 homeUrl
-  /// 指向旧源，留着迷你条只会误导；切回原源从平台表重新
-  /// 点开。判定只在新旧源 id 都非空且不同时触发：冷启动
-  /// 恢复/删除回退的瞬时空 id 不误杀，打开时源 id 为空的
-  /// 会话不参与判定（见 MusicKeepAlive.open 注释）。
+  /// R85：换猫源不再停音乐（删 R81 切源销毁）——网页音乐
+  /// 已独立成资源，保活页与当前猫源解耦。Store 变化时顺带
+  /// 把当前源 type=7 外部 https 网页站自动登记为独立音乐
+  /// 资源（URL 去重，见 MusicResources.registerFromSites）：
+  /// 换源/冷启动恢复后站点清单一到就登记，资源页与平台表
+  /// 监听 revision 刷新。登记是异步只读扫描+判重，无候选
+  /// 直接返回，不阻塞换源。
   void _onStoreChangedForKeepAlive() {
-    final keepAlive = MusicKeepAlive.instance;
-    final activeId = widget.store.activeSourceId;
-    if (keepAlive.hasSession &&
-        keepAlive.sourceId.isNotEmpty &&
-        activeId.isNotEmpty &&
-        keepAlive.sourceId != activeId) {
-      keepAlive.stop(reason: 'source-switch');
-    }
+    final sites = widget.store.sites;
+    if (sites.isEmpty) return;
+    unawaited(MusicResources.registerFromSites(sites));
   }
 
   @override

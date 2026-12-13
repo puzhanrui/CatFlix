@@ -6,6 +6,7 @@ import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
 import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
+import '../music/music_resources.dart';
 import '../subscribe/source_swapper.dart';
 
 /// 首页源胶囊点开的「切换资源」底部弹层（R35修正）。
@@ -149,6 +150,13 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
   Future<void> _startSwap(SubscriptionEntry entry) async {
     final subs = _subscriptions;
     if (subs == null) return;
+    // R85：网页音乐独立资源点行 = 关弹层打开保活音乐页，
+    // 不换猫源。
+    if (entry.isMusic) {
+      Navigator.pop(context);
+      MusicResources.openEntry(entry);
+      return;
+    }
     // R57：当前源已是该 HTML 网页时点行 = 关弹层回媒体页
     // 看网页（本弹层也从 HTML 工具条打开）；普通当前源行
     // 仍不做事。R81：有排队请求时点当前源 = 取消排队保持现状
@@ -383,6 +391,8 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
         return '直播';
       case SubscriptionKind.html:
         return 'HTML';
+      case SubscriptionKind.music:
+        return '音乐';
     }
   }
 
@@ -403,6 +413,8 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
         return '${prefix}直播列表';
       case SubscriptionKind.html:
         return '${prefix}HTML 网页';
+      case SubscriptionKind.music:
+        return '${prefix}网页音乐 · 独立切换';
     }
   }
 
@@ -468,8 +480,12 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
   /// 语义）；当前源行仅在有换源进行/排队时可点（取消排队或
   /// 明示不可取消），空闲时仍禁用；当前 HTML 行照常可点回网页。
   Widget _buildRow(SubscriptionEntry entry, SubscriptionManager subs) {
-    final active = _isRuntimeActive(entry);
-    final notActivated = _isPersistedNotActive(entry, subs);
+    // R85：音乐资源无当前/未激活态，保活中另行标识。
+    final active = !entry.isMusic && _isRuntimeActive(entry);
+    final notActivated =
+        !entry.isMusic && _isPersistedNotActive(entry, subs);
+    final musicPlaying =
+        entry.isMusic && MusicResources.isPlayingEntry(entry);
     final swappingThis = _swappingId == entry.id;
     final queuedThis = _queuedId == entry.id;
     return Material(
@@ -492,13 +508,20 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
                   color: AppTheme.darkChip,
                   borderRadius: BorderRadius.circular(12),
                 ),
-                // R57：HTML 行青色地球，其余胶片图标不变。
+                // R57：HTML 行青色地球；R85 音乐行粉色音符；
+                // 其余胶片图标不变。
                 child: Icon(
-                  entry.isHtml ? Icons.language : Icons.movie,
+                  entry.isMusic
+                      ? Icons.music_note
+                      : entry.isHtml
+                          ? Icons.language
+                          : Icons.movie,
                   size: 24,
-                  color: entry.isHtml
-                      ? const Color(0xFF14B8A6)
-                      : Colors.white,
+                  color: entry.isMusic
+                      ? AppTheme.pink
+                      : entry.isHtml
+                          ? const Color(0xFF14B8A6)
+                          : Colors.white,
                 ),
               ),
               const SizedBox(width: 12),
@@ -521,12 +544,17 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
                           ? (SourceSwapper.runningStageLabel ?? '切换中…')
                           : queuedThis
                               ? '排队中 · 点按取消'
-                              : (notActivated
-                                  ? '未激活 · 点按重新激活'
-                                  : _subLine(entry)),
+                              : musicPlaying
+                                  ? '保活中 · 点按回到页面'
+                                  : (notActivated
+                                      ? '未激活 · 点按重新激活'
+                                      : _subLine(entry)),
                       style: TextStyle(
                           fontSize: 13,
-                          color: (swappingThis || queuedThis || notActivated)
+                          color: (swappingThis ||
+                                  queuedThis ||
+                                  notActivated ||
+                                  musicPlaying)
                               ? AppTheme.pink
                               : Colors.grey),
                       maxLines: 1,

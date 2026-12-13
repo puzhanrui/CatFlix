@@ -18,6 +18,8 @@ import '../../data/subscription_manager.dart';
 import 'add_html_source_sheet.dart';
 import 'source_swapper.dart';
 import '../../engine/python_service_source.dart';
+import '../music/music_keepalive.dart';
+import '../music/music_resources.dart';
 import '../../engine/runtime.dart';
 import '../../widgets/theme.dart';
 import 'subscription_page.dart';
@@ -122,9 +124,19 @@ class _SourcesPageState extends State<SourcesPage> {
     _store?.addListener(_onStoreChanged);
     // R81：换源状态（进入/阶段/排队/取消/完成）变化时重画卡内进度。
     SourceSwapper.swapStateRevision.addListener(_onSwapStateChanged);
+    // R85：音乐保活状态（卡片「保活中」标识）与自动登记
+    // （新音乐资源出现）变化时刷新。
+    MusicKeepAlive.instance.addListener(_onMusicChanged);
+    MusicResources.revision.addListener(_onMusicResourcesChanged);
     SharedPreferences.getInstance().then((prefs) {
       if (!mounted) return;
       setState(() => _subscriptions = SubscriptionManager(prefs));
+      // R85：进资源页也扫一遍当前源站点自动登记音乐资源
+      // （与 MainShell 的 Store 监听同一入口，URL 去重）。
+      final sites = _store?.sites ?? const <Site>[];
+      if (sites.isNotEmpty) {
+        unawaited(MusicResources.registerFromSites(sites));
+      }
       // R31：条目就绪后自动测速一次（biecuile 卡片带延迟值），
       // 并发后台进行，不阻塞页面。
       _maybeAutoProbe();
@@ -135,6 +147,8 @@ class _SourcesPageState extends State<SourcesPage> {
   void dispose() {
     _store?.removeListener(_onStoreChanged);
     SourceSwapper.swapStateRevision.removeListener(_onSwapStateChanged);
+    MusicKeepAlive.instance.removeListener(_onMusicChanged);
+    MusicResources.revision.removeListener(_onMusicResourcesChanged);
     _searchController.dispose();
     super.dispose();
   }
@@ -146,6 +160,32 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 换源成功 → sourceChanged → Store.setSites/notifyListeners → 总览刷新。
   void _onStoreChanged() {
     if (mounted) setState(() {});
+    // R85：自动登记可能刚加了音乐资源（MainShell 监听同一
+    // Store 事件异步登记），重读持久化条目同步本页实例。
+    unawaited(_reloadEntries());
+  }
+
+  void _onMusicChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _onMusicResourcesChanged() {
+    unawaited(_reloadEntries());
+  }
+
+  /// R85：重读持久化订阅条目（自动登记/其它页增删后同步
+  /// 本页 manager 实例）。签名相同不换实例，避免无谓重建
+  /// 与测速回填竞态。
+  Future<void> _reloadEntries() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    final fresh = SubscriptionManager(prefs);
+    String sig(List<SubscriptionEntry> list) =>
+        list.map((e) => '${e.id}|${e.name}|${e.address}|${e.kind}').join(';');
+    if (_subscriptions == null ||
+        sig(fresh.entries) != sig(_subscriptions!.entries)) {
+      setState(() => _subscriptions = fresh);
+    }
   }
 
   /// R46：打开添加表单 sheet（地址 / 粘贴两种模式，见
@@ -191,6 +231,12 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 失败回滚靠它。
   Future<bool> _startSwap(SubscriptionEntry entry,
       {bool force = false, bool switchToMedia = true}) async {
+    // R85：网页音乐独立资源点按 = 打开保活音乐页，不换源、
+    // 不动当前猫源（卡片/菜单共用本入口）。
+    if (entry.isMusic) {
+      MusicResources.openEntry(entry);
+      return true;
+    }
     // R41：点当前源卡片不做事（与卡片「当前使用」标记同一真相源
     // Store.activeSourceId；旧版会重跑一次完整换源，白白转圈下载）。
     // R57 例外：当前源是 HTML 时点卡 = 回媒体页看网页整页，
@@ -275,6 +321,8 @@ class _SourcesPageState extends State<SourcesPage> {
         return d.liveUrl ?? entry.address;
       case SubscriptionKind.html:
         return d.htmlUrl ?? entry.address;
+      case SubscriptionKind.music:
+        return entry.address;
     }
   }
 
@@ -410,6 +458,30 @@ class _SourcesPageState extends State<SourcesPage> {
                         unawaited(_openAddHtml());
                       },
                     ),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 68),
+                      child: Divider(
+                        height: 0.5,
+                        thickness: 0.5,
+                        color: dark
+                            ? Colors.white.withValues(alpha: 0.08)
+                            : Colors.black.withValues(alpha: 0.06),
+                      ),
+                    ),
+                    // R85：网页音乐独立资源（与猫源同列、独立
+                    // 切换，换猫源不停播）。猫源里的 Apple
+                    // Music 等外部网页站会自动登记到资源页，
+                    // 这里是手动添加入口。
+                    _buildAddRow(
+                      icon: Icons.music_note,
+                      color: AppTheme.pink,
+                      title: '网页音乐',
+                      subtitle: '填音乐网页地址：独立资源，点卡片打开，换源不停播',
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        unawaited(_openAddMusic());
+                      },
+                    ),
                   ],
                 ),
               ),
@@ -472,6 +544,114 @@ class _SourcesPageState extends State<SourcesPage> {
       _searchController.clear();
     });
     showAppToast(context, '已添加「${added.name}」，点卡片即可打开网页');
+    unawaited(_probeLatency(added));
+  }
+
+  /// R85：手动添加网页音乐资源（名称可空、网址必填）。
+  /// 同址已存在时明示不重复加；成功清筛选、测速、提示
+  /// 点卡片打开（不换源）。
+  Future<void> _openAddMusic() async {
+    final manager = _subscriptions;
+    if (manager == null) return;
+    final nameController = TextEditingController();
+    final addressController = TextEditingController();
+    final added = await showDialog<SubscriptionEntry>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+            ? Colors.black.withValues(alpha: 0.85)
+            : null,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(
+              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+        ),
+        title: const Text('添加网页音乐'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                '填音乐页的网址，不是猫源地址。豆儿等源自带的音乐'
+                '打开一次平台表后会自动出现在这里，不用手动添加。',
+                style: TextStyle(fontSize: 13, color: Colors.grey),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: nameController,
+                decoration: const InputDecoration(
+                  labelText: '名称（可空）',
+                  hintText: '如 Apple Music',
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: addressController,
+                keyboardType: TextInputType.url,
+                autocorrect: false,
+                enableSuggestions: false,
+                maxLines: 3,
+                minLines: 1,
+                decoration: const InputDecoration(
+                  labelText: '网址',
+                  hintText: 'https://... 音乐网页地址',
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          TextButton(
+            onPressed: () {
+              var url = addressController.text.trim();
+              if (url.isEmpty) {
+                showAppToast(ctx, '请输入音乐网页地址', isError: true);
+                return;
+              }
+              if (!url.contains('://')) url = 'https://$url';
+              final uri = Uri.tryParse(url);
+              if (uri == null ||
+                  (uri.scheme != 'http' && uri.scheme != 'https') ||
+                  uri.host.isEmpty) {
+                showAppToast(ctx, '地址格式不对，应为 http(s):// 开头的完整网址',
+                    isError: true);
+                return;
+              }
+              final ok = manager.addEntry(
+                name: nameController.text.trim().isEmpty
+                    ? null
+                    : nameController.text.trim(),
+                address: url,
+                kind: SubscriptionKind.music,
+              );
+              if (!ok) {
+                showAppToast(ctx, '该地址已存在，不用重复添加', isError: true);
+                return;
+              }
+              AppLogger.instance.info(
+                '[stage=music-resource-add] host=${uri.host}',
+                screen: '资源',
+                operation: 'music-resource',
+              );
+              final entry =
+                  manager.entries.where((e) => e.address == url).toList();
+              Navigator.pop(ctx, entry.isEmpty ? null : entry.first);
+            },
+            child: const Text('添加'),
+          ),
+        ],
+      ),
+    );
+    if (added == null || !mounted) return;
+    setState(() {
+      _typeFilter = null;
+      _nameQuery = '';
+      _searchController.clear();
+    });
+    showAppToast(context, '已添加「${added.name}」，点卡片即可打开音乐');
     unawaited(_probeLatency(added));
   }
 
@@ -731,7 +911,9 @@ class _SourcesPageState extends State<SourcesPage> {
       ),
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx, pos.dy),
       items: [
-        const PopupMenuItem(value: 'use', child: Text('使用 / 换源')),
+        PopupMenuItem(
+            value: 'use',
+            child: Text(entry.isMusic ? '打开音乐' : '使用 / 换源')),
         // R47：本地源无测速；复制的是本地文件路径而非合成地址。
         if (!entry.isLocal)
           const PopupMenuItem(value: 'probe', child: Text('测速')),
@@ -820,6 +1002,10 @@ class _SourcesPageState extends State<SourcesPage> {
             onPressed: () {
               final wasActiveHtml =
                   entry.isHtml && entry.id == _store?.activeSourceId;
+              // R85：删掉正在播的音乐资源才停保活（换源不停）。
+              if (entry.isMusic && MusicResources.isPlayingEntry(entry)) {
+                MusicKeepAlive.instance.stop(reason: 'resource-deleted');
+              }
               // R81：排队中的条目被删，先取消其排队请求。
               SourceSwapper.cancelQueuedSwap(entry.id, reason: 'deleted');
               _subscriptions?.deleteEntry(entry.id);
@@ -961,6 +1147,15 @@ class _SourcesPageState extends State<SourcesPage> {
             classified == SubscriptionKind.js ||
             classified == SubscriptionKind.live) {
           return 'HTML 源地址不应是脚本/直播文件地址';
+        }
+        break;
+      case SubscriptionKind.music:
+        // R85：网页音乐同 HTML 口径，只拦脚本/直播文件。
+        if (classified == SubscriptionKind.py ||
+            classified == SubscriptionKind.md5 ||
+            classified == SubscriptionKind.js ||
+            classified == SubscriptionKind.live) {
+          return '网页音乐地址不应是脚本/直播文件地址';
         }
         break;
     }
@@ -1342,6 +1537,8 @@ class _SourcesPageState extends State<SourcesPage> {
         return '直播';
       case SubscriptionKind.html:
         return 'HTML';
+      case SubscriptionKind.music:
+        return '音乐';
     }
   }
 
@@ -1796,8 +1993,10 @@ class _SourcesPageState extends State<SourcesPage> {
     // 唐三、豆儿卡还挂「当前使用」就是这个滞后。Store 为空时回退
     // 到 subs.activeId。
     final storeActiveId = _store?.activeSourceId ?? '';
-    final active =
+    // R85：音乐资源永不「当前使用」，保活中另行标识。
+    final active = !entry.isMusic &&
         entry.id == (storeActiveId.isNotEmpty ? storeActiveId : subs.activeId);
+    final musicPlaying = entry.isMusic && MusicResources.isPlayingEntry(entry);
     // R57：卡片类型走 effectiveKind（显式 kind 优先）。
     final kind = entry.effectiveKind;
     final swappingThis = _swappingId == entry.id;
@@ -1888,10 +2087,12 @@ class _SourcesPageState extends State<SourcesPage> {
                     ? (SourceSwapper.runningStageLabel ?? '切换中…')
                     : queuedThis
                         ? '排队中 · 点按取消'
-                        : (active ? '当前使用' : _subLine(entry, kind)),
+                        : musicPlaying
+                            ? '保活中 · 点按回到页面'
+                            : (active ? '当前使用' : _subLine(entry, kind)),
                 style: TextStyle(
                   fontSize: 11,
-                  color: queuedThis
+                  color: (queuedThis || musicPlaying)
                       ? AppTheme.pink
                       : (active ? Colors.blue : Colors.grey),
                 ),
@@ -1912,7 +2113,22 @@ class _SourcesPageState extends State<SourcesPage> {
                 ],
               ),
               const Spacer(),
-              Row(
+              if (entry.isMusic)
+                Row(
+                  children: [
+                    Icon(Icons.music_note,
+                        size: 14,
+                        color: musicPlaying ? AppTheme.pink : Colors.grey),
+                    const SizedBox(width: 4),
+                    Text(musicPlaying ? '保活中' : '点按打开',
+                        style: TextStyle(
+                            fontSize: 12,
+                            color:
+                                musicPlaying ? AppTheme.pink : Colors.grey)),
+                  ],
+                )
+              else
+                Row(
                 children: [
                   const Icon(Icons.layers_outlined, size: 14, color: Colors.grey),
                   const SizedBox(width: 4),
@@ -1956,6 +2172,10 @@ class _SourcesPageState extends State<SourcesPage> {
         // R57：青色地球，与添加行同图标同色。
         icon = Icons.language;
         break;
+      case SubscriptionKind.music:
+        // R85：粉色音符，与添加行/平台表同图标同色。
+        icon = Icons.music_note;
+        break;
     }
     return Container(
       // R33：真机截图类型图标约 35pt（x 95→201px，y 567→673px @3x），
@@ -1970,7 +2190,9 @@ class _SourcesPageState extends State<SourcesPage> {
           size: 22,
           color: kind == SubscriptionKind.html
               ? const Color(0xFF14B8A6)
-              : Colors.grey.shade300),
+              : kind == SubscriptionKind.music
+                  ? AppTheme.pink
+                  : Colors.grey.shade300),
     );
   }
 

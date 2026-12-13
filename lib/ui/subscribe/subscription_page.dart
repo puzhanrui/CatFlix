@@ -238,6 +238,8 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
         return '已识别为直播列表（m3u/txt）';
       case SubscriptionKind.html:
         return '已识别为 HTML 网页源';
+      case SubscriptionKind.music:
+        return '已识别为网页音乐';
     }
   }
 

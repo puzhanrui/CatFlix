@@ -82,6 +82,9 @@ class SubscriptionEntry {
 
   bool get isHtml => effectiveKind == SubscriptionKind.html;
 
+  /// R85：网页音乐独立资源（与猫源同列、永不成为当前源）。
+  bool get isMusic => effectiveKind == SubscriptionKind.music;
+
   SubscriptionEntry({
     String? id,
     required this.name,
@@ -163,7 +166,9 @@ class SubscriptionEntry {
 /// R57 新增 html：网页整页作首页 + window.fm 桥（见
 /// html_home_page.dart）；.html/.htm 地址可由 classify 判，
 /// 无后缀的普通网页 URL 靠条目显式 kind 区分。
-enum SubscriptionKind { md5, js, json, py, live, html }
+/// R85 新增 music：网页音乐独立资源（显式 kind 登记，classify
+/// 永不返回——普通 https 网页地址与 JSON/HTML 同形不猜）。
+enum SubscriptionKind { md5, js, json, py, live, html, music }
 
 class SubscriptionDescriptor {
   final SubscriptionKind kind;
@@ -180,6 +185,9 @@ class SubscriptionDescriptor {
   /// R57：HTML 网页地址（.html/.htm 直链）。
   final String? htmlUrl;
 
+  /// R85：网页音乐地址（仅显式 kind 条目，classify 不产生）。
+  final String? musicUrl;
+
   const SubscriptionDescriptor({
     required this.kind,
     this.md5Url,
@@ -188,6 +196,7 @@ class SubscriptionDescriptor {
     this.pyUrl,
     this.liveUrl,
     this.htmlUrl,
+    this.musicUrl,
   });
 
   /// R57：显式 kind 字段（枚举名）→ 枚举；未知/缺失返回
@@ -206,6 +215,8 @@ class SubscriptionDescriptor {
         return SubscriptionKind.live;
       case 'html':
         return SubscriptionKind.html;
+      case 'music':
+        return SubscriptionKind.music;
       default:
         return null;
     }
@@ -226,6 +237,8 @@ class SubscriptionDescriptor {
         return '直播';
       case SubscriptionKind.html:
         return 'HTML';
+      case SubscriptionKind.music:
+        return '音乐';
     }
   }
 
@@ -347,7 +360,18 @@ class SubscriptionManager extends ChangeNotifier {
       }
     }
     _activeId = _prefs.getString(_activeKey) ?? '';
-    if (_activeId.isEmpty && _entries.isNotEmpty) _activeId = _entries.first.id;
+    // R85：网页音乐永不成为当前源——active 指向音乐条目
+    // （手改备份/旧数据）或为空时，回退到首个非音乐条目。
+    final activeEntry = active;
+    if (activeEntry == null || activeEntry.isMusic) {
+      _activeId = '';
+      for (final e in _entries) {
+        if (!e.isMusic) {
+          _activeId = e.id;
+          break;
+        }
+      }
+    }
   }
 
   Future<void> _persist() async {
@@ -489,7 +513,16 @@ class SubscriptionManager extends ChangeNotifier {
   /// 删除（Y04）：配置站/内置源不在此列表，天然不可误删。
   void deleteEntry(String id) {
     _entries.removeWhere((e) => e.id == id);
-    if (_activeId == id) _activeId = _entries.isNotEmpty ? _entries.first.id : '';
+    if (_activeId == id) {
+      // R85：回退首个非音乐条目（音乐永不成为当前源）。
+      _activeId = '';
+      for (final e in _entries) {
+        if (!e.isMusic) {
+          _activeId = e.id;
+          break;
+        }
+      }
+    }
     _persist();
     notifyListeners();
   }
@@ -558,7 +591,8 @@ class SubscriptionManager extends ChangeNotifier {
 
   /// 切换当前订阅（触发换源由上层 SourceManager 完成）。
   void setActive(String id) {
-    if (!_entries.any((e) => e.id == id)) return;
+    // R85：网页音乐不参与换源，拒绝设为当前源。
+    if (!_entries.any((e) => e.id == id && !e.isMusic)) return;
     _activeId = id;
     _persist();
     notifyListeners();

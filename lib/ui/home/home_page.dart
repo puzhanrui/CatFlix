@@ -14,6 +14,7 @@ import '../../core/models/video_item.dart';
 import '../../data/cache_store.dart' show CacheStore;
 import '../../data/live_registry.dart';
 import '../../data/store.dart';
+import '../../data/subscription_manager.dart';
 import '../../engine/runtime.dart';
 import '../../widgets/cached_cover_image.dart';
 import '../../widgets/glass_surface.dart';
@@ -23,6 +24,7 @@ import '../config/config_qr_page.dart';
 import '../detail/video_detail_page.dart';
 import '../live/live_page.dart';
 import '../music/music_keepalive.dart';
+import '../music/music_resources.dart';
 import '../search/search_page.dart';
 import '../tmdb/tmdb_settings_page.dart';
 import 'carousel.dart';
@@ -66,7 +68,7 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R84';
+const String kDiagVersion = 'v64-R85';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -704,6 +706,18 @@ class _HomePageState extends State<HomePage> {
               Navigator.pop(sheetCtx);
               unawaited(showSourceSwitchSheet(context, widget.store));
             },
+            // R85：独立网页音乐资源行点按 = 关弹层打开保活
+            // 音乐页（不换猫源，换源也不停播）。
+            onOpenMusicEntry: (entry) {
+              Navigator.pop(sheetCtx);
+              AppLogger.instance.info(
+                '[stage=home-platform-music-entry] name=${entry.name} '
+                'host=${Uri.tryParse(entry.address)?.host ?? '-'}',
+                screen: '首页',
+                operation: 'home-platform-sheet',
+              );
+              MusicResources.openEntry(entry);
+            },
             onOpenConfig: () {
               Navigator.pop(sheetCtx);
               AppLogger.instance.info(
@@ -1209,6 +1223,7 @@ class _PlatformSheet extends StatefulWidget {
     required this.onOpenSourceSwitch,
     required this.onOpenConfig,
     required this.onSelectSite,
+    required this.onOpenMusicEntry,
   });
 
   final Store store;
@@ -1227,6 +1242,9 @@ class _PlatformSheet extends StatefulWidget {
   /// 站点行点按：按形态路由（R76，见 onSelectSite 实现）。
   final void Function(Site site) onSelectSite;
 
+  /// R85：独立网页音乐资源行点按（打开保活音乐页）。
+  final void Function(SubscriptionEntry entry) onOpenMusicEntry;
+
   @override
   State<_PlatformSheet> createState() => _PlatformSheetState();
 }
@@ -1241,9 +1259,19 @@ class _PlatformSheetState extends State<_PlatformSheet> {
   static const String _kGridLayoutKey = 'r70_platform_sheet_grid';
   bool _grid = false;
 
+  /// R85：已登记的独立网页音乐资源（持久化读入，自动登记
+  /// 后经 revision 刷新）。
+  List<SubscriptionEntry> _musicEntries = const <SubscriptionEntry>[];
+
   @override
   void initState() {
     super.initState();
+    MusicResources.revision.addListener(_onMusicResourcesChanged);
+    // R85：打开平台表即扫当前源站点自动登记音乐资源
+    // （登记完 revision 通知本表刷新出音乐行）。
+    unawaited(MusicResources.registerFromSites(widget.store.sites)
+        .then((_) => _loadMusicEntries()));
+    unawaited(_loadMusicEntries());
     SharedPreferences.getInstance().then((prefs) {
       if (!mounted) return;
       final saved = prefs.getBool(_kGridLayoutKey);
@@ -1255,8 +1283,29 @@ class _PlatformSheetState extends State<_PlatformSheet> {
 
   @override
   void dispose() {
+    MusicResources.revision.removeListener(_onMusicResourcesChanged);
     _searchController.dispose();
     super.dispose();
+  }
+
+  void _onMusicResourcesChanged() {
+    unawaited(_loadMusicEntries());
+  }
+
+  Future<void> _loadMusicEntries() async {
+    final entries = await MusicResources.loadEntries();
+    if (!mounted) return;
+    setState(() => _musicEntries = entries);
+  }
+
+  /// R85：名称筛选后的音乐资源（搜「音乐」也能找到）。
+  List<SubscriptionEntry> get _visibleMusicEntries {
+    final q = _nameQuery.toLowerCase();
+    if (q.isEmpty) return _musicEntries;
+    return _musicEntries
+        .where((e) =>
+            e.name.toLowerCase().contains(q) || '音乐'.contains(q))
+        .toList();
   }
 
   /// R70：切换排布并持久化（stage 日志记切换结果，不记站点名）。
@@ -1292,11 +1341,21 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                 // 搜「网页」也能找到网页站（标识即入口名）。
                 (_isWebpageEntry(s) && '网页'.contains(q)))
             .toList();
+    // R85：已登记为独立音乐资源的外部网页站不再以源内站
+    // 形态重复显示（同一 URL 只出音乐资源行）；本地
+    // homeUrl 站未登记，仍按源内站显示。
+    final musicKeys =
+        _musicEntries.map((e) => MusicResources.urlKey(e.address)).toSet();
+    final deduped = filtered
+        .where((s) =>
+            !(_isWebpageEntry(s) &&
+                musicKeys.contains(MusicResources.urlKey(s.homeUrl))))
+        .toList();
     // R81：网页站稳定置顶（组内保持源内顺序，其余站点
     // 相对顺序不变）；列表与九宫格共用本清单，两处一致。
     return <Site>[
-      ...filtered.where(_isWebpageEntry),
-      ...filtered.where((s) => !_isWebpageEntry(s)),
+      ...deduped.where(_isWebpageEntry),
+      ...deduped.where((s) => !_isWebpageEntry(s)),
     ];
   }
 
@@ -1436,27 +1495,40 @@ class _PlatformSheetState extends State<_PlatformSheet> {
         // R72：无站点/筛空的空态里「配置中心」行也保留（与列表同款，
         // 不因空态消失）；点按同样开 ConfigPage。
         child: allSites.isEmpty
-            ? Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+            ? ListView(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
                 children: [
-                  if (_showConfigRow) _buildConfigRow(),
+                  if (_showConfigRow) ...[
+                    _buildConfigRow(),
+                    const SizedBox(height: 12),
+                  ],
+                  for (final entry in _visibleMusicEntries) ...[
+                    _buildMusicRow(entry),
+                    const SizedBox(height: 12),
+                  ],
                   _buildNoSitesRow(),
                 ],
               )
             : sites.isEmpty && !showDoubanCell
-                ? Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                ? ListView(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
                     children: [
-                      if (_showConfigRow) _buildConfigRow(),
-                      const Padding(
-                        padding: EdgeInsets.symmetric(
-                            horizontal: 16, vertical: 14),
-                        child: Text('没有符合条件的站点',
-                            style:
-                                TextStyle(color: Colors.grey, fontSize: 14)),
-                      ),
+                      if (_showConfigRow) ...[
+                        _buildConfigRow(),
+                        const SizedBox(height: 12),
+                      ],
+                      for (final entry in _visibleMusicEntries) ...[
+                        _buildMusicRow(entry),
+                        const SizedBox(height: 12),
+                      ],
+                      if (_visibleMusicEntries.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(
+                              horizontal: 16, vertical: 14),
+                          child: Text('没有符合条件的站点',
+                              style:
+                                  TextStyle(color: Colors.grey, fontSize: 14)),
+                        ),
                     ],
                   )
                 : ListView(
@@ -1465,6 +1537,12 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                       // R72：九宫格顶部同样常驻「配置中心」行（与列表同款）。
                       if (_showConfigRow) ...[
                         _buildConfigRow(),
+                        const SizedBox(height: 12),
+                      ],
+                      // R85：独立网页音乐资源行（粉色音符，
+                      // 与列表同款，保活中标识）。
+                      for (final entry in _visibleMusicEntries) ...[
+                        _buildMusicRow(entry),
                         const SizedBox(height: 12),
                       ],
                       _buildGridGroupHeader(),
@@ -1735,6 +1813,89 @@ class _PlatformSheetState extends State<_PlatformSheet> {
     );
   }
 
+  /// R85：独立网页音乐资源行（列表/九宫格共用）：粉色音符
+  /// + 名称原名 + 副行（保活中/网页音乐 · 返回后继续播放）
+  /// + 音乐/保活中徽标；点按打开保活页，不换猫源。
+  Widget _buildMusicRow(SubscriptionEntry entry) {
+    return AnimatedBuilder(
+      animation: MusicKeepAlive.instance,
+      builder: (_, __) {
+        final active = MusicResources.isPlayingEntry(entry);
+        return Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: () => widget.onOpenMusicEntry(entry),
+            child: Container(
+              margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: AppTheme.darkChip,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: AppTheme.pink,
+                      borderRadius: BorderRadius.circular(9),
+                    ),
+                    child: const Icon(Icons.music_note,
+                        color: Colors.white, size: 19),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(entry.name,
+                            style: const TextStyle(
+                                fontSize: 16, fontWeight: FontWeight.bold),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis),
+                        const SizedBox(height: 3),
+                        Text(
+                          active
+                              ? '保活中 · 点按回到页面'
+                              : '网页音乐 · 返回后继续播放',
+                          style: const TextStyle(
+                              fontSize: 13, color: Colors.grey),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: active ? AppTheme.pink : AppTheme.darkChip,
+                      borderRadius: BorderRadius.circular(8),
+                      border: active
+                          ? null
+                          : Border.all(
+                              color: AppTheme.pink.withOpacity(0.5)),
+                    ),
+                    child: Text(active ? '保活中' : '音乐',
+                        style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                            color: active ? Colors.white : AppTheme.pink)),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildSearchField() {
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
@@ -1762,11 +1923,13 @@ class _PlatformSheetState extends State<_PlatformSheet> {
   Widget _buildList() {
     final sites = _visibleSites;
     final allSites = widget.store.sites;
-    // 行 = TMDB + 豆瓣|首页 + 配置中心 + 站点行（无站点/筛后无结果时各 1 行说明）。
+    // 行 = TMDB + 豆瓣|首页 + 配置中心 + 音乐资源行 + 站点行
+    // （无站点/筛后无结果时各 1 行说明）。
+    final musicEntries = _visibleMusicEntries;
     final siteRows =
         allSites.isEmpty ? 1 : (sites.isEmpty ? 1 : sites.length);
     final configOffset = _showConfigRow ? 1 : 0;
-    final rowCount = 2 + configOffset + siteRows;
+    final rowCount = 2 + configOffset + musicEntries.length + siteRows;
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 8, 16, 16),
       decoration: BoxDecoration(
@@ -1789,6 +1952,10 @@ class _PlatformSheetState extends State<_PlatformSheet> {
             if (i == 0) return _buildHomeSourceRow('tmdb');
             if (i == 1) return _buildHomeSourceRow('douban');
             if (configOffset == 1 && i == 2) return _buildConfigRow();
+            final musicIndex = i - 2 - configOffset;
+            if (musicIndex >= 0 && musicIndex < musicEntries.length) {
+              return _buildMusicRow(musicEntries[musicIndex]);
+            }
             if (allSites.isEmpty) return _buildNoSitesRow();
             if (sites.isEmpty) {
               return const Padding(
@@ -1797,7 +1964,8 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                     style: TextStyle(color: Colors.grey, fontSize: 14)),
               );
             }
-            return _buildSiteRow(sites[i - 2 - configOffset]);
+            return _buildSiteRow(
+                sites[i - 2 - configOffset - musicEntries.length]);
           },
         ),
       ),

@@ -28,10 +28,11 @@ import '../../widgets/theme.dart';
 /// - 同一站再次点开（同 URL，或同源同 siteKey）复用现有
 ///   WebView 只重新呈现；打开另一个网页站则停旧开新（单例
 ///   只保活一个，两个网页同时出声没有意义）。
-/// - 切源 = 停并销毁（MainShell 监听 Store.activeSourceId）：
-///   旧源服务/动态端口随换源失效，相对 homeUrl 指向旧源，
-///   留着只会播一个已不存在的源的页面、迷你条还误导人；
-///   切回原源后从平台表重新点开即可。
+/// - R85：切猫源不停播。网页音乐已独立成资源（见
+///   music_resources.dart），保活页与当前猫源解耦；只有点
+///   粉色条关闭钮、删掉正在播的音乐资源、或打开另一个
+///   音乐页才停。本地相对 homeUrl 的页换源后刷新可能失效
+///   （旧源动态端口已变），正在播的音频不受影响。
 ///
 /// 诚实边界：这仍是源自己的网页在 WKWebView 里播放，App
 /// 没有把它变成原生播放器。R84 起注入只读探针脚本读
@@ -78,6 +79,7 @@ class MusicKeepAlive extends ChangeNotifier {
   bool get loading => _loading;
   String? get error => _error;
   String get title => _title;
+  String get url => _url;
   String get siteKey => _siteKey;
   String get sourceId => _sourceId;
   int get generation => _generation;
@@ -105,9 +107,10 @@ class MusicKeepAlive extends ChangeNotifier {
 
   /// 打开（或复用）保活网页并全屏呈现。
   ///
-  /// [siteKey] 平台表路径传站点 key，二维码卡片路径无站点
-  /// 身份传空串（此时只按 URL 判同一页）。[sourceId] 为打开
-  /// 时的当前源 id，供切源停播判定；为空时不参与切源判定。
+  /// [siteKey] 平台表路径传站点 key，独立音乐资源传
+  /// 'music:<entryId>'，二维码卡片路径无站点身份传空串
+  /// （此时只按 URL 判同一页）。[sourceId] 为打开时的当前
+  /// 源 id（仅标识来源，R85 起换源不停播）。
   void open({
     required String title,
     required String url,
@@ -225,8 +228,9 @@ class MusicKeepAlive extends ChangeNotifier {
 
   /// 停止并销毁：先 about:blank 掐断音频，再移除
   /// WebViewWidget（controller 置空后覆盖层不再挂它）。
-  /// [reason]：user（迷你条/顶栏停止）/ source-switch（切源，
-  /// 见类注释）/ replace 已在 open 内单独记日志不走这里。
+  /// [reason]：user（迷你条/顶栏停止）/ resource-deleted
+  /// （删掉正在播的音乐资源）/ replace 已在 open 内单独记
+  /// 日志不走这里。
   void stop({String reason = 'user'}) {
     final controller = _controller;
     if (controller == null) return;
