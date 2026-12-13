@@ -2583,7 +2583,6 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                       style: TextStyle(
                           fontSize: 11,
                           color: context.text3))),
-                ),
               ),
           ],
         ),
