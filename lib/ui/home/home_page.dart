@@ -66,7 +66,7 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R83';
+const String kDiagVersion = 'v64-R84';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -489,11 +489,13 @@ class _HomePageState extends State<HomePage> {
     final leftLabel = sourceName.isNotEmpty ? sourceName : '豆儿';
     final midLabel = isTmdb ? 'TMDB' : '豆瓣|首页';
     final showLive = LiveRegistry.instance.showLivePill;
-    // R82：TMDB 胶囊默认屏幕水平居中（本行左右各内缩 16pt，
-    // 行内中心即屏幕中心）；左源名长时 TMDB 向右移让位，上限
-    // 卡在直播胶囊左缘-间距（无直播时卡在右缘），直播永远
-    // 完整可见；左胶囊仍可收缩省略（R81 行为保留）。三枚
-    // 胶囊宽度用与渲染同字号/字重/textScaler 的 TextPainter
+    // R84：撤销 R82 居中（用户：两按钮中间空隙太大），改回
+    // 挨着排——左源胶囊 + 间距 8 + TMDB 紧随其后（对标
+    // biecuile 截图），直播贴右缘。左胶囊设最大宽度上限：
+    // 414pt（行宽 382）上限 180，名字长时 TMDB 随之右移
+    // 但左上限保证直播完整不被顶出屏；375pt（行宽 343）
+    // 上限由剩余宽度算出（TMDB+直播时约 147）。三枚胶囊
+    // 宽度用与渲染同字号/字重/textScaler 的 TextPainter
     // 实测后算术定位，不靠 Row 挤压猜位置。
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -511,21 +513,18 @@ class _HomePageState extends State<HomePage> {
         final liveWidth = showLive
             ? 1.6 + 24 + 18 + 6 + _measurePillText('直播', 15, scaler) + 1
             : 0.0;
-        // TMDB 右缘上限：有直播时直播左缘-间距，无直播时行右缘。
-        final midMaxRight =
-            showLive ? rowWidth - liveWidth - gap : rowWidth;
-        final midLeftMax = midMaxRight - midWidth;
-        // 理想居中 vs 左胶囊自然宽+间距，取大者右移，再钳上限。
-        final midLeftIdeal = rowWidth / 2 - midWidth / 2;
-        final midLeft = (midLeftIdeal > leftNatural + gap
-                ? midLeftIdeal
-                : leftNatural + gap)
-            .clamp(0.0, midLeftMax > 0 ? midLeftMax : 0.0)
-            .toDouble();
+        // 左胶囊上限：固定上限 180 与「给 TMDB（+直播）留足
+        // 位置后的剩余」取小；超长省略号，TMDB 紧随其后。
+        final leftRoom = rowWidth -
+            gap -
+            midWidth -
+            (showLive ? gap + liveWidth : 0.0);
+        final leftMax = leftRoom < 180 ? leftRoom : 180.0;
         final leftWidth =
-            (leftNatural < midLeft - gap ? leftNatural : midLeft - gap)
+            (leftNatural < leftMax ? leftNatural : leftMax)
                 .clamp(0.0, rowWidth)
                 .toDouble();
+        final midLeft = leftWidth + gap;
         return SizedBox(
           height: 36,
           child: Stack(
@@ -554,7 +553,7 @@ class _HomePageState extends State<HomePage> {
               ),
               // R54：当前源含直播时才出现直播入口（无直播不画
               // 假入口）；R55 showLivePill 含构成缓存保底。
-              // 贴右缘定位，TMDB 右移上限已为它留位，永不挤出。
+              // 贴右缘定位，左胶囊上限已为它留位，永不挤出。
               if (showLive)
                 Positioned(
                   right: 0,
@@ -567,7 +566,7 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// R82：按胶囊文字实际样式（字号/粗体/全局 textScaler）
+  /// R82/R84：按胶囊文字实际样式（字号/粗体/全局 textScaler）
   /// 实测文字宽，供 _pillRow 算术定位；与 Text 渲染同引擎
   /// 同参数，误差在亚像素级（调用方另加 1pt 余量）。
   double _measurePillText(String text, double fontSize, TextScaler scaler) {

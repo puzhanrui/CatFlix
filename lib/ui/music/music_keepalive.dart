@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -32,9 +34,12 @@ import '../../widgets/theme.dart';
 ///   切回原源后从平台表重新点开即可。
 ///
 /// 诚实边界：这仍是源自己的网页在 WKWebView 里播放，App
-/// 没有把它变成原生播放器——不注入脚本、不接管播放状态，
-/// 所以迷你条只显示站名与「保活中」，不编造曲名/进度/播放
-/// 中状态。切到 App 后台/锁屏后网页音频能否持续，取决于
+/// 没有把它变成原生播放器。R84 起注入只读探针脚本读
+/// navigator.mediaSession.metadata（歌名/歌手/封面）与页面
+/// audio 元素状态，迷你条据此显示真实曲目（读不到就回退
+/// 站名+「网页保活中」，不编造）；暂停/播放直接控制 audio
+/// 元素，下一首尝试点页面自身的下一首按钮，找不到就不画
+/// 该钮。切到 App 后台/锁屏后网页音频能否持续，取决于
 /// iOS 系统与该网页自身的音频会话/MediaSession 实现
 /// （Info.plist 已有 UIBackgroundModes audio，但 WKWebView
 /// 网页音频的后台持续性以系统为准），App 只能保证返回
@@ -54,6 +59,16 @@ class MusicKeepAlive extends ChangeNotifier {
   bool _loading = false;
   String? _error;
 
+  // R84：页面真实曲目（mediaSession 探针读回，读不到为空，
+  // 迷你条回退站名文案，不编造）。
+  String _trackTitle = '';
+  String _trackArtist = '';
+  String _artworkUrl = '';
+  bool _isPlaying = false;
+  bool _hasNext = false;
+  Timer? _pollTimer;
+  bool _polling = false;
+
   /// 会话代次：stop/换站后旧 controller 的导航回调按代次丢弃，
   /// 不让已销毁页面的 loaded/error 污染新会话状态。
   int _generation = 0;
@@ -67,6 +82,12 @@ class MusicKeepAlive extends ChangeNotifier {
   String get sourceId => _sourceId;
   int get generation => _generation;
   WebViewController? get controller => _controller;
+  String get trackTitle => _trackTitle;
+  String get trackArtist => _trackArtist;
+  String get artworkUrl => _artworkUrl;
+  bool get isPlaying => _isPlaying;
+  bool get hasNext => _hasNext;
+  bool get hasMetadata => _trackTitle.isNotEmpty;
 
   void _log(String message) => AppLogger.instance.info(
         message,
@@ -108,6 +129,7 @@ class MusicKeepAlive extends ChangeNotifier {
       if (siteKey.isNotEmpty) _siteKey = siteKey;
       if (sourceId.isNotEmpty) _sourceId = sourceId;
       _visible = true;
+      _startPolling();
       _log('[stage=music-keepalive] resume reused=true '
           'siteKey=$_siteKey addr=${_logAddr(_url)}');
       notifyListeners();
@@ -129,6 +151,7 @@ class MusicKeepAlive extends ChangeNotifier {
     _visible = true;
     _loading = true;
     _error = null;
+    _clearMetadata();
     final controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setBackgroundColor(Colors.black)
@@ -162,6 +185,7 @@ class MusicKeepAlive extends ChangeNotifier {
       )
       ..loadRequest(Uri.parse(url));
     _controller = controller;
+    _startPolling();
     _log('[stage=music-keepalive] open siteKey=$siteKey '
         'addr=${_logAddr(url)}');
     notifyListeners();
@@ -209,6 +233,9 @@ class MusicKeepAlive extends ChangeNotifier {
     _log('[stage=music-keepalive] stop reason=$reason '
         'siteKey=$_siteKey addr=${_logAddr(_url)}');
     _generation++;
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _clearMetadata();
     _controller = null;
     _visible = false;
     _loading = false;
@@ -219,6 +246,175 @@ class MusicKeepAlive extends ChangeNotifier {
     _url = '';
     unawaited(controller.loadRequest(Uri.parse('about:blank')));
     notifyListeners();
+  }
+
+  void _clearMetadata() {
+    _trackTitle = '';
+    _trackArtist = '';
+    _artworkUrl = '';
+    _isPlaying = false;
+    _hasNext = false;
+  }
+
+  /// R84：每 2 秒探针读一次页面曲目/播放状态（全屏与
+  /// 迷你条期间都读，迷你条才跟得上切歌）。探针只读
+  /// mediaSession 与 audio 元素，不改页面状态。
+  void _startPolling() {
+    _pollTimer?.cancel();
+    _pollTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => unawaited(_pollMetadata()),
+    );
+    unawaited(_pollMetadata());
+  }
+
+  /// 页面里找「下一首」按钮的共用 JS 片段（探针判有无、
+  /// 控制时点击）：按 aria-label/title/文本匹配中英文，
+  /// 只认按钮类元素，不误点普通链接。
+  static const String _findNextJs = '''
+function cfFindNext(){
+  var els=document.querySelectorAll('button,[role="button"]');
+  for(var i=0;i<els.length;i++){
+    var e=els[i];
+    var s=((e.getAttribute('aria-label')||'')+' '+(e.title||'')+' '+(e.textContent||'')).toLowerCase();
+    if(s.indexOf('下一首')>=0||s.indexOf('next')>=0||s.indexOf('skip')>=0){return e;}
+  }
+  return null;
+}
+''';
+
+  static const String _probeJs = '''
+(function(){
+  try{
+    $_findNextJs
+    var m=(navigator.mediaSession&&navigator.mediaSession.metadata)||null;
+    var a=document.querySelector('audio,video');
+    var art='';
+    if(m&&m.artwork&&m.artwork.length){
+      art=m.artwork[m.artwork.length-1].src||'';
+    }
+    return JSON.stringify({
+      t:m?(m.title||''):'',
+      ar:m?(m.artist||''):'',
+      art:art,
+      playing:a?(!a.paused&&!a.ended):false,
+      next:!!cfFindNext()
+    });
+  }catch(e){
+    return JSON.stringify({t:'',ar:'',art:'',playing:false,next:false});
+  }
+})()
+''';
+
+  Future<void> _pollMetadata() async {
+    final controller = _controller;
+    if (controller == null || _polling) return;
+    _polling = true;
+    final generation = _generation;
+    try {
+      final raw =
+          await controller.runJavaScriptReturningResult(_probeJs);
+      if (generation != _generation || _controller == null) return;
+      final map = _decodeProbe(raw);
+      if (map == null) return;
+      final title = (map['t'] as String? ?? '').trim();
+      final artist = (map['ar'] as String? ?? '').trim();
+      final art = (map['art'] as String? ?? '').trim();
+      final playing = map['playing'] == true;
+      final next = map['next'] == true;
+      final hadMeta = hasMetadata;
+      if (title == _trackTitle &&
+          artist == _trackArtist &&
+          art == _artworkUrl &&
+          playing == _isPlaying &&
+          next == _hasNext) {
+        return;
+      }
+      _trackTitle = title;
+      _trackArtist = artist;
+      _artworkUrl = art;
+      _isPlaying = playing;
+      _hasNext = next;
+      if (hadMeta != hasMetadata) {
+        // 只记有无元数据，不记歌名/封面地址。
+        _log('[stage=music-keepalive] metadata '
+            'has=${hasMetadata} playing=$_isPlaying next=$_hasNext');
+      }
+      notifyListeners();
+    } catch (_) {
+      // 页面未就绪/已销毁时探针抛错属正常，下一轮再读。
+    } finally {
+      _polling = false;
+    }
+  }
+
+  /// runJavaScriptReturningResult 回值形态各平台不一：
+  /// 可能是 JSON 字符串、被再包一层引号的字符串，或已解
+  /// 的 Map；逐层尝试，解不出返回 null 不猜。
+  Map<String, dynamic>? _decodeProbe(Object? raw) {
+    Object? value = raw;
+    for (var i = 0; i < 3; i++) {
+      if (value is Map) {
+        return value.map((k, v) => MapEntry(k.toString(), v));
+      }
+      if (value is String && value.isNotEmpty) {
+        try {
+          value = jsonDecode(value);
+          continue;
+        } catch (_) {
+          return null;
+        }
+      }
+      return null;
+    }
+    return null;
+  }
+
+  /// 迷你条暂停/播放：直接控制页面 audio 元素；没有
+  /// audio 元素时尝试点页面自身的播放/暂停按钮。
+  void togglePlay() {
+    final controller = _controller;
+    if (controller == null) return;
+    _log('[stage=music-keepalive] toggle-play playing=$_isPlaying');
+    unawaited(() async {
+      try {
+        await controller.runJavaScript('''
+(function(){
+  var a=document.querySelector('audio,video');
+  if(a){ if(a.paused){a.play();}else{a.pause();} return; }
+  var els=document.querySelectorAll('button,[role="button"]');
+  for(var i=0;i<els.length;i++){
+    var e=els[i];
+    var s=((e.getAttribute('aria-label')||'')+' '+(e.title||'')).toLowerCase();
+    if(s.indexOf('暂停')>=0||s.indexOf('播放')>=0||
+       s.indexOf('pause')>=0||s.indexOf('play')>=0){e.click();return;}
+  }
+})()
+''');
+      } catch (_) {}
+      await _pollMetadata();
+    }());
+  }
+
+  /// 迷你条下一首：点页面自身的下一首按钮（探针确认
+  /// 存在才画钮）；点完稍等再探针刷新曲目。
+  void playNext() {
+    final controller = _controller;
+    if (controller == null) return;
+    _log('[stage=music-keepalive] play-next');
+    unawaited(() async {
+      try {
+        await controller.runJavaScript('''
+(function(){
+  $_findNextJs
+  var b=cfFindNext();
+  if(b){b.click();}
+})()
+''');
+      } catch (_) {}
+      await Future<void>.delayed(const Duration(milliseconds: 800));
+      await _pollMetadata();
+    }());
   }
 }
 
@@ -249,10 +445,9 @@ class MusicKeepAliveOverlay extends StatefulWidget {
 
 class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
     with SingleTickerProviderStateMixin {
-  /// 全屏顶栏高度（含拖拽把手区；MainShell 已 SafeArea
-  /// 处理状态栏，此处只算栏本身）；隐藏时 WebView 顶部
-  /// padding 收回 0，保持全尺寸（opacity 0），页面不因
-  /// 缩小触发暂停逻辑。
+  /// R84：顶部手势区高度（透明层，含拖拽把手与悬浮钮；
+  /// MainShell 已 SafeArea 处理状态栏）。网页内容顶到
+  /// 状态栏下，不再有实色黑栏压住浅色页面。
   static const double _headerHeight = 64;
 
   /// 迷你条距底：MainShell 内容区底部预留 78（胶囊底栏），
@@ -419,8 +614,9 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
             Positioned.fill(
               child: _pageTransform(
                 Padding(
-                  padding:
-                      EdgeInsets.only(top: visible ? _headerHeight : 0),
+                  // R84：网页顶到状态栏下（无黑栏占位）；显隐
+                  // 都为 0，页面尺寸不变不触发暂停逻辑。
+                  padding: EdgeInsets.zero,
                   child: IgnorePointer(
                     ignoring: !visible,
                     child: Opacity(
@@ -464,7 +660,7 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
               Positioned.fill(
                 child: _pageTransform(
                   Padding(
-                    padding: const EdgeInsets.only(top: _headerHeight),
+                    padding: EdgeInsets.zero,
                     child: _buildError(keepAlive),
                   ),
                 ),
@@ -476,68 +672,91 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
     );
   }
 
-  /// 全屏顶栏：拖拽把手（居中短横条）+ 左上角返回（只
-  /// 隐藏不停止，见 hide）+ 站名 + 刷新 + 停止并关闭。
-  /// 整栏可下滑拖动缩小（R83，见类注释）；按钮点按不受
-  /// 拖拽识别影响（点按与纵向拖拽在手势竞技场分流）。
-  /// 414pt 内标题省略不挤按钮。
+  /// R84 全屏顶部：去掉实色黑栏，改悬浮毛玻璃圆钮
+  /// （左返回、右刷新/停止）+ 居中拖拽把手，透明手势层
+  /// 整区可下滑缩小（R83）；网页内容顶到状态栏下，按钮
+  /// 半透明不遮页面标题。按钮点按与纵向拖拽在手势竞技
+  /// 场分流。BackdropFilter 对 WKWebView 平台视图未必真
+  /// 模糊，半透明底色保证两种情况下都可读。
   Widget _buildHeader(MusicKeepAlive keepAlive) {
     return GestureDetector(
-      behavior: HitTestBehavior.opaque,
+      behavior: HitTestBehavior.translucent,
       onVerticalDragStart: _onHeaderDragStart,
       onVerticalDragUpdate: _onHeaderDragUpdate,
       onVerticalDragEnd: _onHeaderDragEnd,
-      child: ColoredBox(
-        color: Colors.black,
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.only(top: 7, bottom: 1),
+      child: Stack(
+        children: [
+          Align(
+            alignment: Alignment.topCenter,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 7),
               child: Container(
                 width: 38,
                 height: 5,
                 decoration: BoxDecoration(
-                  color: Colors.white38,
+                  color: Colors.black.withOpacity(0.28),
                   borderRadius: BorderRadius.circular(3),
                 ),
               ),
             ),
-            Expanded(
-              child: Row(
-                children: [
-                  IconButton(
-                    icon:
-                        const Icon(Icons.arrow_back, color: Colors.white),
-                    tooltip: '返回（继续播放）',
-                    onPressed: keepAlive.hide,
-                  ),
-                  Expanded(
-                    child: Text(
-                      keepAlive.title.isEmpty ? '网页' : keepAlive.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 17,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.refresh, color: Colors.white),
-                    tooltip: '刷新',
-                    onPressed: keepAlive.reload,
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.stop_circle_outlined,
-                        color: Colors.white),
-                    tooltip: '停止并关闭',
-                    onPressed: () => keepAlive.stop(),
-                  ),
-                ],
+          ),
+          Positioned(
+            left: 12,
+            top: 16,
+            child: _glassCircleButton(
+              icon: Icons.arrow_back,
+              tooltip: '返回（继续播放）',
+              onPressed: keepAlive.hide,
+            ),
+          ),
+          Positioned(
+            right: 12,
+            top: 16,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _glassCircleButton(
+                  icon: Icons.refresh,
+                  tooltip: '刷新',
+                  onPressed: keepAlive.reload,
+                ),
+                const SizedBox(width: 10),
+                _glassCircleButton(
+                  icon: Icons.stop_circle_outlined,
+                  tooltip: '停止并关闭',
+                  onPressed: () => keepAlive.stop(),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _glassCircleButton({
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback onPressed,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: ClipOval(
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+          child: Material(
+            color: Colors.black.withOpacity(0.38),
+            shape: const CircleBorder(),
+            child: InkWell(
+              customBorder: const CircleBorder(),
+              onTap: onPressed,
+              child: SizedBox(
+                width: 40,
+                height: 40,
+                child: Icon(icon, color: Colors.white, size: 20),
               ),
             ),
-          ],
+          ),
         ),
       ),
     );
@@ -577,11 +796,25 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
     );
   }
 
-  /// 迷你播放条：站名原名 + 「网页保活中 · 点按回到页面」
-  /// （不编造曲名/进度，见类注释诚实边界）+ 停止钮。
-  /// 整条点按或上滑回全屏页；停止钮单独命中、停并销毁。
-  /// 位置在底栏胶囊上方（_miniBottom），不挡底栏/胶囊。
+  /// R84 迷你播放条：对标用户图3底部第二排——粉色渐变
+  /// 圆角胶囊，左圆形封面，中歌名（粗）+ 歌手（小字），
+  /// 右暂停/播放 + 下一首（探针确认页面有该钮才画）+
+  /// 小关闭钮（停止保活）。曲目来自 mediaSession 探针
+  /// 真实数据；读不到回退站名+「网页保活中 · 点按回到
+  /// 页面」、封面粉色音符占位，不编造。整条点按或上滑
+  /// 回全屏；按钮单独命中。位置在底栏胶囊上方。
   Widget _buildMiniBar(MusicKeepAlive keepAlive) {
+    final hasMeta = keepAlive.hasMetadata;
+    final title = hasMeta
+        ? keepAlive.trackTitle
+        : (keepAlive.title.isEmpty ? '网页' : keepAlive.title);
+    final subtitle = keepAlive.error != null
+        ? '加载失败 · 点按查看'
+        : hasMeta
+            ? (keepAlive.trackArtist.isEmpty
+                ? '网页保活中'
+                : keepAlive.trackArtist)
+            : '网页保活中 · 点按回到页面';
     return Positioned(
       left: 14,
       right: 14,
@@ -600,16 +833,18 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
         child: Material(
           color: Colors.transparent,
           child: InkWell(
-            borderRadius: BorderRadius.circular(16),
+            borderRadius: BorderRadius.circular(29),
             onTap: keepAlive.show,
             child: Container(
-              height: 54,
-              padding: const EdgeInsets.fromLTRB(14, 0, 6, 0),
+              height: 58,
+              padding: const EdgeInsets.fromLTRB(8, 0, 4, 0),
               decoration: BoxDecoration(
-                color: AppTheme.darkChip.withOpacity(0.96),
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(
-                    color: Colors.white.withOpacity(0.14), width: 0.8),
+                gradient: const LinearGradient(
+                  colors: [Color(0xFFFFD9E8), Color(0xFFFF9EBB)],
+                  begin: Alignment.centerLeft,
+                  end: Alignment.centerRight,
+                ),
+                borderRadius: BorderRadius.circular(29),
                 boxShadow: [
                   BoxShadow(
                     color: Colors.black.withOpacity(0.35),
@@ -620,51 +855,51 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
               ),
               child: Row(
                 children: [
-                  Container(
-                    width: 34,
-                    height: 34,
-                    decoration: BoxDecoration(
-                      color: AppTheme.pink,
-                      borderRadius: BorderRadius.circular(9),
-                    ),
-                    child: const Icon(Icons.music_note,
-                        color: Colors.white, size: 19),
-                  ),
-                  const SizedBox(width: 12),
+                  _miniCover(keepAlive),
+                  const SizedBox(width: 10),
                   Expanded(
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          keepAlive.title.isEmpty
-                              ? '网页'
-                              : keepAlive.title,
+                          title,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
-                            color: Colors.white,
+                            color: Color(0xFF1A1A1E),
                             fontSize: 15,
                             fontWeight: FontWeight.bold,
                           ),
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          keepAlive.error != null
-                              ? '加载失败 · 点按查看'
-                              : '网页保活中 · 点按回到页面',
+                          subtitle,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
-                              color: Colors.white60, fontSize: 12),
+                              color: Color(0xFF6B5560), fontSize: 12),
                         ),
                       ],
                     ),
                   ),
-                  IconButton(
-                    icon: const Icon(Icons.stop_circle_outlined,
-                        color: Colors.white),
+                  _miniIconButton(
+                    icon: keepAlive.isPlaying
+                        ? Icons.pause
+                        : Icons.play_arrow,
+                    tooltip: keepAlive.isPlaying ? '暂停' : '播放',
+                    onPressed: keepAlive.togglePlay,
+                  ),
+                  if (keepAlive.hasNext)
+                    _miniIconButton(
+                      icon: Icons.skip_next,
+                      tooltip: '下一首',
+                      onPressed: keepAlive.playNext,
+                    ),
+                  _miniIconButton(
+                    icon: Icons.close,
                     tooltip: '停止并关闭',
+                    size: 18,
                     onPressed: () => keepAlive.stop(),
                   ),
                 ],
@@ -673,6 +908,44 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
           ),
         ),
       ),
+    );
+  }
+
+  /// 圆形封面：探针读到的真实 artwork；无封面/加载失败
+  /// 用粉色音符占位，不编造图片。
+  Widget _miniCover(MusicKeepAlive keepAlive) {
+    const placeholder = ColoredBox(
+      color: AppTheme.pink,
+      child: Icon(Icons.music_note, color: Colors.white, size: 20),
+    );
+    return ClipOval(
+      child: SizedBox(
+        width: 42,
+        height: 42,
+        child: keepAlive.artworkUrl.isEmpty
+            ? placeholder
+            : Image.network(
+                keepAlive.artworkUrl,
+                fit: BoxFit.cover,
+                errorBuilder: (context, error, stackTrace) =>
+                    placeholder,
+              ),
+      ),
+    );
+  }
+
+  Widget _miniIconButton({
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback onPressed,
+    double size = 26,
+  }) {
+    return IconButton(
+      icon: Icon(icon, color: const Color(0xFF1A1A1E), size: size),
+      tooltip: tooltip,
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 38, minHeight: 44),
+      onPressed: onPressed,
     );
   }
 }
