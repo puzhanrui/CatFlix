@@ -148,6 +148,13 @@ class MusicKeepAlive extends ChangeNotifier
   final List<Timer> _bgCheckTimers = <Timer>[];
   int _bgResumeAttempts = 0;
 
+  /// R92：bg-check 双通道去重（原生 DispatchWorkItem 定时
+  /// + Dart Timer 备份，后台 Dart Timer 可能被节流不跑，
+  /// 原生定时在音频后台模式下可触发经通道叫回 Dart）。
+  /// 800ms 内重复触发只执行一次，日志 source 区分来源，
+  /// 真机能证明 bg-resume 到底有没有执行。
+  DateTime? _lastBgCheckAt;
+
   /// R90：ct 回跳（切歌/切音质重载）时刻与上次 ct，
   /// 自愈计数按新一轮重置、visible-ct 护栏判定用。
   int _lastCt = 0;
@@ -190,7 +197,10 @@ class MusicKeepAlive extends ChangeNotifier
       _log('[stage=music-keepalive] bg-prestart');
       unawaited(() async {
         try {
-          await _nativeChannel.invokeMethod('start');
+          final state =
+              await _nativeChannel.invokeMethod('start');
+          _log('[stage=music-keepalive] bg-keepalive-state '
+              'at=prestart $state');
         } catch (e) {
           _log('[stage=music-keepalive] native-sync-failed $e');
         }
@@ -249,6 +259,13 @@ class MusicKeepAlive extends ChangeNotifier
 
   /// 锁屏/耳机远程命令转发：复用迷你条同一套页面控制。
   Future<void> _onNativeCall(MethodCall call) async {
+    // R92：原生定时 bg-check（见 _scheduleBgChecks）。
+    if (call.method == 'bgCheck') {
+      final delay =
+          (call.arguments as Map?)?['delay'];
+      await _bgCheckOnce(_generation, 'native delay=$delay');
+      return;
+    }
     if (call.method != 'remoteCommand') return;
     final action =
         (call.arguments as Map?)?['action'] as String? ?? '';
@@ -290,7 +307,21 @@ class MusicKeepAlive extends ChangeNotifier
           return;
         }
         if (_isPlaying) {
-          await _nativeChannel.invokeMethod('start');
+          var state =
+              await _nativeChannel.invokeMethod('start');
+          _log('[stage=music-keepalive] bg-keepalive-state '
+              'at=sync $state');
+          // R92：会话没激活/静音没播（inactive 预启动时
+          // setActive 可能失败），进后台立刻重试一次。
+          final map = state as Map?;
+          if (_appInBackground &&
+              (map?['sessionActive'] != true ||
+                  map?['silentPlaying'] != true)) {
+            state =
+                await _nativeChannel.invokeMethod('start');
+            _log('[stage=music-keepalive] bg-keepalive-state '
+                'at=sync-retry $state');
+          }
         } else {
           await _nativeChannel.invokeMethod('stopSilent');
         }
@@ -318,31 +349,59 @@ class MusicKeepAlive extends ChangeNotifier
     }
     _bgCheckTimers.clear();
     if (!wasPlaying) return;
-    for (final seconds in const <int>[1, 3]) {
+    // R92：原生定时为主（后台 Dart Timer 可能不跑），
+    // Dart Timer 1/3/8 秒备份，_bgCheckOnce 内去重。
+    unawaited(() async {
+      try {
+        await _nativeChannel.invokeMethod('scheduleBgChecks');
+      } catch (e) {
+        _log('[stage=music-keepalive] native-sync-failed $e');
+      }
+    }());
+    for (final seconds in const <int>[1, 3, 8]) {
       _bgCheckTimers.add(Timer(Duration(seconds: seconds), () {
-        if (generation != _generation ||
-            _controller == null ||
-            !_appInBackground) {
-          return;
-        }
-        unawaited(() async {
-          await _pollMetadata();
-          if (generation != _generation ||
-              _controller == null ||
-              !_appInBackground ||
-              _isPlaying ||
-              _userPaused ||
-              _bgResumeAttempts >= 2) {
-            return;
-          }
-          _bgResumeAttempts++;
-          _log('[stage=music-keepalive] bg-resume '
-              'attempt=$_bgResumeAttempts');
-          await _runPlayAudio();
-          await _pollMetadata();
-        }());
+        unawaited(_bgCheckOnce(generation, 'dart delay=$seconds'));
       }));
     }
+  }
+
+  /// R92：单次后台检查。探针拿最新状态；进后台时在播、
+  /// 检查时已暂停、非用户闩锁 → 判定被打断立即恢复
+  /// （后台专用计数最多 3 次）。每次执行都记 bg-check
+  /// 日志（source/playing/attempts），真机能证明检查
+  /// 有没有跑、恢复有没有触发；play 结果经探针
+  /// auto-resume-result 带回（后台被拒时记错误名）。
+  Future<void> _bgCheckOnce(int generation, String source) async {
+    if (generation != _generation ||
+        _controller == null ||
+        !_appInBackground) {
+      return;
+    }
+    final now = DateTime.now();
+    final last = _lastBgCheckAt;
+    if (last != null &&
+        now.difference(last) <
+            const Duration(milliseconds: 800)) {
+      return;
+    }
+    _lastBgCheckAt = now;
+    await _pollMetadata();
+    _log('[stage=music-keepalive] bg-check source=$source '
+        'playing=$_isPlaying userPaused=$_userPaused '
+        'attempts=$_bgResumeAttempts');
+    if (generation != _generation ||
+        _controller == null ||
+        !_appInBackground ||
+        _isPlaying ||
+        _userPaused ||
+        _bgResumeAttempts >= 3) {
+      return;
+    }
+    _bgResumeAttempts++;
+    _log('[stage=music-keepalive] bg-resume '
+        'attempt=$_bgResumeAttempts source=$source');
+    await _runPlayAudio();
+    await _pollMetadata();
   }
 
   /// 对页面 audio 元素执行 play() 并捕获 Promise 结果

@@ -46,6 +46,7 @@ class PyShapeInfo {
     required this.portArgStyle,
     required this.portArgEvidence,
     required this.supportsNo4k,
+    required this.supportsNoEngine,
     required this.hasHealthRoute,
     required this.hasAllM3uRoute,
   });
@@ -68,6 +69,16 @@ class PyShapeInfo {
   /// sys.argv 手工判断才传；全文出现字面量不算——可能
   /// 只是注释/子进程参数，argparse 对未知参数直接退出）。
   final bool supportsNo4k;
+
+  /// R92：脚本自带 --no-engine 开关（ysp-live v9.4 类：
+  /// 设备协议纯脚本内、只有关 WASM 伴生引擎的开关）。
+  /// 这类脚本传 --no-engine 且绝不传 --no-4k——后者会
+  /// 关掉设备协议，只剩 JCE 通道返回 empty m3u8，
+  /// 每频道「暂无数据」（真机 2026-12-13，用户自建
+  /// 同脚本 m3u 能播 CCTV6 1080p 证实）。判定标准与
+  /// supportsNo4k 相同：只认它自己的参数声明/手工
+  /// argv 判断。
+  final bool supportsNoEngine;
   final bool hasHealthRoute;
   final bool hasAllM3uRoute;
 
@@ -75,7 +86,7 @@ class PyShapeInfo {
       'spiderFns=$hasSpiderFunctions httpServer=$hasHttpServer '
       'serveForever=$hasServeForever mainGuard=$hasMainGuard '
       'portArg=${portArgStyle.name}($portArgEvidence) '
-      'no4k=$supportsNo4k '
+      'no4k=$supportsNo4k noEngine=$supportsNoEngine '
       'health=$hasHealthRoute allM3u=$hasAllM3uRoute';
 
   /// 按脚本自带约定拼 argv：[脚本路径, 端口, 自带开关…]。
@@ -90,7 +101,15 @@ class PyShapeInfo {
       case PyPortArgStyle.none:
         return null;
     }
-    if (supportsNo4k) argv.add('--no-4k');
+    // R92 参数策略：声明 --no-engine 的新脚本只关
+    // WASM 伴生引擎、保留纯脚本内设备协议，不传
+    // --no-4k；无 --no-engine 的旧脚本保持传
+    // --no-4k（外部二进制手机跑不了）；两者皆无不传。
+    if (supportsNoEngine) {
+      argv.add('--no-engine');
+    } else if (supportsNo4k) {
+      argv.add('--no-4k');
+    }
     return argv;
   }
 
@@ -107,6 +126,7 @@ class PyShapeInfo {
         portArgStyle: style,
         portArgEvidence: evidence,
         supportsNo4k: supportsNo4k,
+        supportsNoEngine: supportsNoEngine,
         hasHealthRoute: hasHealthRoute,
         hasAllM3uRoute: hasAllM3uRoute,
       );
@@ -123,6 +143,26 @@ class PyShapeInfo {
         portArgStyle: portArgStyle,
         portArgEvidence: portArgEvidence,
         supportsNo4k: false,
+        supportsNoEngine: supportsNoEngine,
+        hasHealthRoute: hasHealthRoute,
+        hasAllM3uRoute: hasAllM3uRoute,
+      );
+
+  /// R92：--no-engine 被脚本报 unrecognized 时去掉它
+  /// 重试的有效形态（同 withoutNo4k 兜底）。去掉后
+  /// 若脚本同时声明 --no-4k，argvFor 会按旧策略补传
+  /// --no-4k——识别误判时行为与 R91 一致。
+  PyShapeInfo withoutNoEngine() => PyShapeInfo(
+        shape: shape,
+        hasSpiderClass: hasSpiderClass,
+        hasSpiderFunctions: hasSpiderFunctions,
+        hasHttpServer: hasHttpServer,
+        hasServeForever: hasServeForever,
+        hasMainGuard: hasMainGuard,
+        portArgStyle: portArgStyle,
+        portArgEvidence: portArgEvidence,
+        supportsNo4k: supportsNo4k,
+        supportsNoEngine: false,
         hasHealthRoute: hasHealthRoute,
         hasAllM3uRoute: hasAllM3uRoute,
       );
@@ -180,7 +220,8 @@ PyShapeInfo classifyPySourceText(String text) {
     hasMainGuard: hasMainGuard,
     portArgStyle: portArgStyle,
     portArgEvidence: portArg.$2,
-    supportsNo4k: _detectNo4k(text),
+    supportsNo4k: _detectOwnFlag(text, '--no-4k'),
+    supportsNoEngine: _detectOwnFlag(text, '--no-engine'),
     hasHealthRoute: text.contains('/health'),
     hasAllM3uRoute: text.contains('/all.m3u'),
   );
@@ -268,25 +309,28 @@ List<List<String>> _declaredArgTokens(String text) {
   return (PyPortArgStyle.none, 'none');
 }
 
-/// --no-4k 是否脚本自己的开关（R76 同类扫查）：只认
-/// 参数声明打头字面量、sys.argv 手工判断、getopt 长
-/// 选项表；注释/子进程/帮助文本里的字面量不算，误传
-/// 会被 argparse 以 unrecognized arguments 拒绝。
-/// 识别仍可能漏（动态拼名等），启动期有去掉重试兜底。
-bool _detectNo4k(String text) {
+/// 脚本自己的开关（--no-4k / --no-engine，R76 扫查、
+/// R92 泛化）：只认参数声明打头字面量、sys.argv 手工
+/// 判断、getopt 长选项表；注释/子进程/帮助文本里的
+/// 字面量不算，误传会被 argparse 以 unrecognized
+/// arguments 拒绝。识别仍可能漏（动态拼名等），启动期
+/// 有去掉重试兜底。
+bool _detectOwnFlag(String text, String flag) {
   if (_declaredArgTokens(text)
-      .any((tokens) => tokens.contains('--no-4k'))) {
+      .any((tokens) => tokens.contains(flag))) {
     return true;
   }
+  final escaped = RegExp.escape(flag);
   if (RegExp(
-    r'''['"]--no-4k['"]\s+in\s+(?:sys\.)?argv'''
-    r'''|\.startswith\(\s*['"]--no-4k'''
-    r'''|==\s*['"]--no-4k['"]''',
+    "['\"]$escaped['\"]\\s+in\\s+(?:sys\\.)?argv"
+    "|\\.startswith\\(\\s*['\"]$escaped"
+    "|==\\s*['\"]$escaped['\"]",
   ).hasMatch(text)) {
     return true;
   }
+  final bare = flag.replaceFirst('--', '');
   return text.contains('getopt') &&
-      RegExp(r'''['"]no-4k['"]''').hasMatch(text);
+      RegExp("['\"]${RegExp.escape(bare)}['\"]").hasMatch(text);
 }
 
 /// 启动失败是否参数类（传参约定大概率猜错）：argparse
@@ -512,6 +556,7 @@ class PythonServiceSource extends ChangeNotifier {
       var effectiveShape = shape;
       var styleSwitched = false;
       var no4kDropped = false;
+      var noEngineDropped = false;
       for (var attempt = 1; attempt <= 3; attempt++) {
         final port = await _pickFreePort();
         final argv = effectiveShape.argvFor(path, port)!;
@@ -520,6 +565,7 @@ class PythonServiceSource extends ChangeNotifier {
           'run=$runId attempt=$attempt port=$port '
           'argv=${argv.skip(1).join(' ')} '
           'styleSwitched=$styleSwitched no4kDropped=$no4kDropped '
+          'noEngineDropped=$noEngineDropped '
           '${effectiveShape.summary}',
           screen: '订阅',
           operation: 'pyService',
@@ -572,7 +618,22 @@ class PythonServiceSource extends ChangeNotifier {
           // unrecognized 明确点名 --no-4k 先去掉它；
           // 其余参数类失败换另一种端口传参约定。
           final failureText = '$e';
-          if (!no4kDropped &&
+          if (!noEngineDropped &&
+              effectiveShape.supportsNoEngine &&
+              failureText.contains('unrecognized arguments') &&
+              failureText.contains('--no-engine')) {
+            noEngineDropped = true;
+            effectiveShape = effectiveShape.withoutNoEngine();
+            attempt--;
+            AppLogger.instance.warn(
+              '服务型 PY 源 --no-engine 被脚本拒绝，去掉后重试'
+              '[stage=py-service-argv-fallback] name=$entryName '
+              'portArg=${effectiveShape.portArgStyle.name} '
+              '(${effectiveShape.portArgEvidence})',
+              screen: '订阅',
+              operation: 'pyService',
+            );
+          } else if (!no4kDropped &&
               effectiveShape.supportsNo4k &&
               failureText.contains('unrecognized arguments') &&
               failureText.contains('--no-4k')) {
@@ -615,7 +676,8 @@ class PythonServiceSource extends ChangeNotifier {
             '${effectiveShape.portArgStyle.name}'
             '(${effectiveShape.portArgEvidence}) '
             '兜底切换=${styleSwitched ? '已换约定' : '未触发'}'
-            '${no4kDropped ? '、已去掉 --no-4k' : ''}，'
+            '${no4kDropped ? '、已去掉 --no-4k' : ''}'
+            '${noEngineDropped ? '、已去掉 --no-engine' : ''}，'
             '换端口重试 3 次）：$lastFailure',
       );
     } finally {

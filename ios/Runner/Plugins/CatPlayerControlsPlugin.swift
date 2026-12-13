@@ -54,6 +54,16 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
     /// 音频；延迟 30 秒，期间恢复播放则取消）。
     private var silentStopWork: DispatchWorkItem?
     private var remoteCommandsReady = false
+    /// R92：进后台启动窗口的后台任务桥接（beginBackgroundTask
+    /// 给静音保活/会话激活争取系统时间，避免刚切后台进程
+    /// 就被挂起、静音没起来网页音频先停）。静音确认在播
+    /// 后延迟结束，靠 UIBackgroundModes audio 持续。
+    private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var bgTaskEndWork: DispatchWorkItem?
+    /// R92：原生侧后台检查定时（Dart Timer 进后台可能被
+    /// 系统节流/挂起，bg-resume 不执行；原生 DispatchWorkItem
+    /// 在音频后台模式下仍可触发，经通道叫 Dart 探针恢复）。
+    private var bgCheckWorks: [DispatchWorkItem] = []
     private var artworkCacheUrl = ""
     private var artworkCacheImage: UIImage?
 
@@ -82,7 +92,12 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
             }
             switch call.method {
             case "start":
-                result(self.startMusicKeepAlive())
+                result(self.startMusicKeepAliveState())
+            case "keepAliveState":
+                result(self.keepAliveState())
+            case "scheduleBgChecks":
+                self.scheduleBgChecks()
+                result(true)
             case "stopSilent":
                 self.stopSilent()
                 result(true)
@@ -158,8 +173,24 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
 
     // MARK: - R86 音乐后台续播
 
+    /// R92：start 回传状态字典，Dart 记 bg-keepalive-state
+    /// 日志，真机能区分会话没激活/静音没播/都正常。
+    private func keepAliveState() -> [String: Any] {
+        [
+            "sessionActive": sessionActivated,
+            "silentPlaying": silentPlayer?.isPlaying ?? false,
+            "silentWanted": silentWanted,
+        ]
+    }
+
+    private func startMusicKeepAliveState() -> [String: Any] {
+        _ = startMusicKeepAlive()
+        return keepAliveState()
+    }
+
     private func startMusicKeepAlive() -> Bool {
         silentWanted = true
+        beginBgBridge()
         silentStopWork?.cancel()
         silentStopWork = nil
         setupRemoteCommands()
@@ -191,7 +222,60 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         if !player.isPlaying {
             player.play()
         }
+        if player.isPlaying {
+            scheduleBgBridgeEnd()
+        }
         return player.isPlaying
+    }
+
+    /// R92：后台任务桥接。beginBackgroundTask 只争取有限
+    /// 窗口（约 30 秒量级），用途是切后台瞬间把会话激活+
+    /// 静音循环真正跑起来；持续保活仍靠 audio 后台模式+
+    /// 静音循环本身。过期回调必须 end，否则系统杀进程。
+    private func beginBgBridge() {
+        guard bgTaskId == .invalid else { return }
+        bgTaskId = UIApplication.shared.beginBackgroundTask(
+            withName: "catflix-music-keepalive") { [weak self] in
+            self?.endBgBridge()
+        }
+    }
+
+    private func scheduleBgBridgeEnd() {
+        bgTaskEndWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.endBgBridge()
+        }
+        bgTaskEndWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25,
+                                      execute: work)
+    }
+
+    private func endBgBridge() {
+        bgTaskEndWork?.cancel()
+        bgTaskEndWork = nil
+        if bgTaskId != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTaskId)
+            bgTaskId = .invalid
+        }
+    }
+
+    /// R92：原生定时在进后台后 1/3/8 秒经通道叫 Dart 做
+    /// bg-check（探针+必要时恢复）。Dart Timer 后台可能
+    /// 不跑，原生定时在音频后台模式下可触发；Dart 侧
+    /// 有去重护栏，双通道不会双重恢复。
+    private func scheduleBgChecks() {
+        for work in bgCheckWorks { work.cancel() }
+        bgCheckWorks = []
+        for delay in [1.0, 3.0, 8.0] {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self, self.silentWanted else { return }
+                self.musicChannel?.invokeMethod(
+                    "bgCheck", arguments: ["delay": delay])
+            }
+            bgCheckWorks.append(work)
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + delay, execute: work)
+        }
     }
 
     private func stopSilent() {
@@ -216,6 +300,9 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
     /// 前台 Dart 不再下发 start/updateNowPlaying。
     private func foregroundRelease() {
         silentWanted = false
+        endBgBridge()
+        for work in bgCheckWorks { work.cancel() }
+        bgCheckWorks = []
         silentStopWork?.cancel()
         silentStopWork = nil
         silentPlayer?.stop()
@@ -223,6 +310,9 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
     }
 
     private func stopMusicKeepAlive() {
+        endBgBridge()
+        for work in bgCheckWorks { work.cancel() }
+        bgCheckWorks = []
         // R88：关闭音乐立即停静音；不 setActive(false)——
         // 停用会话（尤其带 notifyOthersOnDeactivation）
         // 会反向打断其它音频，且旧版从不停用，保持一致。
@@ -235,8 +325,12 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         artworkCacheImage = nil
     }
 
-    /// 全零采样 1 秒 WAV（8kHz/16bit/单声道）内存生成，
-    /// 循环播放无声，只为撑住后台音频会话与进程。
+    /// R92：极低音量非零采样 1 秒 WAV（8kHz/16bit/单声道，
+    /// 440Hz 正弦、振幅 24/32767≈-63dB，听不见）内存生成。
+    /// 旧版全零采样：部分系统判定无实际音频输出，进后台
+    /// 仍挂起进程（真机 R91 回后台控制中心「未在播放」、
+    /// 音乐停）。非零样本让系统认有音频输出，循环撑住
+    /// 后台音频会话与进程。
     private func makeSilentPlayer() -> AVAudioPlayer? {
         let sampleRate = 8000
         let frames = sampleRate
@@ -266,7 +360,14 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         appendUInt16(16)
         appendString("data")
         appendUInt32(UInt32(dataBytes))
-        data.append(Data(count: dataBytes))
+        // R92：非零极低振幅正弦样本（见上），逐帧小端写入。
+        for frame in 0..<frames {
+            let phase = 2.0 * Double.pi * 440.0
+                * Double(frame) / Double(sampleRate)
+            let sample = Int16(24.0 * sin(phase))
+            var v = sample.littleEndian
+            data.append(Data(bytes: &v, count: 2))
+        }
         do {
             let player = try AVAudioPlayer(data: data)
             player.volume = 1
@@ -287,6 +388,8 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: artist,
             MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyIsLiveStream: false,
         ]
         if artworkUrl == artworkCacheUrl, let image = artworkCacheImage {
             info[MPMediaItemPropertyArtwork] =
