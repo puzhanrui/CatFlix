@@ -115,8 +115,9 @@ class _SkeletonBarState extends State<_SkeletonBar>
         width: widget.width,
         height: widget.height,
         decoration: BoxDecoration(
+          // R87：骨架条随主题（chip 向 text3 脉动，深浅都可见）。
           color: Color.lerp(
-              Colors.grey.shade800, Colors.grey.shade600, _controller.value),
+              context.chip, context.text3, _controller.value * 0.35),
           borderRadius: BorderRadius.circular(widget.radius),
         ),
       ),
@@ -330,6 +331,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       child: GlassSurface(
         borderRadius: BorderRadius.zero,
         tintOpacity: 0.55,
+        tintColor: context.isDark ? Colors.black : Colors.white,
+        borderColor: context.text1,
         padding: const EdgeInsets.symmetric(horizontal: 12),
         child: Row(
         children: [
@@ -342,23 +345,23 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                   : '${session.title}  ${session.episodeName}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: Colors.white, fontSize: 14),
+              style: TextStyle(color: context.text1, fontSize: 14),
             ),
           ),
           IconButton(
             icon: Icon(
                 session.isPlaying ? Icons.pause : Icons.play_arrow,
-                color: Colors.white),
+                color: context.text1),
             tooltip: session.isPlaying ? '暂停' : '播放',
             onPressed: () => unawaited(session.togglePlay()),
           ),
           IconButton(
-            icon: const Icon(Icons.fullscreen, color: Colors.white),
+            icon: Icon(Icons.fullscreen, color: context.text1),
             tooltip: '全屏播放',
             onPressed: () => unawaited(_expandSession()),
           ),
           IconButton(
-            icon: const Icon(Icons.close, color: Colors.white),
+            icon: Icon(Icons.close, color: context.text1),
             tooltip: '关闭并停止播放',
             onPressed: session.stop,
           ),
@@ -774,7 +777,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     final dockHeight = MediaQuery.sizeOf(context).width * 9 / 16;
 
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: context.pageBg,
       body: Stack(
         children: [
           // R34：整页通底模糊海报（biecuile 详情页背景就是模糊海报），
@@ -824,6 +827,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                     child: Center(
                       child: GlassSurface(
                         borderRadius: BorderRadius.circular(20),
+                        // R87：压海报白字，两档都黑玻璃。
+                        tintColor: Colors.black,
                         padding: const EdgeInsets.symmetric(
                             horizontal: 12, vertical: 7),
                         child: const Text('TMDB',
@@ -919,8 +924,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                           textAlign: TextAlign.center,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              fontSize: 12, color: Colors.white70),
+                          style: TextStyle(
+                              fontSize: 12, color: context.text2),
                         ),
                       const SizedBox(height: 10),
                       // 简介 2 行，点击展开/收起（录像里是 2 行）。
@@ -1004,6 +1009,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                 child: GlassSurface(
                   borderRadius: BorderRadius.circular(20),
                   tintOpacity: 0.45,
+                  tintColor: context.isDark ? Colors.black : Colors.white,
+                  borderColor: context.text1,
                   padding:
                       const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
                   child: Text(
@@ -1011,7 +1018,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                         ? '松手进入小窗播放'
                         : '继续下拉进入小窗播放',
                     style:
-                        const TextStyle(color: Colors.white, fontSize: 13),
+                        TextStyle(color: context.text1, fontSize: 13),
                   ),
                 ),
               ),
@@ -1023,7 +1030,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
 
   /// 整页通底模糊海报 + 黑色罩（biecuile 详情页背景）。
   Widget _blurredBackground(String pic) {
-    if (pic.isEmpty) return Container(color: Colors.black);
+    if (pic.isEmpty) return Container(color: context.pageBg);
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -1035,10 +1042,16 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             // R40 P3：同 496 行——此前裸加载，doubanio 图必 418；
             // picHeadersFor 只留 Referer，UA 由 HttpOverrides 兜底。
             headers: picHeadersFor(pic),
-            errorBuilder: (_, __, ___) => Container(color: Colors.black),
+            errorBuilder: (_, __, ___) => Container(color: context.pageBg),
           ),
         ),
-        Container(color: Colors.black.withOpacity(0.55)),
+        // R87：通底模糊海报罩随主题——深色黑罩 0.55 不变；浅色白罩
+        // 0.78 把背景抬成浅色调，下方深色文字才可读（hero 海报区
+        // 本身的黑渐变/白标题不走这里，保持原样）。
+        Container(
+            color: context.isDark
+                ? Colors.black.withOpacity(0.55)
+                : Colors.white.withOpacity(0.78)),
       ],
     );
   }
@@ -1075,11 +1088,17 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   /// 边，选中态保留粉色实底。
   BoxDecoration _translucentDecoration(
       {double radius = 16, bool selected = false}) {
+    // R87：未选中半透明面随主题（深色白 0.10/边 0.14 与旧版一致，
+    // 浅色改深字色同透明度）；选中粉底+白边两模式不变。
     return BoxDecoration(
-      color: selected ? AppTheme.pink : Colors.white.withOpacity(0.10),
+      color: selected
+          ? AppTheme.pink
+          : context.text1.withValues(alpha: 0.10),
       borderRadius: BorderRadius.circular(radius),
       border: Border.all(
-          color: Colors.white.withOpacity(selected ? 0.25 : 0.14)),
+          color: selected
+              ? Colors.white.withValues(alpha: 0.25)
+              : context.text1.withValues(alpha: 0.14)),
     );
   }
 
@@ -1374,6 +1393,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
       child: GlassSurface(
         borderRadius: BorderRadius.circular(26),
         tintOpacity: onTap == null ? 0.45 : 0.32,
+        tintColor: context.isDark ? Colors.black : Colors.white,
+        borderColor: context.text1,
         child: Material(
           type: MaterialType.transparency,
           child: InkWell(
@@ -1385,15 +1406,15 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   if (busy)
-                    const SizedBox(
+                    SizedBox(
                         width: 20,
                         height: 20,
                         child: CircularProgressIndicator(
-                            strokeWidth: 2, color: Colors.white))
+                            strokeWidth: 2, color: context.text1))
                   else
                     Icon(Icons.play_arrow,
                         size: 22,
-                        color: onTap == null ? Colors.white38 : Colors.white),
+                        color: onTap == null ? context.text3 : context.text1),
                   const SizedBox(width: 8),
                   Flexible(
                     child: Text(
@@ -1404,7 +1425,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                           fontSize: 16,
                           fontWeight: FontWeight.w600,
                           color:
-                              onTap == null ? Colors.white38 : Colors.white),
+                              onTap == null ? context.text3 : context.text1),
                     ),
                   ),
                 ],
@@ -1441,7 +1462,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         ),
         _circleAction(
           icon: _favorite ? Icons.favorite : Icons.favorite_border,
-          iconColor: _favorite ? AppTheme.pink : Colors.white,
+          iconColor: _favorite ? AppTheme.pink : context.text1,
           tooltip: _favorite ? '已收藏' : '收藏',
           onPressed: _toggleFavorite,
         ),
@@ -1463,7 +1484,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   Widget _circleAction({
     Key? key,
     required IconData icon,
-    Color iconColor = Colors.white,
+    Color? iconColor,
     required String tooltip,
     required VoidCallback onPressed,
   }) {
@@ -1475,8 +1496,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           height: 52,
           child: GlassSurface(
             borderRadius: BorderRadius.circular(26),
+            tintColor: context.isDark ? Colors.black : Colors.white,
+            borderColor: context.text1,
             child: IconButton(
-              icon: Icon(icon, size: 23, color: iconColor),
+              icon: Icon(icon, size: 23, color: iconColor ?? context.text1),
               tooltip: tooltip,
               padding: EdgeInsets.zero,
               onPressed: onPressed,
@@ -1516,9 +1539,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             textAlign: TextAlign.center,
             maxLines: _descExpanded ? null : 2,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
+            style: TextStyle(
               fontSize: 13,
-              color: Colors.white70,
+              color: context.text2,
               height: 1.5,
             ),
           ),
@@ -1528,8 +1551,11 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
               child: Text(
                 _descExpanded ? '收起' : '展开全文',
                 textAlign: TextAlign.center,
-                style: const TextStyle(
-                    fontSize: 12, color: Colors.lightBlueAccent),
+                style: TextStyle(
+                    fontSize: 12,
+                    color: context.isDark
+                        ? Colors.lightBlueAccent
+                        : Colors.blue),
               ),
             ),
         ],
@@ -1628,11 +1654,11 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         // 标题行：选集 + 横滑区（线路胶囊 → 视图切换 → 正序 pill）。
         Row(
           children: [
-            const Text('选集',
+            Text('选集',
                 style: TextStyle(
                     fontSize: 18,
                     fontWeight: FontWeight.bold,
-                    color: Colors.white)),
+                    color: context.text1)),
             const SizedBox(width: 12),
             Expanded(
               child: SingleChildScrollView(
@@ -1751,14 +1777,14 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(label,
-                style: const TextStyle(
+                style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
-                    color: Colors.white)),
+                    color: selected ? Colors.white : context.text1)),
             if (!selected) ...[
-              const SizedBox(width: 2),
-              const Icon(Icons.keyboard_arrow_down,
-                  size: 15, color: Colors.white70),
+              SizedBox(width: 2),
+              Icon(Icons.keyboard_arrow_down,
+                  size: 15, color: context.text2),
             ],
           ],
         ),
@@ -1781,7 +1807,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         decoration: _translucentDecoration(),
         child: Icon(icon,
             size: 16,
-            color: selected ? AppTheme.pink : Colors.white70),
+            color: selected ? AppTheme.pink : context.text2),
       ),
     );
   }
@@ -1803,12 +1829,12 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(_descending ? '倒序' : '正序',
-                style: const TextStyle(
+                style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
-                    color: Colors.white)),
-            const SizedBox(width: 2),
-            const Icon(Icons.swap_vert, size: 15, color: Colors.white70),
+                    color: context.text1)),
+            SizedBox(width: 2),
+            Icon(Icons.swap_vert, size: 15, color: context.text2),
           ],
         ),
       ),
@@ -1827,7 +1853,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             style: TextStyle(
                 fontSize: 13,
                 fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                color: Colors.white)),
+                color: selected ? Colors.white : context.text1)),
       ),
     );
   }
@@ -1870,7 +1896,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style:
-                          const TextStyle(fontSize: 14, color: Colors.white),
+                          TextStyle(fontSize: 14, color: context.text1),
                     ),
                     ListenableBuilder(
                       listenable: MediaBadgeSettings.instance,
@@ -1892,10 +1918,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                 ),
               ),
               if (trailing.isNotEmpty) ...[
-                const SizedBox(width: 8),
+                SizedBox(width: 8),
                 Text(trailing,
                     style:
-                        const TextStyle(fontSize: 12, color: Colors.white54)),
+                        TextStyle(fontSize: 12, color: context.text2)),
               ],
             ],
           ),
@@ -1916,7 +1942,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           child: Text(label,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 13, color: Colors.white)),
+              style: TextStyle(fontSize: 13, color: context.text1)),
         ),
       ),
     );
@@ -1973,11 +1999,11 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text('演员阵容',
+        Text('演员阵容',
             style: TextStyle(
                 fontSize: 18,
                 fontWeight: FontWeight.bold,
-                color: Colors.white)),
+                color: context.text1)),
         const SizedBox(height: 10),
         SizedBox(
           height: 92,
@@ -1995,12 +2021,12 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                       height: 56,
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
-                        color: Colors.white.withOpacity(0.10),
+                        color: context.text1.withValues(alpha: 0.10),
                         border: Border.all(
-                            color: Colors.white.withOpacity(0.14)),
+                            color: context.text1.withValues(alpha: 0.14)),
                       ),
-                      child: const Icon(Icons.person_outline,
-                          size: 28, color: Colors.white54),
+                      child: Icon(Icons.person_outline,
+                          size: 28, color: context.text2),
                     ),
                     const SizedBox(height: 6),
                     Text(
@@ -2009,7 +2035,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                       overflow: TextOverflow.ellipsis,
                       textAlign: TextAlign.center,
                       style:
-                          const TextStyle(fontSize: 12, color: Colors.white),
+                          TextStyle(fontSize: 12, color: context.text1),
                     ),
                   ],
                 ),
@@ -2026,11 +2052,11 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text('分类',
+        Text('分类',
             style: TextStyle(
                 fontSize: 18,
                 fontWeight: FontWeight.bold,
-                color: Colors.white)),
+                color: context.text1)),
         const SizedBox(height: 10),
         Wrap(
           spacing: 10,
@@ -2043,7 +2069,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                 decoration: _translucentDecoration(radius: 8),
                 child: Text(g,
                     style:
-                        const TextStyle(fontSize: 13, color: Colors.white)),
+                        TextStyle(fontSize: 13, color: context.text1)),
               ),
           ],
         ),
@@ -2065,6 +2091,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           borderRadius:
               const BorderRadius.vertical(top: Radius.circular(20)),
           tintOpacity: 0.55,
+          tintColor: ctx.isDark ? Colors.black : Colors.white,
+          borderColor: ctx.text1,
           child: SizedBox(
             width: double.infinity,
             child: SafeArea(
@@ -2089,14 +2117,14 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                         '播放线路 · ${_lineDisplayName(lines[selected])}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
+                        style: TextStyle(
                             fontSize: 18,
                             fontWeight: FontWeight.bold,
-                            color: Colors.white),
+                            color: context.text1),
                       ),
                     ),
                     IconButton(
-                      icon: const Icon(Icons.close, color: Colors.white70),
+                      icon: Icon(Icons.close, color: context.text2),
                       tooltip: '关闭',
                       onPressed: () => Navigator.of(ctx).pop(),
                     ),
@@ -2109,7 +2137,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                     title: Text(
                       '${_lineDisplayName(lines[i])}（${_episodesOfLine(lines[i].line).length} 个视频）',
                       style:
-                          const TextStyle(fontSize: 15, color: Colors.white),
+                          TextStyle(fontSize: 15, color: context.text1),
                     ),
                     trailing: i == selected
                         ? const Icon(Icons.check,
@@ -2231,6 +2259,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
               borderRadius:
                   const BorderRadius.vertical(top: Radius.circular(20)),
               tintOpacity: 0.55,
+              tintColor: sheetCtx.isDark ? Colors.black : Colors.white,
+              borderColor: sheetCtx.text1,
               child: SizedBox(
                 width: double.infinity,
                 child: SafeArea(
@@ -2261,19 +2291,19 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                             child: Container(
                               width: 64,
                               height: 96,
-                              color: const Color(0xFF26262E),
+                              color: sheetCtx.chip,
                               child: displayPic.isNotEmpty
                                   ? Image.network(displayPic,
                                       fit: BoxFit.cover,
                                       headers: picHeadersFor(displayPic),
                                       errorBuilder: (_, __, ___) =>
-                                          const Center(
+                                          Center(
                                               child: Icon(
                                                   Icons.movie_rounded,
-                                                  color: Colors.white24)))
-                                  : const Center(
+                                                  color: context.text3)))
+                                  : Center(
                                       child: Icon(Icons.movie_rounded,
-                                          color: Colors.white24)),
+                                          color: context.text3)),
                             ),
                           ),
                           const SizedBox(width: 12),
@@ -2287,26 +2317,26 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                                       : (info?.title ?? '影片'),
                                   maxLines: 2,
                                   overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
+                                  style: TextStyle(
                                       fontSize: 17,
                                       fontWeight: FontWeight.bold,
-                                      color: Colors.white),
+                                      color: context.text1),
                                 ),
                                 if (totalEpisodes != null) ...[
-                                  const SizedBox(height: 4),
+                                  SizedBox(height: 4),
                                   Text('共 $totalEpisodes 集',
-                                      style: const TextStyle(
+                                      style: TextStyle(
                                           fontSize: 13,
-                                          color: Colors.white70)),
+                                          color: context.text2)),
                                 ],
                                 if (desc.isNotEmpty) ...[
-                                  const SizedBox(height: 4),
+                                  SizedBox(height: 4),
                                   Text(desc,
                                       maxLines: 2,
                                       overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
+                                      style: TextStyle(
                                           fontSize: 12,
-                                          color: Colors.white54,
+                                          color: context.text2,
                                           height: 1.4)),
                                 ],
                               ],
@@ -2320,8 +2350,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
                           IconButton(
-                            icon: const Icon(Icons.chevron_left,
-                                color: Colors.white70),
+                            icon: Icon(Icons.chevron_left,
+                                color: context.text2),
                             tooltip: '上个月',
                             onPressed: () => setSheetState(() {
                               shownMonth = DateTime(
@@ -2330,26 +2360,26 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                           ),
                           Text(
                             '${shownMonth.year}年${shownMonth.month}月',
-                            style: const TextStyle(
+                            style: TextStyle(
                                 fontSize: 18,
                                 fontWeight: FontWeight.bold,
-                                color: Colors.white),
+                                color: context.text1),
                           ),
                           // R36：本月 Trakt 日历拉取中的小转圈。
                           if (airLoading) ...[
-                            const SizedBox(width: 8),
-                            const SizedBox(
+                            SizedBox(width: 8),
+                            SizedBox(
                               width: 16,
                               height: 16,
                               child: CircularProgressIndicator(
                                 strokeWidth: 2,
-                                color: Colors.white70,
+                                color: context.text2,
                               ),
                             ),
                           ],
                           IconButton(
-                            icon: const Icon(Icons.chevron_right,
-                                color: Colors.white70),
+                            icon: Icon(Icons.chevron_right,
+                                color: context.text2),
                             tooltip: '下个月',
                             onPressed: () => setSheetState(() {
                               shownMonth = DateTime(
@@ -2370,11 +2400,14 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                             Navigator.of(sheetCtx).pop();
                             await showTraktSheet(context);
                           },
-                          child: const Text(
+                          child: Text(
                             '登录 Trakt 后显示真实追更日期',
                             textAlign: TextAlign.center,
                             style: TextStyle(
-                                fontSize: 13, color: Colors.lightBlueAccent),
+                                fontSize: 13,
+                                color: context.isDark
+                                    ? Colors.lightBlueAccent
+                                    : Colors.blue),
                           ),
                         ),
                       ],
@@ -2463,8 +2496,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                             decoration:
                                 _translucentDecoration(radius: 24),
                             child: IconButton(
-                              icon: const Icon(Icons.close,
-                                  color: Colors.white70),
+                              icon: Icon(Icons.close,
+                                  color: context.text2),
                               tooltip: '关闭',
                               onPressed: () => Navigator.of(sheetCtx).pop(),
                             ),
@@ -2521,7 +2554,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                 child: Text('$d',
                     style: TextStyle(
                         fontSize: 15,
-                        color: Colors.white,
+                        color: context.text1,
                         fontWeight:
                             isToday ? FontWeight.bold : FontWeight.normal)),
               ),
@@ -2549,7 +2582,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                   child: Text(w,
                       style: TextStyle(
                           fontSize: 11,
-                          color: Colors.white.withOpacity(0.4))),
+                          color: context.text3))),
                 ),
               ),
           ],
@@ -2604,6 +2637,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                 child: GlassSurface(
                   borderRadius: BorderRadius.circular(24),
                   tintOpacity: 0.42,
+                  tintColor: ctx.isDark ? Colors.black : Colors.white,
+                  borderColor: ctx.text1,
                   padding: const EdgeInsets.symmetric(vertical: 8),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
@@ -2678,20 +2713,20 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
           padding: const EdgeInsets.symmetric(horizontal: 22),
           child: Row(
             children: [
-              Icon(icon, size: 24, color: Colors.white),
-              const SizedBox(width: 16),
+              Icon(icon, size: 24, color: context.text1),
+              SizedBox(width: 16),
               Text(label,
-                  style: const TextStyle(
+                  style: TextStyle(
                       fontSize: 17,
                       fontWeight: FontWeight.w600,
-                      color: Colors.white)),
+                      color: context.text1)),
               const Spacer(),
               if (trailing != null) ...[
                 Text(trailing,
                     style: TextStyle(
                         fontSize: 14,
                         color: trailingMuted
-                            ? Colors.white38
+                            ? context.text3
                             : AppTheme.pink)),
                 if (!trailingMuted) ...[
                   const SizedBox(width: 4),
@@ -2843,18 +2878,20 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                 borderRadius:
                     const BorderRadius.vertical(top: Radius.circular(28)),
                 tintOpacity: 0.55,
+                tintColor: context.isDark ? Colors.black : Colors.white,
+                borderColor: context.text1,
                 child: SafeArea(
                 top: false,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    const SizedBox(height: 10),
+                    SizedBox(height: 10),
                     Center(
                       child: Container(
                         width: 44,
                         height: 5,
                         decoration: BoxDecoration(
-                          color: Colors.grey.shade700,
+                          color: context.text3,
                           borderRadius: BorderRadius.circular(3),
                         ),
                       ),
@@ -2863,14 +2900,14 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                       padding: const EdgeInsets.fromLTRB(20, 18, 12, 0),
                       child: Row(
                         children: [
-                          const Text('下载',
+                          Text('下载',
                               style: TextStyle(
-                                  color: Colors.white,
+                                  color: context.text1,
                                   fontSize: 28,
                                   fontWeight: FontWeight.bold)),
                           const Spacer(),
                           IconButton(
-                            icon: const Icon(Icons.close, color: Colors.grey),
+                            icon: Icon(Icons.close, color: context.text2),
                             onPressed: () => Navigator.of(context).pop(),
                           ),
                         ],
@@ -2881,8 +2918,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                       child: Row(
                         children: [
                           Text('共 ${choices.length} $unit，已选 ${picked.length} $unit',
-                              style: const TextStyle(
-                                  color: Colors.grey, fontSize: 15)),
+                              style: TextStyle(
+                                  color: context.text2, fontSize: 15)),
                           const Spacer(),
                           GestureDetector(
                             onTap: () => setSheetState(() {
@@ -2923,8 +2960,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                                     const EdgeInsets.symmetric(horizontal: 18),
                                 decoration: BoxDecoration(
                                   color: isPicked
-                                      ? const Color(0xFF3A0E1E)
-                                      : AppTheme.darkSurface,
+                                      ? (context.isDark
+                                          ? const Color(0xFF3A0E1E)
+                                          : const Color(0xFFFDE8EF))
+                                      : context.surface,
                                   borderRadius: BorderRadius.circular(18),
                                 ),
                                 child: Row(
@@ -2933,8 +2972,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                                       child: Text(choices[i].name,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                              color: Colors.white,
+                                          style: TextStyle(
+                                              color: context.text1,
                                               fontSize: 17)),
                                     ),
                                     Icon(
@@ -2943,7 +2982,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                                           : Icons.radio_button_unchecked,
                                       color: isPicked
                                           ? AppTheme.pink
-                                          : Colors.grey,
+                                          : context.text3,
                                       size: 26,
                                     ),
                                   ],

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../core/models/search_entry.dart';
 import '../../core/models/video_item.dart';
 import '../../widgets/empty_state.dart';
+import '../../widgets/theme.dart';
 
 /// 搜索结果板（对齐 MiraPlay 帧30/37）：左侧选中源筛选 + 右侧两列海报网格。
 /// 搜索中骨架渐进（R15 保留，非聚合），只有 finished 且确实零命中才显示空态。
@@ -28,7 +29,7 @@ class SearchBoard extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _progressBar(context),
-        Expanded(child: _grid()),
+        Expanded(child: _grid(context)),
       ],
     );
   }
@@ -46,11 +47,11 @@ class SearchBoard extends StatelessWidget {
     );
   }
 
-  Widget _grid() {
+  Widget _grid(BuildContext context) {
     final items = _filtered();
     if (items.isEmpty) {
       // R15 保留：搜索中不显示「仍在搜索中…」误导空态，改骨架渐进。
-      if (!progress.finished) return _skeletonGrid();
+      if (!progress.finished) return _skeletonGrid(context);
       return EmptyState(
         icon: Icons.search_off_rounded,
         title: '没有找到匹配资源',
@@ -73,7 +74,7 @@ class SearchBoard extends StatelessWidget {
         mainAxisSpacing: 12,
       ),
       itemCount: items.length,
-      itemBuilder: (context, i) => _card(items[i]),
+      itemBuilder: (context, i) => _card(context, items[i]),
     );
   }
 
@@ -83,7 +84,7 @@ class SearchBoard extends StatelessWidget {
     return progress.entries.where((it) => it.siteKey == selectedKey).toList();
   }
 
-  Widget _skeletonGrid() {
+  Widget _skeletonGrid(BuildContext context) {
     return GridView.builder(
       // R38 问题 1：同上，骨架屏底部 padding 10 → 16。
       padding: const EdgeInsets.fromLTRB(10, 10, 10, 16),
@@ -100,21 +101,21 @@ class SearchBoard extends StatelessWidget {
           Expanded(
             child: Container(
               decoration: BoxDecoration(
-                color: Colors.grey.shade800,
+                color: context.chip,
                 borderRadius: BorderRadius.circular(8),
               ),
             ),
           ),
           const SizedBox(height: 6),
-          Container(height: 12, width: double.infinity, color: Colors.grey.shade800),
+          Container(height: 12, width: double.infinity, color: context.chip),
           const SizedBox(height: 4),
-          Container(height: 9, width: 80, color: Colors.grey.shade800),
+          Container(height: 9, width: 80, color: context.chip),
         ],
       ),
     );
   }
 
-  Widget _card(VideoItem item) {
+  Widget _card(BuildContext context, VideoItem item) {
     return GestureDetector(
       onTap: () => onTapItem?.call(item),
       child: Column(
@@ -128,8 +129,8 @@ class SearchBoard extends StatelessWidget {
               borderRadius: BorderRadius.circular(10),
               child: item.pic.isNotEmpty
                   ? Image.network(item.pic, fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => _coverPlaceholder())
-                  : _coverPlaceholder(),
+                      errorBuilder: (_, __, ___) => _coverPlaceholder(context))
+                  : _coverPlaceholder(context),
             ),
           ),
           const SizedBox(height: 4),
@@ -141,23 +142,24 @@ class SearchBoard extends StatelessWidget {
               style: const TextStyle(fontSize: 12)),
           if (item.remarks.isNotEmpty)
             Text(item.remarks, maxLines: 1, overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 10, color: Colors.grey.shade500)),
+                style: TextStyle(fontSize: 10, color: context.text2)),
         ],
       ),
     );
   }
 
   /// 封面失败兜底（真机 CERTIFICATE_VERIFY_FAILED 时不破图，R15 保留）。
-  Widget _coverPlaceholder() => Container(
+  Widget _coverPlaceholder(BuildContext context) => Container(
+        // R87：封面占位随主题（深色 chip→surface 渐变，略深于旧 grey 渐变）。
         decoration: BoxDecoration(
           gradient: LinearGradient(
-            colors: [Colors.grey.shade700, Colors.grey.shade900],
+            colors: [context.chip, context.surface],
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
           ),
         ),
-        child: const Center(
-          child: Icon(Icons.movie_rounded, color: Colors.white54, size: 40),
+        child: Center(
+          child: Icon(Icons.movie_rounded, color: context.text3, size: 40),
         ),
       );
 }

@@ -55,8 +55,6 @@ class _AddHtmlSourceSheetState extends State<_AddHtmlSourceSheet> {
     super.dispose();
   }
 
-  bool get _dark => Theme.of(context).brightness == Brightness.dark;
-
   /// 网址规范化：去首尾空白与包裹引号；无 scheme 且像域名
   /// 时补 https://（与 TVBox 地址添加同口径）。只接受
   /// http/https 且 host 非空。返回 (地址, 错误) 二选一。
@@ -219,8 +217,9 @@ class _AddHtmlSourceSheetState extends State<_AddHtmlSourceSheet> {
                 // 帧 f030：输入框无前缀图标，纯占位文案。
                 hintText: 'https://... 网页地址',
                 filled: true,
-                fillColor:
-                    _dark ? const Color(0xE62A2A33) : const Color(0xFFE8E8EE),
+                fillColor: context.isDark
+                    ? const Color(0xE62A2A33)
+                    : const Color(0xFFE8E8EE),
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(14),
                   borderSide: BorderSide.none,
@@ -235,11 +234,11 @@ class _AddHtmlSourceSheetState extends State<_AddHtmlSourceSheet> {
               ),
             ],
             const SizedBox(height: 12),
-            const Text(
+            Text(
               '网页会整页显示在首页，并注入和 OK 影视 / FongMi 一样的 '
               'window.fm 接口（网页里的“交给原生播放”会用本应用播放）。'
               '页面里写好了取分类、详情函数的网页源会保存到本机。',
-              style: TextStyle(color: Colors.grey, fontSize: 13, height: 1.5),
+              style: TextStyle(color: context.text2, fontSize: 13, height: 1.5),
             ),
             const SizedBox(height: 16),
             SizedBox(
@@ -279,8 +278,11 @@ class _AddHtmlSourceSheetState extends State<_AddHtmlSourceSheet> {
                         widget.onImportLocal();
                       },
                 style: FilledButton.styleFrom(
-                  // 帧 f030 同款：暗酒红底 + 粉红字（非白字）。
-                  backgroundColor: const Color(0xFF3D0F1B),
+                  // 帧 f030 同款：暗酒红底 + 粉红字（非白字）；
+                  // R87 浅色改粉色淡底，深色保持原值。
+                  backgroundColor: context.isDark
+                      ? const Color(0xFF3D0F1B)
+                      : AppTheme.pink.withValues(alpha: 0.12),
                   foregroundColor: const Color(0xFFFF4D6D),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(14),

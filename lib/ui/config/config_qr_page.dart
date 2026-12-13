@@ -307,7 +307,8 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: Colors.black,
+      // R87：底单底随主题（深黑同历史/浅 F7）；白卡保留见下。
+      backgroundColor: context.pageBg,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
@@ -327,7 +328,7 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
                     width: 36,
                     height: 5,
                     decoration: BoxDecoration(
-                      color: Colors.white24,
+                      color: sheetCtx.text1.withValues(alpha: 0.24),
                       borderRadius: BorderRadius.circular(2.5),
                     ),
                   ),
@@ -340,10 +341,10 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
                         card.name,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 20,
                           fontWeight: FontWeight.w700,
-                          color: Colors.white,
+                          color: sheetCtx.text1,
                         ),
                       ),
                     ),
@@ -352,12 +353,15 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
                       child: Container(
                         width: 32,
                         height: 32,
-                        decoration: const BoxDecoration(
-                          color: Color(0xFF2C2C2E),
+                        decoration: BoxDecoration(
+                          // 深色保历史 2C2C2E 零回退，浅色用 chip 面。
+                          color: sheetCtx.isDark
+                              ? const Color(0xFF2C2C2E)
+                              : sheetCtx.chip,
                           shape: BoxShape.circle,
                         ),
-                        child: const Icon(Icons.close,
-                            size: 16, color: Colors.white70),
+                        child: Icon(Icons.close,
+                            size: 16, color: sheetCtx.text2),
                       ),
                     ),
                   ],
@@ -365,6 +369,8 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
                 const SizedBox(height: 16),
                 // 白卡 150 见方圆角 16，内含码 116（含静区，
                 // 模块本体约 91~95）居中；旧版 144 方码无外卡。
+                // R87：白卡与码本身两档主题都保持白底黑码
+                // （扫码对比/静区需要），只卡外随主题。
                 Center(
                   child: Container(
                     width: 150,
@@ -374,14 +380,14 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
                       borderRadius: BorderRadius.circular(16),
                     ),
                     alignment: Alignment.center,
-                    child: _qrOrPlaceholder(card, 116),
+                    child: _qrOrPlaceholder(sheetCtx, card, 116),
                   ),
                 ),
                 const SizedBox(height: 12),
                 SelectableText(
                   address,
                   textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 13, color: Colors.white70),
+                  style: TextStyle(fontSize: 13, color: sheetCtx.text2),
                 ),
                 const SizedBox(height: 6),
                 Text(
@@ -391,7 +397,7 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
                           '或复制本机地址使用',
                   textAlign: TextAlign.center,
                   style:
-                      const TextStyle(fontSize: 12, color: Colors.white38),
+                      TextStyle(fontSize: 12, color: sheetCtx.text3),
                 ),
                 const SizedBox(height: 18),
                 FilledButton(
@@ -415,6 +421,7 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
                 ),
                 const SizedBox(height: 10),
                 _sheetSecondaryButton(
+                  sheetCtx,
                   '用浏览器打开',
                   () {
                     Navigator.pop(sheetCtx);
@@ -423,6 +430,7 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
                 ),
                 const SizedBox(height: 10),
                 _sheetSecondaryButton(
+                  sheetCtx,
                   '复制地址',
                   () {
                     Navigator.pop(sheetCtx);
@@ -437,10 +445,14 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
     );
   }
 
-  Widget _sheetSecondaryButton(String label, VoidCallback onPressed) {
+  Widget _sheetSecondaryButton(
+      BuildContext context, String label, VoidCallback onPressed) {
     return FilledButton(
       style: FilledButton.styleFrom(
-        backgroundColor: const Color(0xFF33101F),
+        // 深色保历史深粉底零回退；浅色改浅粉底，粉字可读。
+        backgroundColor: context.isDark
+            ? const Color(0xFF33101F)
+            : const Color(0xFFFFE3EE),
         foregroundColor: AppTheme.pink,
         minimumSize: const Size.fromHeight(46),
         shape: RoundedRectangleBorder(
@@ -456,24 +468,25 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
   }
 
   /// 有局域网地址才画真码；没有就占位说明，绝不画假码。
-  Widget _qrOrPlaceholder(_QrCard card, double size) {
+  Widget _qrOrPlaceholder(BuildContext context, _QrCard card, double size) {
     final url = card.qrUrl;
     if (url == null) {
       return Container(
         width: size,
         height: size,
         decoration: BoxDecoration(
-          color: const Color(0xFF1C1C22),
+          // 无码占位面随主题（深 surface 同历史 1C1C22）。
+          color: context.surface,
           borderRadius: BorderRadius.circular(size * 0.06),
         ),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(Icons.wifi_off, size: size * 0.28, color: Colors.white38),
+            Icon(Icons.wifi_off, size: size * 0.28, color: context.text3),
             const SizedBox(height: 8),
-            const Text(
+            Text(
               '未获取到局域网地址',
-              style: TextStyle(fontSize: 12, color: Colors.white38),
+              style: TextStyle(fontSize: 12, color: context.text3),
             ),
           ],
         ),
@@ -486,10 +499,10 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
   Widget build(BuildContext context) {
     final top = _topCard;
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: context.pageBg,
       appBar: AppBar(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
+        backgroundColor: context.pageBg,
+        foregroundColor: context.text1,
         title: const Text('配置中心'),
         actions: [
           IconButton(
@@ -500,19 +513,19 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
         ],
       ),
       body: _loading
-          ? const Center(
+          ? Center(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  CircularProgressIndicator(),
-                  SizedBox(height: 12),
+                  const CircularProgressIndicator(),
+                  const SizedBox(height: 12),
                   Text('正在读取源下发的配置地址…',
-                      style: TextStyle(color: Colors.white70)),
+                      style: TextStyle(color: context.text2)),
                 ],
               ),
             )
           : _error != null && _cards.isEmpty
-              ? _errorBody()
+              ? _errorBody(context)
               : ListView(
                   // R79 形态对齐（biecuile IMG_3853 量测，414pt）：
                   // 独立页保留大码 + 标题 + 地址结构（不做首页
@@ -531,6 +544,7 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
                           children: [
                             Center(
                               child: _qrOrPlaceholder(
+                                context,
                                 top,
                                 (MediaQuery.sizeOf(context).width * 0.54)
                                     .clamp(188.0, 220.0)
@@ -541,21 +555,21 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
                             Text(
                               top.name,
                               textAlign: TextAlign.center,
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 28,
                                 fontWeight: FontWeight.w700,
-                                color: Colors.white,
+                                color: context.text1,
                               ),
                             ),
                             const SizedBox(height: 14),
                             SelectableText(
                               top.qrUrl ?? top.localUrl,
                               textAlign: TextAlign.left,
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 20,
                                 fontWeight: FontWeight.w700,
                                 height: 1.3,
-                                color: Colors.white,
+                                color: context.text1,
                               ),
                             ),
                             const SizedBox(height: 6),
@@ -564,8 +578,8 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
                                   ? '同一 Wi-Fi 下的设备扫码即可打开'
                                   : '未获取到局域网地址，扫码不可用，可点下方卡片在应用里打开',
                               textAlign: TextAlign.left,
-                              style: const TextStyle(
-                                  fontSize: 12, color: Colors.white38),
+                              style: TextStyle(
+                                  fontSize: 12, color: context.text3),
                             ),
                           ],
                         ),
@@ -586,7 +600,7 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
                         itemCount: _cards.length,
                         separatorBuilder: (_, __) =>
                             const SizedBox(width: 12),
-                        itemBuilder: (_, index) => _cardTile(_cards[index]),
+                        itemBuilder: (ctx, index) => _cardTile(ctx, _cards[index]),
                       ),
                     ),
                     if (_missing.isNotEmpty) ...[
@@ -597,8 +611,8 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
                           '源未下发：${_missing.join('、')}'
                           '（已查源 /config 与配置页，未下发的项不拼地址）',
                           textAlign: TextAlign.left,
-                          style: const TextStyle(
-                              fontSize: 11, color: Colors.white38),
+                          style: TextStyle(
+                              fontSize: 11, color: context.text3),
                         ),
                       ),
                     ],
@@ -611,8 +625,10 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
   /// 居中偏上（QrCodeView 122 含 4 模块静区，模块本体
   /// 约 96；顶距 30 使本体上边距约 43、下边距约 51）；
   /// 卡名 14 在卡下方左对齐。无局域网地址时白卡内灰字
-  /// 占位说明，不画假码。
-  Widget _cardTile(_QrCard card) {
+  /// 占位说明，不画假码。R87：高白卡面两档都保留白底
+  /// （码的静区/扫码对比，卡内占位灰字亦按白底配），
+  /// 卡名在卡外随主题。
+  Widget _cardTile(BuildContext context, _QrCard card) {
     return GestureDetector(
       onTap: () => _showCardSheet(card),
       child: SizedBox(
@@ -638,7 +654,7 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
               textAlign: TextAlign.left,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 14, color: Colors.white),
+              style: TextStyle(fontSize: 14, color: context.text1),
             ),
           ],
         ),
@@ -668,7 +684,7 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
     return QrCodeView(data: url, size: 122);
   }
 
-  Widget _errorBody() {
+  Widget _errorBody(BuildContext context) {
     return Center(
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 32),
@@ -680,12 +696,12 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
             Text(
               _error ?? '配置地址不可用',
               textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 13, color: Colors.white70),
+              style: TextStyle(fontSize: 13, color: context.text2),
             ),
             const SizedBox(height: 8),
             Text(
               '当前源：${_sourceName.isEmpty ? '未知' : _sourceName} · 端口：$_port',
-              style: const TextStyle(fontSize: 12, color: Colors.white38),
+              style: TextStyle(fontSize: 12, color: context.text3),
             ),
             const SizedBox(height: 16),
             FilledButton(onPressed: _load, child: const Text('重试')),

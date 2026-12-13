@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../widgets/glass_surface.dart';
+import '../widgets/theme.dart';
 
 import 'root_messenger.dart';
 
@@ -65,12 +66,15 @@ void showAppToast(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           // R46：toast 药丸改毛玻璃（原黑 0.88 实心），tint 0.70 保可读。
+          // R87：选浅色玻璃方案——不传 tintColor，GlassSurface
+          // 默认随主题（深黑罩/浅白罩），文字/描边走语义色，
+          // 两档都可读；错误红边/红图标不变。
           ConstrainedBox(
             constraints: BoxConstraints(maxWidth: maxPillWidth),
             child: GlassSurface(
               borderRadius: BorderRadius.circular(20),
               tintOpacity: 0.70,
-              borderColor: isError ? const Color(0xFFFF6B6B) : Colors.white,
+              borderColor: isError ? const Color(0xFFFF6B6B) : context.text1,
               borderOpacity: isError ? 0.45 : 0.08,
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
               child: Row(
@@ -89,8 +93,8 @@ void showAppToast(
                   child: Text(
                     message,
                     textAlign: TextAlign.center,
-                    style: const TextStyle(
-                      color: Colors.white,
+                    style: TextStyle(
+                      color: context.text1,
                       fontSize: 14,
                       height: 1.3,
                     ),
@@ -102,7 +106,10 @@ void showAppToast(
                     constraints: const BoxConstraints(maxWidth: 96),
                     child: TextButton(
                       style: TextButton.styleFrom(
-                        foregroundColor: const Color(0xFFFF8FA3),
+                        // 深色黑罩上淡粉可读；浅色白罩改 App 粉保对比。
+                        foregroundColor: context.isDark
+                            ? const Color(0xFFFF8FA3)
+                            : AppTheme.pink,
                         padding: const EdgeInsets.symmetric(horizontal: 4),
                         minimumSize: Size.zero,
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,

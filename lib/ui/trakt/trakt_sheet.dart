@@ -35,7 +35,7 @@ Future<bool> showTraktSheet(BuildContext context) async {
     builder: (ctx) => Padding(
       padding:
           EdgeInsets.only(bottom: MediaQuery.of(ctx).viewInsets.bottom),
-      child: Theme.of(ctx).brightness == Brightness.dark
+      child: ctx.isDark
           ? const GlassSurface(
               borderRadius:
                   BorderRadius.vertical(top: Radius.circular(20)),
@@ -43,8 +43,8 @@ Future<bool> showTraktSheet(BuildContext context) async {
               child: _TraktSheet(),
             )
           : Container(
-              decoration: const BoxDecoration(
-                color: AppTheme.lightSurface,
+              decoration: BoxDecoration(
+                color: ctx.surface,
                 borderRadius:
                     BorderRadius.vertical(top: Radius.circular(20)),
               ),
@@ -195,7 +195,9 @@ class _TraktSheetState extends State<_TraktSheet> {
                 width: 40,
                 height: 4,
                 decoration: BoxDecoration(
-                  color: Colors.grey.shade600,
+                  color: context.isDark
+                      ? Colors.grey.shade600
+                      : Colors.black.withValues(alpha: 0.2),
                   borderRadius: BorderRadius.circular(2),
                 ),
               ),
@@ -259,10 +261,10 @@ class _TraktSheetState extends State<_TraktSheet> {
             child: const Text('复制代码'),
           ),
           const SizedBox(height: 16),
-          const Text(
+          Text(
             '在浏览器打开 trakt.tv/activate ，输入上方代码完成授权',
             textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 13, color: Colors.grey),
+            style: TextStyle(fontSize: 13, color: context.text2),
           ),
           const SizedBox(height: 16),
           Row(
@@ -277,7 +279,7 @@ class _TraktSheetState extends State<_TraktSheet> {
               const SizedBox(width: 10),
               Text(
                 '正在等待授权…（剩余 $_remaining 秒）',
-                style: const TextStyle(fontSize: 14, color: Colors.grey),
+                style: TextStyle(fontSize: 14, color: context.text2),
               ),
             ],
           ),
@@ -297,7 +299,7 @@ class _TraktSheetState extends State<_TraktSheet> {
             Text(
               '已登录：$username',
               textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 14, color: Colors.grey),
+              style: TextStyle(fontSize: 14, color: context.text2),
             ),
           ],
           const SizedBox(height: 20),

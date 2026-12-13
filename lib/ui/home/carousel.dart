@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/models/video_item.dart';
 import '../../widgets/cached_cover_image.dart';
+import '../../widgets/theme.dart';
 
 /// R27：豆瓣图床防盗链需 Referer，否则轮播大图 403 只剩灰占位（录屏实证）。
 /// 与 home_page.dart 的 picHeadersFor 同规则（两文件互相 import 会成环，
@@ -305,7 +306,8 @@ class _HeroCarouselState extends State<HeroCarousel> {
   }
 
   Widget _fallback() => Container(
-        color: Colors.grey.shade800,
-        child: const Icon(Icons.movie_rounded, size: 48, color: Colors.white54),
+        // R87：海报占位面随主题（深色 chip 2A2A33，略深于旧 grey800）。
+        color: context.chip,
+        child: Icon(Icons.movie_rounded, size: 48, color: context.text3),
       );
 }

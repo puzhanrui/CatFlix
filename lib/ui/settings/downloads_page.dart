@@ -128,7 +128,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
       _expanded.add(groups.first.key);
     }
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: context.pageBg,
       body: SafeArea(
         child: Column(
           children: [
@@ -143,13 +143,13 @@ class _DownloadsPageState extends State<DownloadsPage> {
                           _buildGroupCard(group),
                           const SizedBox(height: 14),
                         ],
-                        const Padding(
-                          padding: EdgeInsets.fromLTRB(4, 2, 4, 0),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(4, 2, 4, 0),
                           child: Text(
                             '只在应用打开期间下载，退出后任务会暂停，回来点继续即可接着下。'
                             '长按任务可以进入多选。',
                             style: TextStyle(
-                                color: Colors.grey, fontSize: 14, height: 1.5),
+                                color: context.text2, fontSize: 14, height: 1.5),
                           ),
                         ),
                         Padding(
@@ -158,8 +158,8 @@ class _DownloadsPageState extends State<DownloadsPage> {
                             '共 ${_manager.tasks.length} 个任务 · 占用 '
                             '${DownloadManager.formatBytes(_totalStorageBytes)}。'
                             '当前仅支持直链文件，HLS（m3u8）/ DASH 流暂不支持。',
-                            style: const TextStyle(
-                                color: Colors.grey, fontSize: 13, height: 1.5),
+                            style: TextStyle(
+                                color: context.text2, fontSize: 13, height: 1.5),
                           ),
                         ),
                       ],
@@ -178,12 +178,12 @@ class _DownloadsPageState extends State<DownloadsPage> {
       child: Row(
         children: [
           IconButton(
-            icon: const Icon(Icons.chevron_left, color: Colors.white, size: 30),
+            icon: Icon(Icons.chevron_left, color: context.text1, size: 30),
             onPressed: () => Navigator.of(context).pop(),
           ),
-          const Text('下载管理',
+          Text('下载管理',
               style: TextStyle(
-                  color: Colors.white,
+                  color: context.text1,
                   fontSize: 24,
                   fontWeight: FontWeight.bold)),
           const Spacer(),
@@ -212,24 +212,24 @@ class _DownloadsPageState extends State<DownloadsPage> {
   }
 
   Widget _buildEmptyState() {
-    return const Center(
+    return Center(
       child: Padding(
         padding: EdgeInsets.symmetric(horizontal: 36),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.download_outlined, size: 48, color: Colors.grey),
-            SizedBox(height: 14),
+            Icon(Icons.download_outlined, size: 48, color: context.text2),
+            const SizedBox(height: 14),
             Text('暂无下载',
                 style: TextStyle(
-                    color: Colors.white,
+                    color: context.text1,
                     fontSize: 17,
                     fontWeight: FontWeight.bold)),
-            SizedBox(height: 8),
+            const SizedBox(height: 8),
             Text(
               '在影片详情页点「下载」，选择要下载的集数，直链资源会下载到这里，完成后可离线播放。',
               textAlign: TextAlign.center,
-              style: TextStyle(color: Colors.grey, fontSize: 14, height: 1.5),
+              style: TextStyle(color: context.text2, fontSize: 14, height: 1.5),
             ),
           ],
         ),
@@ -250,7 +250,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
         : (queued > 0 ? ' · $queued 排队中' : '');
     return Container(
       decoration: BoxDecoration(
-        color: AppTheme.darkSurface,
+        color: context.surface,
         borderRadius: BorderRadius.circular(28),
       ),
       child: Column(
@@ -279,15 +279,15 @@ class _DownloadsPageState extends State<DownloadsPage> {
                         Text(group.title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                color: Colors.white,
+                            style: TextStyle(
+                                color: context.text1,
                                 fontSize: 20,
                                 fontWeight: FontWeight.bold)),
                         const SizedBox(height: 5),
                         Text(
                             '${group.tasks.length} 集 · $completed 已完成$activeText',
-                            style: const TextStyle(
-                                color: Colors.grey, fontSize: 14)),
+                            style: TextStyle(
+                                color: context.text2, fontSize: 14)),
                         const SizedBox(height: 10),
                         _progressBar(_groupProgress(group)),
                       ],
@@ -315,10 +315,10 @@ class _DownloadsPageState extends State<DownloadsPage> {
       width: 54,
       height: 76,
       decoration: BoxDecoration(
-        color: AppTheme.darkChip,
+        color: context.chip,
         borderRadius: BorderRadius.circular(10),
       ),
-      child: const Icon(Icons.movie_outlined, color: Colors.grey, size: 26),
+      child: Icon(Icons.movie_outlined, color: context.text2, size: 26),
     );
     if (posterUrl.isEmpty) return placeholder;
     return ClipRRect(
@@ -362,7 +362,8 @@ class _DownloadsPageState extends State<DownloadsPage> {
       child: LinearProgressIndicator(
         value: value,
         minHeight: 3,
-        backgroundColor: Colors.grey.shade800,
+        backgroundColor:
+            context.isDark ? Colors.grey.shade800 : context.chip,
         valueColor: const AlwaysStoppedAnimation<Color>(AppTheme.pink),
       ),
     );
@@ -391,7 +392,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
                 selected
                     ? Icons.check_circle
                     : Icons.radio_button_unchecked,
-                color: selected ? AppTheme.pink : Colors.grey,
+                color: selected ? AppTheme.pink : context.text2,
                 size: 26,
               ),
               const SizedBox(width: 12),
@@ -404,8 +405,8 @@ class _DownloadsPageState extends State<DownloadsPage> {
                     task.episodeName.isEmpty ? task.title : task.episodeName,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        color: Colors.white,
+                    style: TextStyle(
+                        color: context.text1,
                         fontSize: 18,
                         fontWeight: FontWeight.w600),
                   ),
@@ -416,7 +417,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
                       style: TextStyle(
                           color: task.status == DownloadStatus.failed
                               ? const Color(0xFFFF6B6B)
-                              : Colors.grey,
+                              : context.text2,
                           fontSize: 14)),
                   const SizedBox(height: 9),
                   _progressBar(task.progress),
@@ -506,14 +507,14 @@ class _DownloadsPageState extends State<DownloadsPage> {
     final allSelected =
         _selected.length == _manager.tasks.length && _selected.isNotEmpty;
     return Container(
-      color: AppTheme.darkSurface,
+      color: context.surface,
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
       child: SafeArea(
         top: false,
         child: Row(
           children: [
             Text('已选 ${_selected.length}',
-                style: const TextStyle(color: Colors.white, fontSize: 15)),
+                style: TextStyle(color: context.text1, fontSize: 15)),
             const Spacer(),
             TextButton(
               onPressed: () => setState(() {
@@ -575,7 +576,8 @@ class _DownloadsPageState extends State<DownloadsPage> {
         title: '请选择',
         child: Container(
           decoration: BoxDecoration(
-            color: AppTheme.darkSurface,
+            // R87：sheet 内卡浅色用 chip 面与白玻璃拉开层次。
+            color: context.isDark ? context.surface : context.chip,
             borderRadius: BorderRadius.circular(24),
           ),
           child: Column(
@@ -614,14 +616,16 @@ class _DownloadsPageState extends State<DownloadsPage> {
   }
 
   Widget _sheetRow(BuildContext sheetContext, String label, String value,
-      {Color color = Colors.white}) {
+      {Color? color}) {
     return InkWell(
       onTap: () => Navigator.of(sheetContext).pop(value),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(18, 17, 18, 17),
         child: Row(
           children: [
-            Text(label, style: TextStyle(color: color, fontSize: 17)),
+            Text(label,
+                style: TextStyle(
+                    color: color ?? sheetContext.text1, fontSize: 17)),
           ],
         ),
       ),
@@ -629,12 +633,14 @@ class _DownloadsPageState extends State<DownloadsPage> {
   }
 
   Widget _sheetShell({required String title, required Widget child}) {
-    // R46：原实心黑底 sheet 外壳改毛玻璃（更多/位置/确认三弹层共用；
-    // 本页强制黑底白字）。内层 darkSurface 卡片保持实心作层次，
+    // R46：原实心黑底 sheet 外壳改毛玻璃（更多/位置/确认三弹层共用）。
+    // R87：浅色白玻璃罩 + 深边 + 深字；内层卡片实心作层次，
     // 不嵌套第二层模糊。
     return GlassSurface(
       borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
       tintOpacity: 0.42,
+      tintColor: context.isDark ? Colors.black : Colors.white,
+      borderColor: context.isDark ? Colors.white : Colors.black,
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
       child: SafeArea(
         top: false,
@@ -647,7 +653,9 @@ class _DownloadsPageState extends State<DownloadsPage> {
                 width: 44,
                 height: 5,
                 decoration: BoxDecoration(
-                  color: Colors.grey.shade700,
+                  color: context.isDark
+                      ? Colors.grey.shade700
+                      : Colors.black.withValues(alpha: 0.2),
                   borderRadius: BorderRadius.circular(3),
                 ),
               ),
@@ -656,13 +664,13 @@ class _DownloadsPageState extends State<DownloadsPage> {
             Row(
               children: [
                 Text(title,
-                    style: const TextStyle(
-                        color: Colors.white,
+                    style: TextStyle(
+                        color: context.text1,
                         fontSize: 26,
                         fontWeight: FontWeight.bold)),
                 const Spacer(),
                 IconButton(
-                  icon: const Icon(Icons.close, color: Colors.grey),
+                  icon: Icon(Icons.close, color: context.text2),
                   onPressed: () => Navigator.of(context).pop(),
                 ),
               ],
@@ -689,7 +697,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
             Container(
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
               decoration: BoxDecoration(
-                color: AppTheme.darkSurface,
+                color: context.isDark ? context.surface : context.chip,
                 borderRadius: BorderRadius.circular(24),
               ),
               child: Row(
@@ -709,17 +717,17 @@ class _DownloadsPageState extends State<DownloadsPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('文件 App › CatFlix › downloads',
+                        Text('文件 App › CatFlix › downloads',
                             style: TextStyle(
-                                color: Colors.white,
+                                color: context.text1,
                                 fontSize: 18,
                                 fontWeight: FontWeight.bold)),
                         const SizedBox(height: 4),
                         Text(path,
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                color: Colors.grey, fontSize: 13)),
+                            style: TextStyle(
+                                color: context.text2, fontSize: 13)),
                       ],
                     ),
                   ),
@@ -727,10 +735,10 @@ class _DownloadsPageState extends State<DownloadsPage> {
               ),
             ),
             const SizedBox(height: 14),
-            const Text(
+            Text(
               '下载完成后保存在应用文档目录的 downloads 文件夹。在「文件」App › '
               '我的 iPhone › CatFlix › downloads 里可以看到、拷贝或用其他应用打开。',
-              style: TextStyle(color: Colors.grey, fontSize: 14, height: 1.5),
+              style: TextStyle(color: context.text2, fontSize: 14, height: 1.5),
             ),
           ],
         ),
@@ -752,8 +760,8 @@ class _DownloadsPageState extends State<DownloadsPage> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Text(content,
-                style: const TextStyle(
-                    color: Colors.grey, fontSize: 15, height: 1.5)),
+                style: TextStyle(
+                    color: context.text2, fontSize: 15, height: 1.5)),
             const SizedBox(height: 20),
             Row(
               children: [
@@ -763,7 +771,10 @@ class _DownloadsPageState extends State<DownloadsPage> {
                     child: FilledButton(
                       onPressed: () => Navigator.of(sheetContext).pop(false),
                       style: FilledButton.styleFrom(
-                        backgroundColor: AppTheme.darkSurface,
+                        backgroundColor: sheetContext.isDark
+                            ? sheetContext.surface
+                            : sheetContext.chip,
+                        foregroundColor: sheetContext.text1,
                         shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(16)),
                       ),

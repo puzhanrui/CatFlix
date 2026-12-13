@@ -231,10 +231,6 @@ class _DataStoragePageState extends State<DataStoragePage> {
     return '$count $unit';
   }
 
-  Color _surfaceColor() => Theme.of(context).brightness == Brightness.dark
-      ? AppTheme.darkSurface
-      : AppTheme.lightSurface;
-
   /// 破坏性清理的统一入口：底部弹层二次确认 → 执行 → 刷新 → toast。
   Future<void> _confirmAndClear({
     required String title,
@@ -247,11 +243,14 @@ class _DataStoragePageState extends State<DataStoragePage> {
     final confirm = await showModalBottomSheet<bool>(
       context: context,
       backgroundColor: Colors.transparent,
-      // R46：原实心黑底确认 sheet 改毛玻璃（本页强制黑底白字）。
+      // R46：原实心黑底确认 sheet 改毛玻璃；R87 浅色白玻璃 + 深字。
       builder: (sheetContext) => GlassSurface(
         borderRadius:
             const BorderRadius.vertical(top: Radius.circular(28)),
         tintOpacity: 0.42,
+        // R87：浅色改白玻璃罩 + 深边，深色保持默认黑罩白边。
+        tintColor: sheetContext.isDark ? Colors.black : Colors.white,
+        borderColor: sheetContext.isDark ? Colors.white : Colors.black,
         padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
         child: SafeArea(
           top: false,
@@ -264,7 +263,9 @@ class _DataStoragePageState extends State<DataStoragePage> {
                   width: 44,
                   height: 5,
                   decoration: BoxDecoration(
-                    color: Colors.grey.shade700,
+                    color: context.isDark
+                        ? Colors.grey.shade700
+                        : Colors.black.withValues(alpha: 0.2),
                     borderRadius: BorderRadius.circular(3),
                   ),
                 ),
@@ -274,21 +275,21 @@ class _DataStoragePageState extends State<DataStoragePage> {
                 children: [
                   Expanded(
                     child: Text(title,
-                        style: const TextStyle(
-                            color: Colors.white,
+                        style: TextStyle(
+                            color: context.text1,
                             fontSize: 26,
                             fontWeight: FontWeight.bold)),
                   ),
                   IconButton(
-                    icon: const Icon(Icons.close, color: Colors.grey),
+                    icon: Icon(Icons.close, color: context.text2),
                     onPressed: () => Navigator.of(sheetContext).pop(false),
                   ),
                 ],
               ),
               const SizedBox(height: 8),
               Text(content,
-                  style: const TextStyle(
-                      color: Colors.grey, fontSize: 15, height: 1.5)),
+                  style: TextStyle(
+                      color: context.text2, fontSize: 15, height: 1.5)),
               const SizedBox(height: 20),
               Row(
                 children: [
@@ -299,7 +300,12 @@ class _DataStoragePageState extends State<DataStoragePage> {
                         onPressed: () =>
                             Navigator.of(sheetContext).pop(false),
                         style: FilledButton.styleFrom(
-                          backgroundColor: AppTheme.darkSurface,
+                          // R87：取消钮面随主题，字色随主题
+                          // （深色白字与原默认一致）。
+                          backgroundColor: sheetContext.isDark
+                              ? sheetContext.surface
+                              : sheetContext.chip,
+                          foregroundColor: sheetContext.text1,
                           shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(16)),
                         ),
@@ -348,9 +354,9 @@ class _DataStoragePageState extends State<DataStoragePage> {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(value, style: const TextStyle(color: Colors.grey, fontSize: 15)),
+        Text(value, style: TextStyle(color: context.text2, fontSize: 15)),
         const SizedBox(width: 4),
-        const Icon(Icons.chevron_right, color: Colors.grey),
+        Icon(Icons.chevron_right, color: context.text3),
       ],
     );
   }
@@ -368,7 +374,7 @@ class _DataStoragePageState extends State<DataStoragePage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: context.pageBg,
       body: SafeArea(
         child: Column(
           children: [
@@ -377,13 +383,13 @@ class _DataStoragePageState extends State<DataStoragePage> {
               child: Row(
                 children: [
                   IconButton(
-                    icon: const Icon(Icons.chevron_left,
-                        color: Colors.white, size: 30),
+                    icon: Icon(Icons.chevron_left,
+                        color: context.text1, size: 30),
                     onPressed: () => Navigator.of(context).pop(),
                   ),
-                  const Text('数据与存储',
+                  Text('数据与存储',
                       style: TextStyle(
-                          color: Colors.white,
+                          color: context.text1,
                           fontSize: 24,
                           fontWeight: FontWeight.bold)),
                 ],
@@ -400,8 +406,8 @@ class _DataStoragePageState extends State<DataStoragePage> {
                       color: const Color(0xFF0A84FF),
                       title: '备份与恢复',
                       subtitle: '把资源、收藏等导出成文件，或从文件恢复',
-                      trailing: const Icon(Icons.chevron_right,
-                          color: Colors.grey),
+                      trailing: Icon(Icons.chevron_right,
+                          color: context.text3),
                       onTap: () => Navigator.of(context).push(
                         MaterialPageRoute<void>(
                           builder: (_) => const BackupRestorePage(),
@@ -428,8 +434,8 @@ class _DataStoragePageState extends State<DataStoragePage> {
                       color: const Color(0xFFBF5AF2),
                       title: '下载设置',
                       subtitle: '同时下载数、限速、重试',
-                      trailing: const Icon(Icons.chevron_right,
-                          color: Colors.grey),
+                      trailing: Icon(Icons.chevron_right,
+                          color: context.text3),
                       onTap: () => Navigator.of(context).push(
                         MaterialPageRoute<void>(
                           builder: (_) => const DownloadSettingsPage(),
@@ -441,8 +447,8 @@ class _DataStoragePageState extends State<DataStoragePage> {
                       color: const Color(0xFF5E5CE6),
                       title: '媒体徽章包',
                       subtitle: '导入 JSON 徽章包、开关与显示位置，${_countSize(_badgePackCount, _badgeBytes, '个导入包')}',
-                      trailing: const Icon(Icons.chevron_right,
-                          color: Colors.grey),
+                      trailing: Icon(Icons.chevron_right,
+                          color: context.text3),
                       onTap: () => Navigator.of(context).push(
                         MaterialPageRoute<void>(
                           builder: (_) => const MediaBadgeSettingsPage(),
@@ -453,8 +459,8 @@ class _DataStoragePageState extends State<DataStoragePage> {
                       icon: Icons.image,
                       color: const Color(0xFF64D2FF),
                       title: '清除图片缓存',
-                      trailing: const Icon(Icons.chevron_right,
-                          color: Colors.grey),
+                      trailing: Icon(Icons.chevron_right,
+                          color: context.text3),
                       onTap: () => _confirmAndClear(
                         title: '清除图片缓存？',
                         content: '清除内存中的图片缓存，海报下次显示时会重新加载。',
@@ -572,8 +578,8 @@ trailing: _trailingValue(_countOnly(_libHistoryCount, '条')),
                       color: const Color(0xFF8E8E93),
                       title: '日志',
                       subtitle: _loaded ? '内存中 $_logMemoryLines 条（上限 500），查看与导出在日志中心' : '统计中…',
-                      trailing: const Icon(Icons.chevron_right,
-                          color: Colors.grey),
+                      trailing: Icon(Icons.chevron_right,
+                          color: context.text3),
                       onTap: () =>
                           Navigator.of(context).pushNamed('/logs'),
                     ),
@@ -609,11 +615,11 @@ trailing: _trailingValue(_countOnly(_libHistoryCount, '条')),
                   _buildSectionHeader('已缓存的源'),
                   _buildCard([
                     if (_cacheEntries.isEmpty)
-                      const Padding(
-                        padding: EdgeInsets.fromLTRB(18, 16, 18, 16),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
                         child: Text('暂无已缓存的源',
                             style:
-                                TextStyle(color: Colors.grey, fontSize: 15)),
+                                TextStyle(color: context.text2, fontSize: 15)),
                       )
                     else
                       for (final entry in _cacheEntries)
@@ -653,7 +659,7 @@ trailing: _trailingValue(_countOnly(_libHistoryCount, '条')),
       padding: const EdgeInsets.fromLTRB(4, 18, 4, 8),
       child: Text(
         text,
-        style: const TextStyle(fontSize: 13, color: Colors.grey),
+        style: TextStyle(fontSize: 13, color: context.text2),
       ),
     );
   }
@@ -661,7 +667,7 @@ trailing: _trailingValue(_countOnly(_libHistoryCount, '条')),
   Widget _buildCard(List<Widget> rows) {
     return Container(
       decoration: BoxDecoration(
-        color: _surfaceColor(),
+        color: context.surface,
         borderRadius: BorderRadius.circular(24),
       ),
       child: Column(
@@ -699,8 +705,8 @@ trailing: _trailingValue(_countOnly(_libHistoryCount, '条')),
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(title,
-                    style: const TextStyle(
-                        color: Colors.white,
+                    style: TextStyle(
+                        color: context.text1,
                         fontSize: 18,
                         fontWeight: FontWeight.w600)),
                 if (subtitle.isNotEmpty) ...[
@@ -709,7 +715,7 @@ trailing: _trailingValue(_countOnly(_libHistoryCount, '条')),
                     subtitle,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 13, color: Colors.grey),
+                    style: TextStyle(fontSize: 13, color: context.text2),
                   ),
                 ],
               ],

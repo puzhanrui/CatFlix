@@ -2009,6 +2009,7 @@ class _PlayerPageState extends State<PlayerPage>
                     child: GlassSurface(
                       borderRadius: BorderRadius.circular(16),
                       tintOpacity: 0.45,
+                      tintColor: Colors.black,
                       padding: const EdgeInsets.symmetric(
                           horizontal: 12, vertical: 6),
                       child: Text(_danmuHint!,
@@ -2094,6 +2095,7 @@ class _PlayerPageState extends State<PlayerPage>
                   child: GlassSurface(
                     borderRadius: BorderRadius.circular(20),
                     tintOpacity: 0.45,
+                    tintColor: Colors.black,
                     padding: const EdgeInsets.symmetric(
                         horizontal: 16, vertical: 9),
                     child: Text(_hudText!,
@@ -2114,6 +2116,7 @@ class _PlayerPageState extends State<PlayerPage>
                   child: GlassSurface(
                     borderRadius: BorderRadius.circular(20),
                     tintOpacity: 0.45,
+                    tintColor: Colors.black,
                     padding: const EdgeInsets.symmetric(
                         horizontal: 14, vertical: 8),
                     child: Text(_seekFlash!,

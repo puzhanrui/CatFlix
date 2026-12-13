@@ -3,10 +3,18 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 
 import '../core/app_settings.dart';
+import 'theme.dart';
 
-/// R46：全 App 统一的深色毛玻璃表面（详情页按钮/菜单、选集胶囊、
-/// sheet、播放页按钮共用），对齐 biecuile 参考图：半透明深底 +
-/// 背景模糊 + 细亮边，而不是实心黑底。
+/// R46：全 App 统一的毛玻璃表面（详情页按钮/菜单、选集胶囊、
+/// sheet、播放页按钮共用），对齐 biecuile 参考图：半透明罩 +
+/// 背景模糊 + 细边，而不是实心底。
+///
+/// R87 浅色适配：默认罩/边随主题——深色黑罩白边（与历史
+/// 完全一致，深色零回退），浅色白罩黑边，配语义色文字
+/// （context.text1 等）可读。调用方显式传 [tintColor]/
+/// [borderColor] 时尊重调用方、不随主题：压在海报/视频上
+/// 且子项是固定白字/白图标的调用点应显式传 Colors.black
+/// 黑罩（如播放页圆钮），否则浅色白罩 + 白字不可读。
 ///
 /// 布局安全（R39 教训）：本组件不自带尺寸，宽高由调用方用
 /// SizedBox/固定 padding 写死；内部无 Center/Align 裸撑满，
@@ -22,24 +30,28 @@ class GlassSurface extends StatelessWidget {
     required this.child,
     this.borderRadius = const BorderRadius.all(Radius.circular(20)),
     this.tintOpacity = 0.32,
-    this.tintColor = Colors.black,
+    this.tintColor,
     this.sigma = 18,
     this.borderOpacity = 0.18,
-    this.borderColor = Colors.white,
+    this.borderColor,
     this.padding,
   });
 
   final Widget child;
   final BorderRadius borderRadius;
 
-  /// 深色罩层不透明度：按钮类 ~0.30，菜单/sheet 类 ~0.42 保可读。
+  /// 罩层不透明度：按钮类 ~0.30，菜单/sheet 类 ~0.42 保可读。
   final double tintOpacity;
 
-  /// 罩层颜色：默认黑；选中态可传粉色等。
-  final Color tintColor;
+  /// 罩层颜色：null（默认）随主题（深黑/浅白）；显式传
+  /// 则尊重调用方（选中态粉色、海报/视频上固定黑罩等）。
+  final Color? tintColor;
   final double sigma;
   final double borderOpacity;
-  final Color borderColor;
+
+  /// 描边颜色：null（默认）随主题（深白/浅黑）；显式传
+  /// 则尊重调用方。
+  final Color? borderColor;
   final EdgeInsetsGeometry? padding;
 
   @override
@@ -48,16 +60,21 @@ class GlassSurface extends StatelessWidget {
       listenable: AppSettings.instance,
       builder: (context, _) {
         final liquidGlass = AppSettings.instance.liquidGlass;
+        // R87：未显式传色时随主题；显式传色原样尊重。
+        final effectiveTintColor =
+            tintColor ?? (context.isDark ? Colors.black : Colors.white);
+        final effectiveBorderColor =
+            borderColor ?? (context.isDark ? Colors.white : Colors.black);
         // 关液态玻璃：实心罩，tint 至少 0.85 保文字可读。
         final effectiveTintOpacity =
             liquidGlass || tintOpacity >= 0.85 ? tintOpacity : 0.85;
         final surface = Container(
           padding: padding,
           decoration: BoxDecoration(
-            color: tintColor.withValues(alpha: effectiveTintOpacity),
+            color: effectiveTintColor.withValues(alpha: effectiveTintOpacity),
             borderRadius: borderRadius,
             border: Border.all(
-              color: borderColor.withValues(alpha: borderOpacity),
+              color: effectiveBorderColor.withValues(alpha: borderOpacity),
               width: 0.8,
             ),
           ),

@@ -61,7 +61,7 @@ class AddSheetShell extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
+    final dark = context.isDark;
     final content = SafeArea(
       top: false,
       child: Padding(
@@ -134,7 +134,7 @@ class AddSheetShell extends StatelessWidget {
     if (!dark) {
       return Container(
         decoration: BoxDecoration(
-          color: Theme.of(context).cardColor,
+          color: context.surface,
           borderRadius: radius,
         ),
         child: content,
@@ -173,10 +173,11 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
     super.dispose();
   }
 
-  bool get _dark => Theme.of(context).brightness == Brightness.dark;
-
-  Color get _fieldColor =>
-      _dark ? const Color(0xE62A2A33) : const Color(0xFFE8E8EE);
+  // R87：字段填充随主题（深色半透明 chip、浅色浅灰，
+  // 与历史值一致，深色零回退）。
+  Color get _fieldColor => context.isDark
+      ? const Color(0xE62A2A33)
+      : const Color(0xFFE8E8EE);
 
   // ---------- 地址规范化与校验 ----------
 
@@ -507,8 +508,8 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
   }) {
     return InputDecoration(
       hintText: hint,
-      hintStyle: const TextStyle(color: Colors.grey, fontSize: 15),
-      prefixIcon: Icon(icon, size: 20, color: Colors.grey),
+      hintStyle: TextStyle(color: context.text3, fontSize: 15),
+      prefixIcon: Icon(icon, size: 20, color: context.text3),
       suffixIcon: suffix,
       filled: true,
       fillColor: _fieldColor,
@@ -571,7 +572,7 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
       child: Text(
         text,
         textAlign: TextAlign.center,
-        style: TextStyle(fontSize: 12, color: color ?? Colors.grey, height: 1.4),
+        style: TextStyle(fontSize: 12, color: color ?? context.text2, height: 1.4),
       ),
     );
   }
@@ -612,7 +613,7 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
             icon: Icons.link,
             hint: '配置地址（.md5 / .js / .py / JSON / 直播 .m3u .txt）',
             suffix: IconButton(
-              icon: const Icon(Icons.content_paste, size: 20, color: Colors.grey),
+              icon: Icon(Icons.content_paste, size: 20, color: context.text2),
               tooltip: '从剪贴板粘贴',
               onPressed: () => unawaited(_pasteFromClipboard(_address)),
             ),
@@ -630,7 +631,7 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
               Expanded(
                 child: Text(
                   '${_kindText(SubscriptionDescriptor.classify(url).kind)} · ${Uri.parse(url).host}',
-                  style: const TextStyle(fontSize: 12, color: Colors.grey),
+                  style: TextStyle(fontSize: 12, color: context.text2),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -671,7 +672,7 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
             icon: Icons.description_outlined,
             hint: '{"key":"…","name":"…","type":3,"api":"http://…/xx.js"}\n或整份配置 / 订阅列表 / 一行一个地址',
             suffix: IconButton(
-              icon: const Icon(Icons.content_paste, size: 20, color: Colors.grey),
+              icon: Icon(Icons.content_paste, size: 20, color: context.text2),
               tooltip: '从剪贴板粘贴',
               onPressed: () => unawaited(_pasteFromClipboard(_paste)),
             ),

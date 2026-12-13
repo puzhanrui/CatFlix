@@ -88,6 +88,13 @@ class MusicKeepAlive extends ChangeNotifier
   bool _loading = false;
   String? _error;
 
+  /// R87：加载指示兜底计时。真机日志（2026-12-13）证明
+  /// 豆儿音乐页是 SPA 长连接，onPageFinished 整场从未触发，
+  /// 页面早已渲染播放、我们的粉色转圈层却一直不清。清除
+  /// 条件改为任一满足：onPageFinished / onProgress>=90 /
+  /// 探针读到页面 DOM / 打开或刷新后 8 秒超时。
+  Timer? _loadingTimer;
+
   // R84：页面真实曲目（mediaSession 探针读回，读不到为空，
   // 迷你条回退站名文案，不编造）。
   String _trackTitle = '';
@@ -188,6 +195,26 @@ class MusicKeepAlive extends ChangeNotifier
     }());
   }
 
+  /// R87：开始显示加载层并挂 8 秒兜底清除（代次守卫，
+  /// 旧会话计时不误清新会话）。
+  void _beginLoading(int generation) {
+    _loading = true;
+    _loadingTimer?.cancel();
+    _loadingTimer = Timer(const Duration(seconds: 8), () {
+      if (generation != _generation) return;
+      _clearLoading('timeout');
+    });
+  }
+
+  void _clearLoading(String reason) {
+    _loadingTimer?.cancel();
+    _loadingTimer = null;
+    if (!_loading) return;
+    _loading = false;
+    _log('[stage=music-keepalive] loading-cleared reason=$reason');
+    notifyListeners();
+  }
+
   void _log(String message) => AppLogger.instance.info(
         message,
         screen: '媒体',
@@ -249,20 +276,24 @@ class MusicKeepAlive extends ChangeNotifier
     _sourceId = sourceId;
     _url = url;
     _visible = true;
-    _loading = true;
     _error = null;
     _clearMetadata();
+    _beginLoading(generation);
     final controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setBackgroundColor(Colors.black)
       ..setNavigationDelegate(
         NavigationDelegate(
+          onProgress: (progress) {
+            if (generation != _generation) return;
+            if (progress >= 90) _clearLoading('progress$progress');
+          },
           onPageFinished: (_) {
             if (generation != _generation) return;
             _log('[stage=music-keepalive] loaded siteKey=$_siteKey '
                 'addr=${_logAddr(_url)}');
-            _loading = false;
             _error = null;
+            _clearLoading('finished');
             notifyListeners();
           },
           onWebResourceError: (error) {
@@ -277,6 +308,8 @@ class MusicKeepAlive extends ChangeNotifier
               screen: '媒体',
               operation: 'music-keepalive',
             );
+            _loadingTimer?.cancel();
+            _loadingTimer = null;
             _loading = false;
             if (error.errorType ==
                 WebResourceErrorType.webContentProcessTerminated) {
@@ -330,8 +363,8 @@ class MusicKeepAlive extends ChangeNotifier
   void reload() {
     final controller = _controller;
     if (controller == null) return;
-    _loading = true;
     _error = null;
+    _beginLoading(_generation);
     _log('[stage=music-keepalive] reload siteKey=$_siteKey '
         'addr=${_logAddr(_url)}');
     notifyListeners();
@@ -349,6 +382,8 @@ class MusicKeepAlive extends ChangeNotifier
     _log('[stage=music-keepalive] stop reason=$reason '
         'siteKey=$_siteKey addr=${_logAddr(_url)}');
     _generation++;
+    _loadingTimer?.cancel();
+    _loadingTimer = null;
     _pollTimer?.cancel();
     _pollTimer = null;
     _clearMetadata();
@@ -435,6 +470,9 @@ function cfFindNext(){
       if (generation != _generation || _controller == null) return;
       final map = _decodeProbe(raw);
       if (map == null) return;
+      // R87：探针能读到 DOM 即页面已渲染，加载层立即清，
+      // 不等可能永不来的 onPageFinished。
+      if (_loading) _clearLoading('probe');
       final title = (map['t'] as String? ?? '').trim();
       final artist = (map['ar'] as String? ?? '').trim();
       final art = (map['art'] as String? ?? '').trim();
@@ -930,6 +968,12 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
   /// 页面」、封面粉色音符占位，不编造。整条点按或上滑
   /// 回全屏；按钮单独命中。位置在底栏胶囊上方。
   Widget _buildMiniBar(MusicKeepAlive keepAlive) {
+    // R87：深色模式深色液态玻璃（半透明深底+模糊+细描边+
+    // 粉色点缀），浅色保留粉色渐变。跟随 App 外观设置。
+    final dark = context.isDark;
+    final titleColor = dark ? Colors.white : const Color(0xFF1A1A1E);
+    final subtitleColor =
+        dark ? Colors.white60 : const Color(0xFF6B5560);
     final hasMeta = keepAlive.hasMetadata;
     final title = hasMeta
         ? keepAlive.trackTitle
@@ -961,16 +1005,31 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
           child: InkWell(
             borderRadius: BorderRadius.circular(29),
             onTap: keepAlive.show,
-            child: Container(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(29),
+              child: BackdropFilter(
+                filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                child: Container(
               height: 58,
               padding: const EdgeInsets.fromLTRB(8, 0, 4, 0),
               decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  colors: [Color(0xFFFFD9E8), Color(0xFFFF9EBB)],
-                  begin: Alignment.centerLeft,
-                  end: Alignment.centerRight,
-                ),
+                gradient: dark
+                    ? null
+                    : const LinearGradient(
+                        colors: [Color(0xFFFFD9E8), Color(0xFFFF9EBB)],
+                        begin: Alignment.centerLeft,
+                        end: Alignment.centerRight,
+                      ),
+                color: dark
+                    ? const Color(0xFF1C1C22).withValues(alpha: 0.62)
+                    : null,
                 borderRadius: BorderRadius.circular(29),
+                border: Border.all(
+                  color: dark
+                      ? Colors.white.withValues(alpha: 0.14)
+                      : Colors.white.withValues(alpha: 0.35),
+                  width: 0.8,
+                ),
                 boxShadow: [
                   BoxShadow(
                     color: Colors.black.withOpacity(0.35),
@@ -992,8 +1051,8 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
                           title,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Color(0xFF1A1A1E),
+                          style: TextStyle(
+                            color: titleColor,
                             fontSize: 15,
                             fontWeight: FontWeight.bold,
                           ),
@@ -1003,8 +1062,8 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
                           subtitle,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              color: Color(0xFF6B5560), fontSize: 12),
+                          style: TextStyle(
+                              color: subtitleColor, fontSize: 12),
                         ),
                       ],
                     ),
@@ -1014,21 +1073,26 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
                         ? Icons.pause
                         : Icons.play_arrow,
                     tooltip: keepAlive.isPlaying ? '暂停' : '播放',
+                    color: dark ? AppTheme.pink : titleColor,
                     onPressed: keepAlive.togglePlay,
                   ),
                   if (keepAlive.hasNext)
                     _miniIconButton(
                       icon: Icons.skip_next,
                       tooltip: '下一首',
+                      color: titleColor,
                       onPressed: keepAlive.playNext,
                     ),
                   _miniIconButton(
                     icon: Icons.close,
                     tooltip: '停止并关闭',
                     size: 18,
+                    color: titleColor,
                     onPressed: () => keepAlive.stop(),
                   ),
                 ],
+              ),
+                ),
               ),
             ),
           ),
@@ -1065,9 +1129,10 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
     required String tooltip,
     required VoidCallback onPressed,
     double size = 26,
+    Color color = const Color(0xFF1A1A1E),
   }) {
     return IconButton(
-      icon: Icon(icon, color: const Color(0xFF1A1A1E), size: size),
+      icon: Icon(icon, color: color, size: size),
       tooltip: tooltip,
       padding: EdgeInsets.zero,
       constraints: const BoxConstraints(minWidth: 38, minHeight: 44),

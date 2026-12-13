@@ -378,7 +378,7 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 导入文件夹 CatFlix 无对应引擎，诚实省略、不放死行。
   /// R57：HTML 网页行已真功能（整页显示 + window.fm 桥）。
   Future<void> _showAddSheet() async {
-    final dark = Theme.of(context).brightness == Brightness.dark;
+    final dark = context.isDark;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -390,10 +390,10 @@ class _SourcesPageState extends State<SourcesPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Padding(
-                padding: EdgeInsets.only(left: 4, bottom: 8),
+              Padding(
+                padding: const EdgeInsets.only(left: 4, bottom: 8),
                 child: Text('影视源',
-                    style: TextStyle(fontSize: 13, color: Colors.grey)),
+                    style: TextStyle(fontSize: 13, color: context.text2)),
               ),
               Container(
                 decoration: BoxDecoration(
@@ -486,10 +486,10 @@ class _SourcesPageState extends State<SourcesPage> {
                 ),
               ),
               const SizedBox(height: 20),
-              const Padding(
-                padding: EdgeInsets.only(left: 4, bottom: 8),
+              Padding(
+                padding: const EdgeInsets.only(left: 4, bottom: 8),
                 child: Text('从本地导入',
-                    style: TextStyle(fontSize: 13, color: Colors.grey)),
+                    style: TextStyle(fontSize: 13, color: context.text2)),
               ),
               Container(
                 decoration: BoxDecoration(
@@ -558,13 +558,16 @@ class _SourcesPageState extends State<SourcesPage> {
     final added = await showDialog<SubscriptionEntry>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+        backgroundColor: ctx.isDark
             ? Colors.black.withValues(alpha: 0.85)
-            : null,
+            : ctx.surface,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(20),
           side: BorderSide(
-              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+              color: ctx.isDark
+                  ? Colors.white.withValues(alpha: 0.18)
+                  : Colors.black.withValues(alpha: 0.08),
+              width: 0.8),
         ),
         title: const Text('添加网页音乐'),
         content: SingleChildScrollView(
@@ -572,10 +575,10 @@ class _SourcesPageState extends State<SourcesPage> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text(
+              Text(
                 '填音乐页的网址，不是猫源地址。豆儿等源自带的音乐'
                 '打开一次平台表后会自动出现在这里，不用手动添加。',
-                style: TextStyle(fontSize: 13, color: Colors.grey),
+                style: TextStyle(fontSize: 13, color: context.text2),
               ),
               const SizedBox(height: 12),
               TextField(
@@ -811,13 +814,16 @@ class _SourcesPageState extends State<SourcesPage> {
     final picked = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+        backgroundColor: ctx.isDark
             ? Colors.black.withValues(alpha: 0.85)
-            : null,
+            : ctx.surface,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(20),
           side: BorderSide(
-              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+              color: ctx.isDark
+                  ? Colors.white.withValues(alpha: 0.18)
+                  : Colors.black.withValues(alpha: 0.08),
+              width: 0.8),
         ),
         title: const Text('配套 config 文件'),
         content: Text('「${entry.name}」已导入。如果这个源还有配套的 '
@@ -876,13 +882,13 @@ class _SourcesPageState extends State<SourcesPage> {
                     const SizedBox(height: 2),
                     Text(subtitle,
                         style:
-                            const TextStyle(color: Colors.grey, fontSize: 12),
+                            TextStyle(color: context.text2, fontSize: 12),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis),
                   ],
                 ),
               ),
-              const Icon(Icons.chevron_right, color: Colors.grey, size: 20),
+              Icon(Icons.chevron_right, color: context.text3, size: 20),
             ],
           ),
         ),
@@ -901,13 +907,16 @@ class _SourcesPageState extends State<SourcesPage> {
       context: context,
       // R46：菜单表面由框架绘制、无 BackdropFilter 入口，暗色下
       // 半透明黑 + 细亮边近似玻璃（无模糊）；浅色保持框架默认。
-      color: Theme.of(context).brightness == Brightness.dark
+      color: context.isDark
           ? Colors.black.withValues(alpha: 0.85)
-          : null,
+          : context.surface,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
         side: BorderSide(
-            color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+            color: context.isDark
+                ? Colors.white.withValues(alpha: 0.18)
+                : Colors.black.withValues(alpha: 0.08),
+            width: 0.8),
       ),
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx, pos.dy),
       items: [
@@ -984,13 +993,16 @@ class _SourcesPageState extends State<SourcesPage> {
         // R46 毛玻璃扫查：AlertDialog 表面由框架绘制、无 BackdropFilter
         // 入口，暗色下半透明黑 + 细亮边近似玻璃（无模糊，见回报）；
         // 浅色保持框架默认，避免黑底黑字。
-        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+        backgroundColor: ctx.isDark
             ? Colors.black.withValues(alpha: 0.85)
-            : null,
+            : ctx.surface,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(20),
           side: BorderSide(
-              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+              color: ctx.isDark
+                  ? Colors.white.withValues(alpha: 0.18)
+                  : Colors.black.withValues(alpha: 0.08),
+              width: 0.8),
         ),
         title: const Text('删除源'),
         content: Text(entry.isLocal
@@ -1063,13 +1075,16 @@ class _SourcesPageState extends State<SourcesPage> {
         // R46 毛玻璃扫查：AlertDialog 表面由框架绘制、无 BackdropFilter
         // 入口，暗色下半透明黑 + 细亮边近似玻璃（无模糊，见回报）；
         // 浅色保持框架默认，避免黑底黑字。
-        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+        backgroundColor: ctx.isDark
             ? Colors.black.withValues(alpha: 0.85)
-            : null,
+            : ctx.surface,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(20),
           side: BorderSide(
-              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+              color: ctx.isDark
+                  ? Colors.white.withValues(alpha: 0.18)
+                  : Colors.black.withValues(alpha: 0.08),
+              width: 0.8),
         ),
         title: const Text('重命名'),
         content: TextField(controller: controller),
@@ -1194,13 +1209,16 @@ class _SourcesPageState extends State<SourcesPage> {
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+        backgroundColor: ctx.isDark
             ? Colors.black.withValues(alpha: 0.85)
-            : null,
+            : ctx.surface,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(20),
           side: BorderSide(
-              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+              color: ctx.isDark
+                  ? Colors.white.withValues(alpha: 0.18)
+                  : Colors.black.withValues(alpha: 0.08),
+              width: 0.8),
         ),
         title: Text('编辑源 · $kindLabel'),
         content: SingleChildScrollView(
@@ -1371,7 +1389,7 @@ class _SourcesPageState extends State<SourcesPage> {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
             decoration: BoxDecoration(
-              color: _chipColor(),
+              color: context.chip,
               borderRadius: BorderRadius.circular(22),
             ),
             child: Row(
@@ -1379,13 +1397,15 @@ class _SourcesPageState extends State<SourcesPage> {
               children: [
                 PopupMenuButton<_SourceSort>(
                   // R46：同卡片菜单，暗色半透明黑 + 细亮边（无模糊）。
-                  color: Theme.of(context).brightness == Brightness.dark
+                  color: context.isDark
                       ? Colors.black.withValues(alpha: 0.85)
-                      : null,
+                      : context.surface,
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(14),
                     side: BorderSide(
-                        color: Colors.white.withValues(alpha: 0.18),
+                        color: context.isDark
+                            ? Colors.white.withValues(alpha: 0.18)
+                            : Colors.black.withValues(alpha: 0.08),
                         width: 0.8),
                   ),
                   icon: const Icon(Icons.tune, size: 20),
@@ -1419,8 +1439,8 @@ class _SourcesPageState extends State<SourcesPage> {
                         padding: const EdgeInsets.only(right: 8),
                         child: Text(
                           '$_probeDone/$_probeTotal',
-                          style: const TextStyle(
-                              fontSize: 12, color: Colors.grey),
+                          style: TextStyle(
+                              fontSize: 12, color: context.text2),
                         ),
                       ),
                   ],
@@ -1455,7 +1475,7 @@ class _SourcesPageState extends State<SourcesPage> {
           prefixIcon: const Icon(Icons.search, size: 20),
           isDense: true,
           filled: true,
-          fillColor: _chipColor(),
+          fillColor: context.chip,
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(20),
             borderSide: BorderSide.none,
@@ -1507,7 +1527,7 @@ class _SourcesPageState extends State<SourcesPage> {
           padding: const EdgeInsets.symmetric(horizontal: 14),
           alignment: Alignment.center,
           decoration: BoxDecoration(
-            color: selected ? AppTheme.pink : _chipColor(),
+            color: selected ? AppTheme.pink : context.chip,
             borderRadius: BorderRadius.circular(16),
           ),
           child: Text(
@@ -1542,14 +1562,6 @@ class _SourcesPageState extends State<SourcesPage> {
     }
   }
 
-  Color _surfaceColor() => Theme.of(context).brightness == Brightness.dark
-      ? AppTheme.darkSurface
-      : AppTheme.lightSurface;
-
-  Color _chipColor() => Theme.of(context).brightness == Brightness.dark
-      ? AppTheme.darkChip
-      : const Color(0xFFE8E8EE);
-
   /// R31：当前源站点总览收成胶囊下的一条可折叠细条（数据与口径
   /// 同 R30：Store.sites + MatchCollector.buildSearchPool，本页不
   /// 另行触发 Node 请求）。展开后按 biecuile r006 的分组行样式
@@ -1564,16 +1576,16 @@ class _SourcesPageState extends State<SourcesPage> {
         padding: const EdgeInsets.fromLTRB(16, 2, 16, 0),
         child: Text(
           '当前源 ${_store?.activeSourceName.isNotEmpty == true ? _store!.activeSourceName : htmlEntry.name} · HTML 网页（媒体页整页显示，无站点清单）',
-          style: const TextStyle(color: Colors.grey, fontSize: 12),
+          style: TextStyle(color: context.text2, fontSize: 12),
         ),
       );
     }
     if (sites.isEmpty) {
-      return const Padding(
-        padding: EdgeInsets.fromLTRB(16, 2, 16, 0),
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 2, 16, 0),
         child: Text(
           '暂无站点清单：先添加源并点卡片换源，部署成功后这里会显示站点总数与可搜索数。',
-          style: TextStyle(color: Colors.grey, fontSize: 12),
+          style: TextStyle(color: context.text2, fontSize: 12),
         ),
       );
     }
@@ -1609,7 +1621,7 @@ class _SourcesPageState extends State<SourcesPage> {
                 Icon(
                   _overviewExpanded ? Icons.expand_less : Icons.expand_more,
                   size: 20,
-                  color: Colors.grey,
+                  color: context.text3,
                 ),
               ],
             ),
@@ -1697,8 +1709,8 @@ class _SourcesPageState extends State<SourcesPage> {
           padding: const EdgeInsets.all(32),
           child: Column(
             children: [
-              const Text('还没有源，添加一个开始使用',
-                  style: TextStyle(color: Colors.grey)),
+              Text('还没有源，添加一个开始使用',
+                  style: TextStyle(color: context.text2)),
               const SizedBox(height: 16),
               SizedBox(
                 width: 180,
@@ -1725,7 +1737,7 @@ class _SourcesPageState extends State<SourcesPage> {
     if (visible.isEmpty) {
       return const [
         Padding(
-          padding: EdgeInsets.all(32),
+          padding: const EdgeInsets.all(32),
           child: Center(child: Text('没有符合条件的源')),
         ),
       ];
@@ -2013,7 +2025,7 @@ class _SourcesPageState extends State<SourcesPage> {
       }
     }
     return Material(
-      color: _surfaceColor(),
+      color: context.surface,
       borderRadius: BorderRadius.circular(14),
       child: InkWell(
         borderRadius: BorderRadius.circular(14),
@@ -2047,7 +2059,7 @@ class _SourcesPageState extends State<SourcesPage> {
                   ),
                   if (swappingThis)
                     const Padding(
-                      padding: EdgeInsets.all(5),
+                      padding: const EdgeInsets.all(5),
                       child: SizedBox(
                         width: 18,
                         height: 18,
@@ -2057,7 +2069,7 @@ class _SourcesPageState extends State<SourcesPage> {
                   else if (queuedThis)
                     // R81：排队标记（时钟图标，点卡取消排队）。
                     const Padding(
-                      padding: EdgeInsets.all(5),
+                      padding: const EdgeInsets.all(5),
                       child: Icon(Icons.schedule, size: 18, color: AppTheme.pink),
                     )
                   else
@@ -2073,7 +2085,7 @@ class _SourcesPageState extends State<SourcesPage> {
                           ? null
                           : () => _showCardMenu(entry),
                       child: const Padding(
-                        padding: EdgeInsets.all(4),
+                        padding: const EdgeInsets.all(4),
                         child: Icon(Icons.more_horiz, size: 20),
                       ),
                     ),
@@ -2094,7 +2106,7 @@ class _SourcesPageState extends State<SourcesPage> {
                   fontSize: 11,
                   color: (queuedThis || musicPlaying)
                       ? AppTheme.pink
-                      : (active ? Colors.blue : Colors.grey),
+                      : (active ? Colors.blue : context.text2),
                 ),
                 // R33：真机截图副文案折两行（如「TVBox · 潇洒」），
                 // 源名仍保持单行省略。
@@ -2108,7 +2120,7 @@ class _SourcesPageState extends State<SourcesPage> {
                   const SizedBox(width: 8),
                   Text(
                     _dateLabel(entry),
-                    style: const TextStyle(fontSize: 12, color: Colors.grey),
+                    style: TextStyle(fontSize: 12, color: context.text2),
                   ),
                 ],
               ),
@@ -2118,24 +2130,24 @@ class _SourcesPageState extends State<SourcesPage> {
                   children: [
                     Icon(Icons.music_note,
                         size: 14,
-                        color: musicPlaying ? AppTheme.pink : Colors.grey),
+                        color: musicPlaying ? AppTheme.pink : context.text2),
                     const SizedBox(width: 4),
                     Text(musicPlaying ? '保活中' : '点按打开',
                         style: TextStyle(
                             fontSize: 12,
                             color:
-                                musicPlaying ? AppTheme.pink : Colors.grey)),
+                                musicPlaying ? AppTheme.pink : context.text2)),
                   ],
                 )
               else
                 Row(
                 children: [
-                  const Icon(Icons.layers_outlined, size: 14, color: Colors.grey),
+                  Icon(Icons.layers_outlined, size: 14, color: context.text2),
                   const SizedBox(width: 4),
                   Text(siteCount?.toString() ?? '-',
                       style: const TextStyle(fontSize: 12)),
                   const SizedBox(width: 14),
-                  const Icon(Icons.search, size: 14, color: Colors.grey),
+                  Icon(Icons.search, size: 14, color: context.text2),
                   const SizedBox(width: 4),
                   Text(searchableCount?.toString() ?? '-',
                       style: const TextStyle(fontSize: 12)),
@@ -2183,7 +2195,7 @@ class _SourcesPageState extends State<SourcesPage> {
       width: 34,
       height: 34,
       decoration: BoxDecoration(
-        color: _chipColor(),
+        color: context.chip,
         borderRadius: BorderRadius.circular(8),
       ),
       child: Icon(icon,
@@ -2192,7 +2204,7 @@ class _SourcesPageState extends State<SourcesPage> {
               ? const Color(0xFF14B8A6)
               : kind == SubscriptionKind.music
                   ? AppTheme.pink
-                  : Colors.grey.shade300),
+                  : context.isDark ? Colors.grey.shade300 : context.text2),
     );
   }
 
@@ -2226,8 +2238,8 @@ class _SourcesPageState extends State<SourcesPage> {
               fontSize: 12, fontWeight: FontWeight.bold, color: Colors.blue));
     }
     if (_probing.contains(entry.id)) {
-      return const Text('检测中…',
-          style: TextStyle(fontSize: 12, color: Colors.grey));
+      return Text('检测中…',
+          style: TextStyle(fontSize: 12, color: context.text2));
     }
     final ms = entry.lastLatencyMs;
     if (ms != null) {
@@ -2244,8 +2256,8 @@ class _SourcesPageState extends State<SourcesPage> {
           style: TextStyle(
               fontSize: 12, fontWeight: FontWeight.bold, color: Colors.red));
     }
-    return const Text('未检测',
-        style: TextStyle(fontSize: 12, color: Colors.grey));
+    return Text('未检测',
+        style: TextStyle(fontSize: 12, color: context.text2));
   }
 
   /// 日期文案：近时用相对时间（「N 分钟前」，与 biecuile 一致），

@@ -38,10 +38,6 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
     if (mounted) setState(() {});
   }
 
-  Color _surfaceColor() => Theme.of(context).brightness == Brightness.dark
-      ? AppTheme.darkSurface
-      : AppTheme.lightSurface;
-
   @override
   Widget build(BuildContext context) {
     final tmdb = TmdbConfig.instance;
@@ -53,7 +49,7 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
         children: [
           Container(
             decoration: BoxDecoration(
-              color: _surfaceColor(),
+              color: context.surface,
               borderRadius: BorderRadius.circular(20),
             ),
             child: Column(
@@ -69,10 +65,10 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
                       Text(
                         tmdb.hasApiKey ? '已配置' : '未填写',
                         style:
-                            const TextStyle(fontSize: 13, color: Colors.grey),
+                            TextStyle(fontSize: 13, color: context.text2),
                       ),
                       const SizedBox(width: 2),
-                      const Icon(Icons.chevron_right, color: Colors.grey),
+                      Icon(Icons.chevron_right, color: context.text3),
                     ],
                   ),
                   onTap: () => Navigator.of(context).push(
@@ -94,10 +90,10 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
                             ? (trakt.username ?? '已登录')
                             : '未登录',
                         style:
-                            const TextStyle(fontSize: 13, color: Colors.grey),
+                            TextStyle(fontSize: 13, color: context.text2),
                       ),
                       const SizedBox(width: 2),
-                      const Icon(Icons.chevron_right, color: Colors.grey),
+                      Icon(Icons.chevron_right, color: context.text3),
                     ],
                   ),
                   onTap: () => Navigator.of(context).push(
@@ -148,7 +144,7 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
                     subtitle,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 13, color: Colors.grey),
+                    style: TextStyle(fontSize: 13, color: context.text2),
                   ),
                 ],
               ),

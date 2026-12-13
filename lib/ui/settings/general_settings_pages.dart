@@ -21,11 +21,6 @@ import '../tmdb/tmdb_settings_page.dart';
 ///
 /// 行/卡片/粉色开关写法对齐 ui/player/play_settings_page.dart。
 
-Color _surfaceColor(BuildContext context) =>
-    Theme.of(context).brightness == Brightness.dark
-        ? AppTheme.darkSurface
-        : AppTheme.lightSurface;
-
 /// 分组卡片：圆角表面 + 行间细分隔线（同播放设置页）。
 Widget _card(BuildContext context, List<Widget> rows) {
   final children = <Widget>[];
@@ -37,25 +32,25 @@ Widget _card(BuildContext context, List<Widget> rows) {
   }
   return Container(
     decoration: BoxDecoration(
-      color: _surfaceColor(context),
+      color: context.surface,
       borderRadius: BorderRadius.circular(20),
     ),
     child: Column(children: children),
   );
 }
 
-Widget _sectionHeader(String text) {
+Widget _sectionHeader(BuildContext context, String text) {
   return Padding(
     padding: const EdgeInsets.fromLTRB(4, 18, 4, 8),
     child: Text(
       text,
-      style: const TextStyle(fontSize: 13, color: Colors.grey),
+      style: TextStyle(fontSize: 13, color: context.text2),
     ),
   );
 }
 
 /// 普通行：粗标题 + 灰副标题 + 右侧 trailing（同播放设置页 _buildRow）。
-Widget _row({
+Widget _row(BuildContext context, {
   required String title,
   required String subtitle,
   required Widget trailing,
@@ -78,7 +73,7 @@ Widget _row({
                 const SizedBox(height: 2),
                 Text(
                   subtitle,
-                  style: const TextStyle(fontSize: 13, color: Colors.grey),
+                  style: TextStyle(fontSize: 13, color: context.text2),
                 ),
               ],
             ),
@@ -93,7 +88,7 @@ Widget _row({
 
 /// 粉色开关行（同播放设置页 SwitchListTile 写法）。
 /// [enabled] 为 false 时整行置灰不可点（如轮播关时的自动滚动行）。
-Widget _switchRow({
+Widget _switchRow(BuildContext context, {
   required String title,
   required String subtitle,
   required bool value,
@@ -105,7 +100,7 @@ Widget _switchRow({
         style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
     subtitle: Text(
       subtitle,
-      style: const TextStyle(fontSize: 13, color: Colors.grey),
+      style: TextStyle(fontSize: 13, color: context.text2),
     ),
     value: value,
     activeColor: AppTheme.pink,
@@ -114,12 +109,12 @@ Widget _switchRow({
 }
 
 /// 右侧「当前值 + 箭头」trailing。
-Widget _valueTrailing(String value) {
+Widget _valueTrailing(BuildContext context, String value) {
   return Row(
     mainAxisSize: MainAxisSize.min,
     children: [
-      Text(value, style: const TextStyle(fontSize: 15, color: Colors.grey)),
-      const Icon(Icons.chevron_right, color: Colors.grey),
+      Text(value, style: TextStyle(fontSize: 15, color: context.text2)),
+      Icon(Icons.chevron_right, color: context.text3),
     ],
   );
 }
@@ -145,7 +140,9 @@ Future<String?> _pickOption(
               width: 36,
               height: 4,
               decoration: BoxDecoration(
-                color: Colors.grey.shade600,
+                color: context.isDark
+                    ? Colors.grey.shade600
+                    : Colors.black.withValues(alpha: 0.2),
                 borderRadius: BorderRadius.circular(2),
               ),
             ),
@@ -166,10 +163,10 @@ Future<String?> _pickOption(
           ],
         ),
       );
-      if (Theme.of(ctx).brightness != Brightness.dark) {
+      if (!ctx.isDark) {
         return Container(
-          decoration: const BoxDecoration(
-            color: AppTheme.lightSurface,
+          decoration: BoxDecoration(
+            color: ctx.surface,
             borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
           ),
           child: content,
@@ -219,12 +216,12 @@ class AppearanceSettingsPage extends StatelessWidget {
           return ListView(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
             children: [
-              _sectionHeader('显示'),
+              _sectionHeader(context, '显示'),
               _card(context, [
-                _row(
+                _row(context,
                   title: '外观模式',
                   subtitle: '深色 / 浅色 / 跟随系统',
-                  trailing: _valueTrailing(settings.themeModeLabel),
+                  trailing: _valueTrailing(context, settings.themeModeLabel),
                   onTap: () => _pickThemeMode(context),
                 ),
                 Padding(
@@ -241,14 +238,14 @@ class AppearanceSettingsPage extends StatelessWidget {
                                     fontWeight: FontWeight.bold)),
                           ),
                           Text('$percent%',
-                              style: const TextStyle(
-                                  fontSize: 15, color: Colors.grey)),
+                              style: TextStyle(
+                                  fontSize: 15, color: context.text2)),
                         ],
                       ),
                       const SizedBox(height: 2),
-                      const Text(
+                      Text(
                         '全局字号缩放，拖动即时生效',
-                        style: TextStyle(fontSize: 13, color: Colors.grey),
+                        style: TextStyle(fontSize: 13, color: context.text2),
                       ),
                       Slider(
                         value: settings.textScale,
@@ -269,7 +266,7 @@ class AppearanceSettingsPage extends StatelessWidget {
                     ],
                   ),
                 ),
-                _switchRow(
+                _switchRow(context,
                   title: '液态玻璃',
                   // 底栏胶囊是 main_shell 自有 BackdropFilter、不走
                   // GlassSurface，故副标题只承诺毛玻璃表面改纯色。
@@ -278,9 +275,9 @@ class AppearanceSettingsPage extends StatelessWidget {
                   onChanged: (v) => settings.setLiquidGlass(v),
                 ),
               ]),
-              _sectionHeader('方向'),
+              _sectionHeader(context, '方向'),
               _card(context, [
-                _switchRow(
+                _switchRow(context,
                   title: '跟随设备方向自动旋转',
                   subtitle: '播放页画面跟随手机重力方向横竖切换；'
                       '与播放设置中的「重力旋转」为同一开关',
@@ -317,15 +314,15 @@ class HomeNavSettingsPage extends StatelessWidget {
           return ListView(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
             children: [
-              _sectionHeader('首页'),
+              _sectionHeader(context, '首页'),
               _card(context, [
-                _switchRow(
+                _switchRow(context,
                   title: '首页轮播海报',
                   subtitle: '关闭后首页不显示顶部轮播海报，源与 TMDB 入口保留',
                   value: settings.homeCarousel,
                   onChanged: (v) => settings.setHomeCarousel(v),
                 ),
-                _switchRow(
+                _switchRow(context,
                   title: '轮播自动滚动',
                   subtitle: settings.homeCarousel
                       ? '轮播海报每隔数秒自动切换到下一张'
@@ -334,10 +331,10 @@ class HomeNavSettingsPage extends StatelessWidget {
                   enabled: settings.homeCarousel,
                   onChanged: (v) => settings.setCarouselAutoScroll(v),
                 ),
-                _row(
+                _row(context,
                   title: '首页数据源',
                   subtitle: 'TMDB 首页数据开关与 API Key 在 TMDB 设置中',
-                  trailing: _valueTrailing(sourceLabel),
+                  trailing: _valueTrailing(context, sourceLabel),
                   onTap: () => Navigator.of(context).push(
                     MaterialPageRoute<void>(
                         builder: (_) => const TmdbSettingsPage()),
@@ -384,19 +381,19 @@ class SearchInputSettingsPage extends StatelessWidget {
           return ListView(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
             children: [
-              _sectionHeader('搜索'),
+              _sectionHeader(context, '搜索'),
               _card(context, [
-                _switchRow(
+                _switchRow(context,
                   title: '记录搜索历史',
                   subtitle: '关闭后新搜索不再写入搜索历史，已有历史保留',
                   value: settings.recordSearchHistory,
                   onChanged: (v) => settings.setRecordSearchHistory(v),
                 ),
-                _row(
+                _row(context,
                   title: '清除搜索历史',
                   subtitle: '清除本机保存的全部搜索关键词',
-                  trailing: const Icon(Icons.chevron_right,
-                      color: Colors.grey),
+                  trailing: Icon(Icons.chevron_right,
+                      color: context.text3),
                   onTap: () => _clearHistory(context),
                 ),
               ]),

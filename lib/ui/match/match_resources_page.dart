@@ -12,6 +12,7 @@ import '../../data/store.dart';
 import '../../data/user_library.dart';
 import '../../engine/runtime.dart';
 import '../../widgets/empty_state.dart';
+import '../../widgets/theme.dart';
 import '../player/player_page.dart';
 import 'match_group.dart';
 
@@ -294,6 +295,7 @@ class _MatchResourcesPageState extends State<MatchResourcesPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      backgroundColor: context.pageBg,
       appBar: AppBar(
         title: Text(widget.target?.title ?? '匹配资源'),
         actions: [
@@ -323,13 +325,13 @@ class _MatchResourcesPageState extends State<MatchResourcesPage> {
                       activeKey: _activeFilter,
                       onSelect: (key) => setState(() => _activeFilter = key),
                     ),
-                    Expanded(child: _list()),
+                    Expanded(child: _list(context)),
                   ],
                 ),
     );
   }
 
-  Widget _list() {
+  Widget _list(BuildContext context) {
     final groups = _activeFilter == 'all'
         ? _groups
         : _groups.where((g) => g.siteKey == _activeFilter).toList();
@@ -339,18 +341,26 @@ class _MatchResourcesPageState extends State<MatchResourcesPage> {
       itemBuilder: (context, i) {
         final g = groups[i];
         return Card(
+          color: context.surface,
           child: Padding(
             padding: const EdgeInsets.all(10),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(g.siteName, style: const TextStyle(fontWeight: FontWeight.bold)),
+                Text(g.siteName,
+                    style: TextStyle(
+                        fontWeight: FontWeight.bold, color: context.text1)),
                 const SizedBox(height: 6),
                 for (final r in g.results)
                   ListTile(
                     dense: true,
-                    leading: const Icon(Icons.play_circle_outline),
-                    title: Text(r.flag.isEmpty ? '线路 ${r.line + 1}' : '线路 ${r.line + 1} · ${r.flag}'),
+                    leading: Icon(Icons.play_circle_outline,
+                        color: context.text1),
+                    title: Text(
+                        r.flag.isEmpty
+                            ? '线路 ${r.line + 1}'
+                            : '线路 ${r.line + 1} · ${r.flag}',
+                        style: TextStyle(color: context.text1)),
                     onTap: () => _openPlayer(r, g.siteKey),
                   ),
               ],

@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'theme.dart';
+
 /// 友好空态（Q8：不内置兜底源，断网/未配置给引导而不是黑屏）。
 class EmptyState extends StatelessWidget {
   const EmptyState({
@@ -28,13 +30,16 @@ class EmptyState extends StatelessWidget {
           children: [
             Icon(icon, size: 56, color: theme.colorScheme.primary.withOpacity(0.7)),
             const SizedBox(height: 16),
-            Text(title, style: theme.textTheme.titleMedium, textAlign: TextAlign.center),
+            Text(title,
+                style: theme.textTheme.titleMedium
+                    ?.copyWith(color: context.text1),
+                textAlign: TextAlign.center),
             if (message.isNotEmpty) ...[
               const SizedBox(height: 8),
               Text(
                 message,
                 style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurface.withOpacity(0.6),
+                  color: context.text2,
                 ),
                 textAlign: TextAlign.center,
               ),

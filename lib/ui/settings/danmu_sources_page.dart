@@ -50,10 +50,6 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
     if (mounted) setState(() {});
   }
 
-  Color _surfaceColor() => Theme.of(context).brightness == Brightness.dark
-      ? AppTheme.darkSurface
-      : AppTheme.lightSurface;
-
   /// 测速：逐个源顺序跑（与视频一致，卡片逐个出结果），
   /// 全部完成后按耗时升序重排、失败排最后（同组保持原相对
   /// 顺序），新顺序落盘即新的匹配顺序。
@@ -153,7 +149,8 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
           children: [
             Container(
               decoration: BoxDecoration(
-                color: _surfaceColor(),
+                // R87：sheet 内卡浅色用 chip 面与白底拉开层次。
+                color: context.isDark ? context.surface : context.chip,
                 borderRadius: BorderRadius.circular(16),
               ),
               child: Column(
@@ -171,10 +168,10 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
               ),
             ),
             const SizedBox(height: 10),
-            const Text(
+            Text(
               '「本机弹幕插件（JS）」CatFlix 暂无对应引擎，未提供入口；'
               '以上两类走同一套弹弹play 兼容接口。',
-              style: TextStyle(fontSize: 13, color: Colors.grey),
+              style: TextStyle(fontSize: 13, color: context.text2),
             ),
           ],
         ),
@@ -195,7 +192,7 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
         source: source,
         type: type ?? source?.type ?? DanmuSourceType.logvar,
         shellBuilder: _sheetShell,
-        surfaceColor: _surfaceColor(),
+        fieldColor: context.isDark ? context.surface : context.chip,
       ),
     );
   }
@@ -220,7 +217,9 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
                 width: 36,
                 height: 4,
                 decoration: BoxDecoration(
-                  color: Colors.grey.shade600,
+                  color: context.isDark
+                      ? Colors.grey.shade600
+                      : Colors.black.withValues(alpha: 0.2),
                   borderRadius: BorderRadius.circular(2),
                 ),
               ),
@@ -246,10 +245,10 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
         ),
       ),
     );
-    if (Theme.of(ctx).brightness != Brightness.dark) {
+    if (!ctx.isDark) {
       return Container(
-        decoration: const BoxDecoration(
-          color: AppTheme.lightSurface,
+        decoration: BoxDecoration(
+          color: ctx.surface,
           borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
         ),
         child: content,
@@ -277,7 +276,7 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
               '测速',
               style: TextStyle(
                 color: _testing || store.sources.isEmpty
-                    ? Colors.grey
+                    ? context.text2
                     : AppTheme.pink,
                 fontSize: 16,
               ),
@@ -295,8 +294,8 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
               children: [
                 const SizedBox(height: 48),
-                const Icon(Icons.chat_bubble_outline,
-                    size: 44, color: Colors.grey),
+                Icon(Icons.chat_bubble_outline,
+                    size: 44, color: context.text2),
                 const SizedBox(height: 12),
                 const Text(
                   '暂无弹幕源',
@@ -304,11 +303,11 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(height: 6),
-                const Text(
+                Text(
                   '点右上角「+」添加。CatFlix 不内置任何弹幕源，'
                   '地址只保存在本机。',
                   textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 13, color: Colors.grey),
+                  style: TextStyle(fontSize: 13, color: context.text2),
                 ),
                 const SizedBox(height: 24),
                 _buildNote(),
@@ -339,12 +338,12 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
   }
 
   Widget _buildNote() {
-    return const Text(
+    return Text(
       '按从上到下的顺序依次匹配，匹配到即停止。长按可删除，'
       '拖动右侧手柄可排序。右上角「测速」会用《凡人修仙传》第1集'
       '模拟一次完整的弹幕获取（匹配+取整集弹幕），按耗时从快到慢'
       '重新排序，失败的排到最后。',
-      style: TextStyle(fontSize: 13, color: Colors.grey, height: 1.45),
+      style: TextStyle(fontSize: 13, color: context.text2, height: 1.45),
     );
   }
 
@@ -352,7 +351,7 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
     final status = _speedStatus[source.id];
     final statusIsError = status != null && status.startsWith('测速失败');
     return Material(
-      color: _surfaceColor(),
+      color: context.surface,
       borderRadius: BorderRadius.circular(20),
       child: InkWell(
         borderRadius: BorderRadius.circular(20),
@@ -390,7 +389,7 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style:
-                          const TextStyle(fontSize: 13, color: Colors.grey),
+                          TextStyle(fontSize: 13, color: context.text2),
                     ),
                     if (status != null) ...[
                       const SizedBox(height: 2),
@@ -402,7 +401,7 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
                           fontSize: 13,
                           color: statusIsError
                               ? const Color(0xFFFF8FA3)
-                              : Colors.grey,
+                              : context.text2,
                         ),
                       ),
                     ],
@@ -416,9 +415,9 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
               ),
               ReorderableDragStartListener(
                 index: index,
-                child: const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 6, vertical: 10),
-                  child: Icon(Icons.drag_handle, color: Colors.grey, size: 22),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+                  child: Icon(Icons.drag_handle, color: context.text3, size: 22),
                 ),
               ),
             ],
@@ -436,14 +435,14 @@ class _DanmuSourceEditSheet extends StatefulWidget {
     required this.source,
     required this.type,
     required this.shellBuilder,
-    required this.surfaceColor,
+    required this.fieldColor,
   });
 
   final DanmuSource? source;
   final DanmuSourceType type;
   final Widget Function(BuildContext,
       {required String title, required Widget child}) shellBuilder;
-  final Color surfaceColor;
+  final Color fieldColor;
 
   @override
   State<_DanmuSourceEditSheet> createState() => _DanmuSourceEditSheetState();
@@ -522,7 +521,7 @@ class _DanmuSourceEditSheetState extends State<_DanmuSourceEditSheet> {
               hintText: '名称（留空用域名）',
               prefixIcon: const Icon(Icons.label_outline, size: 20),
               filled: true,
-              fillColor: widget.surfaceColor,
+              fillColor: widget.fieldColor,
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(14),
                 borderSide: BorderSide.none,
@@ -541,7 +540,7 @@ class _DanmuSourceEditSheetState extends State<_DanmuSourceEditSheet> {
               hintText: '地址（到 token 为止）',
               prefixIcon: const Icon(Icons.link, size: 20),
               filled: true,
-              fillColor: widget.surfaceColor,
+              fillColor: widget.fieldColor,
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(14),
                 borderSide: BorderSide.none,
@@ -549,9 +548,9 @@ class _DanmuSourceEditSheetState extends State<_DanmuSourceEditSheet> {
             ),
           ),
           const SizedBox(height: 10),
-          const Text(
+          Text(
             '填写到 token 为止的根地址，不要带 /api/v2，保存前会试探一次确认可用。',
-            style: TextStyle(fontSize: 13, color: Colors.grey),
+            style: TextStyle(fontSize: 13, color: context.text2),
           ),
           if (_error != null) ...[
             const SizedBox(height: 8),

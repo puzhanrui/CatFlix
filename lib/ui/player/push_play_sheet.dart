@@ -253,11 +253,11 @@ class PushPlaySheet {
     await showDialog<void>(
       context: context,
       builder: (dialogCtx) => AlertDialog(
-        backgroundColor: AppTheme.darkSurface,
-        title: const Text('无法解析该链接',
-            style: TextStyle(color: Colors.white, fontSize: 16)),
+        backgroundColor: dialogCtx.surface,
+        title: Text('无法解析该链接',
+            style: TextStyle(color: dialogCtx.text1, fontSize: 16)),
         content: Text(message,
-            style: const TextStyle(color: Colors.white70, fontSize: 14)),
+            style: TextStyle(color: dialogCtx.text2, fontSize: 14)),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogCtx),
@@ -732,9 +732,10 @@ class _PushResolveSheetState extends State<_PushResolveSheet> {
     return Container(
       constraints:
           BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.75),
-      decoration: const BoxDecoration(
-        color: AppTheme.darkSurface,
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      decoration: BoxDecoration(
+        color: context.surface,
+        borderRadius:
+            const BorderRadius.vertical(top: Radius.circular(20)),
       ),
       child: SafeArea(
         top: false,
@@ -751,15 +752,15 @@ class _PushResolveSheetState extends State<_PushResolveSheet> {
                       title,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          color: Colors.white,
+                      style: TextStyle(
+                          color: context.text1,
                           fontSize: 16,
                           fontWeight: FontWeight.bold),
                     ),
                   ),
                   IconButton(
                     icon: const Icon(Icons.close, size: 20),
-                    color: Colors.white70,
+                    color: context.text2,
                     tooltip: '关闭',
                     onPressed: () {
                       _generation++;
@@ -774,7 +775,7 @@ class _PushResolveSheetState extends State<_PushResolveSheet> {
               child: Text(
                 _failure ?? _status,
                 style: TextStyle(
-                    color: _failure != null ? Colors.orangeAccent : Colors.white54,
+                    color: _failure != null ? Colors.orangeAccent : context.text2,
                     fontSize: 13),
               ),
             ),
@@ -792,7 +793,7 @@ class _PushResolveSheetState extends State<_PushResolveSheet> {
                   separatorBuilder: (_, __) => Divider(
                     height: 1,
                     thickness: 1,
-                    color: Colors.white.withValues(alpha: 0.06),
+                    color: context.text1.withValues(alpha: 0.06),
                     indent: 56,
                   ),
                   itemBuilder: (_, i) {
@@ -804,7 +805,7 @@ class _PushResolveSheetState extends State<_PushResolveSheet> {
                         episode.name,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: Colors.white, fontSize: 14),
+                        style: TextStyle(color: context.text1, fontSize: 14),
                       ),
                       // R70：有大小时副标题「大小 · 线路」（如「11.7GB ·
                       // 夸克极速」），无大小时只画线路，不画占位。
@@ -815,7 +816,7 @@ class _PushResolveSheetState extends State<_PushResolveSheet> {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style:
-                            const TextStyle(color: Colors.white38, fontSize: 12),
+                            TextStyle(color: context.text3, fontSize: 12),
                       ),
                       onTap: () => unawaited(_playEpisode(episode, _generation)),
                     );

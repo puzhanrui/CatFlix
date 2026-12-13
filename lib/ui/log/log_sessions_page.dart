@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/app_toast.dart';
 import '../../core/logging/app_logger.dart';
+import '../../widgets/theme.dart';
 
 /// R64：运行日志（按启动会话落盘）。
 ///
@@ -105,6 +106,7 @@ class _LogSessionsPageState extends State<LogSessionsPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      backgroundColor: context.pageBg,
       appBar: AppBar(
         title: const Text('运行日志'),
         actions: [
@@ -279,6 +281,7 @@ class LogSessionDetailPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      backgroundColor: context.pageBg,
       appBar: AppBar(
         title: Text(AppLogger.displayTimeForId(sessionId)),
         actions: [
@@ -313,11 +316,11 @@ class LogSessionDetailPage extends StatelessWidget {
                 Container(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                  color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                  color: context.chip,
                   child: Text(
                     '该会话共 ${content.totalLines} 行，仅显示尾部 '
                     '${AppLogger.detailTailLines} 行',
-                    style: const TextStyle(fontSize: 13, color: Colors.grey),
+                    style: TextStyle(fontSize: 13, color: context.text2),
                   ),
                 ),
               Expanded(
@@ -325,8 +328,10 @@ class LogSessionDetailPage extends StatelessWidget {
                   padding: const EdgeInsets.all(12),
                   child: SelectableText(
                     text,
-                    style: const TextStyle(
-                        fontSize: 11, fontFamily: 'monospace'),
+                    style: TextStyle(
+                        fontSize: 11,
+                        fontFamily: 'monospace',
+                        color: context.text1),
                   ),
                 ),
               ),

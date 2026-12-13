@@ -504,7 +504,7 @@ class _LivePageState extends State<LivePage> {
     ];
     return showModalBottomSheet<_SpiderEpChoice>(
       context: context,
-      backgroundColor: AppTheme.darkSurface,
+      backgroundColor: context.surface,
       isScrollControlled: true,
       builder: (sheetContext) {
         return SafeArea(
@@ -522,8 +522,8 @@ class _LivePageState extends State<LivePage> {
                     '${channel.item.title} · 选择直播/回看',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Colors.white,
+                    style: TextStyle(
+                      color: sheetContext.text1,
                       fontSize: 16,
                       fontWeight: FontWeight.bold,
                     ),
@@ -545,15 +545,15 @@ class _LivePageState extends State<LivePage> {
                           flag.isEmpty ? epName : '$flag · $epName',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              color: Colors.white, fontSize: 15),
+                          style: TextStyle(
+                              color: context.text1, fontSize: 15),
                         ),
                         trailing: Text(
                           choice.isCatchup ? '回看' : '直播',
                           style: TextStyle(
                             color: choice.isCatchup
                                 ? const Color(0xFFF59E0B)
-                                : Colors.white54,
+                                : context.text2,
                             fontSize: 12,
                           ),
                         ),
@@ -1071,7 +1071,7 @@ class _LivePageState extends State<LivePage> {
   Widget build(BuildContext context) {
     final sources = _registry.sources;
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: context.pageBg,
       body: SafeArea(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1097,7 +1097,7 @@ class _LivePageState extends State<LivePage> {
                   '${_registry.jarLiveNames.isEmpty ? '' : '（${_registry.jarLiveNames.join('、')}）'}'
                   '为 Android 插件，iOS 不支持，已过滤',
                   style:
-                      const TextStyle(color: Colors.white38, fontSize: 12),
+                      TextStyle(color: context.text3, fontSize: 12),
                 ),
               ),
           ],
@@ -1112,8 +1112,8 @@ class _LivePageState extends State<LivePage> {
       child: Row(
         children: [
           IconButton(
-            icon: const Icon(Icons.arrow_back_ios_new,
-                color: Colors.white, size: 20),
+            icon: Icon(Icons.arrow_back_ios_new,
+                color: context.text1, size: 20),
             tooltip: '返回',
             onPressed: () => Navigator.of(context).pop(),
           ),
@@ -1130,8 +1130,8 @@ class _LivePageState extends State<LivePage> {
                   _spiderMode ? widget.spiderSite!.fullName : '直播',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                      color: Colors.white,
+                  style: TextStyle(
+                      color: context.text1,
                       fontSize: 20,
                       fontWeight: FontWeight.bold),
                 ),
@@ -1145,14 +1145,13 @@ class _LivePageState extends State<LivePage> {
                         : _registry.entryName,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        color: Colors.white54, fontSize: 12),
+                    style: TextStyle(color: context.text2, fontSize: 12),
                   ),
               ],
             ),
           ),
           IconButton(
-            icon: const Icon(Icons.refresh, color: Colors.white, size: 22),
+            icon: Icon(Icons.refresh, color: context.text1, size: 22),
             tooltip: '重新拉取频道列表',
             // R55：sources 为空时刷新键改走构成重新拉取（全链
             // 换源），不再是无反应的死按钮。
@@ -1193,7 +1192,7 @@ class _LivePageState extends State<LivePage> {
                 labels[index],
                 maxLines: 1,
                 style: TextStyle(
-                  color: isSelected ? Colors.white : Colors.white54,
+                  color: isSelected ? context.text1 : context.text2,
                   fontSize: isSelected ? 23 : 19,
                   fontWeight:
                       isSelected ? FontWeight.bold : FontWeight.normal,
@@ -1231,14 +1230,14 @@ class _LivePageState extends State<LivePage> {
               decoration: BoxDecoration(
                 color: isSelected
                     ? const Color(0xFF0A84FF)
-                    : AppTheme.darkChip,
+                    : context.chip,
                 borderRadius: BorderRadius.circular(9),
               ),
               child: Text(
                 labels[index],
                 maxLines: 1,
                 style: TextStyle(
-                  color: isSelected ? Colors.white : Colors.white70,
+                  color: isSelected ? Colors.white : context.text2,
                   fontSize: 14,
                   fontWeight:
                       isSelected ? FontWeight.bold : FontWeight.normal,
@@ -1382,17 +1381,16 @@ class _LivePageState extends State<LivePage> {
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
       child: TextField(
         controller: _search,
-        style: const TextStyle(color: Colors.white, fontSize: 15),
+        style: TextStyle(color: context.text1, fontSize: 15),
         decoration: InputDecoration(
           hintText: '搜索频道',
-          hintStyle: const TextStyle(color: Colors.white38, fontSize: 15),
+          hintStyle: TextStyle(color: context.text3, fontSize: 15),
           prefixIcon:
-              const Icon(Icons.search, color: Colors.white54, size: 20),
+              Icon(Icons.search, color: context.text2, size: 20),
           suffixIcon: _query.isEmpty
               ? null
               : IconButton(
-                  icon: const Icon(Icons.close,
-                      color: Colors.white54, size: 18),
+                  icon: Icon(Icons.close, color: context.text2, size: 18),
                   tooltip: '清除搜索',
                   onPressed: () {
                     _search.clear();
@@ -1400,7 +1398,7 @@ class _LivePageState extends State<LivePage> {
                   },
                 ),
           filled: true,
-          fillColor: AppTheme.darkSurface,
+          fillColor: context.chip,
           contentPadding: const EdgeInsets.symmetric(vertical: 10),
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(20),
@@ -1502,7 +1500,7 @@ class _LivePageState extends State<LivePage> {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             textAlign: TextAlign.center,
-            style: const TextStyle(color: Colors.white, fontSize: 14),
+            style: TextStyle(color: context.text1, fontSize: 14),
           ),
           SizedBox(
             height: 15,
@@ -1511,7 +1509,7 @@ class _LivePageState extends State<LivePage> {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               textAlign: TextAlign.center,
-              style: const TextStyle(color: Colors.white38, fontSize: 11),
+              style: TextStyle(color: context.text3, fontSize: 11),
             ),
           ),
         ],

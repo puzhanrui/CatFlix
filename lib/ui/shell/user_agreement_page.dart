@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../widgets/theme.dart';
 import '../home/home_page.dart' show kDiagVersion;
 
 /// R33 修订版：用户协议静态页（biecuile 设置页「关于」组下的
@@ -34,9 +35,9 @@ class UserAgreementPage extends StatelessWidget {
           _section('五、免责',
               'CatFlix 按现状提供，不对第三方源站的中断、失效、内容变更或数据丢失负责。因源站、网络或设备原因造成的播放失败，请先检查订阅源状态与运行日志。'),
           const SizedBox(height: 8),
-          const Text(
+          Text(
             '继续使用 CatFlix 即表示你已阅读并同意以上条款。',
-            style: TextStyle(fontSize: 13, color: Colors.grey),
+            style: TextStyle(fontSize: 13, color: context.text2),
           ),
         ],
       ),

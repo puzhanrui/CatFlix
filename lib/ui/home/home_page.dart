@@ -68,7 +68,7 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R86';
+const String kDiagVersion = 'v64-R87';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -288,12 +288,18 @@ class _HomePageState extends State<HomePage> {
         final viewPad = MediaQueryData.fromView(View.of(context)).padding.top;
         final ambientPad = MediaQuery.of(context).padding.top;
         final double shift = (viewPad - ambientPad).clamp(0.0, viewPad).toDouble();
+        // R87：状态栏图标——压在 hero 海报上（或深色模式）用白色，
+        // 浅色且无 hero（轮播关/无数据）时改深色图标才可读。
+        final overHero = AppSettings.instance.homeCarousel &&
+            _model.hasLoaded &&
+            _model.section(_sections[0]).isNotEmpty;
         return Scaffold(
-          // 对标截图：整页黑底；标题/卡片文字改显式白色，不再依赖主题色。
-          backgroundColor: Colors.black,
+          // R87：整页底随主题（深色纯黑与旧版一致，浅色 F7F7FA）。
+          backgroundColor: context.pageBg,
           body: AnnotatedRegion<SystemUiOverlayStyle>(
-            // 深色页：状态栏图标改白色，压在海报上仍可读（对标截图白字状态栏）。
-            value: SystemUiOverlayStyle.light,
+            value: (context.isDark || overHero)
+                ? SystemUiOverlayStyle.light
+                : SystemUiOverlayStyle.dark,
             child: Transform.translate(
               offset: Offset(0, -shift),
               child: RefreshIndicator(
@@ -419,15 +425,14 @@ class _HomePageState extends State<HomePage> {
             padding: const EdgeInsets.fromLTRB(16, 48, 16, 0),
             child: Column(
               children: [
-                const Icon(Icons.movie_rounded,
-                    color: Colors.white24, size: 40),
+                Icon(Icons.movie_rounded, color: context.text3, size: 40),
                 const SizedBox(height: 12),
                 Text(
                   isTmdb && !TmdbConfig.instance.hasApiKey
                       ? '未填写 TMDB API Key'
                       : '暂无首页数据',
-                  style: const TextStyle(
-                      color: Colors.white,
+                  style: TextStyle(
+                      color: context.text1,
                       fontSize: 17,
                       fontWeight: FontWeight.bold),
                 ),
@@ -439,8 +444,7 @@ class _HomePageState extends State<HomePage> {
                           ? '请检查网络，或确认已在设置中填写 TMDB API Key'
                           : '请检查网络后重试',
                   textAlign: TextAlign.center,
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.55), fontSize: 14),
+                  style: TextStyle(color: context.text2, fontSize: 14),
                 ),
                 const SizedBox(height: 14),
                 if (isTmdb && !TmdbConfig.instance.hasApiKey)
@@ -695,6 +699,9 @@ class _HomePageState extends State<HomePage> {
           borderRadius:
               const BorderRadius.vertical(top: Radius.circular(20)),
           tintOpacity: 0.42,
+          // R87：弹层玻璃罩随主题（深色黑罩与默认一致，浅色白罩）。
+          tintColor: sheetCtx.isDark ? Colors.black : Colors.white,
+          borderColor: sheetCtx.text1,
           child: _PlatformSheet(
             store: widget.store,
             homeSource: homeSource,
@@ -860,6 +867,8 @@ class _HomePageState extends State<HomePage> {
     final content = GlassSurface(
       borderRadius: const BorderRadius.all(Radius.circular(20)),
       tintOpacity: 0.32,
+      // R87：直播 pill 压 hero 海报白字，两档都黑玻璃。
+      tintColor: Colors.black,
       borderOpacity: borderColor?.opacity ?? 0.35,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       child: child,
@@ -1050,8 +1059,10 @@ class _HomePageState extends State<HomePage> {
           padding: const EdgeInsets.fromLTRB(16, 22, 16, 12),
           child: Text(
             _sectionTitle(name),
-            style: const TextStyle(
-                color: Colors.white, fontSize: 25, fontWeight: FontWeight.bold),
+            style: TextStyle(
+                color: context.text1,
+                fontSize: 25,
+                fontWeight: FontWeight.bold),
           ),
         ),
         SizedBox(
@@ -1101,7 +1112,7 @@ class _HomePageState extends State<HomePage> {
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(14),
                   child: Container(
-                    color: const Color(0xFF1C1C22),
+                    color: context.surface,
                     child: item.pic.isNotEmpty
                         // R79：磁盘缓存封面——冷启动先显缓存图
                         // 不等网络；headers/占位/圆角（外层
@@ -1110,9 +1121,9 @@ class _HomePageState extends State<HomePage> {
                             url: item.pic,
                             fit: BoxFit.cover,
                             headers: picHeadersFor(item.pic),
-                            placeholder: const Center(
+                            placeholder: Center(
                                 child: Icon(Icons.movie_rounded,
-                                    color: Colors.white24, size: 28)),
+                                    color: context.text3, size: 28)),
                             // R38 F4：失败只记 host + 错误对象（不记完整 URL，
                             // 避免把带参地址写进日志）；可见兜底不变，仍是灰图标。
                             errorBuilder: (_, Object e) {
@@ -1121,19 +1132,19 @@ class _HomePageState extends State<HomePage> {
                                 screen: '首页',
                                 operation: 'poster',
                               );
-                              return const Center(
+                              return Center(
                                   child: Icon(Icons.movie_rounded,
-                                      color: Colors.white24, size: 28));
+                                      color: context.text3, size: 28));
                             })
-                        : const Center(
+                        : Center(
                             child: Icon(Icons.movie_rounded,
-                                color: Colors.white24, size: 28)),
+                                color: context.text3, size: 28)),
                   ),
                 ),
               ),
               const SizedBox(height: 6),
               Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Colors.white, fontSize: 14)),
+                  style: TextStyle(color: context.text1, fontSize: 14)),
               // R34 §九.2：年份行——TMDB 条目有真实年份（release_date /
               // first_air_date），显示在标题下方；豆瓣/缓存无年份时不渲染。
               if (item.year.isNotEmpty)
@@ -1142,8 +1153,7 @@ class _HomePageState extends State<HomePage> {
                   child: Text(item.year,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                          color: Colors.white.withOpacity(0.5), fontSize: 13)),
+                      style: TextStyle(color: context.text3, fontSize: 13)),
                 ),
             ],
           ),
@@ -1376,7 +1386,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
             width: 40,
             height: 4,
             decoration: BoxDecoration(
-              color: Colors.white.withOpacity(0.3),
+              color: context.text3,
               borderRadius: BorderRadius.circular(2),
             ),
           ),
@@ -1433,7 +1443,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
           const SizedBox(width: 10),
           _headerCircleButton(
             icon: Icons.close,
-            iconColor: Colors.white,
+            iconColor: context.text1,
             tooltip: '关闭',
             onTap: () => Navigator.pop(context),
           ),
@@ -1455,8 +1465,11 @@ class _PlatformSheetState extends State<_PlatformSheet> {
         width: 36,
         height: 36,
         decoration: BoxDecoration(
-          color:
-              active ? AppTheme.pink : Colors.white.withOpacity(0.1),
+          color: active
+              ? AppTheme.pink
+              : (context.isDark
+                  ? Colors.white.withOpacity(0.1)
+                  : context.chip),
           shape: BoxShape.circle,
         ),
         child: Icon(icon, size: 20, color: iconColor),
@@ -1487,7 +1500,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 8, 16, 16),
       decoration: BoxDecoration(
-        color: AppTheme.darkSurface,
+        color: context.surface,
         borderRadius: BorderRadius.circular(20),
       ),
       child: ClipRRect(
@@ -1522,12 +1535,12 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                         const SizedBox(height: 12),
                       ],
                       if (_visibleMusicEntries.isEmpty)
-                        const Padding(
-                          padding: EdgeInsets.symmetric(
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
                               horizontal: 16, vertical: 14),
                           child: Text('没有符合条件的站点',
                               style:
-                                  TextStyle(color: Colors.grey, fontSize: 14)),
+                                  TextStyle(color: context.text2, fontSize: 14)),
                         ),
                     ],
                   )
@@ -1590,18 +1603,18 @@ class _PlatformSheetState extends State<_PlatformSheet> {
           padding: const EdgeInsets.symmetric(vertical: 4),
           child: Row(
             children: [
-              const Expanded(
+              Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('TMDB',
+                    const Text('TMDB',
                         style: TextStyle(
                             fontSize: 16, fontWeight: FontWeight.bold),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis),
-                    SizedBox(height: 3),
+                    const SizedBox(height: 3),
                     Text('趋势、电影与剧集推荐',
-                        style: TextStyle(fontSize: 13, color: Colors.grey),
+                        style: TextStyle(fontSize: 13, color: context.text2),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis),
                   ],
@@ -1632,7 +1645,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
-        color: active ? AppTheme.pink : AppTheme.darkChip,
+        color: active ? AppTheme.pink : context.chip,
         borderRadius: BorderRadius.circular(8),
       ),
       child: Text(active ? '保活中' : '网页',
@@ -1662,7 +1675,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
           alignment: Alignment.centerLeft,
           padding: const EdgeInsets.symmetric(horizontal: 14),
           decoration: BoxDecoration(
-            color: AppTheme.darkChip,
+            color: context.chip,
             borderRadius: BorderRadius.circular(12),
           ),
           child: Text(
@@ -1690,7 +1703,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
           alignment: Alignment.centerLeft,
           padding: const EdgeInsets.symmetric(horizontal: 14),
           decoration: BoxDecoration(
-            color: AppTheme.darkChip,
+            color: context.chip,
             borderRadius: BorderRadius.circular(12),
           ),
           child: Column(
@@ -1733,7 +1746,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
           alignment: Alignment.centerLeft,
           padding: const EdgeInsets.symmetric(horizontal: 14),
           decoration: BoxDecoration(
-            color: AppTheme.darkChip,
+            color: context.chip,
             borderRadius: BorderRadius.circular(12),
           ),
           child: Row(
@@ -1771,7 +1784,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
           margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
           decoration: BoxDecoration(
-            color: AppTheme.darkChip,
+            color: context.chip,
             borderRadius: BorderRadius.circular(12),
           ),
           child: Row(
@@ -1787,25 +1800,24 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                     color: Colors.white, size: 19),
               ),
               const SizedBox(width: 12),
-              const Expanded(
+              Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('配置中心',
+                    const Text('配置中心',
                         style: TextStyle(
                             fontSize: 16, fontWeight: FontWeight.bold),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis),
-                    SizedBox(height: 3),
+                    const SizedBox(height: 3),
                     Text('打开当前源自带的配置页',
-                        style: TextStyle(fontSize: 13, color: Colors.grey),
+                        style: TextStyle(fontSize: 13, color: context.text2),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis),
                   ],
                 ),
               ),
-              const Icon(Icons.chevron_right,
-                  size: 22, color: Colors.white54),
+              Icon(Icons.chevron_right, size: 22, color: context.text2),
             ],
           ),
         ),
@@ -1831,7 +1843,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
               padding:
                   const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
               decoration: BoxDecoration(
-                color: AppTheme.darkChip,
+                color: context.chip,
                 borderRadius: BorderRadius.circular(12),
               ),
               child: Row(
@@ -1861,8 +1873,8 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                           active
                               ? '保活中 · 点按回到页面'
                               : '网页音乐 · 返回后继续播放',
-                          style: const TextStyle(
-                              fontSize: 13, color: Colors.grey),
+                          style: TextStyle(
+                              fontSize: 13, color: context.text2),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -1874,7 +1886,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                     padding:
                         const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                     decoration: BoxDecoration(
-                      color: active ? AppTheme.pink : AppTheme.darkChip,
+                      color: active ? AppTheme.pink : context.chip,
                       borderRadius: BorderRadius.circular(8),
                       border: active
                           ? null
@@ -1907,7 +1919,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
           prefixIcon: const Icon(Icons.search, size: 20),
           isDense: true,
           filled: true,
-          fillColor: AppTheme.darkChip,
+          fillColor: context.chip,
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(20),
             borderSide: BorderSide.none,
@@ -1933,7 +1945,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 8, 16, 16),
       decoration: BoxDecoration(
-        color: AppTheme.darkSurface,
+        color: context.surface,
         borderRadius: BorderRadius.circular(20),
       ),
       child: ClipRRect(
@@ -1944,7 +1956,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
           separatorBuilder: (_, __) => Divider(
             height: 1,
             thickness: 1,
-            color: Colors.white.withOpacity(0.06),
+            color: context.hairline,
             indent: 16,
             endIndent: 16,
           ),
@@ -1958,10 +1970,11 @@ class _PlatformSheetState extends State<_PlatformSheet> {
             }
             if (allSites.isEmpty) return _buildNoSitesRow();
             if (sites.isEmpty) {
-              return const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              return Padding(
+                padding: const EdgeInsets.symmetric(
+                    horizontal: 16, vertical: 14),
                 child: Text('没有符合条件的站点',
-                    style: TextStyle(color: Colors.grey, fontSize: 14)),
+                    style: TextStyle(color: context.text2, fontSize: 14)),
               );
             }
             return _buildSiteRow(
@@ -1997,8 +2010,8 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                         overflow: TextOverflow.ellipsis),
                     if (isTmdb) ...[
                       const SizedBox(height: 3),
-                      const Text('趋势、电影与剧集推荐',
-                          style: TextStyle(fontSize: 13, color: Colors.grey),
+                      Text('趋势、电影与剧集推荐',
+                          style: TextStyle(fontSize: 13, color: context.text2),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis),
                     ],
@@ -2024,7 +2037,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
         isHtml
             ? '当前源为 HTML 网页，无站点清单'
             : '暂无站点清单：先添加源并点卡片换源，部署成功后这里会显示站点。',
-        style: const TextStyle(color: Colors.grey, fontSize: 14),
+        style: TextStyle(color: context.text2, fontSize: 14),
       ),
     );
   }
@@ -2063,14 +2076,14 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                 padding:
                     const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                 decoration: BoxDecoration(
-                  color: AppTheme.darkChip,
+                  color: context.chip,
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text(site.kindLabel,
-                    style: const TextStyle(
+                    style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.bold,
-                        color: Colors.white70)),
+                        color: context.text2)),
               ),
             ],
           ),
@@ -2115,8 +2128,8 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                       active
                           ? '保活中 · 点按回到页面'
                           : '网页入口 · 返回后继续播放',
-                      style: const TextStyle(
-                          fontSize: 13, color: Colors.grey),
+                      style: TextStyle(
+                          fontSize: 13, color: context.text2),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),

@@ -47,10 +47,6 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
     if (mounted) setState(() {});
   }
 
-  Color _surfaceColor() => Theme.of(context).brightness == Brightness.dark
-      ? AppTheme.darkSurface
-      : AppTheme.lightSurface;
-
   void _toast(String text, {bool isError = false}) {
     if (!mounted) return;
     showAppToast(context, text, isError: isError);
@@ -65,13 +61,16 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
         // R46 毛玻璃扫查：AlertDialog 表面由框架绘制、无 BackdropFilter
         // 入口，暗色下半透明黑 + 细亮边近似玻璃（无模糊，见回报）；
         // 浅色保持框架默认，避免黑底黑字。
-        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+        backgroundColor: ctx.isDark
             ? Colors.black.withValues(alpha: 0.85)
-            : null,
+            : ctx.surface,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(20),
           side: BorderSide(
-              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+              color: ctx.isDark
+                  ? Colors.white.withValues(alpha: 0.18)
+                  : Colors.black.withValues(alpha: 0.08),
+              width: 0.8),
         ),
         title: const Text('导入徽章包'),
         content: Column(
@@ -88,9 +87,9 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
               ),
             ),
             const SizedBox(height: 8),
-            const Text(
+            Text(
               '导入时会下载全部图标，完成后离线可用。',
-              style: TextStyle(fontSize: 13, color: Colors.grey),
+              style: TextStyle(fontSize: 13, color: context.text2),
             ),
           ],
         ),
@@ -129,13 +128,16 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
         // R46 毛玻璃扫查：AlertDialog 表面由框架绘制、无 BackdropFilter
         // 入口，暗色下半透明黑 + 细亮边近似玻璃（无模糊，见回报）；
         // 浅色保持框架默认，避免黑底黑字。
-        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+        backgroundColor: ctx.isDark
             ? Colors.black.withValues(alpha: 0.85)
-            : null,
+            : ctx.surface,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(20),
           side: BorderSide(
-              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+              color: ctx.isDark
+                  ? Colors.white.withValues(alpha: 0.18)
+                  : Colors.black.withValues(alpha: 0.08),
+              width: 0.8),
         ),
         title: const Text('删除徽章包'),
         content: Text('删除「${pack.name}」及其已下载的图标？'),
@@ -206,10 +208,10 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
           ],
         ),
         );
-        if (Theme.of(ctx).brightness != Brightness.dark) {
+        if (!ctx.isDark) {
           return Container(
-            decoration: const BoxDecoration(
-              color: AppTheme.lightSurface,
+            decoration: BoxDecoration(
+              color: ctx.surface,
               borderRadius:
                   BorderRadius.vertical(top: Radius.circular(20)),
             ),
@@ -255,7 +257,7 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
           _buildSectionHeader('显示'),
           Container(
             decoration: BoxDecoration(
-              color: _surfaceColor(),
+              color: context.surface,
               borderRadius: BorderRadius.circular(20),
             ),
             child: Column(
@@ -293,7 +295,7 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
           _buildSectionHeader('徽章包'),
           Container(
             decoration: BoxDecoration(
-              color: _surfaceColor(),
+              color: context.surface,
               borderRadius: BorderRadius.circular(20),
             ),
             child: Column(
@@ -318,12 +320,12 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
             ),
           ),
           const SizedBox(height: 10),
-          const Padding(
-            padding: EdgeInsets.symmetric(horizontal: 4),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
             child: Text(
               '点右上角 + 输入徽章包 JSON 地址导入，导入时会下载全部图标，'
               '完成后离线可用；长按导入的徽章包可更新或删除。',
-              style: TextStyle(fontSize: 13, color: Colors.grey),
+              style: TextStyle(fontSize: 13, color: context.text2),
             ),
           ),
           _buildSectionHeader('效果预览'),
@@ -348,7 +350,7 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
           ? null
           : Text(
               subtitle,
-              style: const TextStyle(fontSize: 13, color: Colors.grey),
+              style: TextStyle(fontSize: 13, color: context.text2),
             ),
       value: value,
       activeColor: AppTheme.pink,
@@ -372,13 +374,13 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
       ),
       subtitle: Text(
         subtitle,
-        style: const TextStyle(fontSize: 13, color: Colors.grey),
+        style: TextStyle(fontSize: 13, color: context.text2),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
       ),
       trailing: selected
           ? const Icon(Icons.check, color: AppTheme.pink)
-          : const Icon(Icons.chevron_right, color: Colors.grey),
+          : Icon(Icons.chevron_right, color: context.text3),
       onTap: onTap,
       onLongPress: onLongPress,
     );
@@ -399,7 +401,7 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
         labels.where((l) => !sizeBitratePattern.hasMatch(l)).toList();
     return Container(
       decoration: BoxDecoration(
-        color: _surfaceColor(),
+        color: context.surface,
         borderRadius: BorderRadius.circular(20),
       ),
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
@@ -407,9 +409,9 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (!settings.enabled)
-            const Text(
+            Text(
               '媒体徽章已关闭',
-              style: TextStyle(fontSize: 14, color: Colors.grey),
+              style: TextStyle(fontSize: 14, color: context.text2),
             )
           else ...[
             // 预览底用深色块，贴近播放画面/卡片上的实际观感。
@@ -439,9 +441,9 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
             ),
           ],
           const SizedBox(height: 10),
-          const Text(
+          Text(
             '示例解析：$_previewSampleName',
-            style: TextStyle(fontSize: 12, color: Colors.grey),
+            style: TextStyle(fontSize: 12, color: context.text2),
           ),
         ],
       ),
@@ -453,7 +455,7 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
       padding: const EdgeInsets.fromLTRB(4, 18, 4, 8),
       child: Text(
         text,
-        style: const TextStyle(fontSize: 13, color: Colors.grey),
+        style: TextStyle(fontSize: 13, color: context.text2),
       ),
     );
   }

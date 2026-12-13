@@ -69,10 +69,6 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
     if (mounted) setState(() {});
   }
 
-  Color _surfaceColor() => Theme.of(context).brightness == Brightness.dark
-      ? AppTheme.darkSurface
-      : AppTheme.lightSurface;
-
   void _showSnack(String text, {bool isError = false}) {
     if (!mounted) return;
     showAppToast(context, text, isError: isError);
@@ -150,13 +146,16 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
         // R46 毛玻璃扫查：AlertDialog 表面由框架绘制、无 BackdropFilter
         // 入口，暗色下半透明黑 + 细亮边近似玻璃（无模糊，见回报）；
         // 浅色保持框架默认，避免黑底黑字。
-        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+        backgroundColor: ctx.isDark
             ? Colors.black.withValues(alpha: 0.85)
-            : null,
+            : ctx.surface,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(20),
           side: BorderSide(
-              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+              color: ctx.isDark
+                  ? Colors.white.withValues(alpha: 0.18)
+                  : Colors.black.withValues(alpha: 0.08),
+              width: 0.8),
         ),
         title: const Text('清除 API Key'),
         content: const Text('清除后首页 TMDB 数据将不可用，直至重新填写 Key'),
@@ -192,7 +191,7 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
           _buildSectionHeader('接口与密钥'),
           Container(
             decoration: BoxDecoration(
-              color: _surfaceColor(),
+              color: context.surface,
               borderRadius: BorderRadius.circular(20),
             ),
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
@@ -232,14 +231,14 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
                   ),
                 ),
                 const SizedBox(height: 12),
-                const Text(
+                Text(
                   '已保存的 Key 不会回显，重新输入可覆盖。',
-                  style: TextStyle(fontSize: 13, color: Colors.grey),
+                  style: TextStyle(fontSize: 13, color: context.text2),
                 ),
                 const SizedBox(height: 4),
-                const Text(
+                Text(
                   'API 代理会收到你的 Key，请只使用信任的地址。Key 只保存在本机，不会上传。',
-                  style: TextStyle(fontSize: 13, color: Colors.grey),
+                  style: TextStyle(fontSize: 13, color: context.text2),
                 ),
               ],
             ),
@@ -247,7 +246,7 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
           _buildSectionHeader('资料语言与地区'),
           Container(
             decoration: BoxDecoration(
-              color: _surfaceColor(),
+              color: context.surface,
               borderRadius: BorderRadius.circular(20),
             ),
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
@@ -281,15 +280,15 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
           _buildSectionHeader('首页'),
           Container(
             decoration: BoxDecoration(
-              color: _surfaceColor(),
+              color: context.surface,
               borderRadius: BorderRadius.circular(20),
             ),
             child: SwitchListTile(
               title: const Text('首页 TMDB 数据',
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-              subtitle: const Text(
+              subtitle: Text(
                 '开启后首页默认使用 TMDB 数据；未填 API Key 时开关无效，首页仍显示豆瓣',
-                style: TextStyle(fontSize: 13, color: Colors.grey),
+                style: TextStyle(fontSize: 13, color: context.text2),
               ),
               value: _homeEnabled,
               activeColor: AppTheme.pink,
@@ -299,7 +298,7 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
           _buildSectionHeader('缓存'),
           Container(
             decoration: BoxDecoration(
-              color: _surfaceColor(),
+              color: context.surface,
               borderRadius: BorderRadius.circular(20),
             ),
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
@@ -316,7 +315,7 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
                       Text(
                         '已缓存 $_tmdbCacheCount 条 · 共 $_tmdbCacheSize',
                         style:
-                            const TextStyle(fontSize: 13, color: Colors.grey),
+                            TextStyle(fontSize: 13, color: context.text2),
                       ),
                     ],
                   ),
@@ -342,9 +341,9 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
             ),
           ],
           const SizedBox(height: 8),
-          const Text(
+          Text(
             'TMDB 数据由 themoviedb.org 提供，需自行在 TMDB 网站注册应用获取 API Key（v3）。',
-            style: TextStyle(fontSize: 13, color: Colors.grey),
+            style: TextStyle(fontSize: 13, color: context.text2),
           ),
         ],
       ),
@@ -384,7 +383,7 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
       padding: const EdgeInsets.fromLTRB(4, 18, 4, 8),
       child: Text(
         text,
-        style: const TextStyle(fontSize: 13, color: Colors.grey),
+        style: TextStyle(fontSize: 13, color: context.text2),
       ),
     );
   }
@@ -398,7 +397,8 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
         style: ElevatedButton.styleFrom(
           backgroundColor: AppTheme.pink,
           foregroundColor: Colors.white,
-          disabledBackgroundColor: Colors.grey.shade800,
+          disabledBackgroundColor:
+              context.isDark ? Colors.grey.shade800 : context.chip,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(12),
           ),

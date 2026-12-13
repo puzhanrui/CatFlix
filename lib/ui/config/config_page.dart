@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
@@ -5,6 +7,7 @@ import '../../core/logging/app_logger.dart';
 import '../../core/models/site.dart';
 import '../../engine/runtime.dart';
 import '../../engine/source_probe.dart';
+import '../../widgets/theme.dart';
 
 /// 配置页（C01）：配置 UI 完全来自源引擎的 /website 或 /，Flutter 只做
 /// 「路径探测 + WebView 加载 + 刷新」，零配置项、零脚本注入（红线 R2/C02）。
@@ -74,6 +77,17 @@ class _ConfigPageState extends State<ConfigPage> {
   void initState() {
     super.initState();
     _start();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // R87：WebView 容器底随主题（源网页本身不动）；主题
+    // 切换时同步已建 controller，未建时 _openUrl 建时带上。
+    final controller = _controller;
+    if (controller != null) {
+      unawaited(controller.setBackgroundColor(context.pageBg));
+    }
   }
 
   /// stage 链：config-open（拿端口）→ config-probe（探路径）→
@@ -174,6 +188,9 @@ class _ConfigPageState extends State<ConfigPage> {
     // 刷新时新建 controller 并 loadRequest，避免旧页面残留/重复请求。
     final controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      // R87：容器底随主题，加载前/ overscroll 不露黑底；
+      // 源配置网页自身的配色不动。
+      ..setBackgroundColor(context.pageBg)
       ..setNavigationDelegate(
         NavigationDelegate(
           onPageFinished: (_) {
@@ -220,6 +237,7 @@ class _ConfigPageState extends State<ConfigPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      backgroundColor: context.pageBg,
       appBar: AppBar(
         title: Text(widget.title ?? '配置'),
         actions: [
@@ -264,7 +282,7 @@ class _ConfigPageState extends State<ConfigPage> {
                       _error!,
                       textAlign: TextAlign.center,
                       style:
-                          const TextStyle(fontSize: 12, color: Colors.grey),
+                          TextStyle(fontSize: 12, color: context.text2),
                     ),
                     if (_probeResult != null) ...[
                       const SizedBox(height: 8),
@@ -273,8 +291,8 @@ class _ConfigPageState extends State<ConfigPage> {
                         '端口：$_port\n'
                         '已试路径：${_probeResult!.summary}',
                         textAlign: TextAlign.center,
-                        style: const TextStyle(
-                            fontSize: 12, color: Colors.grey),
+                        style: TextStyle(
+                            fontSize: 12, color: context.text2),
                       ),
                     ],
                     const SizedBox(height: 16),

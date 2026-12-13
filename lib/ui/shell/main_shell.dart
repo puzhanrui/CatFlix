@@ -275,11 +275,17 @@ class _MainShellState extends State<MainShell> {
   /// biecuile 是 Flutter、最低 iOS 15，用不了系统液态玻璃材质）。
   /// 深色毛玻璃悬浮胶囊（N02 保留，4 项）。
   Widget _capsule() {
+    // R87：浅色改浅色玻璃（白半透明底 + 深边），深色保持
+    // 原黑玻璃值不变。
+    final dark = context.isDark;
     return Container(
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(31),
         boxShadow: [
-          BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 18, offset: const Offset(0, 6)),
+          BoxShadow(
+              color: Colors.black.withOpacity(dark ? 0.3 : 0.12),
+              blurRadius: 18,
+              offset: const Offset(0, 6)),
         ],
       ),
       child: ClipRRect(
@@ -289,9 +295,15 @@ class _MainShellState extends State<MainShell> {
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
             decoration: BoxDecoration(
-              color: Colors.black.withOpacity(0.55),
+              color: dark
+                  ? Colors.black.withOpacity(0.55)
+                  : Colors.white.withOpacity(0.65),
               borderRadius: BorderRadius.circular(31),
-              border: Border.all(color: Colors.white.withOpacity(0.16), width: 0.8),
+              border: Border.all(
+                  color: dark
+                      ? Colors.white.withOpacity(0.16)
+                      : Colors.black.withOpacity(0.08),
+                  width: 0.8),
             ),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceAround,
@@ -330,15 +342,20 @@ class _MainShellState extends State<MainShell> {
             width: 58,
             height: 58,
             decoration: selected
-                ? const BoxDecoration(
+                ? BoxDecoration(
                     shape: BoxShape.circle,
-                    color: Color(0xFF222224),
+                    // R87：选中圆底深色保持实测 (34,34,36)，
+                    // 浅色用 chip 面；选中粉字不变。
+                    color: context.isDark
+                        ? const Color(0xFF222224)
+                        : context.chip,
                   )
                 : null,
             child: InkWell(
               customBorder: const CircleBorder(),
-              splashColor: Colors.white.withOpacity(0.10),
-              highlightColor: Colors.white.withOpacity(0.06),
+              // text1 深色即白，涟漪深色值与原白色一致。
+              splashColor: context.text1.withOpacity(0.10),
+              highlightColor: context.text1.withOpacity(0.06),
               onTap: () => widget.store.setSelectedTab(tab.key),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -347,7 +364,7 @@ class _MainShellState extends State<MainShell> {
                   Icon(
                     tab.icon,
                     size: 24,
-                    color: selected ? AppTheme.pink : Colors.white.withOpacity(0.9),
+                    color: selected ? AppTheme.pink : context.text1.withOpacity(0.9),
                   ),
                   const SizedBox(height: 2),
                   Text(
@@ -357,7 +374,7 @@ class _MainShellState extends State<MainShell> {
                     style: TextStyle(
                       fontSize: 10,
                       fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                      color: selected ? AppTheme.pink : Colors.white.withOpacity(0.9),
+                      color: selected ? AppTheme.pink : context.text1.withOpacity(0.9),
                     ),
                   ),
                 ],
@@ -382,22 +399,29 @@ class _MainShellState extends State<MainShell> {
         decoration: BoxDecoration(
           shape: BoxShape.circle,
           boxShadow: [
-            BoxShadow(color: Colors.black.withOpacity(0.3), blurRadius: 18, offset: const Offset(0, 6)),
+            BoxShadow(
+                color: Colors.black
+                    .withOpacity(context.isDark ? 0.3 : 0.12),
+                blurRadius: 18,
+                offset: const Offset(0, 6)),
           ],
         ),
-        child: const SizedBox(
+        child: SizedBox(
           width: 60,
           height: 60,
           child: GlassSurface(
-            borderRadius: BorderRadius.all(Radius.circular(30)),
+            borderRadius: const BorderRadius.all(Radius.circular(30)),
             tintOpacity: 0.40,
+            // R87：浅色白玻璃 + 深边 + 深图标，深色保持默认。
+            tintColor: context.isDark ? Colors.black : Colors.white,
             sigma: 14,
             borderOpacity: 0.16,
+            borderColor: context.isDark ? Colors.white : Colors.black,
             child: Center(
               child: Icon(
                 Icons.search_rounded,
                 size: 20,
-                color: Colors.white,
+                color: context.text1,
               ),
             ),
           ),

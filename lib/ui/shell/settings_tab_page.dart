@@ -11,7 +11,6 @@ import '../home/home_page.dart' show kDiagVersion;
 import '../log/log_sessions_page.dart';
 import '../player/play_settings_page.dart';
 import '../settings/account_management_page.dart';
-import '../settings/config_center_page.dart';
 import '../settings/general_settings_pages.dart';
 import '../settings/media_badge_settings_page.dart';
 import '../settings/pan_login_status_page.dart';
@@ -116,10 +115,6 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
     if (mounted) setState(() {});
   }
 
-  Color _surfaceColor() => Theme.of(context).brightness == Brightness.dark
-      ? AppTheme.darkSurface
-      : AppTheme.lightSurface;
-
   /// 搜索过滤：标题或副标题含查询串即保留；查询为空时全部保留。
   bool _matches(String title, String subtitle) {
     final q = _query.trim();
@@ -165,9 +160,9 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(appSettings.themeModeLabel,
-                      style: const TextStyle(
-                          fontSize: 15, color: Colors.grey)),
-                  const Icon(Icons.chevron_right, color: Colors.grey),
+                      style: TextStyle(
+                          fontSize: 15, color: context.text2)),
+                  Icon(Icons.chevron_right, color: context.text3),
                 ],
               ),
               onTap: () => Navigator.of(context).push(
@@ -202,21 +197,6 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
           : null,
     ];
     final accountRows = <Widget?>[
-      // R71：配置中心（网盘登录 / 站源设置 / 综合设置 / 备份数据），
-      // 与首页「切换平台」底弹「配置中心」行进同一页。
-      _matches('配置中心 网盘登录 站源设置 综合设置 备份数据', '网盘登录 · 站源设置 · 综合设置 · 备份数据')
-          ? _buildRow(
-              color: const Color(0xFF5856D6),
-              icon: Icons.settings_rounded,
-              title: '配置中心',
-              subtitle: '网盘登录 · 站源设置 · 综合设置 · 备份数据',
-              onTap: () => Navigator.of(context).push(
-                MaterialPageRoute<void>(
-                    builder: (_) =>
-                        ConfigCenterPage(store: widget.store)),
-              ),
-            )
-          : null,
       _matches('资源（订阅与源）', '添加 / 切换猫源与 PY 源、查看当前源站点')
           ? _buildRow(
               color: const Color(0xFF4A90E2),
@@ -303,9 +283,9 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(badge.enabled ? '徽章包' : '已关闭',
-                          style: const TextStyle(
-                              fontSize: 15, color: Colors.grey)),
-                      const Icon(Icons.chevron_right, color: Colors.grey),
+                          style: TextStyle(
+                              fontSize: 15, color: context.text2)),
+                      Icon(Icons.chevron_right, color: context.text3),
                     ],
                   ),
                   onTap: () => Navigator.of(context).push(
@@ -424,7 +404,7 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
                           },
                         ),
                   filled: true,
-                  fillColor: _surfaceColor(),
+                  fillColor: context.surface,
                   contentPadding:
                       const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                   border: OutlineInputBorder(
@@ -458,9 +438,9 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
                       ],
                     ],
                   )
-                : const Center(
+                : Center(
                     child: Text('没有匹配的设置',
-                        style: TextStyle(fontSize: 15, color: Colors.grey)),
+                        style: TextStyle(fontSize: 15, color: context.text2)),
                   ),
           ),
         ],
@@ -474,7 +454,7 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
       padding: const EdgeInsets.fromLTRB(4, 18, 4, 8),
       child: Text(
         text,
-        style: const TextStyle(fontSize: 13, color: Colors.grey),
+        style: TextStyle(fontSize: 13, color: context.text2),
       ),
     );
   }
@@ -493,7 +473,7 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
     }
     return Container(
       decoration: BoxDecoration(
-        color: _surfaceColor(),
+        color: context.surface,
         borderRadius: BorderRadius.circular(20),
       ),
       child: Column(children: children),
@@ -534,7 +514,7 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
                   subtitle,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 13, color: Colors.grey),
+                  style: TextStyle(fontSize: 13, color: context.text2),
                 ),
               ],
             ),
@@ -542,7 +522,7 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
           const SizedBox(width: 8),
           trailing ??
               (showChevron
-                  ? const Icon(Icons.chevron_right, color: Colors.grey)
+                  ? Icon(Icons.chevron_right, color: context.text3)
                   : const SizedBox.shrink()),
         ],
       ),

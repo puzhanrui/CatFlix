@@ -74,7 +74,7 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: context.pageBg,
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
@@ -82,13 +82,13 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
             Row(
               children: [
                 IconButton(
-                  icon: const Icon(Icons.chevron_left,
-                      color: Colors.white, size: 30),
+                  icon: Icon(Icons.chevron_left,
+                      color: context.text1, size: 30),
                   onPressed: () => Navigator.of(context).pop(),
                 ),
-                const Text('备份与恢复',
+                Text('备份与恢复',
                     style: TextStyle(
-                        color: Colors.white,
+                        color: context.text1,
                         fontSize: 24,
                         fontWeight: FontWeight.bold)),
               ],
@@ -98,7 +98,7 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
               _loading
                   ? '导出到文件 · 统计中…'
                   : '导出到文件 · 约 ${DownloadManager.formatBytes(_selectedBytes)}',
-              style: const TextStyle(color: Colors.grey, fontSize: 15),
+              style: TextStyle(color: context.text2, fontSize: 15),
             ),
             const SizedBox(height: 12),
             if (_loading)
@@ -109,14 +109,14 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
             else
               _buildCategoryCard(_categories, _selected, _expanded,
                   onChanged: () => setState(() {})),
-            const Padding(
-              padding: EdgeInsets.fromLTRB(4, 14, 4, 0),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 14, 4, 0),
               child: Text(
                 '点一类可以展开，看里面每一项占多大，单独去掉不需要的。'
                 '备份文件是明文 JSON，资源地址可能带签名参数，请不要把它发给别人。'
                 'Trakt/TMDB 密钥、网盘凭据和下载直链不会进入备份。'
                 '本地导入的源文件在本机，也不进备份。',
-                style: TextStyle(color: Colors.grey, fontSize: 14, height: 1.5),
+                style: TextStyle(color: context.text2, fontSize: 14, height: 1.5),
               ),
             ),
             const SizedBox(height: 20),
@@ -127,7 +127,9 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
                     _busy || _selectedCount == 0 ? null : _exportBackup,
                 style: FilledButton.styleFrom(
                   backgroundColor: AppTheme.pink,
-                  disabledBackgroundColor: const Color(0xFF7A1038),
+                  disabledBackgroundColor: context.isDark
+                      ? const Color(0xFF7A1038)
+                      : AppTheme.pink.withValues(alpha: 0.35),
                   shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(18)),
                   textStyle: const TextStyle(
@@ -137,28 +139,28 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
               ),
             ),
             const SizedBox(height: 28),
-            const Text('从文件恢复',
-                style: TextStyle(color: Colors.grey, fontSize: 15)),
+            Text('从文件恢复',
+                style: TextStyle(color: context.text2, fontSize: 15)),
             const SizedBox(height: 12),
             if (_files.isEmpty)
               Container(
                 padding: const EdgeInsets.fromLTRB(18, 18, 18, 18),
                 decoration: BoxDecoration(
-                  color: AppTheme.darkSurface,
+                  color: context.surface,
                   borderRadius: BorderRadius.circular(24),
                 ),
-                child: const Text(
+                child: Text(
                   'backups 文件夹里还没有备份文件。导出后会出现在这里；'
                   '也可以在「文件」App › 我的 iPhone › CatFlix › backups '
                   '里放入备份 JSON，再回来恢复。',
                   style: TextStyle(
-                      color: Colors.grey, fontSize: 14, height: 1.5),
+                      color: context.text2, fontSize: 14, height: 1.5),
                 ),
               )
             else
               Container(
                 decoration: BoxDecoration(
-                  color: AppTheme.darkSurface,
+                  color: context.surface,
                   borderRadius: BorderRadius.circular(24),
                 ),
                 child: Column(
@@ -171,11 +173,11 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
                   ],
                 ),
               ),
-            const Padding(
-              padding: EdgeInsets.fromLTRB(4, 14, 4, 0),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 14, 4, 0),
               child: Text(
                 '恢复只会新增本机没有的内容，不会删除或覆盖已有的资源、收藏和设置。',
-                style: TextStyle(color: Colors.grey, fontSize: 14, height: 1.5),
+                style: TextStyle(color: context.text2, fontSize: 14, height: 1.5),
               ),
             ),
           ],
@@ -211,8 +213,8 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
                   Text(info.name,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          color: Colors.white,
+                      style: TextStyle(
+                          color: context.text1,
                           fontSize: 16,
                           fontWeight: FontWeight.w600)),
                   const SizedBox(height: 3),
@@ -220,12 +222,12 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
                     '${DownloadManager.formatBytes(info.bytes)} · '
                     '${dt.year}-${two(dt.month)}-${two(dt.day)} '
                     '${two(dt.hour)}:${two(dt.minute)}',
-                    style: const TextStyle(color: Colors.grey, fontSize: 13),
+                    style: TextStyle(color: context.text2, fontSize: 13),
                   ),
                 ],
               ),
             ),
-            const Icon(Icons.chevron_right, color: Colors.grey),
+            Icon(Icons.chevron_right, color: context.text3),
           ],
         ),
       ),
@@ -240,7 +242,9 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
   }) {
     return Container(
       decoration: BoxDecoration(
-        color: AppTheme.darkSurface,
+        // R87：本卡页面与恢复 sheet 共用，浅色用 chip 面
+        // 在白玻璃 sheet 上仍有层次；深色保持 surface。
+        color: context.isDark ? context.surface : context.chip,
         borderRadius: BorderRadius.circular(24),
       ),
       child: Column(
@@ -285,8 +289,8 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(category.title,
-                          style: const TextStyle(
-                              color: Colors.white,
+                          style: TextStyle(
+                              color: context.text1,
                               fontSize: 18,
                               fontWeight: FontWeight.w600)),
                       const SizedBox(height: 3),
@@ -296,13 +300,13 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
                             : '${category.items.length} 项 · '
                                 '${DownloadManager.formatBytes(category.bytes)}',
                         style:
-                            const TextStyle(color: Colors.grey, fontSize: 14),
+                            TextStyle(color: context.text2, fontSize: 14),
                       ),
                     ],
                   ),
                 ),
                 Icon(isExpanded ? Icons.expand_less : Icons.expand_more,
-                    color: Colors.grey),
+                    color: context.text3),
                 const SizedBox(width: 8),
                 Switch(
                   value: picked.isNotEmpty,
@@ -344,7 +348,7 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
                           ? Icons.check_circle
                           : Icons.radio_button_unchecked,
                       color:
-                          picked.contains(item.id) ? AppTheme.pink : Colors.grey,
+                          picked.contains(item.id) ? AppTheme.pink : context.text2,
                       size: 22,
                     ),
                     const SizedBox(width: 12),
@@ -352,23 +356,23 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
                       child: Text(item.label,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              color: Colors.white, fontSize: 15)),
+                          style: TextStyle(
+                              color: context.text1, fontSize: 15)),
                     ),
                     Text(DownloadManager.formatBytes(item.bytes),
                         style:
-                            const TextStyle(color: Colors.grey, fontSize: 13)),
+                            TextStyle(color: context.text2, fontSize: 13)),
                   ],
                 ),
               ),
             ),
         if (isExpanded && category.items.isEmpty)
-          const Padding(
-            padding: EdgeInsets.fromLTRB(34, 4, 18, 14),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(34, 4, 18, 14),
             child: Align(
               alignment: Alignment.centerLeft,
               child: Text('暂无内容',
-                  style: TextStyle(color: Colors.grey, fontSize: 14)),
+                  style: TextStyle(color: context.text2, fontSize: 14)),
             ),
           ),
         // allPicked 仅用于开关语义完整性（部分选中时开关仍为开）。
@@ -418,6 +422,9 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
             borderRadius:
                 const BorderRadius.vertical(top: Radius.circular(28)),
             tintOpacity: 0.42,
+            // R87：浅色白玻璃罩 + 深边，深色保持默认。
+            tintColor: context.isDark ? Colors.black : Colors.white,
+            borderColor: context.isDark ? Colors.white : Colors.black,
             padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
             child: SafeArea(
             top: false,
@@ -429,7 +436,9 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
                     width: 44,
                     height: 5,
                     decoration: BoxDecoration(
-                      color: Colors.grey.shade700,
+                      color: context.isDark
+                          ? Colors.grey.shade700
+                          : Colors.black.withValues(alpha: 0.2),
                       borderRadius: BorderRadius.circular(3),
                     ),
                   ),
@@ -437,14 +446,14 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
                 const SizedBox(height: 16),
                 Row(
                   children: [
-                    const Text('选择恢复内容',
+                    Text('选择恢复内容',
                         style: TextStyle(
-                            color: Colors.white,
+                            color: context.text1,
                             fontSize: 26,
                             fontWeight: FontWeight.bold)),
                     const Spacer(),
                     IconButton(
-                      icon: const Icon(Icons.close, color: Colors.grey),
+                      icon: Icon(Icons.close, color: context.text2),
                       onPressed: () => Navigator.of(context).pop(false),
                     ),
                   ],
@@ -453,7 +462,7 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
                 Text(info.name,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.grey, fontSize: 14)),
+                    style: TextStyle(color: context.text2, fontSize: 14)),
                 const SizedBox(height: 14),
                 Expanded(
                   child: SingleChildScrollView(

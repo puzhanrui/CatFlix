@@ -70,7 +70,7 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: context.pageBg,
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
@@ -78,26 +78,26 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage> {
             Row(
               children: [
                 IconButton(
-                  icon: const Icon(Icons.chevron_left,
-                      color: Colors.white, size: 30),
+                  icon: Icon(Icons.chevron_left,
+                      color: context.text1, size: 30),
                   onPressed: () => Navigator.of(context).pop(),
                 ),
-                const Text('下载设置',
+                Text('下载设置',
                     style: TextStyle(
-                        color: Colors.white,
+                        color: context.text1,
                         fontSize: 24,
                         fontWeight: FontWeight.bold)),
               ],
             ),
             const SizedBox(height: 18),
             _sectionTitle('后台下载'),
-            const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 4),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4),
               child: Text(
                 '当前版本只在应用打开期间下载直链文件；退出或挂起应用后任务会暂停，'
                 '回来点继续即可断点续传。HLS（m3u8）/ DASH 分片流暂不支持下载，'
                 '因此没有后台下载会话、线程数与 m3u8 分片设置。',
-                style: TextStyle(color: Colors.grey, fontSize: 14, height: 1.5),
+                style: TextStyle(color: context.text2, fontSize: 14, height: 1.5),
               ),
             ),
             const SizedBox(height: 24),
@@ -114,12 +114,12 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage> {
                     unawaited(_manager.setMaxConcurrent(v.round())),
               ),
             ]),
-            const Padding(
-              padding: EdgeInsets.fromLTRB(4, 10, 4, 0),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 10, 4, 0),
               child: Text(
                 '同时下载：最多几个任务并行下载，其余排队。直链文件为单连接下载；'
                 '个别服务器限制同时连接数时，调小更稳。',
-                style: TextStyle(color: Colors.grey, fontSize: 13, height: 1.5),
+                style: TextStyle(color: context.text2, fontSize: 13, height: 1.5),
               ),
             ),
             const SizedBox(height: 24),
@@ -147,13 +147,13 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage> {
                     unawaited(_manager.setRetryCount(v.round())),
               ),
             ]),
-            const Padding(
-              padding: EdgeInsets.fromLTRB(4, 10, 4, 0),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 10, 4, 0),
               child: Text(
                 '限速是所有下载加在一起的速度，看视频时不想被下载占满带宽可以设一个。'
                 '失败重试只对网络超时、连接中断和服务器 5xx 等临时失败自动重试，'
                 '改动对正在下载的任务立即生效。',
-                style: TextStyle(color: Colors.grey, fontSize: 13, height: 1.5),
+                style: TextStyle(color: context.text2, fontSize: 13, height: 1.5),
               ),
             ),
             const SizedBox(height: 28),
@@ -185,14 +185,14 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage> {
     return Padding(
       padding: const EdgeInsets.fromLTRB(4, 0, 4, 10),
       child: Text(text,
-          style: const TextStyle(color: Colors.grey, fontSize: 15)),
+          style: TextStyle(color: context.text2, fontSize: 15)),
     );
   }
 
   Widget _card(List<Widget> rows) {
     return Container(
       decoration: BoxDecoration(
-        color: AppTheme.darkSurface,
+        color: context.surface,
         borderRadius: BorderRadius.circular(24),
       ),
       child: Column(children: rows),
@@ -215,14 +215,15 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage> {
           SizedBox(
             width: 76,
             child: Text(label,
-                style: const TextStyle(color: Colors.white, fontSize: 17)),
+                style: TextStyle(color: context.text1, fontSize: 17)),
           ),
           Expanded(
             child: SliderTheme(
               data: SliderTheme.of(context).copyWith(
                 activeTrackColor: AppTheme.pink,
-                inactiveTrackColor: Colors.grey.shade800,
-                thumbColor: Colors.white,
+                inactiveTrackColor:
+                    context.isDark ? Colors.grey.shade800 : context.chip,
+                thumbColor: context.text1,
                 overlayColor: AppTheme.pink.withValues(alpha: 0.15),
                 trackHeight: 3,
               ),
@@ -239,7 +240,7 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage> {
             width: 64,
             child: Text(valueLabel,
                 textAlign: TextAlign.right,
-                style: const TextStyle(color: Colors.grey, fontSize: 15)),
+                style: TextStyle(color: context.text2, fontSize: 15)),
           ),
         ],
       ),

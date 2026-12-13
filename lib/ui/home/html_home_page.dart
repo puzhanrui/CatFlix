@@ -179,6 +179,17 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
     unawaited(_init());
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // R87：WebView 容器底随主题（网页本身不动）；主题
+    // 切换时同步已建 controller，未建时 _init 建时带上。
+    final controller = _controller;
+    if (controller != null) {
+      unawaited(controller.setBackgroundColor(context.pageBg));
+    }
+  }
+
   Future<void> _init() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -195,7 +206,8 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
     if (!mounted) return;
     final controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setBackgroundColor(Colors.black)
+      // R87：容器底随主题，加载前/overscroll 不露黑底。
+      ..setBackgroundColor(context.pageBg)
       ..addJavaScriptChannel(
         'CatFlixFm',
         onMessageReceived: (message) => unawaited(_onFmMessage(message.message)),
@@ -1594,9 +1606,10 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
       builder: (ctx) => Container(
         constraints:
             BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.7),
-        decoration: const BoxDecoration(
-          color: AppTheme.darkSurface,
-          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        decoration: BoxDecoration(
+          color: ctx.surface,
+          borderRadius:
+              const BorderRadius.vertical(top: Radius.circular(20)),
         ),
         child: SafeArea(
           top: false,
@@ -1611,12 +1624,15 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
                     Expanded(
                       child: Text(
                         '嗅探到 ${candidates.length} 条媒体链接',
-                        style: const TextStyle(
-                            fontSize: 16, fontWeight: FontWeight.bold),
+                        style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
+                            color: ctx.text1),
                       ),
                     ),
                     IconButton(
                       icon: const Icon(Icons.close, size: 20),
+                      color: ctx.text2,
                       tooltip: '关闭',
                       onPressed: () => Navigator.pop(ctx),
                     ),
@@ -1631,7 +1647,7 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
                   separatorBuilder: (_, __) => Divider(
                     height: 1,
                     thickness: 1,
-                    color: Colors.white.withValues(alpha: 0.06),
+                    color: ctx.text1.withValues(alpha: 0.06),
                     indent: 56,
                   ),
                   itemBuilder: (_, i) {
@@ -1640,11 +1656,14 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
                       leading: const Icon(Icons.play_circle_outline,
                           color: AppTheme.pink),
                       title: Text(candidate.label,
-                          maxLines: 1, overflow: TextOverflow.ellipsis),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: ctx.text1)),
                       subtitle: Text(
                         Uri.tryParse(candidate.url)?.host ?? '',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: ctx.text2),
                       ),
                       onTap: () {
                         Navigator.pop(ctx);
@@ -1714,7 +1733,7 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
         : widget.entry.name;
     final host = Uri.tryParse(_currentUrl)?.host ?? '';
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: context.pageBg,
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1724,7 +1743,7 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
               value: _progress <= 0 ? null : _progress / 100,
               minHeight: 2,
               color: AppTheme.pink,
-              backgroundColor: Colors.white.withValues(alpha: 0.08),
+              backgroundColor: context.text1.withValues(alpha: 0.08),
             ),
           Expanded(
             child: Stack(
@@ -1736,7 +1755,7 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
                 if (_error != null)
                   Positioned.fill(
                     child: Container(
-                      color: Colors.black,
+                      color: context.pageBg,
                       child: Center(
                         child: Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 32),
@@ -1749,8 +1768,8 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
                               Text(
                                 _error!,
                                 textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                    color: Colors.white70, fontSize: 14),
+                                style: TextStyle(
+                                    color: context.text2, fontSize: 14),
                               ),
                               const SizedBox(height: 16),
                               Row(
@@ -1796,7 +1815,7 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
   Widget _toolbar(String name, String host) {
     final controller = _controller;
     return Container(
-      color: Colors.black,
+      color: context.pageBg,
       padding: const EdgeInsets.fromLTRB(4, 6, 8, 6),
       child: Row(
         children: [
@@ -1842,8 +1861,8 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
                   name,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                      color: Colors.white,
+                  style: TextStyle(
+                      color: context.text1,
                       fontSize: 15,
                       fontWeight: FontWeight.bold),
                 ),
@@ -1853,7 +1872,7 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style:
-                        const TextStyle(color: Colors.white54, fontSize: 11),
+                        TextStyle(color: context.text2, fontSize: 11),
                   ),
               ],
             ),
@@ -1897,8 +1916,9 @@ class _HtmlHomePageState extends State<HtmlHomePage> {
     return IconButton(
       icon: Icon(icon, size: 19),
       tooltip: tooltip,
-      color: Colors.white,
-      disabledColor: Colors.white24,
+      color: context.text1,
+      // 深色同历史 white24；浅色同比例深字弱化。
+      disabledColor: context.text1.withValues(alpha: 0.24),
       padding: EdgeInsets.zero,
       constraints: const BoxConstraints.tightFor(width: 36, height: 36),
       onPressed: enabled ? onTap : null,

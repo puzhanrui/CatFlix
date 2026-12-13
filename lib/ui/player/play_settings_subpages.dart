@@ -140,14 +140,18 @@ Widget settingsSwitch({
   required bool value,
   required ValueChanged<bool>? onChanged,
 }) {
-  return Switch(
+  return Builder(
+    builder: (context) => Switch(
     value: value,
     onChanged: onChanged,
     activeThumbColor: Colors.white,
     activeTrackColor: const Color(0xFFFF3B5C),
     inactiveThumbColor: onChanged == null ? Colors.grey : Colors.white,
-    inactiveTrackColor: const Color(0xFF3A3A3C),
+    // R87：关轨道深色 3A3A3C 不变，浅色用浅灰。
+    inactiveTrackColor:
+        context.isDark ? const Color(0xFF3A3A3C) : const Color(0xFFD8D8DE),
     trackOutlineColor: const WidgetStatePropertyAll(Colors.transparent),
+    ),
   );
 }
 

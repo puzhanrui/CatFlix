@@ -221,7 +221,7 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
             width: 40,
             height: 4,
             decoration: BoxDecoration(
-              color: Colors.white.withOpacity(0.3),
+              color: context.text1.withValues(alpha: 0.3),
               borderRadius: BorderRadius.circular(2),
             ),
           ),
@@ -232,7 +232,7 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
             padding: const EdgeInsets.fromLTRB(20, 0, 20, 4),
             child: Text(
               widget.hint!,
-              style: const TextStyle(color: Colors.white70, fontSize: 13),
+              style: TextStyle(color: context.text2, fontSize: 13),
             ),
           ),
         if (_searchOpen) _buildSearchField(),
@@ -253,8 +253,11 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
       padding: const EdgeInsets.fromLTRB(20, 8, 16, 4),
       child: Row(
         children: [
-          const Text('切换资源',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+          Text('切换资源',
+              style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold,
+                  color: context.text1)),
           const Spacer(),
           _headerCircleButton(
             icon: Icons.search,
@@ -273,7 +276,7 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
           const SizedBox(width: 10),
           _headerCircleButton(
             icon: Icons.close,
-            iconColor: Colors.white,
+            iconColor: context.text1,
             tooltip: '关闭',
             onTap: () => Navigator.pop(context),
           ),
@@ -294,7 +297,7 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
         width: 36,
         height: 36,
         decoration: BoxDecoration(
-          color: Colors.white.withOpacity(0.1),
+          color: context.text1.withValues(alpha: 0.1),
           shape: BoxShape.circle,
         ),
         child: Icon(icon, size: 20, color: iconColor),
@@ -314,7 +317,7 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
           prefixIcon: const Icon(Icons.search, size: 20),
           isDense: true,
           filled: true,
-          fillColor: AppTheme.darkChip,
+          fillColor: context.chip,
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(20),
             borderSide: BorderSide.none,
@@ -361,7 +364,7 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
           padding: const EdgeInsets.symmetric(horizontal: 14),
           alignment: Alignment.center,
           decoration: BoxDecoration(
-            color: selected ? AppTheme.pink : AppTheme.darkChip,
+            color: selected ? AppTheme.pink : context.chip,
             borderRadius: BorderRadius.circular(16),
           ),
           child: Text(
@@ -369,7 +372,8 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
             style: TextStyle(
               fontSize: 13,
               fontWeight: selected ? FontWeight.bold : FontWeight.normal,
-              color: selected ? Colors.white : null,
+              // 选中粉底白字保留；未选中 chip 面上走语义色。
+              color: selected ? Colors.white : context.text1,
             ),
           ),
         ),
@@ -424,12 +428,13 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Icon(Icons.movie_outlined, size: 40, color: Colors.grey),
+            Icon(Icons.movie_outlined, size: 40, color: context.text3),
             const SizedBox(height: 12),
-            const Text('还没有源', style: TextStyle(fontSize: 16)),
+            Text('还没有源',
+                style: TextStyle(fontSize: 16, color: context.text1)),
             const SizedBox(height: 6),
-            const Text('去「资源」页点 + 添加订阅',
-                style: TextStyle(color: Colors.grey, fontSize: 13)),
+            Text('去「资源」页点 + 添加订阅',
+                style: TextStyle(color: context.text2, fontSize: 13)),
             const SizedBox(height: 16),
             TextButton(
               onPressed: () {
@@ -450,7 +455,7 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 8, 16, 16),
       decoration: BoxDecoration(
-        color: AppTheme.darkSurface,
+        color: context.surface,
         borderRadius: BorderRadius.circular(20),
       ),
       child: ClipRRect(
@@ -461,7 +466,7 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
           separatorBuilder: (_, __) => Divider(
             height: 1,
             thickness: 1,
-            color: Colors.white.withOpacity(0.06),
+            color: context.text1.withValues(alpha: 0.06),
             indent: 72,
             endIndent: 16,
           ),
@@ -505,7 +510,7 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
                 width: 44,
                 height: 44,
                 decoration: BoxDecoration(
-                  color: AppTheme.darkChip,
+                  color: context.chip,
                   borderRadius: BorderRadius.circular(12),
                 ),
                 // R57：HTML 行青色地球；R85 音乐行粉色音符；
@@ -521,7 +526,7 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
                       ? AppTheme.pink
                       : entry.isHtml
                           ? const Color(0xFF14B8A6)
-                          : Colors.white,
+                          : context.text1,
                 ),
               ),
               const SizedBox(width: 12),
@@ -531,8 +536,10 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
                   children: [
                     Text(
                       entry.name,
-                      style: const TextStyle(
-                          fontSize: 16, fontWeight: FontWeight.bold),
+                      style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                          color: context.text1),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -556,7 +563,7 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
                                   notActivated ||
                                   musicPlaying)
                               ? AppTheme.pink
-                              : Colors.grey),
+                              : context.text2),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),

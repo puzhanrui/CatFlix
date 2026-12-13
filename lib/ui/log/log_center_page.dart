@@ -5,6 +5,7 @@ import '../../core/app_toast.dart';
 import '../../core/channels/cat_bridge.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/logging/log_reporter.dart';
+import '../../widgets/theme.dart';
 
 /// 日志中心（L01/L02）：运行日志 + 引擎 stdout 诊断 + 崩溃快照，
 /// 一键复制 / 系统分享导出；敏感值 Dart 侧已脱敏（AppLogger.redact）。
@@ -43,6 +44,7 @@ class _LogCenterPageState extends State<LogCenterPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      backgroundColor: context.pageBg,
       appBar: AppBar(
         title: const Text('日志'),
         actions: [
@@ -89,7 +91,10 @@ class _LogCenterPageState extends State<LogCenterPage> {
                 }
                 return SelectableText(
                   text,
-                  style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
+                  style: TextStyle(
+                      fontSize: 11,
+                      fontFamily: 'monospace',
+                      color: context.text1),
                 );
               },
             ),

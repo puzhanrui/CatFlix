@@ -51,10 +51,6 @@ class _TraktSettingsPageState extends State<TraktSettingsPage> {
     if (mounted) setState(() {});
   }
 
-  Color _surfaceColor() => Theme.of(context).brightness == Brightness.dark
-      ? AppTheme.darkSurface
-      : AppTheme.lightSurface;
-
   void _showSnack(String text, {bool isError = false}) {
     if (!mounted) return;
     showAppToast(context, text, isError: isError);
@@ -113,13 +109,16 @@ class _TraktSettingsPageState extends State<TraktSettingsPage> {
         // R46 毛玻璃扫查：AlertDialog 表面由框架绘制、无 BackdropFilter
         // 入口，暗色下半透明黑 + 细亮边近似玻璃（无模糊，见回报）；
         // 浅色保持框架默认，避免黑底黑字。
-        backgroundColor: Theme.of(ctx).brightness == Brightness.dark
+        backgroundColor: ctx.isDark
             ? Colors.black.withValues(alpha: 0.85)
-            : null,
+            : ctx.surface,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(20),
           side: BorderSide(
-              color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+              color: ctx.isDark
+                  ? Colors.white.withValues(alpha: 0.18)
+                  : Colors.black.withValues(alpha: 0.08),
+              width: 0.8),
         ),
         title: const Text('退出登录'),
         content:
@@ -156,7 +155,7 @@ class _TraktSettingsPageState extends State<TraktSettingsPage> {
           _buildSectionHeader('登录状态'),
           Container(
             decoration: BoxDecoration(
-              color: _surfaceColor(),
+              color: context.surface,
               borderRadius: BorderRadius.circular(20),
             ),
             padding: const EdgeInsets.all(16),
@@ -166,7 +165,7 @@ class _TraktSettingsPageState extends State<TraktSettingsPage> {
                   loggedIn
                       ? Icons.check_circle
                       : Icons.account_circle_outlined,
-                  color: loggedIn ? Colors.green : Colors.grey,
+                  color: loggedIn ? Colors.green : context.text2,
                   size: 28,
                 ),
                 const SizedBox(width: 12),
@@ -185,7 +184,7 @@ class _TraktSettingsPageState extends State<TraktSettingsPage> {
           _buildSectionHeader('应用密钥'),
           Container(
             decoration: BoxDecoration(
-              color: _surfaceColor(),
+              color: context.surface,
               borderRadius: BorderRadius.circular(20),
             ),
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
@@ -209,17 +208,17 @@ class _TraktSettingsPageState extends State<TraktSettingsPage> {
                   ),
                 ),
                 const SizedBox(height: 12),
-                const Text(
+                Text(
                   '已保存的密钥不会回显，重新粘贴可覆盖',
-                  style: TextStyle(fontSize: 13, color: Colors.grey),
+                  style: TextStyle(fontSize: 13, color: context.text2),
                 ),
               ],
             ),
           ),
           const SizedBox(height: 8),
-          const Text(
+          Text(
             '在 trakt.tv/oauth/applications 注册应用（名称 CatFlix，Redirect URI 填 urn:ietf:wg:oauth:2.0:oob），把得到的 Client ID 与 Client Secret 粘贴到这里。密钥只保存在本机，不会上传。',
-            style: TextStyle(fontSize: 13, color: Colors.grey),
+            style: TextStyle(fontSize: 13, color: context.text2),
           ),
           const SizedBox(height: 16),
           _pinkButton('保存密钥', _saveCredentials),
@@ -227,9 +226,9 @@ class _TraktSettingsPageState extends State<TraktSettingsPage> {
           _pinkButton('登录 Trakt', hasCreds ? _login : null),
           if (!hasCreds) ...[
             const SizedBox(height: 8),
-            const Text(
+            Text(
               '请先填写并保存 Client ID 与 Client Secret',
-              style: TextStyle(fontSize: 13, color: Colors.grey),
+              style: TextStyle(fontSize: 13, color: context.text2),
             ),
           ],
           if (loggedIn) ...[
@@ -253,7 +252,7 @@ class _TraktSettingsPageState extends State<TraktSettingsPage> {
       padding: const EdgeInsets.fromLTRB(4, 18, 4, 8),
       child: Text(
         text,
-        style: const TextStyle(fontSize: 13, color: Colors.grey),
+        style: TextStyle(fontSize: 13, color: context.text2),
       ),
     );
   }
@@ -267,7 +266,8 @@ class _TraktSettingsPageState extends State<TraktSettingsPage> {
         style: ElevatedButton.styleFrom(
           backgroundColor: AppTheme.pink,
           foregroundColor: Colors.white,
-          disabledBackgroundColor: Colors.grey.shade800,
+          disabledBackgroundColor:
+              context.isDark ? Colors.grey.shade800 : context.chip,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(12),
           ),

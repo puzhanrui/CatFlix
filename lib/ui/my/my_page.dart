@@ -6,6 +6,7 @@ import '../../data/store.dart';
 import '../../data/user_library.dart';
 import '../../services/trakt/trakt_models.dart';
 import '../../services/trakt/trakt_service.dart';
+import '../../widgets/theme.dart';
 import '../detail/video_detail_page.dart';
 import '../home/home_page.dart' show picHeadersFor;
 import '../search/search_page.dart';
@@ -361,7 +362,7 @@ class _MyPageState extends State<MyPage> {
   @override
   Widget build(BuildContext context) {
     return Container(
-      color: Colors.black,
+      color: context.pageBg,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -424,7 +425,7 @@ class _MyPageState extends State<MyPage> {
         style: TextStyle(
           fontSize: selected ? 30 : 17,
           fontWeight: selected ? FontWeight.w800 : FontWeight.w500,
-          color: selected ? Colors.white : Colors.white.withValues(alpha: 0.45),
+          color: selected ? context.text1 : context.text3,
           height: 1.15,
         ),
       ),
@@ -444,22 +445,22 @@ class _MyPageState extends State<MyPage> {
           decoration: BoxDecoration(
             shape: BoxShape.circle,
             border: Border.all(
-                color: Colors.white.withValues(alpha: 0.25), width: 0.8),
+                color: context.text3, width: 0.8),
           ),
           child: _calendarLoading || _traktSyncing
-              ? const Padding(
-                  padding: EdgeInsets.all(10),
+              ? Padding(
+                  padding: const EdgeInsets.all(10),
                   child: CircularProgressIndicator(
-                      strokeWidth: 2, color: Colors.white70),
+                      strokeWidth: 2, color: context.text2),
                 )
-              : const Icon(Icons.refresh_rounded,
-                  size: 19, color: Colors.white),
+              : Icon(Icons.refresh_rounded,
+                  size: 19, color: context.text1),
         ),
       );
     }
     return Container(
       decoration: BoxDecoration(
-        color: const Color(0xFF1E1E24),
+        color: context.chip,
         borderRadius: BorderRadius.circular(20),
       ),
       child: Row(
@@ -500,7 +501,7 @@ class _MyPageState extends State<MyPage> {
       icon: Icon(
         icon,
         size: 20,
-        color: active ? Colors.white : Colors.white.withValues(alpha: 0.75),
+        color: active ? context.text1 : context.text2,
       ),
       padding: EdgeInsets.zero,
       constraints: const BoxConstraints.tightFor(width: 42, height: 38),
@@ -516,12 +517,12 @@ class _MyPageState extends State<MyPage> {
     final bool? ok = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        backgroundColor: const Color(0xFF1C1C22),
-        title: const Text('清空观看历史',
-            style: TextStyle(color: Colors.white, fontSize: 17)),
+        backgroundColor: dialogContext.surface,
+        title: Text('清空观看历史',
+            style: TextStyle(color: dialogContext.text1, fontSize: 17)),
         content: Text('将删除全部 ${_history.length} 条观看记录，收藏和追剧不受影响。',
-            style: TextStyle(
-                color: Colors.white.withValues(alpha: 0.65), fontSize: 14)),
+            style:
+                TextStyle(color: dialogContext.text2, fontSize: 14)),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(false),
@@ -551,11 +552,10 @@ class _MyPageState extends State<MyPage> {
         Rect.fromLTWH(offset.dx - 120, offset.dy + box.size.height + 8, 160, 96),
         Offset.zero & screen,
       ),
-      color: Colors.black.withValues(alpha: 0.85),
+      color: context.surface,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
-        side: BorderSide(
-            color: Colors.white.withValues(alpha: 0.18), width: 0.8),
+        side: BorderSide(color: context.hairline, width: 0.8),
       ),
       items: <PopupMenuEntry<String>>[
         _sortMenuItem('recent', '最近', _sort == _MySort.recent),
@@ -576,7 +576,7 @@ class _MyPageState extends State<MyPage> {
           Text(
             label,
             style: TextStyle(
-              color: active ? Colors.white : Colors.white.withValues(alpha: 0.7),
+              color: active ? context.text1 : context.text2,
               fontSize: 14,
               fontWeight: active ? FontWeight.w700 : FontWeight.w400,
             ),
@@ -614,7 +614,7 @@ class _MyPageState extends State<MyPage> {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
         decoration: BoxDecoration(
-          color: selected ? const Color(0xFFF43F5E) : const Color(0xFF1E1E24),
+          color: selected ? const Color(0xFFF43F5E) : context.chip,
           borderRadius: BorderRadius.circular(15),
         ),
         child: Text(
@@ -623,7 +623,7 @@ class _MyPageState extends State<MyPage> {
             fontSize: 13,
             fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
             color:
-                selected ? Colors.white : Colors.white.withValues(alpha: 0.6),
+                selected ? Colors.white : context.text2,
           ),
         ),
       ),
@@ -636,22 +636,22 @@ class _MyPageState extends State<MyPage> {
       child: TextField(
         controller: _searchController,
         autofocus: true,
-        style: const TextStyle(color: Colors.white, fontSize: 14),
+        style: TextStyle(color: context.text1, fontSize: 14),
         decoration: InputDecoration(
           hintText: '搜索收藏标题',
-          hintStyle: TextStyle(color: Colors.white.withValues(alpha: 0.35)),
-          prefixIcon: const Icon(Icons.search_rounded,
-              color: Colors.white54, size: 20),
+          hintStyle: TextStyle(color: context.text3),
+          prefixIcon:
+              Icon(Icons.search_rounded, color: context.text2, size: 20),
           suffixIcon: IconButton(
-            icon: const Icon(Icons.close_rounded,
-                size: 18, color: Colors.white54),
+            icon: Icon(Icons.close_rounded,
+                size: 18, color: context.text2),
             onPressed: () {
               _searchController.clear();
               setState(() => _query = '');
             },
           ),
           filled: true,
-          fillColor: const Color(0xFF1E1E24),
+          fillColor: context.chip,
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(12),
             borderSide: BorderSide.none,
@@ -718,8 +718,8 @@ class _MyPageState extends State<MyPage> {
             entry.item.title,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-                color: Colors.white, fontSize: 13, fontWeight: FontWeight.w500),
+            style: TextStyle(
+                color: context.text1, fontSize: 13, fontWeight: FontWeight.w500),
           ),
           if (subtitle != null) ...[
             const SizedBox(height: 2),
@@ -728,7 +728,7 @@ class _MyPageState extends State<MyPage> {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                  color: Colors.white.withValues(alpha: 0.45), fontSize: 11.5),
+                  color: context.text3, fontSize: 11.5),
             ),
           ],
         ],
@@ -760,8 +760,8 @@ class _MyPageState extends State<MyPage> {
                   entry.item.title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                      color: Colors.white,
+                  style: TextStyle(
+                      color: context.text1,
                       fontSize: 15,
                       fontWeight: FontWeight.w500),
                 ),
@@ -772,7 +772,7 @@ class _MyPageState extends State<MyPage> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.45),
+                        color: context.text3,
                         fontSize: 12.5),
                   ),
                 ],
@@ -780,7 +780,7 @@ class _MyPageState extends State<MyPage> {
             ),
           ),
           Icon(Icons.chevron_right_rounded,
-              size: 20, color: Colors.white.withValues(alpha: 0.3)),
+              size: 20, color: context.text3),
         ],
       ),
     );
@@ -804,13 +804,13 @@ class _MyPageState extends State<MyPage> {
 
   Widget _posterPlaceholder(String title) {
     return Container(
-      color: const Color(0xFF1C1C22),
+      color: context.surface,
       padding: const EdgeInsets.all(8),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           Icon(Icons.movie_rounded,
-              color: Colors.white.withValues(alpha: 0.22), size: 26),
+              color: context.text3, size: 26),
           const SizedBox(height: 6),
           Text(
             title,
@@ -818,7 +818,7 @@ class _MyPageState extends State<MyPage> {
             textAlign: TextAlign.center,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
-                color: Colors.white.withValues(alpha: 0.38), fontSize: 11),
+                color: context.text3, fontSize: 11),
           ),
         ],
       ),
@@ -882,16 +882,16 @@ class _MyPageState extends State<MyPage> {
             Icon(
               _current.icon,
               size: 72,
-              color: Colors.white.withValues(alpha: 0.18),
+              color: context.text3,
             ),
             const SizedBox(height: 20),
             Text(
               favFilteredEmpty ? '收藏里还没有追剧' : _current.emptyTitle,
               textAlign: TextAlign.center,
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 17,
                 fontWeight: FontWeight.w700,
-                color: Colors.white,
+                color: context.text1,
               ),
             ),
             const SizedBox(height: 8),
@@ -902,7 +902,7 @@ class _MyPageState extends State<MyPage> {
               textAlign: TextAlign.center,
               style: TextStyle(
                 fontSize: 13,
-                color: Colors.white.withValues(alpha: 0.45),
+                color: context.text3,
               ),
             ),
           ],
@@ -921,7 +921,7 @@ class _MyPageState extends State<MyPage> {
         Text(
           '追更日历',
           style: TextStyle(
-              color: Colors.white.withValues(alpha: 0.45), fontSize: 12),
+              color: context.text3, fontSize: 12),
         ),
         const SizedBox(height: 8),
         if (!loggedIn) ...[
@@ -934,15 +934,15 @@ class _MyPageState extends State<MyPage> {
         const SizedBox(height: 24),
         Row(
           children: [
-            const Text('我的追剧',
+            Text('我的追剧',
                 style: TextStyle(
-                    color: Colors.white,
+                    color: context.text1,
                     fontSize: 16,
                     fontWeight: FontWeight.w700)),
             const SizedBox(width: 8),
             Text('${_following.length}',
                 style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.45), fontSize: 13)),
+                    color: context.text3, fontSize: 13)),
           ],
         ),
         const SizedBox(height: 12),
@@ -952,17 +952,17 @@ class _MyPageState extends State<MyPage> {
             child: Column(
               children: [
                 Icon(Icons.live_tv_rounded,
-                    size: 56, color: Colors.white.withValues(alpha: 0.18)),
+                    size: 56, color: context.text3),
                 const SizedBox(height: 14),
-                const Text('还没有追剧',
+                Text('还没有追剧',
                     style: TextStyle(
-                        color: Colors.white,
+                        color: context.text1,
                         fontSize: 16,
                         fontWeight: FontWeight.w700)),
                 const SizedBox(height: 6),
                 Text('在详情页点追更后，剧集会出现在这里',
                     style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.45),
+                        color: context.text3,
                         fontSize: 13)),
               ],
             ),
@@ -985,7 +985,7 @@ class _MyPageState extends State<MyPage> {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
         decoration: BoxDecoration(
-          color: const Color(0xFF1E1E24),
+          color: context.surface,
           borderRadius: BorderRadius.circular(16),
         ),
         child: Row(
@@ -1001,23 +1001,23 @@ class _MyPageState extends State<MyPage> {
                   size: 18, color: Colors.white),
             ),
             const SizedBox(width: 10),
-            const Expanded(
+            Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text('Trakt 账号',
                       style: TextStyle(
-                          color: Colors.white,
+                          color: context.text1,
                           fontSize: 14,
                           fontWeight: FontWeight.w600)),
-                  SizedBox(height: 2),
+                  const SizedBox(height: 2),
                   Text('登录后同步追剧并显示更新日历',
-                      style: TextStyle(color: Colors.white54, fontSize: 12)),
+                      style: TextStyle(color: context.text2, fontSize: 12)),
                 ],
               ),
             ),
             Icon(Icons.chevron_right_rounded,
-                size: 20, color: Colors.white.withValues(alpha: 0.35)),
+                size: 20, color: context.text3),
           ],
         ),
       ),
@@ -1049,13 +1049,23 @@ class _MyPageState extends State<MyPage> {
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(20),
-        gradient: const LinearGradient(
+        // R87：日历卡渐变随主题（深色原暗色渐变不变，浅色同色系浅渐变）。
+        gradient: LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
-          colors: <Color>[Color(0xFF2A1620), Color(0xFF10151F), Color(0xFF12241A)],
+          colors: context.isDark
+              ? const <Color>[
+                  Color(0xFF2A1620),
+                  Color(0xFF10151F),
+                  Color(0xFF12241A)
+                ]
+              : const <Color>[
+                  Color(0xFFFDE8EF),
+                  Color(0xFFE8EEF7),
+                  Color(0xFFE6F4EA)
+                ],
         ),
-        border: Border.all(
-            color: Colors.white.withValues(alpha: 0.08), width: 0.8),
+        border: Border.all(color: context.hairline, width: 0.8),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1064,8 +1074,8 @@ class _MyPageState extends State<MyPage> {
             children: [
               Text(
                 '${_monthNames[now.month - 1]} ${now.year}',
-                style: const TextStyle(
-                    color: Colors.white,
+                style: TextStyle(
+                    color: context.text1,
                     fontSize: 17,
                     fontWeight: FontWeight.w700),
               ),
@@ -1098,7 +1108,7 @@ class _MyPageState extends State<MyPage> {
                       ? Icons.keyboard_arrow_up_rounded
                       : Icons.keyboard_arrow_down_rounded,
                   size: 22,
-                  color: Colors.white.withValues(alpha: 0.6),
+                  color: context.text2,
                 ),
               ),
             ],
@@ -1112,7 +1122,7 @@ class _MyPageState extends State<MyPage> {
                     name,
                     textAlign: TextAlign.center,
                     style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.4),
+                        color: context.text3,
                         fontSize: 11),
                   ),
                 ),
@@ -1165,7 +1175,7 @@ class _MyPageState extends State<MyPage> {
                 color: isSelected
                     ? (isToday
                         ? const Color(0xFFF43F5E)
-                        : Colors.white.withValues(alpha: 0.22))
+                        : context.chip)
                     : Colors.transparent,
               ),
               alignment: Alignment.center,
@@ -1179,7 +1189,7 @@ class _MyPageState extends State<MyPage> {
                       ? Colors.white
                       : (isToday
                           ? const Color(0xFFF43F5E)
-                          : Colors.white.withValues(alpha: 0.85)),
+                          : context.text1),
                 ),
               ),
             ),
@@ -1207,14 +1217,14 @@ class _MyPageState extends State<MyPage> {
       return _dayEmptyText('登录 Trakt 后，这里显示追更的剧集更新');
     }
     if (_calendarLoading && _airings.isEmpty) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 18),
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 18),
         child: Center(
           child: SizedBox(
             width: 22,
             height: 22,
             child: CircularProgressIndicator(
-                strokeWidth: 2, color: Colors.white54),
+                strokeWidth: 2, color: context.text2),
           ),
         ),
       );
@@ -1244,7 +1254,7 @@ class _MyPageState extends State<MyPage> {
         text,
         textAlign: TextAlign.center,
         style: TextStyle(
-            color: Colors.white.withValues(alpha: 0.45), fontSize: 13),
+            color: context.text3, fontSize: 13),
       ),
     );
   }
@@ -1281,16 +1291,16 @@ class _MyPageState extends State<MyPage> {
             Container(
               width: 5,
               height: 5,
-              decoration: const BoxDecoration(
-                color: Colors.white,
+              decoration: BoxDecoration(
+                color: context.text1,
                 shape: BoxShape.circle,
               ),
             ),
             const SizedBox(width: 8),
             Text(
               '${_weekdayNames[local.weekday - 1]} ${local.month}/${local.day} $time',
-              style: const TextStyle(
-                  color: Colors.white,
+              style: TextStyle(
+                  color: context.text1,
                   fontSize: 13,
                   fontWeight: FontWeight.w600),
             ),
@@ -1326,7 +1336,7 @@ class _MyPageState extends State<MyPage> {
             margin: const EdgeInsets.only(left: 13),
             padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
-              color: const Color(0xFF1C1C22),
+              color: context.surface,
               borderRadius: BorderRadius.circular(16),
             ),
             child: Row(
@@ -1350,8 +1360,8 @@ class _MyPageState extends State<MyPage> {
                         airing.title,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            color: Colors.white,
+                        style: TextStyle(
+                            color: context.text1,
                             fontSize: 15,
                             fontWeight: FontWeight.w600),
                       ),
@@ -1359,7 +1369,7 @@ class _MyPageState extends State<MyPage> {
                       Text(
                         '第 ${airing.season} 季 · 第 ${airing.episode} 集更新',
                         style: TextStyle(
-                            color: Colors.white.withValues(alpha: 0.5),
+                            color: context.text3,
                             fontSize: 12.5),
                       ),
                       if (entry?.totalEpisodes != null) ...[
@@ -1367,7 +1377,7 @@ class _MyPageState extends State<MyPage> {
                         Text(
                           '共 ${entry!.totalEpisodes} 集',
                           style: TextStyle(
-                              color: Colors.white.withValues(alpha: 0.5),
+                              color: context.text3,
                               fontSize: 12.5),
                         ),
                       ],
@@ -1375,7 +1385,7 @@ class _MyPageState extends State<MyPage> {
                   ),
                 ),
                 Icon(Icons.chevron_right_rounded,
-                    size: 20, color: Colors.white.withValues(alpha: 0.3)),
+                    size: 20, color: context.text3),
               ],
             ),
           ),
