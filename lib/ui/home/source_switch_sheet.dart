@@ -52,7 +52,11 @@ Future<void> showSourceSwitchSheet(BuildContext context, Store store,
       child: GlassSurface(
         borderRadius:
             const BorderRadius.vertical(top: Radius.circular(20)),
-        tintOpacity: 0.42,
+        // R88：浅色白罩 0.42 压在深色遮罩+海报上发灰发蒙
+        // （真机截图），浅色提到 0.72 白毛玻璃；深色 0.42
+        // 黑罩不变。内层列表卡 surface 白面与外层靠细边
+        // + chip 图标底区分，仍可读。
+        tintOpacity: ctx.isDark ? 0.42 : 0.72,
         child: _SourceSwitchSheet(store: store, hint: hint),
       ),
     ),

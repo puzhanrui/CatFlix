@@ -291,12 +291,23 @@ class _HeroCarouselState extends State<HeroCarousel> {
           // 年份/评分/dots 行在亮色横幅上可读；home_page 顶部/底部
           // 叠加渐变仍在，两层叠加不变。
           Container(
-            decoration: const BoxDecoration(
+            decoration: BoxDecoration(
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
-                stops: [0.45, 1.0],
-                colors: [Colors.transparent, Colors.black],
+                // R88：浅色尾端淡出到 pageBg（与 home_page
+                // 叠加渐变同口径），中段仍压暗保白字；
+                // 深色与 R87 逐值一致。
+                stops: context.isDark
+                    ? const [0.45, 1.0]
+                    : const [0.45, 0.85, 1.0],
+                colors: context.isDark
+                    ? const [Colors.transparent, Colors.black]
+                    : [
+                        Colors.transparent,
+                        const Color(0x8C000000),
+                        context.pageBg,
+                      ],
               ),
             ),
           ),

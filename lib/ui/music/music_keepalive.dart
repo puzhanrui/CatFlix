@@ -105,6 +105,21 @@ class MusicKeepAlive extends ChangeNotifier
   Timer? _pollTimer;
   bool _polling = false;
 
+  /// R88 自停自愈：真机视频（2026-12-13）切歌后播约
+  /// 1-2 秒、页面弹「无损暂不可用·已切换高品质」后
+  /// 自己暂停。原生侧已改会话只激活一次+延迟停静音
+  /// （见 CatPlayerControlsPlugin）；Dart 侧再兜底：
+  /// playing 由 true 跃迁 false、且最近 3 秒没有用户
+  /// toggle/遥控意图、且不是用户主动暂停闩锁、且曲目
+  /// 未 ended 时，自动 audio.play() 恢复，最多连续
+  /// 2 次、间隔 2 秒；稳定播放 10 秒后计数清零。
+  /// 后台同样允许（后台续播诉求），上限不变。
+  DateTime? _lastToggleAt;
+  bool _userPaused = false;
+  int _autoResumeAttempts = 0;
+  DateTime? _lastAutoResumeAt;
+  Timer? _autoResumeTimer;
+
   /// 会话代次：stop/换站后旧 controller 的导航回调按代次丢弃，
   /// 不让已销毁页面的 loaded/error 污染新会话状态。
   int _generation = 0;
@@ -386,6 +401,11 @@ class MusicKeepAlive extends ChangeNotifier
     _loadingTimer = null;
     _pollTimer?.cancel();
     _pollTimer = null;
+    // R88：关会话清自愈状态，旧计时不误恢复新会话。
+    _autoResumeTimer?.cancel();
+    _autoResumeTimer = null;
+    _autoResumeAttempts = 0;
+    _userPaused = false;
     _clearMetadata();
     _controller = null;
     _visible = false;
@@ -451,10 +471,12 @@ function cfFindNext(){
       ar:m?(m.artist||''):'',
       art:art,
       playing:a?(!a.paused&&!a.ended):false,
+      ended:a?!!a.ended:false,
+      ct:a?Math.round(a.currentTime||0):0,
       next:!!cfFindNext()
     });
   }catch(e){
-    return JSON.stringify({t:'',ar:'',art:'',playing:false,next:false});
+    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,ct:0,next:false});
   }
 })()
 ''';
@@ -478,6 +500,24 @@ function cfFindNext(){
       final art = (map['art'] as String? ?? '').trim();
       final playing = map['playing'] == true;
       final next = map['next'] == true;
+      // R88：playing 跃迁单独记录+自愈判定（ct 只记秒数，
+      // 不记歌名）。跃迁发生在下面相等早退之前判定，
+      // playing 变化本身已使相等不成立，不会被早退吞掉。
+      if (playing != _isPlaying) {
+        final ct = (map['ct'] as num?)?.toInt() ?? 0;
+        _log('[stage=music-keepalive] playing-change '
+            'from=$_isPlaying to=$playing ct=$ct');
+        if (playing) {
+          _userPaused = false;
+          final lastResume = _lastAutoResumeAt;
+          if (lastResume == null ||
+              DateTime.now().difference(lastResume).inSeconds >= 10) {
+            _autoResumeAttempts = 0;
+          }
+        } else if (map['ended'] != true) {
+          _maybeAutoResume(generation, ct);
+        }
+      }
       final hadMeta = hasMetadata;
       if (title == _trackTitle &&
           artist == _trackArtist &&
@@ -529,11 +569,71 @@ function cfFindNext(){
     return null;
   }
 
+  /// R88：自停自愈（判定口径见字段注释）。用户主动
+  /// 暂停闩锁中、或 3 秒内刚有 toggle/遥控意图（遥控
+  /// 经 togglePlay 转发，同样记时）、或连续已恢复
+  /// 2 次，都不再恢复，避免与用户/页面打架。
+  void _maybeAutoResume(int generation, int ct) {
+    if (_userPaused) return;
+    // 页面可见且已播过 10 秒的暂停，多半是用户在网页
+    // 内自己点的暂停（探针读不到该意图），不与用户
+    // 打架；自停实证发生在切歌后 ct≈3 秒，后台续播
+    // 自停同样在曲首，均在自愈范围内。
+    if (_visible && ct > 10) {
+      _log('[stage=music-keepalive] auto-resume-skip '
+          'reason=visible-ct ct=$ct');
+      return;
+    }
+    final lastToggle = _lastToggleAt;
+    if (lastToggle != null &&
+        DateTime.now().difference(lastToggle).inSeconds < 3) {
+      return;
+    }
+    // 距上次自愈超过 60 秒视为新一轮，连续计数清零。
+    final lastResume = _lastAutoResumeAt;
+    if (lastResume != null &&
+        DateTime.now().difference(lastResume).inSeconds >= 60) {
+      _autoResumeAttempts = 0;
+    }
+    if (_autoResumeAttempts >= 2) {
+      _log('[stage=music-keepalive] auto-resume-giveup '
+          'attempts=$_autoResumeAttempts');
+      return;
+    }
+    _autoResumeTimer?.cancel();
+    _autoResumeTimer = Timer(const Duration(seconds: 2), () {
+      if (generation != _generation || _controller == null) return;
+      if (_isPlaying || _userPaused) return;
+      _autoResumeAttempts++;
+      _lastAutoResumeAt = DateTime.now();
+      _log('[stage=music-keepalive] auto-resume '
+          'attempt=$_autoResumeAttempts');
+      final controller = _controller;
+      if (controller == null) return;
+      unawaited(() async {
+        try {
+          await controller.runJavaScript('''
+(function(){
+  var a=document.querySelector('audio,video');
+  if(a&&a.paused&&!a.ended){a.play();}
+})()
+''');
+        } catch (_) {}
+        await _pollMetadata();
+      }());
+    });
+  }
+
   /// 迷你条暂停/播放：直接控制页面 audio 元素；没有
   /// audio 元素时尝试点页面自身的播放/暂停按钮。
   void togglePlay() {
     final controller = _controller;
     if (controller == null) return;
+    // R88：记用户意图时刻；在播时 toggle = 主动暂停，
+    // 上闩锁禁止自愈直到再次播放（探针 playing=true
+    // 时解闩）。
+    _lastToggleAt = DateTime.now();
+    if (_isPlaying) _userPaused = true;
     _log('[stage=music-keepalive] toggle-play playing=$_isPlaying');
     unawaited(() async {
       try {

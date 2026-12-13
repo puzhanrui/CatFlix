@@ -66,8 +66,17 @@ class GlassSurface extends StatelessWidget {
         final effectiveBorderColor =
             borderColor ?? (context.isDark ? Colors.white : Colors.black);
         // 关液态玻璃：实心罩，tint 至少 0.85 保文字可读。
-        final effectiveTintOpacity =
+        var effectiveTintOpacity =
             liquidGlass || tintOpacity >= 0.85 ? tintOpacity : 0.85;
+        // R88：浅色下面板类（tint>0.4 的 sheet/菜单）白罩
+        // 0.42 压在深色遮罩+内容上发灰发蒙（真机截图：
+        // 切换资源/切换平台面板），统一提到至少 0.72 白
+        // 毛玻璃；按钮类 ≤0.4 不动，深色全档不动。
+        if (!context.isDark &&
+            tintOpacity > 0.4 &&
+            effectiveTintOpacity < 0.72) {
+          effectiveTintOpacity = 0.72;
+        }
         final surface = Container(
           padding: padding,
           decoration: BoxDecoration(

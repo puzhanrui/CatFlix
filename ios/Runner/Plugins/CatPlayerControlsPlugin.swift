@@ -43,6 +43,16 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
     private var musicChannel: FlutterMethodChannel?
     private var silentPlayer: AVAudioPlayer?
     private var silentWanted = false
+    /// R88：音频会话只激活一次。旧版每次 Dart 同步（切歌/
+    /// 元数据变化都触发）都无条件 setCategory+setActive，
+    /// 切歌瞬间重设会话会打断 WKWebView 正在播的网页音频
+    /// （真机：切歌播 1-2 秒自停）。激活后同步只保证静音
+    /// 循环在跑，不再碰会话；中断结束才清标记重激活。
+    private var sessionActivated = false
+    /// R88：暂停后延迟停静音的计时（切音质/切歌瞬间
+    /// playing 会短暂翻 false，立即停再启同样打断网页
+    /// 音频；延迟 30 秒，期间恢复播放则取消）。
+    private var silentStopWork: DispatchWorkItem?
     private var remoteCommandsReady = false
     private var artworkCacheUrl = ""
     private var artworkCacheImage: UIImage?
@@ -147,13 +157,21 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
 
     private func startMusicKeepAlive() -> Bool {
         silentWanted = true
+        silentStopWork?.cancel()
+        silentStopWork = nil
         setupRemoteCommands()
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.playback, mode: .default)
-            try session.setActive(true)
-        } catch {
-            return false
+        // R88：会话只在首次（或中断后）激活；之后切歌/
+        // 元数据同步绝不重复 setCategory/setActive，避免
+        // 打断 WKWebView 网页音频（自停主嫌疑）。
+        if !sessionActivated {
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setCategory(.playback, mode: .default)
+                try session.setActive(true)
+                sessionActivated = true
+            } catch {
+                return false
+            }
         }
         if silentPlayer == nil {
             silentPlayer = makeSilentPlayer()
@@ -168,11 +186,27 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
 
     private func stopSilent() {
         silentWanted = false
-        silentPlayer?.stop()
+        // R88：不立即停静音，延迟 30 秒（真暂停省电与
+        // 切歌/切音质瞬间 playing 短暂翻 false 不启停
+        // 打断之间取舍）；期间 start 会取消本计时。
+        silentStopWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.silentWanted else { return }
+            self.silentPlayer?.stop()
+        }
+        silentStopWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30,
+                                      execute: work)
     }
 
     private func stopMusicKeepAlive() {
-        stopSilent()
+        // R88：关闭音乐立即停静音；不 setActive(false)——
+        // 停用会话（尤其带 notifyOthersOnDeactivation）
+        // 会反向打断其它音频，且旧版从不停用，保持一致。
+        silentWanted = false
+        silentStopWork?.cancel()
+        silentStopWork = nil
+        silentPlayer?.stop()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         artworkCacheUrl = ""
         artworkCacheImage = nil
@@ -299,6 +333,9 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
                   AVAudioSession.InterruptionOptions(
                       rawValue: optionsValue).contains(.shouldResume)
             else { return }
+            // R88：中断后会话已被系统停用，清激活标记让
+            // start 重新 setCategory/setActive 一次。
+            self.sessionActivated = false
             _ = self.startMusicKeepAlive()
         }
     }

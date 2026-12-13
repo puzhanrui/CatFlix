@@ -68,7 +68,7 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R87';
+const String kDiagVersion = 'v64-R88';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -367,21 +367,36 @@ class _HomePageState extends State<HomePage> {
               // 顶部 pill 几乎读不出。顶部一层保证状态栏/pill 可读，
               // 底部多段渐变把信息区压入黑底、与下方栏目自然衔接
               // （对标 biecuile 参考图下缘全黑的收尾）。
-              const Positioned.fill(
+              Positioned.fill(
                 child: IgnorePointer(
                   child: DecoratedBox(
                     decoration: BoxDecoration(
                       gradient: LinearGradient(
                         begin: Alignment.topCenter,
                         end: Alignment.bottomCenter,
-                        stops: [0.0, 0.22, 0.58, 0.82, 1.0],
-                        colors: [
-                          Color(0x59000000),
-                          Colors.transparent,
-                          Colors.transparent,
-                          Color(0x99000000),
-                          Colors.black,
-                        ],
+                        // R88：浅色尾端淡出到 pageBg，不再拖
+                        // 纯黑尾巴进白色区（真机截图）；0.82
+                        // 处仍压暗保年份/评分白字可读，只改
+                        // 最底部过渡段。深色与 R87 逐值一致。
+                        stops: context.isDark
+                            ? const [0.0, 0.22, 0.58, 0.82, 1.0]
+                            : const [0.0, 0.22, 0.58, 0.82, 0.94, 1.0],
+                        colors: context.isDark
+                            ? const [
+                                Color(0x59000000),
+                                Colors.transparent,
+                                Colors.transparent,
+                                Color(0x99000000),
+                                Colors.black,
+                              ]
+                            : [
+                                const Color(0x2E000000),
+                                Colors.transparent,
+                                Colors.transparent,
+                                const Color(0x99000000),
+                                const Color(0x66000000),
+                                context.pageBg,
+                              ],
                       ),
                     ),
                   ),
@@ -551,8 +566,12 @@ class _HomePageState extends State<HomePage> {
                 child: _homeSourcePill(
                   label: midLabel,
                   icon: isTmdb
-                      ? const Icon(Icons.layers,
-                          color: Colors.white, size: 18)
+                      ? Icon(Icons.layers,
+                          // R88：浅色白玻璃上图标改深色。
+                          color: context.isDark
+                              ? Colors.white
+                              : context.text1,
+                          size: 18)
                       : _doubanPillIcon(),
                   onTap: () => _showPlatformSheet(context),
                 ),
@@ -598,43 +617,56 @@ class _HomePageState extends State<HomePage> {
     required VoidCallback onTap,
     bool shrinkable = false,
   }) {
+    // R88：浅色改白色毛玻璃+深字+细黑边（压海报上
+    // 0.72 白罩亮海报也可读）；深色半透黑 0.38+白字
+    // 与 R87 一致。宽度口径不变（边框 ~1.6+padding 24，
+    // _pillRow 算术按 2 估，余量内）。
+    final dark = context.isDark;
+    final labelColor =
+        dark ? Colors.white.withOpacity(0.85) : context.text1;
     return GestureDetector(
       onTap: onTap,
-      child: Container(
+      child: SizedBox(
         height: 36,
-        padding: const EdgeInsets.symmetric(horizontal: 12),
-        decoration: BoxDecoration(
-          color: Colors.black.withOpacity(0.38),
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(
-            color: Colors.white.withOpacity(0.25),
+        child: GlassSurface(
+          borderRadius: const BorderRadius.all(Radius.circular(18)),
+          tintOpacity: dark ? 0.38 : 0.72,
+          tintColor: dark ? Colors.black : Colors.white,
+          sigma: 14,
+          borderOpacity: dark ? 0.25 : 0.10,
+          borderColor: dark ? Colors.white : Colors.black,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Align(
+            alignment: Alignment.center,
+            widthFactor: 1.0,
+            heightFactor: 1.0,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                icon,
+                const SizedBox(width: 8),
+                // R81：shrinkable 时文字单行省略号（父级 Flexible
+                // 给有界宽度）；非 shrinkable 保持固有宽度。
+                if (shrinkable)
+                  Flexible(
+                    child: Text(label,
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            color: labelColor,
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold)),
+                  )
+                else
+                  Text(label,
+                      style: TextStyle(
+                          color: labelColor,
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold)),
+              ],
+            ),
           ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            icon,
-            const SizedBox(width: 8),
-            // R81：shrinkable 时文字单行省略号（父级 Flexible
-            // 给有界宽度）；非 shrinkable 保持固有宽度。
-            if (shrinkable)
-              Flexible(
-                child: Text(label,
-                    maxLines: 1,
-                    softWrap: false,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                        color: Colors.white.withOpacity(0.85),
-                        fontSize: 16,
-                        fontWeight: FontWeight.bold)),
-              )
-            else
-              Text(label,
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.85),
-                      fontSize: 16,
-                      fontWeight: FontWeight.bold)),
-          ],
         ),
       ),
     );
@@ -698,7 +730,9 @@ class _HomePageState extends State<HomePage> {
         child: GlassSurface(
           borderRadius:
               const BorderRadius.vertical(top: Radius.circular(20)),
-          tintOpacity: 0.42,
+          // R88：浅色白罩提到 0.72（0.42 压深色遮罩发灰，
+          // 真机截图）；深色 0.42 不变。
+          tintOpacity: sheetCtx.isDark ? 0.42 : 0.72,
           // R87：弹层玻璃罩随主题（深色黑罩与默认一致，浅色白罩）。
           tintColor: sheetCtx.isDark ? Colors.black : Colors.white,
           borderColor: sheetCtx.text1,
@@ -866,10 +900,13 @@ class _HomePageState extends State<HomePage> {
       Color? borderColor}) {
     final content = GlassSurface(
       borderRadius: const BorderRadius.all(Radius.circular(20)),
-      tintOpacity: 0.32,
-      // R87：直播 pill 压 hero 海报白字，两档都黑玻璃。
-      tintColor: Colors.black,
-      borderOpacity: borderColor?.opacity ?? 0.35,
+      // R88：浅色白毛玻璃 0.72+深字（与顶部双胶囊同
+      // 口径）；深色黑玻璃 0.32 白字与 R87 一致。
+      tintOpacity: context.isDark ? 0.32 : 0.72,
+      tintColor: context.isDark ? Colors.black : Colors.white,
+      borderOpacity: borderColor?.opacity ??
+          (context.isDark ? 0.35 : 0.10),
+      borderColor: context.isDark ? Colors.white : Colors.black,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       child: child,
     );
@@ -888,14 +925,17 @@ class _HomePageState extends State<HomePage> {
       onTap: (ctx) => Navigator.of(ctx).push(MaterialPageRoute<void>(
         builder: (_) => LivePage(store: widget.store),
       )),
-      child: const Row(
+      child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.live_tv, color: Colors.white, size: 18),
-          SizedBox(width: 6),
+          Icon(Icons.live_tv,
+              color: context.isDark ? Colors.white : context.text1,
+              size: 18),
+          const SizedBox(width: 6),
           Text('直播',
               style: TextStyle(
-                  color: Colors.white,
+                  color:
+                      context.isDark ? Colors.white : context.text1,
                   fontSize: 15,
                   fontWeight: FontWeight.bold)),
         ],
