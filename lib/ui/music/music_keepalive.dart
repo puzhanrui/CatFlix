@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../core/logging/app_logger.dart';
@@ -33,6 +34,16 @@ import '../../widgets/theme.dart';
 ///   粉色条关闭钮、删掉正在播的音乐资源、或打开另一个
 ///   音乐页才停。本地相对 homeUrl 的页换源后刷新可能失效
 ///   （旧源动态端口已变），正在播的音频不受影响。
+/// - R86：后台续播。真机日志证明后台时 iOS 会杀
+///   WKWebView 内容进程（webContentProcessTerminated），
+///   歌曲播完页面 JS 不在、下一首接不上。播放中启动
+///   原生静音音频循环 + AVAudioSession playback
+///   （CatPlayerControlsPlugin 的 musicKeepAlive 通道）
+///   撑住 App 与 WebView 进程；锁屏显示探针真实歌名/
+///   歌手/封面，锁屏播放/暂停/下一首转发回页面；
+///   暂停/停止/关闭即停静音。诚实边界：静音保活费电，
+///   极端内存压力下系统仍可能杀进程；内容进程真被杀
+///   时回前台自动 reload 恢复（进度按网页自身语义）。
 ///
 /// 诚实边界：这仍是源自己的网页在 WKWebView 里播放，App
 /// 没有把它变成原生播放器。R84 起注入只读探针脚本读
@@ -46,8 +57,25 @@ import '../../widgets/theme.dart';
 /// 网页音频的后台持续性以系统为准），App 只能保证返回
 /// 媒体页、切 Tab 时不销毁 WebView。冷启动不恢复保活页
 /// （进程已死，网页状态无从恢复），需重新点开。
-class MusicKeepAlive extends ChangeNotifier {
-  MusicKeepAlive._();
+class MusicKeepAlive extends ChangeNotifier
+    with WidgetsBindingObserver {
+  MusicKeepAlive._() {
+    WidgetsBinding.instance.addObserver(this);
+    _nativeChannel.setMethodCallHandler(_onNativeCall);
+  }
+
+  /// R86：原生保活/锁屏通道（CatPlayerControlsPlugin 注册
+  /// 的第二条通道）：Dart->原生 start/stopSilent/stop/
+  /// updateNowPlaying，原生->Dart
+  /// remoteCommand{action: play|pause|toggle|next}。
+  static const MethodChannel _nativeChannel =
+      MethodChannel('com.catflix.catflix/musicKeepAlive');
+
+  /// 内容进程被系统杀后待回前台 reload 恢复（R86）。
+  bool _needsReload = false;
+
+  /// 上次同步给原生的状态签名，避免每轮探针重复发通道。
+  String _nativeSyncKey = '';
 
   static final MusicKeepAlive instance = MusicKeepAlive._();
 
@@ -90,6 +118,75 @@ class MusicKeepAlive extends ChangeNotifier {
   bool get isPlaying => _isPlaying;
   bool get hasNext => _hasNext;
   bool get hasMetadata => _trackTitle.isNotEmpty;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) return;
+    if (_controller == null) return;
+    _log('[stage=music-keepalive] app-resumed '
+        'needsReload=$_needsReload playing=$_isPlaying');
+    if (_needsReload) {
+      _needsReload = false;
+      reload();
+    }
+    _nativeSyncKey = '';
+    unawaited(_pollMetadata());
+    _syncNative();
+  }
+
+  /// 锁屏/耳机远程命令转发：复用迷你条同一套页面控制。
+  Future<void> _onNativeCall(MethodCall call) async {
+    if (call.method != 'remoteCommand') return;
+    final action =
+        (call.arguments as Map?)?['action'] as String? ?? '';
+    _log('[stage=music-keepalive] remote-command action=$action');
+    switch (action) {
+      case 'play':
+        if (!_isPlaying) togglePlay();
+        break;
+      case 'pause':
+        if (_isPlaying) togglePlay();
+        break;
+      case 'toggle':
+        togglePlay();
+        break;
+      case 'next':
+        playNext();
+        break;
+    }
+  }
+
+  /// 播放中启动静音保活并更新锁屏信息；暂停停静音（锁屏
+  /// 信息保留，App 还活着时锁屏播放可恢复）；无会话全停
+  /// 并清锁屏信息。
+  void _syncNative() {
+    final has = _controller != null;
+    final key = '$has|$_isPlaying|$_trackTitle|$_trackArtist|'
+        '$_artworkUrl|$_title';
+    if (key == _nativeSyncKey) return;
+    _nativeSyncKey = key;
+    unawaited(() async {
+      try {
+        if (!has) {
+          await _nativeChannel.invokeMethod('stop');
+          return;
+        }
+        if (_isPlaying) {
+          await _nativeChannel.invokeMethod('start');
+        } else {
+          await _nativeChannel.invokeMethod('stopSilent');
+        }
+        await _nativeChannel.invokeMethod('updateNowPlaying', {
+          'title': hasMetadata ? _trackTitle : _title,
+          'artist': _trackArtist,
+          'artworkUrl': _artworkUrl,
+          'playing': _isPlaying,
+        });
+      } catch (e) {
+        _log('[stage=music-keepalive] native-sync-failed $e');
+      }
+    }());
+  }
 
   void _log(String message) => AppLogger.instance.info(
         message,
@@ -181,6 +278,21 @@ class MusicKeepAlive extends ChangeNotifier {
               operation: 'music-keepalive',
             );
             _loading = false;
+            if (error.errorType ==
+                WebResourceErrorType.webContentProcessTerminated) {
+              // R86：内容进程被系统杀——不呈现错误态，标记
+              // 待恢复：可见立刻 reload，后台等回前台自动
+              // reload（didChangeAppLifecycleState）。
+              _needsReload = true;
+              _log('[stage=music-keepalive] content-terminated '
+                  'visible=$_visible');
+              if (_visible) {
+                _needsReload = false;
+                reload();
+              }
+              notifyListeners();
+              return;
+            }
             _error = '页面加载失败（错误码 ${error.errorCode}），请重试';
             notifyListeners();
           },
@@ -249,6 +361,8 @@ class MusicKeepAlive extends ChangeNotifier {
     _sourceId = '';
     _url = '';
     unawaited(controller.loadRequest(Uri.parse('about:blank')));
+    _needsReload = false;
+    _syncNative();
     notifyListeners();
   }
 
@@ -344,6 +458,9 @@ function cfFindNext(){
         _log('[stage=music-keepalive] metadata '
             'has=${hasMetadata} playing=$_isPlaying next=$_hasNext');
       }
+      // R86：播放/暂停/切歌即同步原生保活与锁屏信息；
+      // 探针轮询在静音保活下后台继续跑，锁屏跟得上切歌。
+      _syncNative();
       notifyListeners();
     } catch (_) {
       // 页面未就绪/已销毁时探针抛错属正常，下一轮再读。
@@ -450,7 +567,9 @@ class MusicKeepAliveOverlay extends StatefulWidget {
 class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
     with SingleTickerProviderStateMixin {
   /// R84：顶部手势区高度（透明层，含拖拽把手与悬浮钮；
-  /// MainShell 已 SafeArea 处理状态栏）。网页内容顶到
+  /// R86 覆盖层在 SafeArea 外真全屏，实际高度再加
+  /// 状态栏/刘海安全区，按钮与把手下移不压刘海，
+  /// 网页本身铺满含状态栏区域。网页内容顶到
   /// 状态栏下，不再有实色黑栏压住浅色页面。
   static const double _headerHeight = 64;
 
@@ -644,7 +763,8 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
                   Align(
                     alignment: Alignment.topCenter,
                     child: SizedBox(
-                      height: _headerHeight,
+                      height: _headerHeight +
+                          MediaQuery.paddingOf(context).top,
                       child: _buildHeader(keepAlive),
                     ),
                   ),
@@ -683,6 +803,8 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
   /// 场分流。BackdropFilter 对 WKWebView 平台视图未必真
   /// 模糊，半透明底色保证两种情况下都可读。
   Widget _buildHeader(MusicKeepAlive keepAlive) {
+    // R86：真全屏后把手/悬浮钮按安全区下移。
+    final topInset = MediaQuery.paddingOf(context).top;
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onVerticalDragStart: _onHeaderDragStart,
@@ -693,7 +815,7 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
           Align(
             alignment: Alignment.topCenter,
             child: Padding(
-              padding: const EdgeInsets.only(top: 7),
+              padding: EdgeInsets.only(top: topInset + 7),
               child: Container(
                 width: 38,
                 height: 5,
@@ -706,7 +828,7 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
           ),
           Positioned(
             left: 12,
-            top: 16,
+            top: topInset + 16,
             child: _glassCircleButton(
               icon: Icons.arrow_back,
               tooltip: '返回（继续播放）',
@@ -715,7 +837,7 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
           ),
           Positioned(
             right: 12,
-            top: 16,
+            top: topInset + 16,
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [

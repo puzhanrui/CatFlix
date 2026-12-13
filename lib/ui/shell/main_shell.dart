@@ -150,10 +150,15 @@ class _MainShellState extends State<MainShell> {
           value: dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark,
           child: Scaffold(
             backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-            body: SafeArea(
-              bottom: false,
-              child: Stack(
-                children: [
+            // R86：保活覆盖层移到 SafeArea 外真全屏（顶到
+            // 状态栏区域，截图顶部不再露出媒体海报条）；
+            // 页面与底栏仍在 SafeArea 内布局不变。
+            body: Stack(
+              children: [
+                SafeArea(
+                  bottom: false,
+                  child: Stack(
+                    children: [
                   // R57：当前源为 HTML 网页时媒体页保活——
                   // Offstage 保持 HomePage（含 WebView）挂载，
                   // 切 tab 回来不重载网页、不丢页面状态；
@@ -180,18 +185,22 @@ class _MainShellState extends State<MainShell> {
                       bottom: 78,
                       child: _pageFor(_currentIndex),
                     ),
-                  Align(
-                    alignment: Alignment.bottomCenter,
-                    child: _bottomBar(context),
+                      Align(
+                        alignment: Alignment.bottomCenter,
+                        child: _bottomBar(context),
+                      ),
+                    ],
                   ),
-                  // R81：网页保活层常驻 Stack 顶层——全屏态盖住
-                  // 底栏（自带顶栏返回/停止），隐藏态只剩底栏
-                  // 上方的迷你条（不挡胶囊/搜索钮），无会话时
-                  // 整层不挡触摸。WebView 在此永不离树，返回
-                  // 媒体页/切 Tab 不停播（见 music_keepalive）。
-                  const Positioned.fill(child: MusicKeepAliveOverlay()),
-                ],
-              ),
+                ),
+                // R81/R86：网页保活层常驻外层 Stack 顶层且在
+                // SafeArea 外——全屏态真全屏盖住状态栏区域与
+                // 底栏（悬浮钮/把手按安全区下移，见
+                // music_keepalive），隐藏态只剩底栏上方的
+                // 迷你条（不挡胶囊/搜索钮），无会话时整层不
+                // 挡触摸。WebView 在此永不离树，返回媒体页/
+                // 切 Tab 不停播。
+                const Positioned.fill(child: MusicKeepAliveOverlay()),
+              ],
             ),
           ),
         );
