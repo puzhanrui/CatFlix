@@ -86,6 +86,9 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
             case "stopSilent":
                 self.stopSilent()
                 result(true)
+            case "foregroundRelease":
+                self.foregroundRelease()
+                result(true)
             case "stop":
                 self.stopMusicKeepAlive()
                 result(true)
@@ -197,6 +200,19 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         silentStopWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 30,
                                       execute: work)
+    }
+
+    /// R90 前台不介入：回前台（Dart 延迟 2 秒防抖后
+    /// 调）立即停静音并清 NowPlaying，交还网页自身
+    /// 的媒体会话；不 setActive(false) 反向打断。
+    /// 遥控命令注册保留（无写入副作用，后台仍可用），
+    /// 前台 Dart 不再下发 start/updateNowPlaying。
+    private func foregroundRelease() {
+        silentWanted = false
+        silentStopWork?.cancel()
+        silentStopWork = nil
+        silentPlayer?.stop()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
     private func stopMusicKeepAlive() {

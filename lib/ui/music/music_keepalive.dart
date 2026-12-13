@@ -123,6 +123,24 @@ class MusicKeepAlive extends ChangeNotifier
   DateTime? _lastAutoResumeAt;
   Timer? _autoResumeTimer;
 
+  /// R90 前台不介入：用户 R88 日志（2026-12-13 17:22-
+  /// 17:35）证明 auto-resume 的 play() 实际成功（约
+  /// 44ms 后 playing false→true），但播 2-4 秒又停、
+  /// ct 在 0-4 秒间跳——手势策略不是主因（R89 免
+  /// 手势保留，后台需要）。主嫌疑变为原生静音保活/
+  /// NowPlaying 与 WKWebView 网页音频互相打断。故
+  /// 前台（含迷你条保活中）原生侧完全不介入：不启
+  /// 静音、不写 NowPlaying；进后台才启动静音保活+
+  /// 写一次锁屏信息，回前台延迟 2 秒停静音并清
+  /// NowPlaying 交还网页。锁屏遥控在后台仍可用。
+  bool _appInBackground = false;
+  Timer? _foregroundReleaseTimer;
+
+  /// R90：ct 回跳（切歌/切音质重载）时刻与上次 ct，
+  /// 自愈计数按新一轮重置、visible-ct 护栏判定用。
+  int _lastCt = 0;
+  DateTime? _lastCtJumpAt;
+
   /// 会话代次：stop/换站后旧 controller 的导航回调按代次丢弃，
   /// 不让已销毁页面的 loaded/error 污染新会话状态。
   int _generation = 0;
@@ -146,17 +164,47 @@ class MusicKeepAlive extends ChangeNotifier
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) return;
     if (_controller == null) return;
+    // R90：进后台才允许原生介入（静音保活+NowPlaying
+    // 用最近探针元数据写一次）；inactive 是控制中心等
+    // 瞬态，不算进后台，避免启停抖动打断网页音频。
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      if (_appInBackground) return;
+      _appInBackground = true;
+      _foregroundReleaseTimer?.cancel();
+      _foregroundReleaseTimer = null;
+      _log('[stage=music-keepalive] app-background '
+          'playing=$_isPlaying');
+      _nativeSyncKey = '';
+      _syncNative();
+      return;
+    }
+    if (state != AppLifecycleState.resumed) return;
+    _appInBackground = false;
     _log('[stage=music-keepalive] app-resumed '
         'needsReload=$_needsReload playing=$_isPlaying');
     if (_needsReload) {
       _needsReload = false;
       reload();
     }
-    _nativeSyncKey = '';
+    // R90：回前台延迟 2 秒防抖后停静音+清 NowPlaying
+    // 交还网页；期间又进后台则取消（见上方分支）。
+    _foregroundReleaseTimer?.cancel();
+    final generation = _generation;
+    _foregroundReleaseTimer =
+        Timer(const Duration(seconds: 2), () {
+      if (generation != _generation || _appInBackground) return;
+      _nativeSyncKey = '';
+      unawaited(() async {
+        try {
+          await _nativeChannel.invokeMethod('foregroundRelease');
+        } catch (e) {
+          _log('[stage=music-keepalive] native-sync-failed $e');
+        }
+      }());
+    });
     unawaited(_pollMetadata());
-    _syncNative();
   }
 
   /// 锁屏/耳机远程命令转发：复用迷你条同一套页面控制。
@@ -181,13 +229,18 @@ class MusicKeepAlive extends ChangeNotifier
     }
   }
 
-  /// 播放中启动静音保活并更新锁屏信息；暂停停静音（锁屏
-  /// 信息保留，App 还活着时锁屏播放可恢复）；无会话全停
-  /// 并清锁屏信息。
+  /// R90：前台只缓存元数据（探针字段本身即缓存），
+  /// 不下发原生——不启静音、不写 NowPlaying、不因
+  /// playing 跃迁启停任何原生音频，避免与网页音频
+  /// 互相打断（自停主嫌疑）。进后台后才同步：播放中
+  /// 启动静音保活并写锁屏信息；暂停停静音（R88 延迟
+  /// 停保留，后台生效，锁屏信息保留可恢复）；无会话
+  /// 全停并清锁屏信息（前台关闭也要清，故不设门）。
   void _syncNative() {
     final has = _controller != null;
+    if (has && !_appInBackground) return;
     final key = '$has|$_isPlaying|$_trackTitle|$_trackArtist|'
-        '$_artworkUrl|$_title';
+        '$_artworkUrl|$_title|$_appInBackground';
     if (key == _nativeSyncKey) return;
     _nativeSyncKey = key;
     unawaited(() async {
@@ -427,6 +480,12 @@ class MusicKeepAlive extends ChangeNotifier
     _autoResumeTimer = null;
     _autoResumeAttempts = 0;
     _userPaused = false;
+    // R90：关会话清前台/后台与 ct 诊断状态。
+    _foregroundReleaseTimer?.cancel();
+    _foregroundReleaseTimer = null;
+    _appInBackground = false;
+    _lastCt = 0;
+    _lastCtJumpAt = null;
     _clearMetadata();
     _controller = null;
     _visible = false;
@@ -483,6 +542,40 @@ function cfFindNext(){
     $_findNextJs
     var m=(navigator.mediaSession&&navigator.mediaSession.metadata)||null;
     var a=document.querySelector('audio,video');
+    // R90 诊断（只读）：给 audio 元素挂一次性事件监听，
+    // 记录最近事件序列（名@相对秒），探针带回后清空；
+    // 区分页面自停（emptied/error/stalled 后 pause）与
+    // 外部打断（无先兆 pause）。不改页面状态。
+    var ev='';
+    var srcCh=false;
+    var srcHost='';
+    if(a){
+      if(!a.__cfHooked){
+        a.__cfHooked=true;
+        window.__cfEv=[];
+        window.__cfEvT0=Date.now();
+        var names=['play','playing','pause','error','stalled','waiting','emptied','loadstart','canplay'];
+        for(var i=0;i<names.length;i++){
+          (function(n){
+            a.addEventListener(n,function(){
+              var rel=Math.round((Date.now()-window.__cfEvT0)/100)/10;
+              window.__cfEv.push(n+'@'+rel);
+              if(window.__cfEv.length>12){window.__cfEv.shift();}
+            });
+          })(names[i]);
+        }
+      }
+      if(window.__cfEv&&window.__cfEv.length){
+        ev=window.__cfEv.join(',');
+        window.__cfEv=[];
+      }
+      var src=a.currentSrc||a.src||'';
+      if(src&&window.__cfSrc!==undefined&&window.__cfSrc!==src){
+        srcCh=true;
+      }
+      window.__cfSrc=src;
+      try{srcHost=src?new URL(src).host:'';}catch(e2){srcHost='';}
+    }
     // R89：带回上次自愈 play() 的 Promise 结果并清掉，
     // 只读扩展，不改页面状态。
     var pr=window.__cfPlayResult||'';
@@ -499,10 +592,15 @@ function cfFindNext(){
       ended:a?!!a.ended:false,
       ct:a?Math.round(a.currentTime||0):0,
       pr:pr,
+      ev:ev,
+      srcCh:srcCh,
+      srcHost:srcHost,
+      rs:a?a.readyState:-1,
+      ns:a?a.networkState:-1,
       next:!!cfFindNext()
     });
   }catch(e){
-    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,ct:0,pr:'',next:false});
+    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,ct:0,pr:'',ev:'',srcCh:false,srcHost:'',rs:-1,ns:-1,next:false});
   }
 })()
 ''';
@@ -533,6 +631,26 @@ function cfFindNext(){
       final art = (map['art'] as String? ?? '').trim();
       final playing = map['playing'] == true;
       final next = map['next'] == true;
+      final ctNow = (map['ct'] as num?)?.toInt() ?? 0;
+      // R90：audio 事件序列诊断（只记事件名/相对秒/
+      // readyState/networkState/src 是否变化+host，
+      // 不记完整 URL/歌名）。
+      final audioEvents = (map['ev'] as String? ?? '').trim();
+      final srcChanged = map['srcCh'] == true;
+      if (audioEvents.isNotEmpty || srcChanged) {
+        _log('[stage=music-keepalive] audio-events=$audioEvents '
+            'rs=${map['rs']} ns=${map['ns']} '
+            'srcChanged=$srcChanged '
+            'srcHost=${map['srcHost'] ?? ''} ct=$ctNow');
+      }
+      // R90：ct 明显回跳或换歌 = 新一轮（切歌/切音质
+      // 重载），自愈计数重置，giveup 后新一轮可再救。
+      if (ctNow < _lastCt - 2 ||
+          (title.isNotEmpty && title != _trackTitle)) {
+        _lastCtJumpAt = DateTime.now();
+        _autoResumeAttempts = 0;
+      }
+      _lastCt = ctNow;
       // R88：playing 跃迁单独记录+自愈判定（ct 只记秒数，
       // 不记歌名）。跃迁发生在下面相等早退之前判定，
       // playing 变化本身已使相等不成立，不会被早退吞掉。
@@ -608,11 +726,15 @@ function cfFindNext(){
   /// 3 次，都不再恢复，避免与用户/页面打架。
   void _maybeAutoResume(int generation, int ct) {
     if (_userPaused) return;
-    // 页面可见且已播过 10 秒的暂停，多半是用户在网页
-    // 内自己点的暂停（探针读不到该意图），不与用户
-    // 打架；自停实证发生在切歌后 ct≈3 秒，后台续播
-    // 自停同样在曲首，均在自愈范围内。
-    if (_visible && ct > 10) {
+    // 页面可见且已播过 10 秒、且最近 5 秒无切歌/ct
+    // 回跳的暂停，多半是用户在网页内自己点的暂停
+    // （探针读不到该意图），不与用户打架；刚切歌/
+    // 切音质（ct 回跳）后的自停即使 ct>10 也在自愈
+    // 范围内（R90 收窄护栏，避免误判）。
+    final lastJump = _lastCtJumpAt;
+    final recentJump = lastJump != null &&
+        DateTime.now().difference(lastJump).inSeconds < 5;
+    if (_visible && ct > 10 && !recentJump) {
       _log('[stage=music-keepalive] auto-resume-skip '
           'reason=visible-ct ct=$ct');
       return;
