@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
+import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 
 import '../../core/logging/app_logger.dart';
 import '../../widgets/theme.dart';
@@ -112,7 +113,9 @@ class MusicKeepAlive extends ChangeNotifier
   /// playing 由 true 跃迁 false、且最近 3 秒没有用户
   /// toggle/遥控意图、且不是用户主动暂停闩锁、且曲目
   /// 未 ended 时，自动 audio.play() 恢复，最多连续
-  /// 2 次、间隔 2 秒；稳定播放 10 秒后计数清零。
+  /// 3 次、间隔 2 秒；稳定播放 10 秒后计数清零。
+  /// R89：上限 2→3（免手势后仍自停的兜底），主动
+  /// 暂停闩锁不变。
   /// 后台同样允许（后台续播诉求），上限不变。
   DateTime? _lastToggleAt;
   bool _userPaused = false;
@@ -294,7 +297,25 @@ class MusicKeepAlive extends ChangeNotifier
     _error = null;
     _clearMetadata();
     _beginLoading(generation);
-    final controller = WebViewController()
+    // R89：免手势播放。WKWebView 默认
+    // mediaTypesRequiringUserActionForPlayback = .all，
+    // 页面切歌/切音质后程序化 audio.play() 无用户手势
+    // 被系统以 NotAllowedError 拒绝而暂停（R88 自愈的
+    // evaluateJavaScript play() 同样无手势、同样被拒，
+    // 故自愈没生效，真机仍播 1-2 秒自停）。音乐页专用
+    // WebKit 参数：空集 = 音频+视频均免手势，
+    // allowsInlineMediaPlayback=true 允许页内播放。
+    // 只改音乐保活 WebView，配置页/HTML 源不动。
+    final PlatformWebViewControllerCreationParams params =
+        WebViewPlatform.instance is WebKitWebViewPlatform
+            ? WebKitWebViewControllerCreationParams(
+                allowsInlineMediaPlayback: true,
+                mediaTypesRequiringUserAction:
+                    const <PlaybackMediaTypes>{},
+              )
+            : const PlatformWebViewControllerCreationParams();
+    final controller =
+        WebViewController.fromPlatformCreationParams(params)
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setBackgroundColor(Colors.black)
       ..setNavigationDelegate(
@@ -462,6 +483,10 @@ function cfFindNext(){
     $_findNextJs
     var m=(navigator.mediaSession&&navigator.mediaSession.metadata)||null;
     var a=document.querySelector('audio,video');
+    // R89：带回上次自愈 play() 的 Promise 结果并清掉，
+    // 只读扩展，不改页面状态。
+    var pr=window.__cfPlayResult||'';
+    window.__cfPlayResult='';
     var art='';
     if(m&&m.artwork&&m.artwork.length){
       art=m.artwork[m.artwork.length-1].src||'';
@@ -473,10 +498,11 @@ function cfFindNext(){
       playing:a?(!a.paused&&!a.ended):false,
       ended:a?!!a.ended:false,
       ct:a?Math.round(a.currentTime||0):0,
+      pr:pr,
       next:!!cfFindNext()
     });
   }catch(e){
-    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,ct:0,next:false});
+    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,ct:0,pr:'',next:false});
   }
 })()
 ''';
@@ -495,6 +521,13 @@ function cfFindNext(){
       // R87：探针能读到 DOM 即页面已渲染，加载层立即清，
       // 不等可能永不来的 onPageFinished。
       if (_loading) _clearLoading('probe');
+      // R89：自愈 play() 结果回传日志（ok 或错误名，
+      // 如 NotAllowedError），判定手势策略是否仍拦截。
+      final playResult = (map['pr'] as String? ?? '').trim();
+      if (playResult.isNotEmpty) {
+        _log('[stage=music-keepalive] auto-resume-result '
+            '${playResult == 'ok' ? 'ok' : 'err=$playResult'}');
+      }
       final title = (map['t'] as String? ?? '').trim();
       final artist = (map['ar'] as String? ?? '').trim();
       final art = (map['art'] as String? ?? '').trim();
@@ -572,7 +605,7 @@ function cfFindNext(){
   /// R88：自停自愈（判定口径见字段注释）。用户主动
   /// 暂停闩锁中、或 3 秒内刚有 toggle/遥控意图（遥控
   /// 经 togglePlay 转发，同样记时）、或连续已恢复
-  /// 2 次，都不再恢复，避免与用户/页面打架。
+  /// 3 次，都不再恢复，避免与用户/页面打架。
   void _maybeAutoResume(int generation, int ct) {
     if (_userPaused) return;
     // 页面可见且已播过 10 秒的暂停，多半是用户在网页
@@ -595,7 +628,7 @@ function cfFindNext(){
         DateTime.now().difference(lastResume).inSeconds >= 60) {
       _autoResumeAttempts = 0;
     }
-    if (_autoResumeAttempts >= 2) {
+    if (_autoResumeAttempts >= 3) {
       _log('[stage=music-keepalive] auto-resume-giveup '
           'attempts=$_autoResumeAttempts');
       return;
@@ -615,7 +648,21 @@ function cfFindNext(){
           await controller.runJavaScript('''
 (function(){
   var a=document.querySelector('audio,video');
-  if(a&&a.paused&&!a.ended){a.play();}
+  if(a&&a.paused&&!a.ended){
+    // R89：捕获 play() Promise 结果写回 window，
+    // 下次探针带回记 auto-resume-result。
+    try{
+      var p=a.play();
+      if(p&&p.then){
+        p.then(function(){window.__cfPlayResult='ok';},
+               function(e){window.__cfPlayResult=(e&&e.name)||'error';});
+      }else{
+        window.__cfPlayResult='ok';
+      }
+    }catch(e){
+      window.__cfPlayResult=(e&&e.name)||'error';
+    }
+  }
 })()
 ''');
         } catch (_) {}
