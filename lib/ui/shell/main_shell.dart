@@ -9,6 +9,7 @@ import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 import '../detail/video_detail_page.dart';
 import '../home/home_page.dart';
+import '../music/music_keepalive.dart';
 import '../my/my_page.dart';
 import '../search/search_page.dart';
 import '../../core/models/video_item.dart';
@@ -97,6 +98,45 @@ class _MainShellState extends State<MainShell> {
     return idx < 0 ? 0 : idx;
   }
 
+  /// R81：网页保活（Apple Music 等 type=7 站）切源处理——
+  /// 停并销毁。旧源服务/动态端口随换源失效，相对 homeUrl
+  /// 指向旧源，留着迷你条只会误导；切回原源从平台表重新
+  /// 点开。判定只在新旧源 id 都非空且不同时触发：冷启动
+  /// 恢复/删除回退的瞬时空 id 不误杀，打开时源 id 为空的
+  /// 会话不参与判定（见 MusicKeepAlive.open 注释）。
+  void _onStoreChangedForKeepAlive() {
+    final keepAlive = MusicKeepAlive.instance;
+    final activeId = widget.store.activeSourceId;
+    if (keepAlive.hasSession &&
+        keepAlive.sourceId.isNotEmpty &&
+        activeId.isNotEmpty &&
+        keepAlive.sourceId != activeId) {
+      keepAlive.stop(reason: 'source-switch');
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.store.addListener(_onStoreChangedForKeepAlive);
+  }
+
+  @override
+  void didUpdateWidget(MainShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.store != widget.store) {
+      oldWidget.store.removeListener(_onStoreChangedForKeepAlive);
+      widget.store.addListener(_onStoreChangedForKeepAlive);
+      _onStoreChangedForKeepAlive();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.store.removeListener(_onStoreChangedForKeepAlive);
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
@@ -146,6 +186,12 @@ class _MainShellState extends State<MainShell> {
                     alignment: Alignment.bottomCenter,
                     child: _bottomBar(context),
                   ),
+                  // R81：网页保活层常驻 Stack 顶层——全屏态盖住
+                  // 底栏（自带顶栏返回/停止），隐藏态只剩底栏
+                  // 上方的迷你条（不挡胶囊/搜索钮），无会话时
+                  // 整层不挡触摸。WebView 在此永不离树，返回
+                  // 媒体页/切 Tab 不停播（见 music_keepalive）。
+                  const Positioned.fill(child: MusicKeepAliveOverlay()),
                 ],
               ),
             ),

@@ -22,6 +22,7 @@ import '../config/config_page.dart';
 import '../config/config_qr_page.dart';
 import '../detail/video_detail_page.dart';
 import '../live/live_page.dart';
+import '../music/music_keepalive.dart';
 import '../search/search_page.dart';
 import '../tmdb/tmdb_settings_page.dart';
 import 'carousel.dart';
@@ -65,7 +66,7 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R80';
+const String kDiagVersion = 'v64-R81';
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -487,10 +488,19 @@ class _HomePageState extends State<HomePage> {
     final sourceName = widget.store.activeSourceName;
     return Row(
       children: [
-        _homeSourcePill(
-          label: sourceName.isNotEmpty ? sourceName : '豆儿',
-          icon: _doubanPillIcon(),
-          onTap: () => _showSourceSheet(context),
+        // R81：左胶囊（源名可很长，如 ysp-live-v20261203）必须
+        // 可收缩省略，否则把 TMDB/直播胶囊顶出屏外。Flexible
+        // 给它有界宽度，右两枚胶囊保持固有宽度完整可见。
+        Flexible(
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: _homeSourcePill(
+              label: sourceName.isNotEmpty ? sourceName : '豆儿',
+              icon: _doubanPillIcon(),
+              shrinkable: true,
+              onTap: () => _showSourceSheet(context),
+            ),
+          ),
         ),
         const SizedBox(width: 8),
         _homeSourcePill(
@@ -520,6 +530,7 @@ class _HomePageState extends State<HomePage> {
     required String label,
     required Widget icon,
     required VoidCallback onTap,
+    bool shrinkable = false,
   }) {
     return GestureDetector(
       onTap: onTap,
@@ -538,11 +549,25 @@ class _HomePageState extends State<HomePage> {
           children: [
             icon,
             const SizedBox(width: 8),
-            Text(label,
-                style: TextStyle(
-                    color: Colors.white.withOpacity(0.85),
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold)),
+            // R81：shrinkable 时文字单行省略号（父级 Flexible
+            // 给有界宽度）；非 shrinkable 保持固有宽度。
+            if (shrinkable)
+              Flexible(
+                child: Text(label,
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                        color: Colors.white.withOpacity(0.85),
+                        fontSize: 16,
+                        fontWeight: FontWeight.bold)),
+              )
+            else
+              Text(label,
+                  style: TextStyle(
+                      color: Colors.white.withOpacity(0.85),
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold)),
           ],
         ),
       ),
@@ -669,6 +694,11 @@ class _HomePageState extends State<HomePage> {
               // 搜不到网页内容。外部 https 原样，相对形态拼
               // 源服务动态端口（activePort，不写死）。端口
               // 未就绪时不拼假地址，落回下方既有路由。
+              // R81：打开改走保活单例（MusicKeepAlive）而非
+              // push ConfigPage 路由——旧路径 pop 即销毁
+              // WebView，播放中点返回就停播（用户原话）。
+              // 保活层常驻 MainShell，返回只隐藏、迷你条
+              // 回页、停止才销毁；同站重开复用不重载。
               if (site.isWebpage && site.homeUrl.trim().isNotEmpty) {
                 final raw = site.homeUrl.trim();
                 final port = AppRuntime.instance.manager.activePort;
@@ -693,12 +723,12 @@ class _HomePageState extends State<HomePage> {
                   operation: 'home-platform-sheet',
                 );
                 if (url != null) {
-                  Navigator.of(context).push(MaterialPageRoute<void>(
-                    builder: (_) => ConfigPage(
-                      initialUrl: url,
-                      title: site.fullName.isEmpty ? null : site.fullName,
-                    ),
-                  ));
+                  MusicKeepAlive.instance.open(
+                    title: site.fullName.isEmpty ? '网页' : site.fullName,
+                    url: url,
+                    siteKey: site.key,
+                    sourceId: widget.store.activeSourceId,
+                  );
                   return;
                 }
               }
@@ -1182,15 +1212,32 @@ class _PlatformSheetState extends State<_PlatformSheet> {
     );
   }
 
+  /// R81：可直达的网页站（type=7 且源下发了 homeUrl，如
+  /// Apple Music / Audio Book）：平台表里置顶到站点区最前
+  /// 并带「网页」标识，用户一眼找到（用户原话：TMDB 胶囊
+  /// 二级菜单里适配源里面的 Apple Music）。homeUrl 缺失的
+  /// type=7 无直达入口，不置顶不冒充，仍走既有路由。
+  static bool _isWebpageEntry(Site site) =>
+      site.isWebpage && site.homeUrl.trim().isNotEmpty;
+
   List<Site> get _visibleSites {
     final sites = widget.store.sites;
-    if (_nameQuery.isEmpty) return sites;
     final q = _nameQuery.toLowerCase();
-    return sites
-        .where((s) =>
-            s.name.toLowerCase().contains(q) ||
-            s.displayName.toLowerCase().contains(q))
-        .toList();
+    final filtered = q.isEmpty
+        ? sites
+        : sites
+            .where((s) =>
+                s.name.toLowerCase().contains(q) ||
+                s.displayName.toLowerCase().contains(q) ||
+                // 搜「网页」也能找到网页站（标识即入口名）。
+                (_isWebpageEntry(s) && '网页'.contains(q)))
+            .toList();
+    // R81：网页站稳定置顶（组内保持源内顺序，其余站点
+    // 相对顺序不变）；列表与九宫格共用本清单，两处一致。
+    return <Site>[
+      ...filtered.where(_isWebpageEntry),
+      ...filtered.where((s) => !_isWebpageEntry(s)),
+    ];
   }
 
   /// R72：常驻「配置中心」行是否显示：与站点同受名称筛选（搜
@@ -1431,8 +1478,43 @@ class _PlatformSheetState extends State<_PlatformSheet> {
     );
   }
 
+  /// R81：该网页站是否正是当前保活会话（同源同 siteKey）：
+  /// 平台表标识随之变「保活中」，点按回同一页不重载。
+  bool _isKeepAliveSite(Site site) {
+    final keepAlive = MusicKeepAlive.instance;
+    return keepAlive.hasSession &&
+        keepAlive.siteKey == site.key &&
+        keepAlive.sourceId == widget.store.activeSourceId;
+  }
+
+  /// R81：网页站标识小徽标（列表行/九宫格共用）：常态
+  /// 「网页」，保活中「保活中」粉底，与 JS/PY 类型角标区分。
+  Widget _webpageBadge(Site site) {
+    final active = _isKeepAliveSite(site);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: active ? AppTheme.pink : AppTheme.darkChip,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(active ? '保活中' : '网页',
+          style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.bold,
+              color: active ? Colors.white : AppTheme.pink)),
+    );
+  }
+
   /// 九宫格站点卡：深色圆角卡 + 站名（源内真实站点才有卡）。
+  /// R81：网页站卡名下加一行「网页 · 返回不中断」并随保活
+  /// 状态刷新（AnimatedBuilder 只包网页卡，普通卡不变）。
   Widget _buildGridSiteCell(Site site) {
+    if (_isWebpageEntry(site)) {
+      return AnimatedBuilder(
+        animation: MusicKeepAlive.instance,
+        builder: (_, __) => _buildGridSiteCellContent(site),
+      );
+    }
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -1452,6 +1534,49 @@ class _PlatformSheetState extends State<_PlatformSheet> {
             style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// R81：九宫格网页卡内容（站名原名 + 网页/保活中副行，
+  /// 供 AnimatedBuilder 随保活状态重建）。
+  Widget _buildGridSiteCellContent(Site site) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => widget.onSelectSite(site),
+        child: Container(
+          alignment: Alignment.centerLeft,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          decoration: BoxDecoration(
+            color: AppTheme.darkChip,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                site.fullName,
+                style: const TextStyle(
+                    fontSize: 15, fontWeight: FontWeight.bold),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              const SizedBox(height: 2),
+              Text(
+                _isKeepAliveSite(site)
+                    ? '保活中 · 点按回到页面'
+                    : '网页 · 返回不中断播放',
+                style:
+                    const TextStyle(fontSize: 11, color: AppTheme.pink),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ],
           ),
         ),
       ),
@@ -1678,7 +1803,16 @@ class _PlatformSheetState extends State<_PlatformSheet> {
 
   /// 站点行（对标帧 b021）：名含「X」分类角标（如「盘」玩偶），
   /// 右侧 PY/JS 类型角标；无激活态，不画 ✓（见本文件头注释）。
+  /// R81：网页站行置顶（见 _visibleSites），站名下加副行
+  /// 「网页入口 · 返回后继续播放」、右侧徽标改「网页/保活中」
+  /// 并随保活状态刷新；点按直达 homeUrl 保活页。普通站不变。
   Widget _buildSiteRow(Site site) {
+    if (_isWebpageEntry(site)) {
+      return AnimatedBuilder(
+        animation: MusicKeepAlive.instance,
+        builder: (_, __) => _buildWebpageSiteRow(site),
+      );
+    }
     // R77：直接显示源自带全名（旧版剥前缀再拼回，源名带
     // 空格等写法会被改样；全名原样最贴 biecuile）。
     final name = site.fullName;
@@ -1710,6 +1844,59 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                         fontWeight: FontWeight.bold,
                         color: Colors.white70)),
               ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// R81：列表网页站行（站名原名 + 副行 + 网页/保活中徽标）。
+  Widget _buildWebpageSiteRow(Site site) {
+    final active = _isKeepAliveSite(site);
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => widget.onSelectSite(site),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          child: Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: AppTheme.pink,
+                  borderRadius: BorderRadius.circular(9),
+                ),
+                child: const Icon(Icons.music_note,
+                    color: Colors.white, size: 19),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(site.fullName,
+                        style: const TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.bold),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                    const SizedBox(height: 3),
+                    Text(
+                      active
+                          ? '保活中 · 点按回到页面'
+                          : '网页入口 · 返回后继续播放',
+                      style: const TextStyle(
+                          fontSize: 13, color: Colors.grey),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              _webpageBadge(site),
             ],
           ),
         ),

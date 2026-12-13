@@ -10,6 +10,7 @@ import '../../core/logging/app_logger.dart';
 import '../../engine/runtime.dart';
 import '../../engine/source_probe.dart';
 import '../../widgets/theme.dart';
+import '../music/music_keepalive.dart';
 import 'config_page.dart';
 import 'qr_code.dart';
 
@@ -232,12 +233,37 @@ class _ConfigQrPageState extends State<ConfigQrPage> {
     return _cards.isEmpty ? null : _cards.first;
   }
 
+  /// R81：音乐/有声类卡片（Apple Music / Audio Book 等，
+  /// 卡名源下发、只按名判定）走保活单例，与平台表网页站
+  /// 同一 WebView：返回不停播、迷你条回页。配置/弹幕卡
+  /// 不是播放页，仍走 ConfigPage 路由（pop 即销毁无碍）。
+  static bool _isKeepAliveCard(_QrCard card) {
+    final name = card.name.toLowerCase();
+    return name.contains('music') ||
+        name.contains('audio') ||
+        name.contains('音乐') ||
+        name.contains('有声');
+  }
+
   void _openInApp(_QrCard card) {
     _log('[stage=config-qr-open-app] card=${card.name} addr=${card.logAddr}');
     // 通用配置走既有 ConfigPage 全流程（heal + 路径探测 +
     // 失败态）；其余卡片直达源下发的地址。
     final isGeneral = identical(card, _topCard) &&
         card.origin == 'fallback-config-page';
+    if (!isGeneral && _isKeepAliveCard(card)) {
+      // 保活层挂在 MainShell（本页路由之下），先打开保活页
+      // 再退回 shell 呈现；siteKey 无站点身份传空，同一页
+      // 按 URL 复用（平台表先开过则不重载、播放不断）。
+      MusicKeepAlive.instance.open(
+        title: card.name,
+        url: card.localUrl,
+        siteKey: '',
+        sourceId: AppRuntime.instance.store.activeSourceId,
+      );
+      Navigator.of(context).pop();
+      return;
+    }
     Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) => isGeneral
           ? const ConfigPage()

@@ -57,6 +57,19 @@ void showSourceSwitchedToast(BuildContext context, String name) {
 ///    或重复点击被忽略（调用方保持现状，SnackBar 已由本链弹出）；
 /// 3. `_swapping` 锁是本实例的（每调用方一个实例，与旧版「每页一个
 ///    _swapping」一致）；跨页并发仍由 SourceManager.isSwapping 兜底。
+///
+/// R81 非模态换源：旧版资源页全页黑幕遮罩 + 卡片/菜单全禁用、媒体页
+/// 弹层 PopScope 锁死关闭，用户原话「有圈在的时候不能进行任何操作」。
+/// 现改为共享静态队列（每页一个实例，队列必须是静态的才能跨页）：
+/// - 同时只跑一个换源（串行，绝不双开引擎；SourceManager 内部事务链
+///   仍是第二道串行保证）；
+/// - 进行中点别的源 = 进入单排队位，当前完成后自动接着切；再点第三
+///   个源覆盖排队位（被覆盖的排队请求取消、其 Future 以 false 完成）；
+/// - 再点排队中的源 = 取消排队；点正在切换的源 = 忽略并提示；
+/// - 正在跑的换源不可取消（下载/引擎事务无中止通道，不假装能取消）。
+/// 页面只读 [runningEntryId]/[queuedEntryId]/[runningStageLabel] 画
+/// 卡内转圈与阶段文案，监听 [swapStateRevision] 刷新；切 tab / 关弹层
+/// 不影响换源提交（见 [_finishSwap] 的 R81 修正）。
 class SourceSwapper {
   SourceSwapper({required this.store}) : _cache = SubscriptionScriptCache();
 
@@ -64,6 +77,47 @@ class SourceSwapper {
   final SubscriptionScriptCache _cache;
 
   bool _swapping = false;
+
+  /// R81：跨页共享的换源 UI 状态（静态，见类注释）。revision 每次
+  /// 状态变化 +1，资源页/切换弹层监听后 setState 重画卡内进度。
+  static final ValueNotifier<int> swapStateRevision = ValueNotifier<int>(0);
+  static bool _swapRunning = false;
+  static String? _runningEntryId;
+  static String? _runningEntryName;
+  static String? _runningStageLabel;
+  static _PendingSwap? _pendingSwap;
+
+  static bool get isSwapRunning => _swapRunning;
+  static String? get runningEntryId => _runningEntryId;
+  static String? get runningEntryName => _runningEntryName;
+  static String? get runningStageLabel => _runningStageLabel;
+  static String? get queuedEntryId => _pendingSwap?.entryId;
+  static String? get queuedEntryName => _pendingSwap?.entryName;
+
+  static void _bumpSwapState() => swapStateRevision.value++;
+
+  /// R81：非模态队列 stage 日志（进入/排队/取消/忽略重复点）。
+  static void _logSwapUi(String action, String detail) {
+    AppLogger.instance.info(
+      '换源非模态[stage=swap-ui-nonmodal] action=$action $detail',
+      screen: '订阅',
+      operation: 'swapUiNonmodal',
+    );
+  }
+
+  /// R81：取消排队中的换源（再点排队卡、点当前源保持现状、删除
+  /// 排队条目时调用）。只取消排队位，正在跑的换源不受影响。
+  /// 返回被取消的源名，无排队或 id 不符返回 null。
+  static String? cancelQueuedSwap(String entryId, {String reason = 'tap'}) {
+    final pending = _pendingSwap;
+    if (pending == null || pending.entryId != entryId) return null;
+    _pendingSwap = null;
+    _logSwapUi('cancel',
+        'entryId=${pending.entryId} name=${pending.entryName} reason=$reason');
+    if (!pending.completer.isCompleted) pending.completer.complete(false);
+    _bumpSwapState();
+    return pending.entryName;
+  }
 
   /// R28 重写要点（逐项对应 R28 诊断）：
   /// 1. classify 已修 query/大小写，.md5/.js 不再误落 JSON 分支；
@@ -111,6 +165,9 @@ class SourceSwapper {
     }
   }
 
+  /// R81 非模态入口：空闲直接跑；忙时按类注释的队列语义排队 /
+  /// 覆盖 / 取消 / 忽略，返回的 Future 在该请求真正跑完（或被
+  /// 取消）时以结果完成，调用方 await 它不阻塞任何 UI 操作。
   Future<bool> swap(
     BuildContext context,
     SubscriptionEntry entry,
@@ -119,8 +176,111 @@ class SourceSwapper {
     // 行为与旧版一致（冷启动恢复等无 UI 入口）。
     void Function(String)? onProgress,
   }) async {
-    // B5：换源进行中忽略重复点击，避免并发事务；真正串行由 SourceManager 保证。
-    if (_swapping || AppRuntime.instance.manager.isSwapping) return false;
+    if (_swapRunning) {
+      // 点正在切换的源：忽略（不可取消，见类注释）。
+      if (entry.id == _runningEntryId) {
+        _logSwapUi('ignore-running',
+            'entryId=${entry.id} name=${entry.name}');
+        if (context.mounted) {
+          showAppToast(context, '正在切换到「${entry.name}」，请稍候');
+        }
+        return false;
+      }
+      // 再点排队中的源：取消排队。
+      if (entry.id == _pendingSwap?.entryId) {
+        cancelQueuedSwap(entry.id);
+        if (context.mounted) {
+          showAppToast(context, '已取消排队切换到「${entry.name}」');
+        }
+        return false;
+      }
+      // 点别的源：进单排队位，覆盖此前排队的请求（后点覆盖）。
+      final replaced = _pendingSwap;
+      if (replaced != null) {
+        _logSwapUi('cancel',
+            'entryId=${replaced.entryId} name=${replaced.entryName} '
+            'reason=replaced-by entryId=${entry.id} name=${entry.name}');
+        if (!replaced.completer.isCompleted) {
+          replaced.completer.complete(false);
+        }
+      }
+      final completer = Completer<bool>();
+      _pendingSwap = _PendingSwap(
+        entryId: entry.id,
+        entryName: entry.name,
+        completer: completer,
+        run: () async {
+          try {
+            final ok = await swap(context, entry, subscriptions,
+                onProgress: onProgress);
+            if (!completer.isCompleted) completer.complete(ok);
+          } catch (_) {
+            if (!completer.isCompleted) completer.complete(false);
+          }
+        },
+      );
+      _logSwapUi('queue',
+          'entryId=${entry.id} name=${entry.name} '
+          'runningEntryId=$_runningEntryId runningName=$_runningEntryName');
+      _bumpSwapState();
+      if (context.mounted) {
+        showAppToast(context,
+            '正在切换到「$_runningEntryName」，完成后自动切换到「${entry.name}」');
+      }
+      return completer.future;
+    }
+    return _runSwapNow(context, entry, subscriptions,
+        onProgress: onProgress);
+  }
+
+  /// R81：占用串行槽位跑一次换源本体，跑完同步接力排队位
+  /// （接力在 finally 内同步启动，槽位不出现空窗，不会双开）。
+  Future<bool> _runSwapNow(
+    BuildContext context,
+    SubscriptionEntry entry,
+    SubscriptionManager subscriptions, {
+    void Function(String)? onProgress,
+  }) async {
+    _swapRunning = true;
+    _runningEntryId = entry.id;
+    _runningEntryName = entry.name;
+    _runningStageLabel = '切换中…';
+    _logSwapUi('enter', 'entryId=${entry.id} name=${entry.name}');
+    _bumpSwapState();
+    try {
+      return await _swapBody(context, entry, subscriptions,
+          onProgress: (label) {
+        if (_runningStageLabel != label) {
+          _runningStageLabel = label;
+          _bumpSwapState();
+        }
+        onProgress?.call(label);
+      });
+    } finally {
+      _swapRunning = false;
+      _runningEntryId = null;
+      _runningEntryName = null;
+      _runningStageLabel = null;
+      final pending = _pendingSwap;
+      _pendingSwap = null;
+      _bumpSwapState();
+      if (pending != null) {
+        _logSwapUi('dequeue',
+            'entryId=${pending.entryId} name=${pending.entryName}');
+        unawaited(pending.run());
+      }
+    }
+  }
+
+  Future<bool> _swapBody(
+    BuildContext context,
+    SubscriptionEntry entry,
+    SubscriptionManager subscriptions, {
+    void Function(String)? onProgress,
+  }) async {
+    // R81：串行由 swap() 的静态队列保证；SourceManager.isSwapping
+    // 单独为真只可能是宿主自愈重载，下载阶段可与之并行、引擎事务
+    // 仍由 manager 内部链串行，不再整单丢弃用户点选。
     _swapping = true;
     var stage = 'classify';
     final totalSw = Stopwatch()..start();
@@ -236,10 +396,14 @@ class SourceSwapper {
           setStage: setStage,
           onProgress: onProgress);
     } catch (e) {
-      if (!context.mounted) return false;
+      // R81：非模态下用户可能已切 tab / 关弹层，失败日志照记、
+      // 只跳过 toast（旧版 context 失活直接 return，连日志都吞）。
       AppLogger.instance.error('换源失败[stage=$stage]: $e',
           screen: '订阅', operation: 'swap');
-      showAppToast(context, '换源失败[$stage]，已保持当前源：$e', isError: true);
+      if (context.mounted) {
+        showAppToast(context, '换源失败[$stage]，已保持当前源：$e',
+            isError: true);
+      }
       return false;
     } finally {
       _swapping = false;
@@ -748,9 +912,12 @@ class SourceSwapper {
     // 修 smdl 缺 config 崩溃（用户 R36/R37 修复，供应侧）。
     final result = await manager.swap(entry.id, bytes,
         configBytes: configBytes, onProgress: onProgress);
-    // R55：context 为空 = 无 UI 冷启动恢复，成功照常提交标记；
-    // 手动换源页面中途关闭的旧语义（返回 false）保持不变。
-    if (context != null && !context.mounted) return false;
+    // R81：引擎已切到新源就必须提交标记，context 是否还活着只
+    // 决定弹不弹 toast。旧版此处 context 失活（关弹层/切 tab，
+    // 资源页切 tab 即重建、context 必失活）直接 return false：
+    // 引擎已换、active 标记没跟上，正是弹层 PopScope 锁关闭与
+    // 资源页全页遮罩存在的根源。PY/直播/HTML/子集分支早已是
+    // 「先提交、toast 看 mounted」，本分支对齐。
     if (result.ok) {
       subscriptions.setActive(entry.id);
       AppRuntime.instance.store.setActiveSource(entry.id);
@@ -790,7 +957,10 @@ class SourceSwapper {
       // R41：成功提示改成 biecuile 黑药丸（见 showSourceSwitchedToast）；
       // 缓存命中只留日志（_tryCachedSwap 的 stage=cache-hit 日志不动）。
       // R55：无 UI 恢复（context 为空）不弹提示，只留日志。
-      if (context != null) showSourceSwitchedToast(context, entry.name);
+      // R81：await 构成替换期间页面可能已关，toast 前再查 mounted。
+      if (context != null && context.mounted) {
+        showSourceSwitchedToast(context, entry.name);
+      }
       return true;
     } else {
       AppLogger.instance.error(
@@ -806,7 +976,7 @@ class SourceSwapper {
       final snackText = result.error.startsWith(verifyPrefix)
           ? '换源失败[verify]：${result.error.substring(verifyPrefix.length)}'
           : '换源失败，已保持当前源：${result.error}';
-      if (context != null) {
+      if (context != null && context.mounted) {
         showAppToast(context, snackText, isError: true);
       }
       return false;
@@ -1725,7 +1895,12 @@ class SourceSwapper {
     required SubscriptionManager subscriptions,
     bool Function()? shouldAbort,
   }) async {
-    if (_swapping || AppRuntime.instance.manager.isSwapping) {
+    // R81：用户换源在跑或已排队时恢复直接让路（不进队列覆盖
+    // 用户选择）；manager.isSwapping 为宿主自愈时同样让路。
+    if (_swapping ||
+        _swapRunning ||
+        _pendingSwap != null ||
+        AppRuntime.instance.manager.isSwapping) {
       throw '已有换源进行中，跳过冷启动恢复[stage=restore-abort]';
     }
     if (shouldAbort != null && shouldAbort()) {
@@ -1821,6 +1996,24 @@ class SourceSwapper {
     final pool = MatchCollector().buildSearchPool(sites);
     subscriptions.recordSiteCounts(entryId, sites.length, pool.length);
   }
+}
+
+/// R81：排队中的一次换源请求（单排队位，后点覆盖，见
+/// [SourceSwapper] 类注释）。[run] 在当前换源完成后被接力调用，
+/// 内部重新走 [SourceSwapper.swap] 占用串行槽位；被取消/覆盖时
+/// [run] 永不调用、[completer] 直接以 false 完成。
+class _PendingSwap {
+  const _PendingSwap({
+    required this.entryId,
+    required this.entryName,
+    required this.completer,
+    required this.run,
+  });
+
+  final String entryId;
+  final String entryName;
+  final Completer<bool> completer;
+  final Future<void> Function() run;
 }
 
 /// .md5 文件一次取回的结果（R38 O2 并行取用）。

@@ -55,19 +55,19 @@ class SourcesPage extends StatefulWidget {
 class _SourcesPageState extends State<SourcesPage> {
   SubscriptionManager? _subscriptions;
   late final SourceSwapper _swapper;
-  bool _swapping = false;
 
   /// R49：本地导入进行中锁（选择器打开到注册完成）。防连点
   /// 叠弹选择器/原生 busy 报错；重复点只记日志不静默吞。
   bool _importing = false;
 
-  /// R31：正在换源的目标条目 id（卡片上转圈用）；_swapping 仍是
-  /// 全局锁，语义与 R30 一致。
-  String? _swappingId;
-
-  /// R79：换源阶段文案（读取缓存/启动引擎/拉取站点…），
-  /// 显示在正在换源卡片的副文案位置，转圈不再干等。
-  String? _swapStage;
+  /// R81 非模态换源：本页不再持有换源锁/遮罩状态，正在切换与
+  /// 排队中的条目、阶段文案全部读 [SourceSwapper] 的跨页静态
+  /// 状态（切 tab 本页即重建，本地状态必然丢失；静态状态保证
+  /// 切回来卡内转圈/阶段文案/排队标记仍在）。换源中页面照常
+  /// 滚动、点其它卡（排队/覆盖/取消，见 SourceSwapper 类注释）、
+  /// 开菜单、切 tab。
+  String? get _swappingId => SourceSwapper.runningEntryId;
+  String? get _queuedId => SourceSwapper.queuedEntryId;
 
   /// R31 呈现状态：类型筛选（null=全部）、名称搜索、排序方式、
   /// 站点总览展开、正在测速的条目集合、打开页自动测速只跑一次。
@@ -104,8 +104,8 @@ class _SourcesPageState extends State<SourcesPage> {
 
   /// R43：可拖条件——默认顺序 + 全部类型 + 无名称搜索时可见顺序
   /// 与 entries 顺序完全一致，落位映射无歧义；其余状态长按只提示
-  /// 不进拖动（见 [_buildGridCell]）。换源锁定（_swapping）另行
-  /// 禁止，连提示都不弹（全页遮罩本就盖住卡片）。
+  /// 不进拖动（见 [_buildGridCell]）。R81：换源中照常可拖排序
+  /// （条目按 id 标记 active，顺序变化不影响进行中的换源）。
   bool get _reorderEnabled =>
       _sort == _SourceSort.original && _typeFilter == null && _nameQuery.isEmpty;
 
@@ -120,6 +120,8 @@ class _SourcesPageState extends State<SourcesPage> {
     _store = widget.store ?? AppRuntime.instance.store;
     _swapper = SourceSwapper(store: _store);
     _store?.addListener(_onStoreChanged);
+    // R81：换源状态（进入/阶段/排队/取消/完成）变化时重画卡内进度。
+    SourceSwapper.swapStateRevision.addListener(_onSwapStateChanged);
     SharedPreferences.getInstance().then((prefs) {
       if (!mounted) return;
       setState(() => _subscriptions = SubscriptionManager(prefs));
@@ -132,8 +134,13 @@ class _SourcesPageState extends State<SourcesPage> {
   @override
   void dispose() {
     _store?.removeListener(_onStoreChanged);
+    SourceSwapper.swapStateRevision.removeListener(_onSwapStateChanged);
     _searchController.dispose();
     super.dispose();
+  }
+
+  void _onSwapStateChanged() {
+    if (mounted) setState(() {});
   }
 
   /// 换源成功 → sourceChanged → Store.setSites/notifyListeners → 总览刷新。
@@ -172,55 +179,55 @@ class _SourcesPageState extends State<SourcesPage> {
     }
   }
 
-  /// R31：卡片/菜单的换源入口包装——负责本页的换源锁（_swapping，
-  /// 全页转圈遮罩与卡片禁用都看它）与「正在换源的卡片」转圈展示；
-  /// 换源本体是 [SourceSwapper.swap]（含它自己的 _swapping 锁，
-  /// 跨页并发由 SourceManager.isSwapping 兜底）。
-  /// R35修正：旧版 _swapTo 内部置 _swapping，抽链后改由本包装负责，
-  /// 否则本页的锁与遮罩永远置不上。
+  /// R31：卡片/菜单的换源入口包装，换源本体是 [SourceSwapper.swap]。
+  /// R81 非模态：本包装不再置任何页面锁——换源中点别的卡走
+  /// SourceSwapper 的队列语义（排队/后点覆盖/再点排队卡取消/
+  /// 点正在切换卡忽略），页面滚动、菜单、切 tab 全部照常；
+  /// 卡内转圈与阶段文案读 SourceSwapper 静态状态。
   /// R63：[force] = 编辑当前源地址后强制按新地址重新激活
   /// （跳过下方「点当前源不做事」）；[switchToMedia] 编辑
   /// 场景传 false，保存后停留在资源页看结果。返回是否换源
-  /// 成功，编辑失败回滚靠它。
+  /// 成功（排队的请求等它真正跑完，取消则为 false），编辑
+  /// 失败回滚靠它。
   Future<bool> _startSwap(SubscriptionEntry entry,
       {bool force = false, bool switchToMedia = true}) async {
-    if (_swapping) return false;
     // R41：点当前源卡片不做事（与卡片「当前使用」标记同一真相源
     // Store.activeSourceId；旧版会重跑一次完整换源，白白转圈下载）。
     // R57 例外：当前源是 HTML 时点卡 = 回媒体页看网页整页，
     // 不是无反应。
+    // R81 例外：有排队请求时点当前源 = 保持当前源，取消排队
+    //（正在跑的那次不可取消，跑完仍会切过去，toast 明说）。
     final storeActiveId = _store?.activeSourceId ?? '';
     if (!force && storeActiveId.isNotEmpty && entry.id == storeActiveId) {
       // HTML 条目须已登记整页态才算「正在看网页」；同址升级
       // 为 HTML 的当前源尚未登记，落到下方换源链登记，
       // 否则点卡只切 tab 却看不到网页。
       if (!entry.isHtml || _store?.activeHtmlEntry?.id == entry.id) {
+        final queuedId = _queuedId;
+        if (queuedId != null) {
+          final cancelled =
+              SourceSwapper.cancelQueuedSwap(queuedId, reason: 'keep-current');
+          if (cancelled != null && mounted) {
+            showAppToast(context, '已取消排队切换到「$cancelled」');
+          }
+        } else if (SourceSwapper.isSwapRunning && mounted) {
+          // 正在跑的换源不可取消，明说而不是无反应。
+          showAppToast(context,
+              '正在切换到「${SourceSwapper.runningEntryName}」，完成后生效');
+        }
         if (entry.isHtml) _store?.setSelectedTab('media');
         return true;
       }
     }
-    setState(() {
-      _swapping = true;
-      _swappingId = entry.id;
-      _swapStage = '切换中…';
-    });
-    try {
-      final ok = await _swapTo(entry);
-      // R57：HTML 换源成功直接切到媒体页整页显示网页
-      // （普通源保持停留在资源页的既有行为）。
-      if (ok && entry.isHtml && switchToMedia) {
-        _store?.setSelectedTab('media');
-      }
-      return ok;
-    } finally {
-      if (mounted) {
-        setState(() {
-          _swapping = false;
-          _swappingId = null;
-          _swapStage = null;
-        });
-      }
+    final ok = await _swapTo(entry);
+    // R57：HTML 换源成功直接切到媒体页整页显示网页
+    // （普通源保持停留在资源页的既有行为）。
+    // R81：排队期间用户可能已切走，本页不在前台就不强行拽回
+    // 媒体页（换源标记已由链内提交，回来点卡即可看网页）。
+    if (ok && entry.isHtml && switchToMedia && mounted) {
+      _store?.setSelectedTab('media');
     }
+    return ok;
   }
 
   /// R31：打开页面自动测速只跑一次（条目加载完成后触发）。
@@ -707,7 +714,8 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 回调完全一致；唯一变化是触发器从 48px IconButton 换成
   /// 28px 的 GestureDetector，卡片第 1 行才降得下来）。
   Future<void> _showCardMenu(SubscriptionEntry entry) async {
-    if (_swapping) return;
+    // R81：换源中菜单照常打开（测速/重命名/复制/删除其它源都
+    // 不受影响）；正在切换条目的删除/编辑在各自入口定向拦截。
     final pos = _menuTapPosition ?? Offset.zero;
     final value = await showMenu<String>(
       context: context,
@@ -780,6 +788,14 @@ class _SourcesPageState extends State<SourcesPage> {
 
   /// R31：删除确认（替代旧版侧滑直接删除，防误删）。
   void _confirmDelete(SubscriptionEntry entry) {
+    // R81：正在切换的条目不可删（链内提交会 setActive 到已删
+    // id）；排队中的条目删除时先取消排队。只拦这一张卡，
+    // 不挡页面其它操作。
+    if (_swappingId == entry.id) {
+      showAppToast(context, '「${entry.name}」正在切换中，完成后再删除',
+          isError: true);
+      return;
+    }
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -804,6 +820,8 @@ class _SourcesPageState extends State<SourcesPage> {
             onPressed: () {
               final wasActiveHtml =
                   entry.isHtml && entry.id == _store?.activeSourceId;
+              // R81：排队中的条目被删，先取消其排队请求。
+              SourceSwapper.cancelQueuedSwap(entry.id, reason: 'deleted');
               _subscriptions?.deleteEntry(entry.id);
               // R47：本地源连带删主副本目录，不留孤儿文件。
               unawaited(LocalSourceStore.deleteEntryFiles(entry));
@@ -838,19 +856,17 @@ class _SourcesPageState extends State<SourcesPage> {
     );
   }
 
-  /// Y05 换源入口：本页只保留「正在换源的卡片」转圈包装（见 [_startSwap]），
-  /// 换源全链（下载 md5→校验→部署→SourceManager.swap，含 stage 标签
-  /// 与最小回滚）已抽到 [SourceSwapper]（lib/ui/subscribe/source_swapper.dart，
-  /// R35修正）：首页「切换资源」弹层与本页共用同一条链，行为与 R30
-  /// 完全一致；这里只做转发，不再各自复制一份。
+  /// Y05 换源入口：换源全链（下载 md5→校验→部署→SourceManager.swap，
+  /// 含 stage 标签与最小回滚）已抽到 [SourceSwapper]
+  ///（lib/ui/subscribe/source_swapper.dart，R35修正）：首页「切换
+  /// 资源」弹层与本页共用同一条链；这里只做转发，不再各自复制
+  /// 一份。R81：阶段文案由 SourceSwapper 静态状态统一发布
+  ///（runningStageLabel + swapStateRevision），本页不再传
+  /// onProgress 存本地状态。
   Future<bool> _swapTo(SubscriptionEntry entry) async {
     final subs = _subscriptions;
     if (subs == null) return false;
-    return _swapper.swap(context, entry, subs, onProgress: (label) {
-      if (mounted && _swapStage != label) {
-        setState(() => _swapStage = label);
-      }
-    });
+    return _swapper.swap(context, entry, subs);
   }
 
   void _rename(SubscriptionEntry entry) {
@@ -959,6 +975,23 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 旧名称/旧地址并重新激活旧源，不留半新半旧状态。
   /// 日志只记 host，不记完整地址（可能带签名参数）。
   void _edit(SubscriptionEntry entry) {
+    // R81：正在切换的条目不可编辑（地址改动会与进行中的下载/
+    // 提交打架，编辑回滚语义也会被排队结果污染）；排队中的
+    // 条目可编辑，排队请求跑时读的是条目最新地址。
+    if (_swappingId == entry.id) {
+      showAppToast(context, '「${entry.name}」正在切换中，完成后再编辑',
+          isError: true);
+      return;
+    }
+    // R81：编辑当前源地址会强制重新激活并带失败回滚；已有换源
+    // 在跑/排队时该请求只能排队且可能被后点覆盖取消，取消被
+    // 误读为激活失败会触发回滚与用户新选择打架——定向拦截，
+    // 等换源结束再编辑当前源（编辑其它源不受影响）。
+    if (entry.id == _store?.activeSourceId &&
+        (SourceSwapper.isSwapRunning || _queuedId != null)) {
+      showAppToast(context, '换源进行中，完成后再编辑当前源', isError: true);
+      return;
+    }
     final nameController = TextEditingController(text: entry.name);
     final addressController = TextEditingController(text: entry.address);
     final kindLabel =
@@ -1102,33 +1135,28 @@ class _SourcesPageState extends State<SourcesPage> {
   Widget build(BuildContext context) {
     final subs = _subscriptions;
     return Scaffold(
+      // R81 非模态：删除旧版换源全页黑幕遮罩（black45 Container
+      // 盖满 Stack、居中转圈、吞掉全部手势——用户「有圈在的
+      // 时候不能进行任何操作」的根因）。进度只留在目标卡内
+      // （转圈 + 阶段文案），页面滚动/点按/切 tab 全程可用。
       body: subs == null
           ? const Center(child: CircularProgressIndicator())
-          : Stack(
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _buildHeader(),
-                    if (_searchOpen) _buildSearchField(),
-                    _buildCapsules(subs),
-                    Expanded(
-                      child: ListView(
-                        padding: const EdgeInsets.only(bottom: 16),
-                        children: [
-                          _buildOverviewStrip(subs),
-                          const SizedBox(height: 8),
-                          ..._buildGridSection(subs),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-                if (_swapping)
-                  Container(
-                    color: Colors.black45,
-                    child: const Center(child: CircularProgressIndicator()),
+                _buildHeader(),
+                if (_searchOpen) _buildSearchField(),
+                _buildCapsules(subs),
+                Expanded(
+                  child: ListView(
+                    padding: const EdgeInsets.only(bottom: 16),
+                    children: [
+                      _buildOverviewStrip(subs),
+                      const SizedBox(height: 8),
+                      ..._buildGridSection(subs),
+                    ],
                   ),
+                ),
               ],
             ),
     );
@@ -1564,8 +1592,8 @@ class _SourcesPageState extends State<SourcesPage> {
     ];
   }
 
-  /// R43：网格单格。换源锁定期原样渲染卡片（点按已禁用、不弹
-  /// 提示）；筛选/搜索/非默认排序时长按只弹提示不进拖动；可拖时
+  /// R43：网格单格。筛选/搜索/非默认排序时长按只弹提示不进拖动；
+  /// R81：换源中照常渲染可拖卡（点按走队列语义）；可拖时
   /// 用 LongPressDraggable 包卡：长按 400ms 浮起（同尺寸 + 阴影 +
   /// 放大 1.04，跟随手指），原格留 25% 透明度的影子卡占位并随
   /// 预览顺序移动。点按切源与「…」菜单都在卡内，长按获胜后点按
@@ -1575,7 +1603,6 @@ class _SourcesPageState extends State<SourcesPage> {
   /// 列表跨屏拖动需先滚到目标附近再长按），不假装支持。
   Widget _buildGridCell(
       SubscriptionEntry entry, SubscriptionManager subs, double cardWidth) {
-    if (_swapping) return _buildCard(entry, subs);
     if (!_reorderEnabled) {
       return _buildCard(
         entry,
@@ -1743,9 +1770,9 @@ class _SourcesPageState extends State<SourcesPage> {
   /// R31 源卡片（对齐 biecuile f026）：深色圆角卡——类型小图标 +
   /// 粗体源名 + 「…」菜单 / 类型·host 副文案（激活时蓝色「当前
   /// 使用」）/ 彩色延迟 + 日期 / 站点数 + 可搜索数。激活卡整卡
-  /// 蓝色描边。点卡 = 换源（沿用 R30 的 _swapTo 全链，激活卡点
-  /// 击走 SourceManager 的 no-op 重同步，语义与 R30 一致）；
-  /// 换源中目标卡转圈且全页锁定（R30 的 _swapping 语义不变）。
+  /// 蓝色描边。点卡 = 换源（沿用 R30 的 _swapTo 全链）；
+  /// R81 非模态：换源中目标卡内转圈 + 阶段文案、排队卡显示
+  /// 「排队中 · 点按取消」，其余卡/菜单/滚动/切 tab 全部照常。
   ///
   /// R33 紧凑验算（mainAxisExtent 116）：内边距上下 8+8=16；
   /// 第 1 行 34（类型图标 34 / 标题 14px ≈ 17 / 紧凑菜单 28，
@@ -1774,6 +1801,7 @@ class _SourcesPageState extends State<SourcesPage> {
     // R57：卡片类型走 effectiveKind（显式 kind 优先）。
     final kind = entry.effectiveKind;
     final swappingThis = _swappingId == entry.id;
+    final queuedThis = _queuedId == entry.id;
     // 站点计数：激活且与 Store 当前源一致时显示实时值，否则显示
     // 上次换源成功记下的值，未激活过显示「-」。
     int? siteCount = entry.lastSiteCount;
@@ -1790,7 +1818,8 @@ class _SourcesPageState extends State<SourcesPage> {
       borderRadius: BorderRadius.circular(14),
       child: InkWell(
         borderRadius: BorderRadius.circular(14),
-        onTap: (_swapping || !interactive) ? null : () => _startSwap(entry),
+        // R81：换源中点卡走队列语义（排队/覆盖/取消/忽略），不再禁用。
+        onTap: !interactive ? null : () => _startSwap(entry),
         onLongPress: interactive ? onLongPress : null,
         child: Container(
           decoration: BoxDecoration(
@@ -1826,6 +1855,12 @@ class _SourcesPageState extends State<SourcesPage> {
                         child: CircularProgressIndicator(strokeWidth: 2),
                       ),
                     )
+                  else if (queuedThis)
+                    // R81：排队标记（时钟图标，点卡取消排队）。
+                    const Padding(
+                      padding: EdgeInsets.all(5),
+                      child: Icon(Icons.schedule, size: 18, color: AppTheme.pink),
+                    )
                   else
                     // R32：PopupMenuButton 内含 48px IconButton，会把第 1 行
                     // 顶到 48px 高；改用 28px 的 GestureDetector 触发器 +
@@ -1835,7 +1870,7 @@ class _SourcesPageState extends State<SourcesPage> {
                       onTapDown: interactive
                           ? (d) => _menuTapPosition = d.globalPosition
                           : null,
-                      onTap: (_swapping || !interactive)
+                      onTap: !interactive
                           ? null
                           : () => _showCardMenu(entry),
                       child: const Padding(
@@ -1848,12 +1883,17 @@ class _SourcesPageState extends State<SourcesPage> {
               const SizedBox(height: 2),
               Text(
                 // R79：换源中副文案换阶段文案（卡片高度不变）。
+                // R81：排队中副文案明示可点按取消。
                 swappingThis
-                    ? (_swapStage ?? '切换中…')
-                    : (active ? '当前使用' : _subLine(entry, kind)),
+                    ? (SourceSwapper.runningStageLabel ?? '切换中…')
+                    : queuedThis
+                        ? '排队中 · 点按取消'
+                        : (active ? '当前使用' : _subLine(entry, kind)),
                 style: TextStyle(
                   fontSize: 11,
-                  color: active ? Colors.blue : Colors.grey,
+                  color: queuedThis
+                      ? AppTheme.pink
+                      : (active ? Colors.blue : Colors.grey),
                 ),
                 // R33：真机截图副文案折两行（如「TVBox · 潇洒」），
                 // 源名仍保持单行省略。

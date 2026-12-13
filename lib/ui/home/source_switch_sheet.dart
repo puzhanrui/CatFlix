@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../core/app_toast.dart';
 import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
 import '../../widgets/glass_surface.dart';
@@ -77,15 +78,15 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
   bool _searchOpen = false;
   final TextEditingController _searchController = TextEditingController();
 
-  /// 换源进行中：行内转圈 + 其它行禁用 + 弹层不可拖走关闭
-  ///（换源成功后标记 active 依赖调用方 context 仍在；中途关弹层
-  /// 会丢标记——与「资源」页中途切走同一语义，这里直接拦住）。
-  bool _swapping = false;
-  String? _swappingId;
-
-  /// R79：换源阶段文案，显示在正在换源行的副文案位置
-  /// （与资源页卡片同一链 onProgress，文案一致）。
-  String? _swapStage;
+  /// R81 非模态换源：本弹层不再持有换源锁——旧版行内转圈 +
+  /// 其它行全禁用 + PopScope 锁死关闭（根源是链内提交依赖
+  /// context 存活，已在 SourceSwapper._finishSwap 修正）。
+  /// 现在换源中可滚动、可点其它行（排队/后点覆盖/再点排队行
+  /// 取消，见 SourceSwapper 类注释）、可拖走/X 关闭弹层，
+  /// 换源在后台继续并照常提交；重开弹层仍能看到进行中/排队
+  /// 行（状态读 SourceSwapper 跨页静态状态，含资源页发起的）。
+  String? get _swappingId => SourceSwapper.runningEntryId;
+  String? get _queuedId => SourceSwapper.queuedEntryId;
 
   @override
   void initState() {
@@ -94,6 +95,8 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
     // R41：同时监听 Store——当前源以 Store.activeSourceId 为准，换源
     // 成功后 Store 通知到本弹层时勾选立即跟上，不依赖本页 manager 实例。
     widget.store.addListener(_onStoreChanged);
+    // R81：换源状态变化（进入/阶段/排队/取消/完成）重画行内进度。
+    SourceSwapper.swapStateRevision.addListener(_onSwapStateChanged);
     SharedPreferences.getInstance().then((prefs) {
       if (!mounted) return;
       final manager = SubscriptionManager(prefs);
@@ -105,9 +108,14 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
   @override
   void dispose() {
     widget.store.removeListener(_onStoreChanged);
+    SourceSwapper.swapStateRevision.removeListener(_onSwapStateChanged);
     _subscriptions?.removeListener(_onSubscriptionsChanged);
     _searchController.dispose();
     super.dispose();
+  }
+
+  void _onSwapStateChanged() {
+    if (mounted) setState(() {});
   }
 
   void _onStoreChanged() {
@@ -133,40 +141,40 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
       entry.id == subs.activeId && !_isRuntimeActive(entry);
 
   /// 点行换源：与「资源」Tab 的卡片点按同一条链（见 [SourceSwapper]）。
-  /// 成功关弹层（首页胶囊随 Store 通知刷新为新源名）；失败留在弹层
-  /// 内，[stage] 报错已由换源链弹出。运行时已激活的行不做任何
-  /// 事；持久化 active 但未激活的行走全链重新激活（R55）。
+  /// 成功且弹层还在时关弹层（首页胶囊随 Store 通知刷新为新源名）；
+  /// 失败留在弹层内，[stage] 报错已由换源链弹出。运行时已激活的
+  /// 行不做任何事；持久化 active 但未激活的行走全链重新激活（R55）。
+  /// R81 非模态：换源中点其它行走队列语义（排队/覆盖/取消/忽略），
+  /// 中途关弹层换源照常在后台完成并提交，不再锁关闭。
   Future<void> _startSwap(SubscriptionEntry entry) async {
     final subs = _subscriptions;
-    if (subs == null || _swapping) return;
+    if (subs == null) return;
     // R57：当前源已是该 HTML 网页时点行 = 关弹层回媒体页
     // 看网页（本弹层也从 HTML 工具条打开）；普通当前源行
-    // 仍不做事。
+    // 仍不做事。R81：有排队请求时点当前源 = 取消排队保持现状
+    //（与 sources_page 同口径）。
     if (_isRuntimeActive(entry)) {
       // 同址升级为 HTML 的当前源尚未登记整页态时不早退，
       // 落到换源链登记（与 sources_page 同口径）。
       if (!entry.isHtml || widget.store.activeHtmlEntry?.id == entry.id) {
+        final queuedId = _queuedId;
+        if (queuedId != null) {
+          final cancelled =
+              SourceSwapper.cancelQueuedSwap(queuedId, reason: 'keep-current');
+          if (cancelled != null && mounted) {
+            showAppToast(context, '已取消排队切换到「$cancelled」');
+          }
+        } else if (SourceSwapper.isSwapRunning && mounted) {
+          // 正在跑的换源不可取消，明说而不是无反应。
+          showAppToast(context,
+              '正在切换到「${SourceSwapper.runningEntryName}」，完成后生效');
+        }
         if (entry.isHtml) Navigator.pop(context);
         return;
       }
     }
-    setState(() {
-      _swapping = true;
-      _swappingId = entry.id;
-      _swapStage = '切换中…';
-    });
-    final ok = await _swapper.swap(context, entry, subs,
-        onProgress: (label) {
-      if (mounted && _swapStage != label) {
-        setState(() => _swapStage = label);
-      }
-    });
+    final ok = await _swapper.swap(context, entry, subs);
     if (!mounted) return;
-    setState(() {
-      _swapping = false;
-      _swappingId = null;
-      _swapStage = null;
-    });
     if (ok) {
       // R57：切到 HTML 后确保落在媒体页整页显示网页。
       if (entry.isHtml) widget.store.setSelectedTab('media');
@@ -193,41 +201,40 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
   @override
   Widget build(BuildContext context) {
     final subs = _subscriptions;
-    return PopScope(
-      canPop: !_swapping,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // 拖拽把手（对标截图弹层顶部）。
-          Center(
-            child: Container(
-              margin: const EdgeInsets.only(top: 10, bottom: 6),
-              width: 40,
-              height: 4,
-              decoration: BoxDecoration(
-                color: Colors.white.withOpacity(0.3),
-                borderRadius: BorderRadius.circular(2),
-              ),
+    // R81：删除 PopScope(canPop: !_swapping) 锁关闭——换源中
+    // 可拖走/X/点遮罩关闭弹层，换源后台继续并照常提交。
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 拖拽把手（对标截图弹层顶部）。
+        Center(
+          child: Container(
+            margin: const EdgeInsets.only(top: 10, bottom: 6),
+            width: 40,
+            height: 4,
+            decoration: BoxDecoration(
+              color: Colors.white.withOpacity(0.3),
+              borderRadius: BorderRadius.circular(2),
             ),
           ),
-          _buildHeader(),
-          if (widget.hint != null && widget.hint!.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 4),
-              child: Text(
-                widget.hint!,
-                style: const TextStyle(color: Colors.white70, fontSize: 13),
-              ),
+        ),
+        _buildHeader(),
+        if (widget.hint != null && widget.hint!.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 4),
+            child: Text(
+              widget.hint!,
+              style: const TextStyle(color: Colors.white70, fontSize: 13),
             ),
-          if (_searchOpen) _buildSearchField(),
-          if (subs != null) _buildCapsules(subs),
-          Expanded(
-            child: subs == null
-                ? const Center(child: CircularProgressIndicator())
-                : _buildList(subs),
           ),
-        ],
-      ),
+        if (_searchOpen) _buildSearchField(),
+        if (subs != null) _buildCapsules(subs),
+        Expanded(
+          child: subs == null
+              ? const Center(child: CircularProgressIndicator())
+              : _buildList(subs),
+        ),
+      ],
     );
   }
 
@@ -453,18 +460,25 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
   }
 
   /// 源行（对标截图）：圆角胶片图标 + 源名 + 类型副文案 + 当前源
-  /// 右侧粉色 ✓；换源中的行显示粉色转圈、其它行禁用。
-  /// R55：运行时已激活才显示 ✓ 并禁用；持久化 active 但未
-  /// 激活的行副文案明示「未激活 · 点按重新激活」且可点。
+  /// 右侧粉色 ✓；换源中的行显示粉色转圈 + 阶段文案，排队行显示
+  /// 时钟 + 「排队中 · 点按取消」。
+  /// R55：运行时已激活才显示 ✓；持久化 active 但未激活的行
+  /// 副文案明示「未激活 · 点按重新激活」且可点。
+  /// R81 非模态：换源中所有行可点（排队/覆盖/取消/忽略走队列
+  /// 语义）；当前源行仅在有换源进行/排队时可点（取消排队或
+  /// 明示不可取消），空闲时仍禁用；当前 HTML 行照常可点回网页。
   Widget _buildRow(SubscriptionEntry entry, SubscriptionManager subs) {
     final active = _isRuntimeActive(entry);
     final notActivated = _isPersistedNotActive(entry, subs);
     final swappingThis = _swappingId == entry.id;
+    final queuedThis = _queuedId == entry.id;
     return Material(
       color: Colors.transparent,
       child: InkWell(
-        // R57：当前 HTML 行可点（关弹层回网页）；其余当前源行禁用。
-        onTap: (_swapping || (active && !entry.isHtml))
+        onTap: (active &&
+                !entry.isHtml &&
+                !SourceSwapper.isSwapRunning &&
+                _queuedId == null)
             ? null
             : () => _startSwap(entry),
         child: Padding(
@@ -502,14 +516,17 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
                     const SizedBox(height: 3),
                     Text(
                       // R79：换源中副文案换阶段文案（行高不变）。
+                      // R81：排队中副文案明示可点按取消。
                       swappingThis
-                          ? (_swapStage ?? '切换中…')
-                          : (notActivated
-                              ? '未激活 · 点按重新激活'
-                              : _subLine(entry)),
+                          ? (SourceSwapper.runningStageLabel ?? '切换中…')
+                          : queuedThis
+                              ? '排队中 · 点按取消'
+                              : (notActivated
+                                  ? '未激活 · 点按重新激活'
+                                  : _subLine(entry)),
                       style: TextStyle(
                           fontSize: 13,
-                          color: (swappingThis || notActivated)
+                          color: (swappingThis || queuedThis || notActivated)
                               ? AppTheme.pink
                               : Colors.grey),
                       maxLines: 1,
@@ -528,6 +545,8 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
                         AlwaysStoppedAnimation<Color>(AppTheme.pink),
                   ),
                 )
+              else if (queuedThis)
+                const Icon(Icons.schedule, size: 20, color: AppTheme.pink)
               else if (active)
                 const Icon(Icons.check, size: 24, color: AppTheme.pink)
               else if (notActivated)
