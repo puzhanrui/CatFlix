@@ -308,7 +308,9 @@ class _LoadingOverlay extends StatelessWidget {
   Widget build(BuildContext context) {
     final speed = session.cacheSpeedBytesPerSec;
     String label;
-    if (speed != null) {
+    if (session.liveWaitText != null) {
+      label = session.liveWaitText!;
+    } else if (speed != null) {
       label = _fmtSpeed(speed);
     } else if (session.duration > Duration.zero &&
         session.buffered > session.position) {

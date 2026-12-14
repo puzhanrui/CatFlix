@@ -188,6 +188,10 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
   Duration duration = Duration.zero;
   Duration buffered = Duration.zero;
   bool buffering = false;
+
+  /// R97：本地服务直播 503 等待文案（频道拉取中…已等待 X 秒）；
+  /// 非等待期为 null，播放页 loading 层优先显示它。
+  String? liveWaitText;
   int? videoWidth;
   int? videoHeight;
   double rate = 1.0;
@@ -1594,7 +1598,7 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
           final probe = await _probeLoopbackLivePlaylist(line, stale);
           if (stale() || error != null) return;
           final extended = deadline.add(probe.elapsed);
-          final wallCap = sequenceStart.add(const Duration(seconds: 75));
+          final wallCap = sequenceStart.add(const Duration(seconds: 105));
           deadline = extended.isAfter(wallCap) ? wallCap : extended;
           if (probe.ok) {
             _liveProbeOkUrls.add(line.url);
@@ -1873,8 +1877,11 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
       PlayResult line, bool Function() stale) async {
     final started = DateTime.now();
     final uri = Uri.parse(line.url);
-    const maxAttempts = 4;
-    final probeDeadline = started.add(const Duration(seconds: 30));
+    // R97：本地服务 503 等待总计约 60 秒——源换台防抖 10 秒
+    // 后才升码率拉高码率（cctv1 约 20 秒成功），旧 4 次约
+    // 11 秒放弃会弹错误框打断源后台拉取。间隔 2/3/5/8 循环。
+    const maxAttempts = 40;
+    final probeDeadline = started.add(const Duration(seconds: 60));
     String? hint;
     var toasted = false;
     var finished = false;
@@ -1886,6 +1893,17 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
         _toast('频道准备中，正在等待上游数据…');
       }
     }));
+    // R97：等待文案每秒刷新（已等待 X 秒），结束/取消即清。
+    final waitTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (finished || stale()) return;
+      final waited = DateTime.now().difference(started).inSeconds;
+      if (waited >= 1) {
+        liveWaitText = '频道拉取中…已等待 $waited 秒';
+        phase = PlayerPhase.loading;
+        notifyListeners();
+      }
+    });
+    try {
     for (var attempt = 1; attempt <= maxAttempts; attempt++) {
       if (stale()) break;
       final remaining = probeDeadline.difference(DateTime.now());
@@ -1950,6 +1968,13 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
           operation: 'live');
       if (ok) {
         finished = true;
+        liveWaitText = null;
+        AppLogger.instance.info(
+            '[stage=live-wait] result=ok '
+            'waited=${DateTime.now().difference(started).inSeconds}s '
+            'attempt=$attempt host=${uri.host}',
+            screen: '播放',
+            operation: 'live');
         return (
           ok: true,
           hint: null,
@@ -1966,7 +1991,7 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
         final retryAfter = result.retryAfterSeconds;
         delay = retryAfter != null
             ? Duration(seconds: retryAfter.clamp(1, 5).toInt())
-            : Duration(milliseconds: const <int>[1500, 3000, 5000][attempt >= 3 ? 2 : attempt - 1]);
+            : Duration(seconds: const <int>[2, 3, 5, 8][(attempt - 1) % 4]);
       } else if (status == 404) {
         hint = '频道地址不存在（404），本地服务无此频道';
         retryable = false;
@@ -1978,7 +2003,7 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
       } else if (status == null) {
         hint = '连不上本地频道服务（${result.error ?? '网络错误'}）';
         retryable = true;
-        delay = Duration(milliseconds: const <int>[1500, 3000, 5000][attempt >= 3 ? 2 : attempt - 1]);
+        delay = Duration(seconds: const <int>[2, 3, 5, 8][(attempt - 1) % 4]);
       } else {
         hint = '频道清单请求失败（HTTP $status）'
             '${errSnippet.isEmpty ? '' : '：$errSnippet'}';
@@ -1991,6 +2016,12 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
         _toast('频道准备中，正在等待上游数据…');
       }
       AppLogger.instance.info(
+          '[stage=live-wait] waiting '
+          'waited=${DateTime.now().difference(started).inSeconds}s '
+          'status=${status ?? 'net-error'} host=${uri.host}',
+          screen: '播放',
+          operation: 'live');
+      AppLogger.instance.info(
           '[stage=live-playlist-probe-retry] attempt=$attempt '
           'status=${status ?? 'net-error'} '
           'delayMs=${delay.inMilliseconds} 后重试预热',
@@ -1998,10 +2029,27 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
           operation: 'live');
       final untilDeadline = probeDeadline.difference(DateTime.now());
       if (untilDeadline <= Duration.zero) break;
-      await Future<void>.delayed(
-          delay > untilDeadline ? untilDeadline : delay);
+      // R97：分片等待，返回/换台/关闭（stale）立即停。
+      var waitLeft = delay > untilDeadline ? untilDeadline : delay;
+      while (waitLeft > Duration.zero && !stale()) {
+        final chunk = waitLeft > const Duration(milliseconds: 250)
+            ? const Duration(milliseconds: 250)
+            : waitLeft;
+        await Future<void>.delayed(chunk);
+        waitLeft -= chunk;
+      }
+    }
+    } finally {
+      waitTimer.cancel();
+      liveWaitText = null;
     }
     finished = true;
+    AppLogger.instance.info(
+        '[stage=live-wait] result=${stale() ? 'cancelled' : 'timeout'} '
+        'waited=${DateTime.now().difference(started).inSeconds}s '
+        'host=${uri.host}',
+        screen: '播放',
+        operation: 'live');
     return (
       ok: false,
       hint: hint,
