@@ -47,6 +47,9 @@ const int _kMaxFieldChars = 4000;
 const Duration _kFlushInterval = Duration(seconds: 30);
 const Duration _kRequestTimeout = Duration(seconds: 10);
 
+/// R96：单轮 flush 整体超时兜底，防任何挂起锁死 _flushing。
+const Duration _kFlushTimeout = Duration(seconds: 30);
+
 /// 单条上报日志，字段与 Workers `/ingest` 约定一致。
 class LogEntry {
   const LogEntry({
@@ -94,6 +97,14 @@ class LogReporter {
   bool _flushing = false;
   Timer? _timer;
   Completer<void>? _readyCompleter;
+
+  /// R96：就绪标记。start 先跑完时 completer 可能尚未创建，
+  /// 只靠 complete 已有 completer 会让之后新建的 completer
+  /// 永不完成、flush 永久挂起；标记与 completer 双保险。
+  bool _readyDone = false;
+
+  /// R96：flush 轮次号，整体超时后作废旧轮次的后续批次。
+  int _flushSeq = 0;
 
   /// 主端点连续失败计数；达到阈值后 [_activeEndpoint] 切到备端点，成功即清零。
   int _failCount = 0;
@@ -150,6 +161,7 @@ class LogReporter {
   /// 初始化完成闸门：启动前的 boot 日志入队后触发的 flush 会等在这里，
   /// 直到 [start] 拿到 deviceId / 开关状态后再真正发包。
   Future<void> get _ready {
+    if (_readyDone) return Future<void>.value();
     final completer = _readyCompleter ??= Completer<void>();
     return completer.future;
   }
@@ -218,6 +230,7 @@ class LogReporter {
         // 持久化失败也要用内存 deviceId 继续上报。
       }
     }
+    _readyDone = true;
     final ready = _readyCompleter;
     if (ready != null && !ready.isCompleted) ready.complete();
 
@@ -330,14 +343,40 @@ class LogReporter {
   }
 
   /// 把队列里的日志分批 POST 到 /ingest；任何异常都吞掉。
+  /// R96：整体超时兜底，超时作废本轮并记录失败状态，
+  /// _flushing 必释放，不再被任何挂起锁死。
   Future<void> flush() async {
     if (_flushing) return;
     _flushing = true;
+    final seq = ++_flushSeq;
+    try {
+      await _flushInner(seq).timeout(_kFlushTimeout);
+    } on TimeoutException {
+      _flushSeq++;
+      _failCount++;
+      _recordUpload(
+          host: Uri.parse(_activeEndpoint).host, error: 'FlushTimeout');
+    } catch (_) {
+      // 兜底：任何异常都不得影响 App。
+    } finally {
+      _flushing = false;
+    }
+    // 本轮 flush 期间新入队的 error/crash 再补一轮，保证即时上报。
+    // R95：失败批次已回队时不立即重试，避免失败死循环，
+    // 等 30 秒定时或手动立即上报。
+    if (_uploadEnabled && _queue.isNotEmpty && lastUploadOk) {
+      unawaited(flush());
+    }
+  }
+
+  Future<void> _flushInner(int seq) async {
     try {
       await _ready;
       if (!_uploadEnabled) return;
       for (var batchNo = 0;
-          batchNo < _kMaxBatchesPerFlush && _queue.isNotEmpty;
+          batchNo < _kMaxBatchesPerFlush &&
+              _queue.isNotEmpty &&
+              seq == _flushSeq;
           batchNo++) {
         final batch = <LogEntry>[];
         for (var i = 0; i < _kBatchSize && _queue.isNotEmpty; i++) {
@@ -384,14 +423,6 @@ class LogReporter {
       }
     } catch (_) {
       // 兜底：任何异常都不得影响 App。
-    } finally {
-      _flushing = false;
-    }
-    // 本轮 flush 期间新入队的 error/crash 再补一轮，保证即时上报。
-    // R95：失败批次已回队时不立即重试，避免失败死循环，
-    // 等 30 秒定时或手动立即上报。
-    if (_uploadEnabled && _queue.isNotEmpty && lastUploadOk) {
-      unawaited(flush());
     }
   }
 
