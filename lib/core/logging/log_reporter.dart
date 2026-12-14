@@ -33,13 +33,14 @@ const String _kPrefDeviceId = 'log.device.id';
 const String _kPrefCrashMarker = 'log.crash.reported';
 
 /// 内存队列上限，防止长时间离线导致 OOM。
-const int _kQueueLimit = 500;
+/// R93：上报范围扩到带 [stage= 的 INFO，队列调大但有界。
+const int _kQueueLimit = 2000;
 
 /// 单批上报条数（Workers 端限制单批 ≤200）。
-const int _kBatchSize = 20;
+const int _kBatchSize = 100;
 
 /// 单次 flush 最多发几批，避免后台任务无限循环。
-const int _kMaxBatchesPerFlush = 10;
+const int _kMaxBatchesPerFlush = 20;
 
 /// 单字段最大字符数（Workers 端对 message 截断到 4000）。
 const int _kMaxFieldChars = 4000;
@@ -76,7 +77,8 @@ class LogEntry {
 
 /// 日志自动上报器（单例）。
 ///
-/// * 只收 error / warn，不收 info / debug；
+/// * 收 error / warn，及带 [stage= 的 info 阶段日志
+///   （R93，远程定位靠阶段日志；普通 info/debug 不收）；
 /// * 攒够 [_kBatchSize] 条或每 30 秒批量 flush，error 立即 flush；
 /// * 失败静默：网络失败即丢弃该批次，绝不弹窗、绝不影响 App 功能；
 /// * 所有重活走后台 Future，热路径只做内存入队。
@@ -110,6 +112,22 @@ class LogReporter {
 
   /// 当前开关的内存镜像（设置页 Switch 用）。
   bool get isEnabled => _uploadEnabled;
+
+  /// R93：设备号（日志中心页显示+复制，用户报给我
+  /// 按 deviceId 查询远程日志）。start 完成前为空。
+  String get deviceId => _deviceId;
+
+  /// 等 start 拿到/生成 deviceId（最多等 3 秒，超时
+  /// 返回当前值，不挂起页面）。
+  Future<String> deviceIdReady() async {
+    if (_deviceId.isNotEmpty) return _deviceId;
+    try {
+      await _ready.timeout(const Duration(seconds: 3));
+    } catch (_) {
+      // 静默：返回当前值（可能为空）。
+    }
+    return _deviceId;
+  }
 
   /// 更新上报开关。
   ///
@@ -165,7 +183,9 @@ class LogReporter {
     unawaited(flush());
   }
 
-  /// 入队一条 error / warn。同步、O(1) 均摊，可在任意热路径调用。
+  /// 入队一条日志。同步、O(1) 均摊，可在任意热路径调用。
+  /// R93：error/warn 全收；info 只收带 [stage= 的阶段
+  /// 日志，普通 info 与 debug 不收，控制上报量。
   void enqueue(
     String level, {
     required String ts,
@@ -175,7 +195,11 @@ class LogReporter {
     String stack = '',
   }) {
     if (!_uploadEnabled) return;
-    if (level != 'error' && level != 'warn') return;
+    if (level != 'error' &&
+        level != 'warn' &&
+        !(level == 'info' && message.contains('[stage='))) {
+      return;
+    }
     final entry = LogEntry(
       ts: ts,
       level: level,

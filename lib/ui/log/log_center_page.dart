@@ -20,6 +20,22 @@ class _LogCenterPageState extends State<LogCenterPage> {
   /// 远程上报开关的内存镜像，初值取 LogReporter 当前状态。
   bool _uploadEnabled = LogReporter.instance.isEnabled;
 
+  /// R93：设备号（远程日志按此查询），start 未完成时
+  /// 异步补齐。
+  String _deviceId = LogReporter.instance.deviceId;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_deviceId.isEmpty) {
+      LogReporter.instance.deviceIdReady().then((id) {
+        if (mounted && id.isNotEmpty) {
+          setState(() => _deviceId = id);
+        }
+      });
+    }
+  }
+
   Future<String> _collect() async {
     final buffer = StringBuffer()
       ..writeln('=== 运行日志 ===')
@@ -77,6 +93,25 @@ class _LogCenterPageState extends State<LogCenterPage> {
             subtitle: const Text('关闭后仅保留本地日志'),
             value: _uploadEnabled,
             onChanged: _onUploadChanged,
+          ),
+          // R93：设备号显示+一键复制，用户把设备号报
+          // 给我即可按号查询远程日志，不用再传日志文件。
+          ListTile(
+            title: const Text('设备号'),
+            subtitle: SelectableText(
+              _deviceId.isEmpty ? '生成中…' : _deviceId,
+            ),
+            trailing: IconButton(
+              icon: const Icon(Icons.copy),
+              tooltip: '复制设备号',
+              onPressed: _deviceId.isEmpty
+                  ? null
+                  : () {
+                      Clipboard.setData(
+                          ClipboardData(text: _deviceId));
+                      showAppToast(context, '设备号已复制');
+                    },
+            ),
           ),
           Expanded(
             child: FutureBuilder<String>(

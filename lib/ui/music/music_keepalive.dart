@@ -155,6 +155,26 @@ class MusicKeepAlive extends ChangeNotifier
   /// 真机能证明 bg-resume 到底有没有执行。
   DateTime? _lastBgCheckAt;
 
+  /// R93：后台自动下一首。用户 R92 反馈：退后台后歌曲
+  /// 播完不能自动切下一首，同一网页包进其他 App 也
+  /// 一样——网页 JS 在后台被系统冻结，ended 后页面
+  /// 自己的切歌逻辑不跑。App 侧补位：后台周期检查
+  /// （原生定时为主、Dart Timer 备份，约每 5 秒）探针
+  /// 判定 ended / 播到尾暂停，且非用户主动暂停闩锁，
+  /// 主动触发下一首：探针钩住页面注册的 mediaSession
+  /// nexttrack handler 时优先调用它，否则点页面自身
+  /// 的下一首按钮；触发后探针确认新曲在播，失败
+  /// 重试上限 2 次。前台不干预（网页自己切），主动
+  /// 暂停不切，无下一首入口诚实不动作。进程被系统
+  /// 杀则无能为力，bg-next-track 日志能定位卡点。
+  int _lastDuration = 0;
+  bool _lastEnded = false;
+  bool _lastPaused = false;
+  bool _hasMsNext = false;
+  int _bgNextAttempts = 0;
+  bool _bgNextInFlight = false;
+  DateTime? _lastBgCheckLogAt;
+
   /// R90：ct 回跳（切歌/切音质重载）时刻与上次 ct，
   /// 自愈计数按新一轮重置、visible-ct 护栏判定用。
   int _lastCt = 0;
@@ -216,6 +236,7 @@ class MusicKeepAlive extends ChangeNotifier
       _appInBackground = true;
       _bgEntryAt = DateTime.now();
       _bgResumeAttempts = 0;
+      _bgNextAttempts = 0;
       _foregroundReleaseTimer?.cancel();
       _foregroundReleaseTimer = null;
       _log('[stage=music-keepalive] app-background '
@@ -363,6 +384,13 @@ class MusicKeepAlive extends ChangeNotifier
         unawaited(_bgCheckOnce(generation, 'dart delay=$seconds'));
       }));
     }
+    // R93：后台周期检查（约每 5 秒）备份原生定时，
+    // 歌曲播完（ended）靠它及时发现并触发下一首；
+    // 回前台/stop 时随 _bgCheckTimers 一并取消。
+    _bgCheckTimers.add(Timer.periodic(
+      const Duration(seconds: 5),
+      (_) => unawaited(_bgCheckOnce(generation, 'dart periodic')),
+    ));
   }
 
   /// R92：单次后台检查。探针拿最新状态；进后台时在播、
@@ -386,22 +414,104 @@ class MusicKeepAlive extends ChangeNotifier
     }
     _lastBgCheckAt = now;
     await _pollMetadata();
-    _log('[stage=music-keepalive] bg-check source=$source '
-        'playing=$_isPlaying userPaused=$_userPaused '
-        'attempts=$_bgResumeAttempts');
+    // R93：周期检查在播时日志节流（30 秒一条证明检查
+    // 在跑），不在播/已结束每次都记，定位切歌卡点。
+    final lastLog = _lastBgCheckLogAt;
+    if (!_isPlaying ||
+        lastLog == null ||
+        now.difference(lastLog) >= const Duration(seconds: 30)) {
+      _lastBgCheckLogAt = now;
+      _log('[stage=music-keepalive] bg-check source=$source '
+          'playing=$_isPlaying userPaused=$_userPaused '
+          'ended=$_lastEnded paused=$_lastPaused '
+          'ct=$_lastCt dur=$_lastDuration '
+          'attempts=$_bgResumeAttempts');
+    }
     if (generation != _generation ||
         _controller == null ||
         !_appInBackground ||
         _isPlaying ||
-        _userPaused ||
-        _bgResumeAttempts >= 3) {
+        _userPaused) {
       return;
     }
+    // R93：播完判定优先于打断恢复——ended，或已播到
+    // 尾（ct>=dur-1.5）且转暂停，触发下一首；其余
+    // 暂停走既有 bg-resume 恢复本曲。
+    final nearEnd = _lastDuration > 0 &&
+        _lastCt >= _lastDuration - 1.5;
+    if (_lastEnded || nearEnd) {
+      await _bgNextTrack(generation, source);
+      return;
+    }
+    if (_bgResumeAttempts >= 3) return;
     _bgResumeAttempts++;
     _log('[stage=music-keepalive] bg-resume '
         'attempt=$_bgResumeAttempts source=$source');
     await _runPlayAudio();
     await _pollMetadata();
+  }
+
+  /// R93：后台触发下一首（判定口径见字段注释）。
+  /// 优先调用探针钩到的 mediaSession nexttrack
+  /// handler，否则点页面下一首按钮；两者都没有
+  /// 诚实不动作并记日志。触发后等 1.5 秒探针确认
+  /// 新曲在播；新曲已载入但暂停则补 play()；仍
+  /// 未播且未超上限（2 次）由下一次周期检查重试。
+  Future<void> _bgNextTrack(int generation, String source) async {
+    if (_bgNextInFlight || _bgNextAttempts >= 2) return;
+    if (!_hasMsNext && !_hasNext) {
+      _log('[stage=music-keepalive] bg-next-track '
+          'result=no-entry source=$source');
+      return;
+    }
+    _bgNextInFlight = true;
+    _bgNextAttempts++;
+    final attempt = _bgNextAttempts;
+    _log('[stage=music-keepalive] bg-next-track '
+        'attempt=$attempt via=${_hasMsNext ? 'handler' : 'button'} '
+        'source=$source');
+    try {
+      final controller = _controller;
+      if (controller == null) return;
+      await controller.runJavaScript('''
+(function(){
+  try{
+    if(window.__cfMsNext){
+      window.__cfMsNext({action:'nexttrack'});
+      return;
+    }
+  }catch(e){}
+  $_findNextJs
+  var b=cfFindNext();
+  if(b){b.click();}
+})()
+''');
+      await Future<void>.delayed(
+          const Duration(milliseconds: 1500));
+      if (generation != _generation ||
+          _controller == null ||
+          !_appInBackground) {
+        return;
+      }
+      await _pollMetadata();
+      if (!_isPlaying && !_lastEnded && !_userPaused) {
+        // 新曲已载入但没自动播（后台 play 被页面
+        // 冻结挡住时常见），补一次 play()。
+        await _runPlayAudio();
+        await Future<void>.delayed(
+            const Duration(milliseconds: 800));
+        await _pollMetadata();
+      }
+      _log('[stage=music-keepalive] bg-next-track '
+          'attempt=$attempt '
+          'result=${_isPlaying ? 'playing' : 'not-playing'} '
+          'ended=$_lastEnded ct=$_lastCt');
+    } catch (e) {
+      _log('[stage=music-keepalive] bg-next-track '
+          'attempt=$attempt result=error');
+    } finally {
+      _bgNextInFlight = false;
+    }
   }
 
   /// 对页面 audio 元素执行 play() 并捕获 Promise 结果
@@ -658,6 +768,12 @@ class MusicKeepAlive extends ChangeNotifier
     _bgCheckTimers.clear();
     _bgEntryAt = null;
     _bgResumeAttempts = 0;
+    _bgNextAttempts = 0;
+    _bgNextInFlight = false;
+    _lastDuration = 0;
+    _lastEnded = false;
+    _lastPaused = false;
+    _hasMsNext = false;
     _lastCt = 0;
     _lastCtJumpAt = null;
     _clearMetadata();
@@ -714,6 +830,21 @@ function cfFindNext(){
 (function(){
   try{
     $_findNextJs
+    // R93：钩住页面之后注册的 mediaSession nexttrack
+    // handler（mediaSession 本身不暴露已注册 handler，
+    // 只能捕获注册动作；页面若在探针首次运行前已注册
+    // 则钩不到，退回点下一首按钮）。只记录引用，
+    // 原注册照常转发，不改页面行为。
+    try{
+      if(navigator.mediaSession&&!window.__cfMsHooked){
+        window.__cfMsHooked=true;
+        var orig=navigator.mediaSession.setActionHandler.bind(navigator.mediaSession);
+        navigator.mediaSession.setActionHandler=function(action,handler){
+          if(action==='nexttrack'){window.__cfMsNext=handler;}
+          return orig(action,handler);
+        };
+      }
+    }catch(e3){}
     var m=(navigator.mediaSession&&navigator.mediaSession.metadata)||null;
     var a=document.querySelector('audio,video');
     // R90 诊断（只读）：给 audio 元素挂一次性事件监听，
@@ -764,6 +895,9 @@ function cfFindNext(){
       art:art,
       playing:a?(!a.paused&&!a.ended):false,
       ended:a?!!a.ended:false,
+      paused:a?!!a.paused:false,
+      dur:(a&&isFinite(a.duration))?Math.round(a.duration):0,
+      msNext:!!window.__cfMsNext,
       ct:a?Math.round(a.currentTime||0):0,
       pr:pr,
       ev:ev,
@@ -774,7 +908,7 @@ function cfFindNext(){
       next:!!cfFindNext()
     });
   }catch(e){
-    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,ct:0,pr:'',ev:'',srcCh:false,srcHost:'',rs:-1,ns:-1,next:false});
+    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,paused:false,dur:0,msNext:false,ct:0,pr:'',ev:'',srcCh:false,srcHost:'',rs:-1,ns:-1,next:false});
   }
 })()
 ''';
@@ -806,6 +940,18 @@ function cfFindNext(){
       final playing = map['playing'] == true;
       final next = map['next'] == true;
       final ctNow = (map['ct'] as num?)?.toInt() ?? 0;
+      // R93：后台切歌判定字段先落状态（下方相等早退
+      // 不得吞掉 ended/dur 变化）。
+      _lastDuration = (map['dur'] as num?)?.toInt() ?? 0;
+      _lastEnded = map['ended'] == true;
+      _lastPaused = map['paused'] == true;
+      _hasMsNext = map['msNext'] == true;
+      if (playing) {
+        // 新曲在播：后台恢复/切歌计数重置，下一首
+        // 播完时重新有预算。
+        _bgResumeAttempts = 0;
+        _bgNextAttempts = 0;
+      }
       // R90：audio 事件序列诊断（只记事件名/相对秒/
       // readyState/networkState/src 是否变化+host，
       // 不记完整 URL/歌名）。

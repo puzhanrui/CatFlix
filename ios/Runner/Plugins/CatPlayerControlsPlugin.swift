@@ -263,6 +263,9 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
     /// bg-check（探针+必要时恢复）。Dart Timer 后台可能
     /// 不跑，原生定时在音频后台模式下可触发；Dart 侧
     /// 有去重护栏，双通道不会双重恢复。
+    /// R93：再扩周期检查——之后约每 5 秒叫一次（静音
+    /// 保活期间），歌曲播完 ended 靠它及时发现触发
+    /// 下一首；foregroundRelease/stop 取消全部。
     private func scheduleBgChecks() {
         for work in bgCheckWorks { work.cancel() }
         bgCheckWorks = []
@@ -276,6 +279,25 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + delay, execute: work)
         }
+        scheduleBgCheckTick(after: 13.0)
+    }
+
+    /// R93：周期 bg-check 自续排（每 5 秒），静音保活
+    /// 停止（silentWanted=false）或被取消即不再续。
+    private func scheduleBgCheckTick(after delay: Double) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.silentWanted else { return }
+            self.musicChannel?.invokeMethod(
+                "bgCheck", arguments: ["delay": -1])
+            self.scheduleBgCheckTick(after: 5.0)
+        }
+        // 长时间后台周期续排不让数组无限长（旧项均已执行）。
+        if bgCheckWorks.count > 8 {
+            bgCheckWorks.removeFirst(bgCheckWorks.count - 8)
+        }
+        bgCheckWorks.append(work)
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + delay, execute: work)
     }
 
     private func stopSilent() {
