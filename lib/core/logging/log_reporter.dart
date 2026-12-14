@@ -231,9 +231,35 @@ class LogReporter {
     unawaited(flush());
   }
 
+  /// R100：info 只上报关键 stage 白名单。服务端每条日志
+  /// 一次 KV 写，免费额度易耗尽（真机持续 500）；error/warn
+  /// 全收，其余 stage info 只留本地运行日志不上报。
+  static const List<String> _kKeyStagePrefixes = <String>[
+    '[stage=py-service',
+    '[stage=live-wait',
+    '[stage=live-prewarm',
+    '[stage=live-transport',
+    '[stage=bg-check',
+    '[stage=bg-next-track',
+    '[stage=music',
+    '[stage=swap',
+    '[stage=config-qr',
+    '[stage=push-',
+    '[stage=boot',
+    '[stage=crash',
+  ];
+
+  bool _isKeyStageInfo(String message, String operation) {
+    if (operation == 'boot' || operation == 'crash') return true;
+    for (final prefix in _kKeyStagePrefixes) {
+      if (message.contains(prefix)) return true;
+    }
+    return false;
+  }
+
   /// 入队一条日志。同步、O(1) 均摊，可在任意热路径调用。
-  /// R93：error/warn 全收；info 只收带 [stage= 的阶段
-  /// 日志，普通 info 与 debug 不收，控制上报量。
+  /// error/warn 全收；info 只收关键 stage 白名单（R100），
+  /// 普通 info 与 debug 不收，控制上报量。
   void enqueue(
     String level, {
     required String ts,
@@ -246,7 +272,7 @@ class LogReporter {
     if (operation == 'log-upload') return;
     if (level != 'error' &&
         level != 'warn' &&
-        !(level == 'info' && message.contains('[stage='))) {
+        !(level == 'info' && _isKeyStageInfo(message, operation))) {
       return;
     }
     final entry = LogEntry(

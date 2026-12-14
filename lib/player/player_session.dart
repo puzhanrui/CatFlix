@@ -1879,7 +1879,7 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
     final uri = Uri.parse(line.url);
     // R97：本地服务 503 等待总计约 60 秒——源换台防抖 10 秒
     // 后才升码率拉高码率（cctv1 约 20 秒成功），旧 4 次约
-    // 11 秒放弃会弹错误框打断源后台拉取。间隔 2/3/5/8 循环。
+    // 11 秒放弃会弹错误框打断源后台拉取。间隔 2/2/3/3/5 循环（R100 收紧，更早发现就绪）。
     const maxAttempts = 40;
     final probeDeadline = started.add(const Duration(seconds: 60));
     String? hint;
@@ -1991,7 +1991,7 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
         final retryAfter = result.retryAfterSeconds;
         delay = retryAfter != null
             ? Duration(seconds: retryAfter.clamp(1, 5).toInt())
-            : Duration(seconds: const <int>[2, 3, 5, 8][(attempt - 1) % 4]);
+            : Duration(seconds: const <int>[2, 2, 3, 3, 5][(attempt - 1) % 5]);
       } else if (status == 404) {
         hint = '频道地址不存在（404），本地服务无此频道';
         retryable = false;
@@ -2003,7 +2003,7 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
       } else if (status == null) {
         hint = '连不上本地频道服务（${result.error ?? '网络错误'}）';
         retryable = true;
-        delay = Duration(seconds: const <int>[2, 3, 5, 8][(attempt - 1) % 4]);
+        delay = Duration(seconds: const <int>[2, 2, 3, 3, 5][(attempt - 1) % 5]);
       } else {
         hint = '频道清单请求失败（HTTP $status）'
             '${errSnippet.isEmpty ? '' : '：$errSnippet'}';

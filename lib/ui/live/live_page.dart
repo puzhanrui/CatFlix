@@ -274,7 +274,7 @@ class _LivePageState extends State<LivePage> {
 
   /// R99：本地服务型源频道预热。源高码率拉取要十几秒，
   /// 点开才拉必然等；进直播页先对前 8 个 loopback 频道
-  /// 后台依次请求 playlist（间隔约 1 秒启动、单请求
+  /// 后台同时请求 playlist（并行启动、单请求
   /// 超时 25 秒、失败静默），触发源提前拉取，用户点
   /// 频道时等待显著缩短。不阻塞 UI、不弹框；同一源
   /// 5 分钟内只预热一轮。非 loopback 源不预热。
@@ -293,12 +293,11 @@ class _LivePageState extends State<LivePage> {
     final now = DateTime.now();
     if (last != null && now.difference(last).inMinutes < 5) return;
     _prewarmAt[source.url] = now;
-    unawaited(() async {
-      for (final channel in targets) {
-        unawaited(_prewarmOne(channel));
-        await Future<void>.delayed(const Duration(seconds: 1));
-      }
-    }());
+    // R100：8 个频道并行预热，不依次等——依次请求时
+    // 用户点频道还没轮到 CCTV-1/6，预热等于没做。
+    for (final channel in targets) {
+      unawaited(_prewarmOne(channel));
+    }
   }
 
   Future<void> _prewarmOne(LiveChannel channel) async {
