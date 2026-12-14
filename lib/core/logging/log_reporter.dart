@@ -14,12 +14,9 @@ import 'log_timestamp.dart';
 /// 日志上报主端点（自有域名，大陆可达性通常优于 workers.dev）。
 const String kLogIngestEndpoint = 'https://logs.susuya.eu.org/ingest';
 
-/// 日志上报备端点：主端点连续失败 [_kFailoverThreshold] 次后自动切换。
-const String kLogIngestEndpointBackup =
-    'https://catflix-logs.puzhanrui.workers.dev/ingest';
-
-/// 主端点连续失败达到该次数即切换备端点；任一成功清零。
-const int _kFailoverThreshold = 2;
+// R98：不再设备端点切换。workers.dev 路由未启用恒 404，
+// 偶发失败切过去后永久堵死；始终走主端点，失败回队
+// 等 30 秒定时重试。
 
 /// 上报鉴权 header `X-Ingest-Token` 的值。
 const String kLogIngestToken =
@@ -106,9 +103,6 @@ class LogReporter {
   /// R96：flush 轮次号，整体超时后作废旧轮次的后续批次。
   int _flushSeq = 0;
 
-  /// 主端点连续失败计数；达到阈值后 [_activeEndpoint] 切到备端点，成功即清零。
-  int _failCount = 0;
-
   // R95：最近一次上报结果（日志中心页显示，排查静默失败）。
   DateTime? _lastUploadAt;
   String _lastUploadHost = '';
@@ -152,11 +146,6 @@ class LogReporter {
       );
     } catch (_) {}
   }
-
-  /// 当前使用的上报端点：主端点连败达阈值时切备端点。
-  String get _activeEndpoint => _failCount >= _kFailoverThreshold
-      ? kLogIngestEndpointBackup
-      : kLogIngestEndpoint;
 
   /// 初始化完成闸门：启动前的 boot 日志入队后触发的 flush 会等在这里，
   /// 直到 [start] 拿到 deviceId / 开关状态后再真正发包。
@@ -353,9 +342,8 @@ class LogReporter {
       await _flushInner(seq).timeout(_kFlushTimeout);
     } on TimeoutException {
       _flushSeq++;
-      _failCount++;
       _recordUpload(
-          host: Uri.parse(_activeEndpoint).host, error: 'FlushTimeout');
+          host: Uri.parse(kLogIngestEndpoint).host, error: 'FlushTimeout');
     } catch (_) {
       // 兜底：任何异常都不得影响 App。
     } finally {
@@ -388,7 +376,7 @@ class LogReporter {
           'appVersion': kLogAppVersion,
           'logs': batch.map((e) => e.toJson()).toList(growable: false),
         };
-        final endpoint = _activeEndpoint;
+        const endpoint = kLogIngestEndpoint;
         final host = Uri.parse(endpoint).host;
         try {
           final response = await http
@@ -402,12 +390,9 @@ class LogReporter {
               )
               .timeout(_kRequestTimeout);
           if (response.statusCode >= 200 && response.statusCode < 300) {
-            // 任一成功：清零，回到主端点。
-            _failCount = 0;
             _recordUpload(
                 host: host, status: response.statusCode, sent: batch.length);
           } else {
-            _failCount++;
             _requeue(batch);
             _recordUpload(host: host, status: response.statusCode);
             break;
@@ -415,7 +400,6 @@ class LogReporter {
         } catch (e) {
           // R95：失败批次放回队列头部下轮重试，不再丢弃；
           // 异常类型名记录供日志中心页诊断。
-          _failCount++;
           _requeue(batch);
           _recordUpload(host: host, error: e.runtimeType.toString());
           break;
