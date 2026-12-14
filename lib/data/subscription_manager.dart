@@ -36,7 +36,7 @@ class SubscriptionEntry {
   /// scriptcache——那会被 120MB 淘汰/清除缓存删掉，只当部署缓存。
   String? localDir;
 
-  /// R47：本地源入口类型（'js' / 'py' / 'json'；ZIP 包按包内
+  /// R47：本地源入口类型（'js' / 'py' / 'json' / 'html' / 'live'；ZIP 包按包内
   /// 入口归一到这三类之一）。与 address 后缀一致，换源本地分支
   /// 以它分发，不靠 classify 猜。
   String? localKind;
@@ -76,6 +76,9 @@ class SubscriptionEntry {
         return SubscriptionKind.json;
       case 'html':
         return SubscriptionKind.html;
+      case 'live':
+        // R104：本地导入的 m3u/m3u8/txt 直播列表文件。
+        return SubscriptionKind.live;
     }
     return SubscriptionDescriptor.classify(address).kind;
   }
@@ -112,6 +115,7 @@ class SubscriptionEntry {
       if (last.endsWith('.py')) last = last.substring(0, last.length - 3);
       // R54：直播列表地址同样去后缀派生名称。
       if (last.endsWith('.m3u')) last = last.substring(0, last.length - 4);
+      if (last.endsWith('.m3u8')) last = last.substring(0, last.length - 5);
       if (last.endsWith('.txt')) last = last.substring(0, last.length - 4);
       // R57：HTML 网页地址同样去后缀派生名称。
       if (last.endsWith('.html')) last = last.substring(0, last.length - 5);
@@ -271,7 +275,9 @@ class SubscriptionDescriptor {
       if (lower.endsWith('.js')) {
         return SubscriptionDescriptor(kind: SubscriptionKind.js, jsUrl: trimmed);
       }
-      if (lower.endsWith('.m3u') || lower.endsWith('.txt')) {
+      if (lower.endsWith('.m3u') ||
+          lower.endsWith('.m3u8') ||
+          lower.endsWith('.txt')) {
         return SubscriptionDescriptor(kind: SubscriptionKind.live, liveUrl: trimmed);
       }
       // R57：本地导入的 .html/.htm 网页源。
@@ -427,7 +433,7 @@ class SubscriptionManager extends ChangeNotifier {
       localMd5: localMd5,
       // R57：本地 HTML 同步写显式 kind（与 localKind 一致，
       // effectiveKind 任一路径都判 html）。
-      kind: localKind == 'html' ? 'html' : null,
+      kind: (localKind == 'html' || localKind == 'live') ? localKind : null,
       pyShape: pyShape,
     );
     _entries.add(entry);

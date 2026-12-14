@@ -21,7 +21,10 @@ import 'core/logging/log_reporter.dart';
 import 'core/models/live_source.dart';
 import 'data/cache_store.dart';
 import 'data/download_manager.dart';
+import 'core/app_toast.dart';
+import 'core/root_messenger.dart';
 import 'data/live_registry.dart';
+import 'data/local_source_importer.dart';
 import 'data/local_source_store.dart';
 import 'data/store.dart';
 import 'data/subscription_manager.dart';
@@ -192,7 +195,9 @@ Future<void> _restoreLastActiveSource() async {
 
     // R55：live 直给源（.m3u/.txt）恢复单源直播构成。此前落
     // 脚本缓存链永远 miss，杀进程后直播胶囊/当前源全丢。
-    if (!entry.isLocal && entry.effectiveKind == SubscriptionKind.live) {
+    // R104：本地导入的直播列表文件同路恢复（列表源指向
+    // 主副本绝对路径，见 _restoreLiveDirect）。
+    if (entry.effectiveKind == SubscriptionKind.live) {
       await _restoreLiveDirect(entry, userAlreadySwapped);
       return;
     }
@@ -414,8 +419,27 @@ Future<void> _restoreLiveDirect(
     );
     return;
   }
+  // R104：本地直播文件列表源指向主副本绝对路径（容器路径
+  // 每次安装可能变，不能用持久化构成里的旧绝对路径重建）；
+  // 主副本丢失只记日志不登记，用户点卡片看真实错误。
+  var sourceUrl = entry.address;
+  if (entry.isLocal) {
+    final abs = await LocalSourceStore.entryFileAbs(entry);
+    if (abs == null || !await File(abs).exists()) {
+      AppLogger.instance.error(
+        '冷启动恢复失败[stage=live-restore]：本地直播列表主副本不存在'
+        '（${entry.name}）',
+        screen: '启动',
+        operation: 'restoreSource',
+      );
+      return;
+    }
+    sourceUrl = abs;
+  }
   final registry = LiveRegistry.instance;
-  if (registry.entryId != entry.id || !registry.hasLive) {
+  // 本地文件路径可能已变（重装/容器迁移），构成里的旧路径
+  // 不可信，本地条目一律按新路径重建构成。
+  if (entry.isLocal || registry.entryId != entry.id || !registry.hasLive) {
     await registry.replaceForEntry(
       entryId: entry.id,
       entryName: entry.name,
@@ -423,7 +447,7 @@ Future<void> _restoreLiveDirect(
         sources: <LiveSourceEntry>[
           LiveSourceEntry(
             name: entry.name,
-            url: entry.address,
+            url: sourceUrl,
             origin: 'direct',
           ),
         ],
@@ -726,6 +750,121 @@ Future<String?> _localJsonPySpiderRef(SubscriptionEntry entry) async {
   }
 }
 
+/// R104：分享/「打开方式」文件导入接线。原生把文件复制进
+/// 沙盒 shared-inbox 后：热启动经 document_picker channel
+/// 推送 sharedFiles；冷启动 Dart handler 未注册时暂存队列，
+/// 这里注册 handler 后再 getPendingSharedFiles 拉取，两路
+/// 按 path 去重合并导入。导入走 LocalSourceImporter 现有
+/// 归并/注册链（py/js/html/json/zip/m3u 直播），结果 toast
+/// 明示成功/判重/失败，绝不静默。重复分享同一文件由导入
+/// md5 判重跳过并提示，不崩、不重复建卡。
+final Set<String> _sharedImportSeenPaths = <String>{};
+bool _sharedImportBusy = false;
+final List<({String name, String path})> _sharedImportQueue =
+    <({String name, String path})>[];
+
+List<({String name, String path})> _parseSharedFiles(dynamic raw) {
+  final files = <({String name, String path})>[];
+  if (raw is List) {
+    for (final item in raw) {
+      if (item is Map) {
+        final name = (item['name'] ?? '').toString();
+        final path = (item['path'] ?? '').toString();
+        if (name.isNotEmpty &&
+            path.isNotEmpty &&
+            _sharedImportSeenPaths.add(path)) {
+          files.add((name: name, path: path));
+        }
+      }
+    }
+  }
+  return files;
+}
+
+Future<void> _handleSharedFiles(
+    List<({String name, String path})> files) async {
+  if (files.isEmpty) return;
+  _sharedImportQueue.addAll(files);
+  if (_sharedImportBusy) return;
+  _sharedImportBusy = true;
+  try {
+    while (_sharedImportQueue.isNotEmpty) {
+      final batch = List<({String name, String path})>.of(_sharedImportQueue);
+      _sharedImportQueue.clear();
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final result = await LocalSourceImporter.importSharedFiles(
+          manager: SubscriptionManager(prefs),
+          files: batch,
+        );
+        final parts = <String>[
+          if (result.added.length == 1)
+            '已导入「${result.added.first.name}」，去资源页点卡片即可使用'
+          else if (result.added.isNotEmpty)
+            '已导入 ${result.added.length} 条本地源，去资源页点卡片即可使用',
+          if (result.pendingConfigEntry != null)
+            '该 JS 源未配伴生 config，如需配对请在资源页导入时选择',
+          ...result.notes,
+        ];
+        _toastSharedImport(
+          parts.isEmpty ? '导入未完成[stage=import-shared]：没有可导入的文件' : parts.join('；'),
+          isError: result.added.isEmpty,
+        );
+      } catch (e) {
+        AppLogger.instance.error(
+          '分享文件导入失败[stage=import-shared]: $e',
+          screen: '订阅',
+          operation: 'localImport',
+        );
+        _toastSharedImport('导入失败[stage=import-shared]：$e', isError: true);
+      }
+    }
+  } finally {
+    _sharedImportBusy = false;
+  }
+}
+
+/// toast 挂根 messenger；首帧未就绪（冷启动极早期）时短暂
+/// 重试等 context，不丢提示。
+void _toastSharedImport(String message, {required bool isError}) {
+  final context = rootMessengerKey.currentContext;
+  if (context != null) {
+    showAppToast(context, message, isError: isError);
+    return;
+  }
+  Future<void>.delayed(const Duration(milliseconds: 800), () {
+    final retryContext = rootMessengerKey.currentContext;
+    if (retryContext != null) {
+      showAppToast(retryContext, message, isError: isError);
+    }
+  });
+}
+
+void _wireSharedFileImport() {
+  final channel = LocalSourceImporter.documentPickerChannel;
+  channel.setMethodCallHandler((call) async {
+    if (call.method == 'sharedFiles') {
+      await _handleSharedFiles(_parseSharedFiles(call.arguments));
+    }
+    return null;
+  });
+  // 冷启动暂存拉取（热启动推送已处理过的 path 在
+  // _parseSharedFiles 按 path 去重，不重复导入）。
+  unawaited(() async {
+    try {
+      final raw =
+          await channel.invokeMethod<dynamic>('getPendingSharedFiles');
+      await _handleSharedFiles(_parseSharedFiles(raw));
+    } catch (e) {
+      AppLogger.instance.warn(
+        '分享暂存拉取失败[stage=import-shared-pending]: $e',
+        screen: '订阅',
+        operation: 'localImport',
+      );
+    }
+  }());
+}
+
 Future<void> main() async {
   // R40 P1：必须在任何图片/网络请求之前，把 HttpClient 默认 UA 换成
   // iPhone Safari UA（见 core/http_client.dart）。放 main() 第一行，
@@ -921,6 +1060,9 @@ Future<void> main() async {
   // 启动时读一次；换源后的名字由 SourceSwapper 直接同步（R41，见
   // _wireActiveSourceName 的注释——旧版每次换源重读会读到旧名）。
   unawaited(_wireActiveSourceName(store));
+  // R104：分享/「打开方式」文件导入监听（冷启动暂存拉取 +
+  // 热启动推送），runApp 后接线不阻塞首帧。
+  _wireSharedFileImport();
   // 远程日志上报：runApp 之后 fire-and-forget，绝不阻塞首帧与触控。
   unawaited(LogReporter.instance.start());
   // 冷启动恢复上次 active 源（v64-R9）：runApp 之后 fire-and-forget，

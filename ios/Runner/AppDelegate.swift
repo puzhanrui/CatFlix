@@ -28,6 +28,28 @@ import Flutter
         // GeneratedPluginRegistrant 自动注册（进程内 dart_bridge 直连），
         // R28 的 CatPythonPlugin 通道边界插件已删除，不再显式注册。
 
+        // R104：冷启动经分享/「打开方式」带文件进来时
+        // launchOptions 带 url，先复制暂存排队，Dart 就绪后
+        // 拉取导入（见 CatDocumentPickerPlugin.handleIncoming）。
+        if let url = launchOptions?[.url] as? URL, url.isFileURL {
+            CatDocumentPickerPlugin.handleIncoming(urls: [url])
+        }
+
         return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+    }
+
+    // R104：分享面板/文件 App「打开方式」选 CatFlix 时系统
+    // 经此回调送 file URL（本工程无 SceneDelegate，storyboard
+    // 生命周期）。文件复制进沙盒暂存后经 document_picker
+    // channel 推给 Dart 导入；非文件 URL 交回 Flutter 处理。
+    override func application(
+        _ app: UIApplication,
+        open url: URL,
+        options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+    ) -> Bool {
+        if url.isFileURL {
+            return CatDocumentPickerPlugin.handleIncoming(urls: [url])
+        }
+        return super.application(app, open: url, options: options)
     }
 }

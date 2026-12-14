@@ -10,6 +10,7 @@ import '../core/logging/app_logger.dart';
 import 'local_source_store.dart';
 import 'subscription_manager.dart';
 import 'subscription_script_cache.dart';
+import '../core/models/live_source.dart';
 import '../engine/python_service_source.dart';
 
 /// R47：本地导入结果。added 为新注册条目；notes 为逐条的
@@ -55,6 +56,12 @@ class LocalSourceImporter {
   static const MethodChannel _channel =
       MethodChannel('com.catflix.catflix/document_picker');
 
+  /// R104：分享/「打开方式」文件与选择器共用同一 channel：
+  /// 原生热启动推送 sharedFiles，Dart 就绪后
+  /// getPendingSharedFiles 拉取冷启动暂存（见 main.dart
+  /// 监听接线与 CatDocumentPickerPlugin）。
+  static MethodChannel get documentPickerChannel => _channel;
+
   /// ZIP 解压安全上限：条目数与解压总字节，防 zip 炸弹把
   /// 设备存储撑爆。源包正常是几 MB 级 JS，256MB 已极宽松。
   static const int _maxZipEntries = 2000;
@@ -92,57 +99,93 @@ class LocalSourceImporter {
           cancelled: false,
         );
       }
-      final picked = pick.picked;
-      final added = <SubscriptionEntry>[];
-      final notes = <String>[];
-      // 本批内已注册的内容 md5，与既有条目一起判重。
-      final batchMd5 = <String>{};
-      SubscriptionEntry? pendingConfigEntry;
-      for (final candidate in _groupCandidates(picked, notes)) {
-        final entry = await _registerCandidate(
-          manager: manager,
-          candidate: candidate,
-          batchMd5: batchMd5,
-          notes: notes,
-        );
-        if (entry != null) {
-          added.add(entry);
-          AppLogger.instance.info(
-            '本地导入注册成功[stage=import-registered] '
-            'name=${entry.name} kind=${entry.localKind} id=${entry.id}',
-            screen: '订阅',
-            operation: 'localImport',
-          );
-          // R50：单选 JS 主文件无伴生 config 时交 UI 弹二选一
-          // （再选 config / 跳过）。文件本身无法判定 config 是
-          // 否必需（伴生 config 在部署链里本就是 fail-soft
-          // 可选），故 JS 主文件都问一次，跳过即单文件源；
-          // PY/JSON/ZIP 不问（ZIP 包内 config 随包保结构）。
-          if (candidate.kind == 'js' &&
-              !candidate.companions.any(
-                  (c) => c.name.toLowerCase().endsWith('.config.js'))) {
-            pendingConfigEntry = entry;
-          }
-        }
-      }
-      if (notes.isNotEmpty) {
-        AppLogger.instance.warn(
-          '本地导入跳过/失败[stage=import-notes] ${notes.join('；')}',
-          screen: '订阅',
-          operation: 'localImport',
-        );
-      }
-      return LocalImportResult(
-        added: added,
-        notes: notes,
-        cancelled: false,
-        pendingConfigEntry: pendingConfigEntry,
-      );
+      return await _importFiles(manager, pick.picked);
     } finally {
       try {
         if (await staging.exists()) await staging.delete(recursive: true);
       } catch (_) {}
     }
+  }
+
+  /// R104：分享/「打开方式」进来的文件导入（原生已复制进
+  /// 沙盒 shared-inbox 暂存，路径形态与选择器一致）。与
+  /// [importPicked] 共用归并/注册链：py/js 猫源、html 网页源、
+  /// json/zip 现有路径、m3u/m3u8/txt 直播列表。导入后清理
+  /// 暂存文件所在目录（主副本已落 localsources）。
+  static Future<LocalImportResult> importSharedFiles({
+    required SubscriptionManager manager,
+    required List<({String name, String path})> files,
+  }) async {
+    AppLogger.instance.info(
+      '分享文件导入[stage=import-shared] '
+      '${files.map((f) => f.name).join('、')}',
+      screen: '订阅',
+      operation: 'localImport',
+    );
+    try {
+      return await _importFiles(manager, files);
+    } finally {
+      for (final f in files) {
+        try {
+          final dir = File(f.path).parent;
+          if (dir.path.contains('shared-inbox') && await dir.exists()) {
+            await dir.delete(recursive: true);
+          }
+        } catch (_) {}
+      }
+    }
+  }
+
+  /// 归并 + 注册一批已落沙盒的文件（选择器与分享共用）。
+  static Future<LocalImportResult> _importFiles(
+    SubscriptionManager manager,
+    List<({String name, String path})> picked,
+  ) async {
+    final added = <SubscriptionEntry>[];
+    final notes = <String>[];
+    // 本批内已注册的内容 md5，与既有条目一起判重。
+    final batchMd5 = <String>{};
+    SubscriptionEntry? pendingConfigEntry;
+    for (final candidate in _groupCandidates(picked, notes)) {
+      final entry = await _registerCandidate(
+        manager: manager,
+        candidate: candidate,
+        batchMd5: batchMd5,
+        notes: notes,
+      );
+      if (entry != null) {
+        added.add(entry);
+        AppLogger.instance.info(
+          '本地导入注册成功[stage=import-registered] '
+          'name=${entry.name} kind=${entry.localKind} id=${entry.id}',
+          screen: '订阅',
+          operation: 'localImport',
+        );
+        // R50：单选 JS 主文件无伴生 config 时交 UI 弹二选一
+        // （再选 config / 跳过）。文件本身无法判定 config 是
+        // 否必需（伴生 config 在部署链里本就是 fail-soft
+        // 可选），故 JS 主文件都问一次，跳过即单文件源；
+        // PY/JSON/ZIP 不问（ZIP 包内 config 随包保结构）。
+        if (candidate.kind == 'js' &&
+            !candidate.companions.any(
+                (c) => c.name.toLowerCase().endsWith('.config.js'))) {
+          pendingConfigEntry = entry;
+        }
+      }
+    }
+    if (notes.isNotEmpty) {
+      AppLogger.instance.warn(
+        '本地导入跳过/失败[stage=import-notes] ${notes.join('；')}',
+        screen: '订阅',
+        operation: 'localImport',
+      );
+    }
+    return LocalImportResult(
+      added: added,
+      notes: notes,
+      cancelled: false,
+      pendingConfigEntry: pendingConfigEntry,
+    );
   }
 
   /// R50：第二轮单选配对 config。用户在二选一提示里选了
@@ -338,6 +381,25 @@ class LocalSourceImporter {
               file.name, lower.endsWith('.html') ? '.html' : '.htm'),
           mainFile: file,
         ));
+      } else if (lower.endsWith('.m3u') ||
+          lower.endsWith('.m3u8') ||
+          lower.endsWith('.txt')) {
+        // R104：本地直播列表文件（分享/选择器导入），注册为
+        // localKind='live' 条目，换源走直播直给链读主副本。
+        // .txt 不在 Info.plist 声明（避免抢所有文本分享），
+        // 但选择器选到时同样按直播列表解析，解析不出频道
+        // 在注册期明确拒绝。
+        candidates.add(_Candidate(
+          kind: 'live',
+          displayName: _stripExt(
+              file.name,
+              lower.endsWith('.m3u8')
+                  ? '.m3u8'
+                  : lower.endsWith('.m3u')
+                      ? '.m3u'
+                      : '.txt'),
+          mainFile: file,
+        ));
       } else if (lower.endsWith('.zip')) {
         candidates.add(_Candidate(
           kind: 'zip',
@@ -346,7 +408,7 @@ class LocalSourceImporter {
         ));
       } else {
         notes.add('「${file.name}」类型不支持，已跳过'
-            '（支持 .js / .py / .json / .html / .zip；无扩展名的 PY 源请改名为 .py 后重试）');
+            '（支持 .js / .py / .json / .html / .zip / .m3u；无扩展名的 PY 源请改名为 .py 后重试）');
       }
     }
     final usedConfigs = <String>{};
@@ -458,6 +520,23 @@ class LocalSourceImporter {
             notes.add('「${candidate.mainFile.name}」$problem，已跳过');
             return null;
           }
+        }
+        if (kind == 'live') {
+          // R104：直播列表导入期先解析验活，与 m3u URL 直播
+          // 源同一解析器；解析不出频道不注册，明确告知。
+          final text = utf8.decode(mainBytes, allowMalformed: true);
+          final channels = parseLivePlaylist(text);
+          if (channels.isEmpty) {
+            notes.add('「${candidate.mainFile.name}」没有解析出频道'
+                '[stage=live-parse]，已跳过（确认是 m3u/txt 直播列表）');
+            return null;
+          }
+          AppLogger.instance.info(
+            '本地直播列表导入验活[stage=live-parse] '
+            'name=${candidate.displayName} channels=${channels.length}',
+            screen: '订阅',
+            operation: 'localImport',
+          );
         }
         entryRel = candidate.mainFile.name;
         await entryDir.create(recursive: true);
@@ -696,7 +775,7 @@ class _Candidate {
     this.companions = const <({String name, String path})>[],
   });
 
-  /// 'js' / 'py' / 'json' / 'html' / 'zip'（zip 注册时归一到 js/json/py/html）。
+  /// 'js' / 'py' / 'json' / 'html' / 'live' / 'zip'（zip 注册时归一到 js/json/py/html）。
   final String kind;
   final String displayName;
   final ({String name, String path}) mainFile;

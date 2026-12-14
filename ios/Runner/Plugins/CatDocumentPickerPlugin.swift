@@ -56,6 +56,18 @@ final class CatDocumentPickerPlugin: NSObject, FlutterPlugin, UIDocumentPickerDe
     private var pendingResult: FlutterResult?
     private var destDir: String = ""
 
+    /// R104：分享/「打开方式」进来的文件暂存队列。冷启动时
+    /// Dart 还没注册 handler，先把文件复制进沙盒暂存目录并
+    /// 排队；Dart 就绪后经 getPendingSharedFiles 拉取（拉取
+    /// 即清空）。热启动时经同一 channel 主动推送 sharedFiles。
+    /// 两条路都只传 {name, path}，与 pickFiles 同形态。
+    private var pendingShared: [[String: String]] = []
+    /// 冷启动 launchOptions 与 open url 回调可能送同一文件
+    /// 两次：按「文件名+字节数」在 10 秒窗口内去重，只排队
+    /// 一次；之后用户再分享同一文件照常接收（Dart md5 判重）。
+    private var seenSharedAt: [String: Date] = [:]
+    private var channel: FlutterMethodChannel?
+
     /// R49：静态持有实例。UIDocumentPickerDelegate 是弱引用，
     /// 不能只靠 registrar 的保留语义兜底——delegate 若在选择器
     /// 打开期间被释放，用户点选后无人回调，Dart 侧永远等不到
@@ -67,11 +79,108 @@ final class CatDocumentPickerPlugin: NSObject, FlutterPlugin, UIDocumentPickerDe
         let channel = FlutterMethodChannel(
             name: "com.catflix.catflix/document_picker",
             binaryMessenger: registrar.messenger())
+        shared.channel = channel
         registrar.addMethodCallDelegate(shared, channel: channel)
+    }
+
+    /// R104：AppDelegate 收到 file URL（分享面板选 CatFlix /
+    /// 文件 App「打开方式」）时调用。安全作用域内经
+    /// NSFileCoordinator 复制到沙盒
+    /// ApplicationSupport/shared-inbox/<uuid>/，不长期引用
+    /// Inbox/外部路径；复制成功才排队并通知 Dart。返回是否
+    /// 已接收（复制失败返回 false，AppDelegate 如实回系统）。
+    @discardableResult
+    static func handleIncoming(urls: [URL]) -> Bool {
+        var accepted = false
+        var copied: [[String: String]] = []
+        for url in urls where url.isFileURL {
+            if let item = shared.copySharedFile(url) {
+                copied.append(item)
+                accepted = true
+            }
+        }
+        if !copied.isEmpty {
+            shared.pendingShared.append(contentsOf: copied)
+            // 热启动 Dart 已在监听则立即推送；冷启动 handler
+            // 未注册时推送无人接，靠 getPendingSharedFiles 拉取
+            // 兜底（队列在拉取前不清空，不丢）。
+            shared.channel?.invokeMethod("sharedFiles", arguments: copied)
+        }
+        return accepted
+    }
+
+    private func copySharedFile(_ url: URL) -> [String: String]? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+        }
+        let name = url.lastPathComponent
+        guard !name.isEmpty else { return nil }
+        let isDirectory = (try? url.resourceValues(
+            forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+        if isDirectory {
+            NSLog("[CatDocumentPicker] shared directory ignored name=%@", name)
+            return nil
+        }
+        guard let support = FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask).first
+        else { return nil }
+        let dir = support
+            .appendingPathComponent("shared-inbox", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: true, attributes: nil)
+        } catch {
+            NSLog("[CatDocumentPicker] shared inbox mkdir failed %@",
+                  error.localizedDescription)
+            return nil
+        }
+        let size = (try? url.resourceValues(
+            forKeys: [.fileSizeKey]))?.fileSize ?? -1
+        let key = "\(name)|\(size)"
+        if let seen = seenSharedAt[key],
+           Date().timeIntervalSince(seen) < 10 {
+            NSLog("[CatDocumentPicker] shared duplicate ignored name=%@", name)
+            return nil
+        }
+        seenSharedAt[key] = Date()
+        let dest = dir.appendingPathComponent(name)
+        var copyError: Error?
+        var coordinatorError: NSError?
+        NSFileCoordinator().coordinate(
+            readingItemAt: url, options: .withoutChanges,
+            error: &coordinatorError) { readURL in
+            do {
+                try FileManager.default.copyItem(at: readURL, to: dest)
+            } catch {
+                copyError = error
+            }
+        }
+        let failure: Error?
+        if let copyError = copyError {
+            failure = copyError
+        } else {
+            failure = coordinatorError
+        }
+        if let failure = failure {
+            NSLog("[CatDocumentPicker] shared copy failed name=%@ error=%@",
+                  name, failure.localizedDescription)
+            return nil
+        }
+        NSLog("[CatDocumentPicker] shared received name=%@", name)
+        return ["name": name, "path": dest.path]
     }
 
     func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         switch call.method {
+        case "getPendingSharedFiles":
+            // R104：Dart 就绪后拉取冷启动暂存的分享文件，
+            // 拉取即清空（热启动推送过的也在队列里，Dart 侧
+            // 按 path 去重，重复导入有 md5 判重兜底）。
+            let pending = pendingShared
+            pendingShared = []
+            result(pending)
         case "pickFiles":
             let args = call.arguments as? [String: Any]
             let dest = args?["destDir"] as? String ?? ""

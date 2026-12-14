@@ -668,6 +668,14 @@ class SourceSwapper {
           shouldAbort: shouldAbort);
     }
     switch (entry.localKind) {
+      case 'live':
+        // R104：本地直播列表文件，列表源指向主副本绝对路径
+        // （LiveRegistry.fetchChannels 对非 http 路径读文件，
+        // 与本地配置兄弟列表文件同一路径），其余登记语义与
+        // m3u URL 直给源一致。
+        setStage('live');
+        return await _swapToLive(context, entry, subscriptions,
+            sourceUrl: file.path, shouldAbort: shouldAbort);
       case 'js':
         final bytes = await file.readAsBytes();
         if (bytes.isEmpty) throw '本地 JS 文件是空的，请删除后重新导入';
@@ -1303,11 +1311,13 @@ class SourceSwapper {
     SubscriptionEntry entry,
     SubscriptionManager subscriptions, {
     String? prefetchedText,
+    String? sourceUrl,
     bool Function()? shouldAbort,
   }) async {
     final source = LiveSourceEntry(
       name: entry.name,
-      url: entry.address,
+      // R104：本地直播文件传主副本绝对路径；远程直给用条目地址。
+      url: sourceUrl ?? entry.address,
       origin: 'direct',
     );
     final int channelCount;
