@@ -189,12 +189,18 @@ class MusicKeepAlive extends ChangeNotifier
   /// error（ns=3、ct=0/dur=0），再次换源到 playing
   /// 后 ct 仍卡 0 不推进；bg-check 只看 playing=true
   /// 就不介入，无人恢复。改：后台检查采样 ct（精确
-  /// 到 0.1 秒），playing 且 dur>20 或 error/dur=0
-  /// 异常态时 ct 连续两次检查增量 <0.5 秒判定卡住，
-  /// 先对选中元素 play() 重试（error 时先 load()），
-  /// 下一轮仍卡则触发下一首；同一首最多恢复 3 次，
-  /// 换歌（title/src 变化）或 ct 恢复推进时重置。
-  /// userPaused 闩锁下绝不恢复/切歌。
+  /// 到 0.1 秒），ct 连续两次检查增量 <0.5 秒判定
+  /// 卡住，先对选中元素 play() 重试（error 时先
+  /// load()），下一轮仍卡则触发下一首；同一首最多
+  /// 恢复 3 次，换歌（title/src 变化）或 ct 恢复
+  /// 推进时重置。userPaused 闩锁下绝不恢复/切歌。
+  /// R105：真机日志（2026-12-14 23:21）新歌 dur=13、
+  /// ct 卡 7 不推进且不发 ended，R103 的 dur>20 门槛
+  /// 使恢复未触发。去掉 dur 门槛：选中元素非 data:
+  /// 源、非 muted/volume=0 时不论 dur（含 13/0）都
+  /// 判定；换歌后首次采样只记录不计数，ct 从 0 起
+  /// 且 readyState<3 时再多等一轮防加载误判；ct 距
+  /// dur 不足 1 秒直接下一首不等 ended。
   double _lastCtF = 0;
   int _lastErrCode = 0;
   int _lastRs = -1;
@@ -205,6 +211,11 @@ class MusicKeepAlive extends ChangeNotifier
   int _errorChecks = 0;
   int _stuckAttempts = 0;
   bool _bgStuckInFlight = false;
+  // R105：选中元素 muted/volume=0（静音保活特征）时
+  // 不做卡住判定；_stuckGraceUsed 为换歌后 ct 从 0
+  // 加载宽限（每首只宽限一轮）。
+  bool _lastMuted = false;
+  bool _stuckGraceUsed = false;
 
   /// R90：ct 回跳（切歌/切音质重载）时刻与上次 ct，
   /// 自愈计数按新一轮重置、visible-ct 护栏判定用。
@@ -485,9 +496,10 @@ class MusicKeepAlive extends ChangeNotifier
     // 暂停走既有 bg-resume 恢复本曲。
     // R102：ct 差 dur <2 秒且 ct>10 判播到尾（探针
     // 选对真音乐元素后 ct/dur 才可信，见 cfPickAudio）。
-    final nearEnd = _lastDuration > 20 &&
-        _lastCt > 10 &&
-        _lastDuration - _lastCt < 2;
+    // R105：放宽为 dur>0 且 ct 距 dur 不足 1 秒（短
+    // dur 真歌卡尾不发 ended 时同样切下一首）。
+    final nearEnd = _lastDuration > 0 &&
+        _lastDuration - _lastCtF < 1;
     if (_lastEnded || nearEnd) {
       await _bgNextTrack(generation, source);
       return;
@@ -509,10 +521,14 @@ class MusicKeepAlive extends ChangeNotifier
 
   /// R103：后台 playing 态卡住判定。采样 ct 与时刻，
   /// 与上次后台检查对比：ct 增量 >=0.5 秒为真推进，
-  /// 清卡住/error 计数；dur>20 或 error/dur=0 异常态
-  /// 且 ct 连续两次检查不增长（或 error 态持续两次
-  /// 检查），触发恢复。采样间隔太近（<3 秒，双通道
-  /// 备份触发）不计数，避免误判加载中的新歌。
+  /// 清卡住/error 计数；ct 连续两次检查不增长（或
+  /// error 态持续两次检查），触发恢复。采样间隔太近
+  /// （<3 秒，双通道备份触发）不计数，避免误判加载
+  /// 中的新歌。R105：去掉 dur>20 门槛，选中元素非
+  /// data: 源、非 muted/volume=0 即可判定（含
+  /// dur=13/0）；换歌后首次采样只记录（采样在换歌
+  /// 时已清），ct 从 0 起且 readyState<3 多等一轮；
+  /// ct 距 dur 不足 1 秒直接下一首不等 ended。
   Future<void> _bgStuckCheck(int generation, String source) async {
     final now = DateTime.now();
     final sampleCt = _bgSampleCt;
@@ -525,24 +541,59 @@ class MusicKeepAlive extends ChangeNotifier
       return;
     }
     final errorState = _lastErrCode > 0 || _lastDuration == 0;
+    // R105：换歌后首次采样只记录不计数（采样基线在
+    // 换歌时已清，此处 sampleCt 为空即首轮）。
     if (sampleCt == null || sampleAt == null) return;
     if (now.difference(sampleAt) < const Duration(seconds: 3)) {
+      return;
+    }
+    // R105：ct 已接近 dur 且 dur>0，源卡住不发 ended
+    // 时直接下一首，不等卡住计数攒满。
+    if (_lastDuration > 0 &&
+        _lastDuration - _lastCtF < 1 &&
+        _lastSrcKind != 'data' &&
+        !_lastMuted) {
+      _stuckChecks = 0;
+      _errorChecks = 0;
+      _bgSampleCt = _lastCtF;
+      _bgSampleAt = DateTime.now();
+      await _bgStuckRecover(generation, source, 'near-end');
       return;
     }
     final advanced = _lastCtF - sampleCt >= 0.5;
     if (advanced && _lastErrCode == 0) {
       _stuckChecks = 0;
       _errorChecks = 0;
+      _stuckGraceUsed = false;
       return;
     }
-    if (errorState) {
+    // R105：选中元素是 data: 源或 muted/volume=0
+    // （静音保活元素）时不判定，避免误伤；真歌
+    // dur<=20 时 srcKind 记入恢复日志证明选对元素。
+    final eligible = _lastSrcKind != 'data' && !_lastMuted;
+    if (!eligible) {
+      _stuckChecks = 0;
+      _errorChecks = 0;
+      return;
+    }
+    // R105：刚切歌加载宽限——ct 还在 0 附近且
+    // readyState<3 时多等一轮，每首只宽限一次。
+    if (!advanced &&
+        _lastCtF < 0.5 &&
+        _lastRs >= 0 &&
+        _lastRs < 3 &&
+        !_stuckGraceUsed) {
+      _stuckGraceUsed = true;
+      return;
+    }
+    if (!advanced && errorState) {
       _errorChecks++;
     } else {
       _errorChecks = 0;
     }
-    if (!advanced && (_lastDuration > 20 || errorState)) {
+    if (!advanced) {
       _stuckChecks++;
-    } else if (advanced) {
+    } else {
       _stuckChecks = 0;
     }
     if (_stuckChecks >= 2 || _errorChecks >= 2) {
@@ -580,14 +631,16 @@ class MusicKeepAlive extends ChangeNotifier
     _bgStuckInFlight = true;
     _stuckAttempts++;
     final attempt = _stuckAttempts;
-    final action = attempt == 1 ? 'play-retry' : 'next-track';
+    final action = (attempt == 1 && reason != 'near-end')
+        ? 'play-retry'
+        : 'next-track';
     _log('[stage=music-keepalive] bg-stuck-recover '
         'attempt=$attempt action=$action reason=$reason '
         'ct=$_lastCt dur=$_lastDuration err=$_lastErrCode '
         'rs=$_lastRs ns=$_lastNs srcKind=$_lastSrcKind '
         'source=$source');
     try {
-      if (attempt == 1) {
+      if (action == 'play-retry') {
         await _runPlayAudio(force: true);
         await Future<void>.delayed(
             const Duration(milliseconds: 1500));
@@ -969,6 +1022,8 @@ class MusicKeepAlive extends ChangeNotifier
     _errorChecks = 0;
     _stuckAttempts = 0;
     _bgStuckInFlight = false;
+    _lastMuted = false;
+    _stuckGraceUsed = false;
     _clearMetadata();
     _controller = null;
     _visible = false;
@@ -1155,13 +1210,14 @@ function cfPickAudio(){
       ev:ev,
       srcCh:srcCh,
       srcHost:srcHost,
+      muted:a?!!(a.muted||a.volume===0):false,
       rs:a?a.readyState:-1,
       ns:a?a.networkState:-1,
       next:!!cfFindNext(),
       prev:!!cfFindPrev()||!!window.__cfMsPrev
     });
   }catch(e){
-    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,paused:false,dur:0,msNext:false,msPrev:false,srcKind:'',els:0,ct:0,ctf:0,err:0,pr:'',ev:'',srcCh:false,srcHost:'',rs:-1,ns:-1,next:false,prev:false});
+    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,paused:false,dur:0,msNext:false,msPrev:false,srcKind:'',els:0,ct:0,ctf:0,err:0,pr:'',ev:'',srcCh:false,srcHost:'',muted:false,rs:-1,ns:-1,next:false,prev:false});
   }
 })()
 ''';
@@ -1207,6 +1263,7 @@ function cfPickAudio(){
       _lastCtF = (map['ctf'] as num?)?.toDouble() ??
           ctNow.toDouble();
       _lastErrCode = (map['err'] as num?)?.toInt() ?? 0;
+      _lastMuted = map['muted'] == true;
       _lastRs = (map['rs'] as num?)?.toInt() ?? -1;
       _lastNs = (map['ns'] as num?)?.toInt() ?? -1;
       if (playing) {
@@ -1240,6 +1297,7 @@ function cfPickAudio(){
         _stuckAttempts = 0;
         _stuckChecks = 0;
         _errorChecks = 0;
+        _stuckGraceUsed = false;
         _bgSampleCt = null;
         _bgSampleAt = null;
       }
