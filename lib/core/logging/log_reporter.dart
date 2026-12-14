@@ -12,7 +12,7 @@ import 'log_redactor.dart';
 import 'log_timestamp.dart';
 
 /// 日志上报主端点（自有域名，大陆可达性通常优于 workers.dev）。
-const String kLogIngestEndpoint = 'https://logs.susuya.eu.org/ingest';
+const String kLogIngestEndpoint = 'https://logs.susu888.us.ci/ingest';
 
 // R98：不再设备端点切换。workers.dev 路由未启用恒 404，
 // 偶发失败切过去后永久堵死；始终走主端点，失败回队
