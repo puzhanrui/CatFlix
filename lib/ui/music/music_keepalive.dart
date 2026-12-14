@@ -184,6 +184,28 @@ class MusicKeepAlive extends ChangeNotifier
   bool _bgNextInFlight = false;
   DateTime? _lastBgCheckLogAt;
 
+  /// R103：后台卡住恢复。真机日志（2026-12-14 21:44-
+  /// 21:46）切后台后页面已切到下一首，但新歌连续
+  /// error（ns=3、ct=0/dur=0），再次换源到 playing
+  /// 后 ct 仍卡 0 不推进；bg-check 只看 playing=true
+  /// 就不介入，无人恢复。改：后台检查采样 ct（精确
+  /// 到 0.1 秒），playing 且 dur>20 或 error/dur=0
+  /// 异常态时 ct 连续两次检查增量 <0.5 秒判定卡住，
+  /// 先对选中元素 play() 重试（error 时先 load()），
+  /// 下一轮仍卡则触发下一首；同一首最多恢复 3 次，
+  /// 换歌（title/src 变化）或 ct 恢复推进时重置。
+  /// userPaused 闩锁下绝不恢复/切歌。
+  double _lastCtF = 0;
+  int _lastErrCode = 0;
+  int _lastRs = -1;
+  int _lastNs = -1;
+  double? _bgSampleCt;
+  DateTime? _bgSampleAt;
+  int _stuckChecks = 0;
+  int _errorChecks = 0;
+  int _stuckAttempts = 0;
+  bool _bgStuckInFlight = false;
+
   /// R90：ct 回跳（切歌/切音质重载）时刻与上次 ct，
   /// 自愈计数按新一轮重置、visible-ct 护栏判定用。
   int _lastCt = 0;
@@ -246,6 +268,11 @@ class MusicKeepAlive extends ChangeNotifier
       _bgEntryAt = DateTime.now();
       _bgResumeAttempts = 0;
       _bgNextAttempts = 0;
+      // R103：进后台重置卡住采样，以后台首查为基线。
+      _bgSampleCt = null;
+      _bgSampleAt = null;
+      _stuckChecks = 0;
+      _errorChecks = 0;
       _foregroundReleaseTimer?.cancel();
       _foregroundReleaseTimer = null;
       _log('[stage=music-keepalive] app-background '
@@ -435,14 +462,22 @@ class MusicKeepAlive extends ChangeNotifier
           'playing=$_isPlaying userPaused=$_userPaused '
           'ended=$_lastEnded paused=$_lastPaused '
           'ct=$_lastCt dur=$_lastDuration '
+          'err=$_lastErrCode rs=$_lastRs ns=$_lastNs '
           'srcKind=$_lastSrcKind els=$_lastElCount '
-          'attempts=$_bgResumeAttempts');
+          'attempts=$_bgResumeAttempts '
+          'stuckAttempts=$_stuckAttempts');
     }
     if (generation != _generation ||
         _controller == null ||
         !_appInBackground ||
-        _isPlaying ||
         _userPaused) {
+      return;
+    }
+    // R103：playing=true 不再直接放行——新歌加载失败/
+    // 卡住时元素仍报 playing（ct 卡 0、error 连续），
+    // 须采样 ct 判定是否真在推进（见 _bgStuckCheck）。
+    if (_isPlaying) {
+      await _bgStuckCheck(generation, source);
       return;
     }
     // R93：播完判定优先于打断恢复——ended，或已播到
@@ -457,6 +492,13 @@ class MusicKeepAlive extends ChangeNotifier
       await _bgNextTrack(generation, source);
       return;
     }
+    // R103：暂停态但元素带 error（新歌加载失败后页面
+    // 停住），普通 bg-resume 的 play() 救不回坏源，
+    // 直接走卡住恢复（load+play 重试→下一首）。
+    if (_lastErrCode > 0) {
+      await _bgStuckRecover(generation, source, 'error-paused');
+      return;
+    }
     if (_bgResumeAttempts >= 3) return;
     _bgResumeAttempts++;
     _log('[stage=music-keepalive] bg-resume '
@@ -465,14 +507,121 @@ class MusicKeepAlive extends ChangeNotifier
     await _pollMetadata();
   }
 
+  /// R103：后台 playing 态卡住判定。采样 ct 与时刻，
+  /// 与上次后台检查对比：ct 增量 >=0.5 秒为真推进，
+  /// 清卡住/error 计数；dur>20 或 error/dur=0 异常态
+  /// 且 ct 连续两次检查不增长（或 error 态持续两次
+  /// 检查），触发恢复。采样间隔太近（<3 秒，双通道
+  /// 备份触发）不计数，避免误判加载中的新歌。
+  Future<void> _bgStuckCheck(int generation, String source) async {
+    final now = DateTime.now();
+    final sampleCt = _bgSampleCt;
+    final sampleAt = _bgSampleAt;
+    _bgSampleCt = _lastCtF;
+    _bgSampleAt = now;
+    if (_lastEnded) {
+      _stuckChecks = 0;
+      _errorChecks = 0;
+      return;
+    }
+    final errorState = _lastErrCode > 0 || _lastDuration == 0;
+    if (sampleCt == null || sampleAt == null) return;
+    if (now.difference(sampleAt) < const Duration(seconds: 3)) {
+      return;
+    }
+    final advanced = _lastCtF - sampleCt >= 0.5;
+    if (advanced && _lastErrCode == 0) {
+      _stuckChecks = 0;
+      _errorChecks = 0;
+      return;
+    }
+    if (errorState) {
+      _errorChecks++;
+    } else {
+      _errorChecks = 0;
+    }
+    if (!advanced && (_lastDuration > 20 || errorState)) {
+      _stuckChecks++;
+    } else if (advanced) {
+      _stuckChecks = 0;
+    }
+    if (_stuckChecks >= 2 || _errorChecks >= 2) {
+      _stuckChecks = 0;
+      _errorChecks = 0;
+      // 恢复后以当前 ct 为新基线，下一轮重新确认。
+      _bgSampleCt = _lastCtF;
+      _bgSampleAt = DateTime.now();
+      await _bgStuckRecover(
+        generation,
+        source,
+        _lastErrCode > 0
+            ? 'error'
+            : (_lastDuration == 0 ? 'dur0' : 'ct-stuck'),
+      );
+    }
+  }
+
+  /// R103：卡住恢复动作。同一首最多 3 次：第 1 次对
+  /// 选中元素强制 play() 重试（error 时 JS 先 load()
+  /// 换源重载），仍卡的后续轮次触发下一首（复用
+  /// handler/按钮机制，force 绕过 bg-next 自身 2 次
+  /// 上限但仍受本计数约束）。换歌在探针处重置计数。
+  /// userPaused 时调用方已拦截，此处再守一道。
+  Future<void> _bgStuckRecover(
+      int generation, String source, String reason) async {
+    if (_bgStuckInFlight || _userPaused) return;
+    if (_stuckAttempts >= 3) {
+      _log('[stage=music-keepalive] bg-stuck-recover '
+          'result=giveup reason=$reason '
+          'ct=$_lastCt dur=$_lastDuration err=$_lastErrCode '
+          'rs=$_lastRs ns=$_lastNs srcKind=$_lastSrcKind');
+      return;
+    }
+    _bgStuckInFlight = true;
+    _stuckAttempts++;
+    final attempt = _stuckAttempts;
+    final action = attempt == 1 ? 'play-retry' : 'next-track';
+    _log('[stage=music-keepalive] bg-stuck-recover '
+        'attempt=$attempt action=$action reason=$reason '
+        'ct=$_lastCt dur=$_lastDuration err=$_lastErrCode '
+        'rs=$_lastRs ns=$_lastNs srcKind=$_lastSrcKind '
+        'source=$source');
+    try {
+      if (attempt == 1) {
+        await _runPlayAudio(force: true);
+        await Future<void>.delayed(
+            const Duration(milliseconds: 1500));
+        if (generation != _generation ||
+            _controller == null ||
+            !_appInBackground) {
+          return;
+        }
+        await _pollMetadata();
+        _log('[stage=music-keepalive] bg-stuck-recover '
+            'attempt=$attempt result=play-retried '
+            'playing=$_isPlaying ct=$_lastCt '
+            'dur=$_lastDuration err=$_lastErrCode');
+      } else {
+        await _bgNextTrack(generation, source, force: true);
+      }
+    } finally {
+      _bgStuckInFlight = false;
+    }
+  }
+
   /// R93：后台触发下一首（判定口径见字段注释）。
   /// 优先调用探针钩到的 mediaSession nexttrack
   /// handler，否则点页面下一首按钮；两者都没有
   /// 诚实不动作并记日志。触发后等 1.5 秒探针确认
   /// 新曲在播；新曲已载入但暂停则补 play()；仍
   /// 未播且未超上限（2 次）由下一次周期检查重试。
-  Future<void> _bgNextTrack(int generation, String source) async {
-    if (_bgNextInFlight || _bgNextAttempts >= 2) return;
+  Future<void> _bgNextTrack(int generation, String source,
+      {bool force = false}) async {
+    // R103：force 为卡住恢复专用，绕过本计数 2 次上限，
+    // 由 _stuckAttempts（每首最多 3 次）约束防死循环。
+    if (_bgNextInFlight || (!force && _bgNextAttempts >= 2)) {
+      return;
+    }
     if (!_hasMsNext && !_hasNext) {
       _log('[stage=music-keepalive] bg-next-track '
           'result=no-entry source=$source');
@@ -531,8 +680,10 @@ class MusicKeepAlive extends ChangeNotifier
   /// 对页面 audio 元素执行 play() 并捕获 Promise 结果
   /// 写回 window.__cfPlayResult，下次探针带回记
   /// auto-resume-result（R89）。前台自愈与后台恢复
-  /// 共用。
-  Future<void> _runPlayAudio() async {
+  /// 共用。R103：force 时元素未暂停也重试（卡住态
+  /// playing=true 但 ct 不推进），带 error 先 load()
+  /// 让页面换源重载再 play()。
+  Future<void> _runPlayAudio({bool force = false}) async {
     final controller = _controller;
     if (controller == null) return;
     try {
@@ -540,8 +691,9 @@ class MusicKeepAlive extends ChangeNotifier
 (function(){
   $_pickAudioJs
   var a=cfPickAudio();
-  if(a&&a.paused&&!a.ended){
+  if(a&&!a.ended&&(${force ? 'true' : 'false'}||a.paused)){
     try{
+      if(a.error){try{a.load();}catch(e0){}}
       var p=a.play();
       if(p&&p.then){
         p.then(function(){window.__cfPlayResult='ok';},
@@ -806,6 +958,17 @@ class MusicKeepAlive extends ChangeNotifier
     _lastKeepaliveStateKey = '';
     _lastCt = 0;
     _lastCtJumpAt = null;
+    // R103：关会话清卡住恢复状态。
+    _lastCtF = 0;
+    _lastErrCode = 0;
+    _lastRs = -1;
+    _lastNs = -1;
+    _bgSampleCt = null;
+    _bgSampleAt = null;
+    _stuckChecks = 0;
+    _errorChecks = 0;
+    _stuckAttempts = 0;
+    _bgStuckInFlight = false;
     _clearMetadata();
     _controller = null;
     _visible = false;
@@ -986,6 +1149,8 @@ function cfPickAudio(){
       srcKind:a?cfSrcKind(a.currentSrc||a.src||''):'',
       els:document.querySelectorAll('audio,video').length,
       ct:a?Math.round(a.currentTime||0):0,
+      ctf:a?Math.round((a.currentTime||0)*10)/10:0,
+      err:(a&&a.error)?(a.error.code||0):0,
       pr:pr,
       ev:ev,
       srcCh:srcCh,
@@ -996,7 +1161,7 @@ function cfPickAudio(){
       prev:!!cfFindPrev()||!!window.__cfMsPrev
     });
   }catch(e){
-    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,paused:false,dur:0,msNext:false,msPrev:false,srcKind:'',els:0,ct:0,pr:'',ev:'',srcCh:false,srcHost:'',rs:-1,ns:-1,next:false,prev:false});
+    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,paused:false,dur:0,msNext:false,msPrev:false,srcKind:'',els:0,ct:0,ctf:0,err:0,pr:'',ev:'',srcCh:false,srcHost:'',rs:-1,ns:-1,next:false,prev:false});
   }
 })()
 ''';
@@ -1038,6 +1203,12 @@ function cfPickAudio(){
       _hasMsPrev = map['msPrev'] == true;
       _lastSrcKind = (map['srcKind'] as String? ?? '').trim();
       _lastElCount = (map['els'] as num?)?.toInt() ?? 0;
+      // R103：卡住判定字段（精确 ct/error code/rs/ns）。
+      _lastCtF = (map['ctf'] as num?)?.toDouble() ??
+          ctNow.toDouble();
+      _lastErrCode = (map['err'] as num?)?.toInt() ?? 0;
+      _lastRs = (map['rs'] as num?)?.toInt() ?? -1;
+      _lastNs = (map['ns'] as num?)?.toInt() ?? -1;
       if (playing) {
         // 新曲在播：后台恢复/切歌计数重置，下一首
         // 播完时重新有预算。
@@ -1061,6 +1232,16 @@ function cfPickAudio(){
           (title.isNotEmpty && title != _trackTitle)) {
         _lastCtJumpAt = DateTime.now();
         _autoResumeAttempts = 0;
+      }
+      // R103：换歌（title/src 变化）重置卡住恢复预算
+      // 与采样，新歌重新有 3 次恢复机会。
+      if (srcChanged ||
+          (title.isNotEmpty && title != _trackTitle)) {
+        _stuckAttempts = 0;
+        _stuckChecks = 0;
+        _errorChecks = 0;
+        _bgSampleCt = null;
+        _bgSampleAt = null;
       }
       _lastCt = ctNow;
       // R88：playing 跃迁单独记录+自愈判定（ct 只记秒数，
