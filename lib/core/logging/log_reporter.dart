@@ -98,6 +98,50 @@ class LogReporter {
   /// 主端点连续失败计数；达到阈值后 [_activeEndpoint] 切到备端点，成功即清零。
   int _failCount = 0;
 
+  // R95：最近一次上报结果（日志中心页显示，排查静默失败）。
+  DateTime? _lastUploadAt;
+  String _lastUploadHost = '';
+  int? _lastUploadStatus;
+  String _lastUploadError = '';
+  int _lastUploadSent = 0;
+
+  /// 本地日志回调（AppLogger 注册，避免循环 import）。
+  void Function(String message)? localLogSink;
+
+  DateTime? get lastUploadAt => _lastUploadAt;
+  String get lastUploadHost => _lastUploadHost;
+  int? get lastUploadStatus => _lastUploadStatus;
+  String get lastUploadError => _lastUploadError;
+  int get lastUploadSent => _lastUploadSent;
+  int get pendingCount => _queue.length;
+  bool get lastUploadOk =>
+      _lastUploadAt != null &&
+      _lastUploadError.isEmpty &&
+      (_lastUploadStatus ?? 0) >= 200 &&
+      (_lastUploadStatus ?? 0) < 300;
+
+  void _recordUpload({
+    required String host,
+    int? status,
+    String error = '',
+    int sent = 0,
+  }) {
+    _lastUploadAt = DateTime.now();
+    _lastUploadHost = host;
+    _lastUploadStatus = status;
+    _lastUploadError = error;
+    _lastUploadSent = sent;
+    // 本地运行日志一行；operation=log-upload 在入队门
+    // 排除，不会把上报结果本身再上报造成循环。
+    try {
+      localLogSink?.call(
+        '[stage=log-upload] host=$host status=${status ?? '-'} '
+        'error=${error.isEmpty ? '-' : error} sent=$sent '
+        'pending=${_queue.length}',
+      );
+    } catch (_) {}
+  }
+
   /// 当前使用的上报端点：主端点连败达阈值时切备端点。
   String get _activeEndpoint => _failCount >= _kFailoverThreshold
       ? kLogIngestEndpointBackup
@@ -195,6 +239,7 @@ class LogReporter {
     String stack = '',
   }) {
     if (!_uploadEnabled) return;
+    if (operation == 'log-upload') return;
     if (level != 'error' &&
         level != 'warn' &&
         !(level == 'info' && message.contains('[stage='))) {
@@ -274,6 +319,16 @@ class LogReporter {
     }
   }
 
+  /// R95：失败批次放回队列头部（保持顺序），超上限丢最旧。
+  void _requeue(List<LogEntry> batch) {
+    for (var i = batch.length - 1; i >= 0; i--) {
+      _queue.addFirst(batch[i]);
+    }
+    while (_queue.length > _kQueueLimit) {
+      _queue.removeLast();
+    }
+  }
+
   /// 把队列里的日志分批 POST 到 /ingest；任何异常都吞掉。
   Future<void> flush() async {
     if (_flushing) return;
@@ -294,10 +349,12 @@ class LogReporter {
           'appVersion': kLogAppVersion,
           'logs': batch.map((e) => e.toJson()).toList(growable: false),
         };
+        final endpoint = _activeEndpoint;
+        final host = Uri.parse(endpoint).host;
         try {
           final response = await http
               .post(
-                Uri.parse(_activeEndpoint),
+                Uri.parse(endpoint),
                 headers: <String, String>{
                   'Content-Type': 'application/json; charset=utf-8',
                   'X-Ingest-Token': kLogIngestToken,
@@ -308,13 +365,21 @@ class LogReporter {
           if (response.statusCode >= 200 && response.statusCode < 300) {
             // 任一成功：清零，回到主端点。
             _failCount = 0;
+            _recordUpload(
+                host: host, status: response.statusCode, sent: batch.length);
           } else {
             _failCount++;
+            _requeue(batch);
+            _recordUpload(host: host, status: response.statusCode);
+            break;
           }
-        } catch (_) {
-          // 网络失败静默：该批次已出队直接丢弃（不做重试）；
-          // 仅累计连续失败次数，达到阈值后后续批次改走备端点。
+        } catch (e) {
+          // R95：失败批次放回队列头部下轮重试，不再丢弃；
+          // 异常类型名记录供日志中心页诊断。
           _failCount++;
+          _requeue(batch);
+          _recordUpload(host: host, error: e.runtimeType.toString());
+          break;
         }
       }
     } catch (_) {
@@ -323,7 +388,9 @@ class LogReporter {
       _flushing = false;
     }
     // 本轮 flush 期间新入队的 error/crash 再补一轮，保证即时上报。
-    if (_uploadEnabled && _queue.isNotEmpty) {
+    // R95：失败批次已回队时不立即重试，避免失败死循环，
+    // 等 30 秒定时或手动立即上报。
+    if (_uploadEnabled && _queue.isNotEmpty && lastUploadOk) {
       unawaited(flush());
     }
   }

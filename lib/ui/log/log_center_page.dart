@@ -52,6 +52,26 @@ class _LogCenterPageState extends State<LogCenterPage> {
     showAppToast(context, '已复制（敏感值已脱敏）');
   }
 
+  String get _uploadStatusText {
+    final r = LogReporter.instance;
+    final at = r.lastUploadAt;
+    if (at == null) return '上次上报：暂无记录，待发 ${r.pendingCount} 条';
+    String two(int v) => v.toString().padLeft(2, '0');
+    final time = '${two(at.hour)}:${two(at.minute)}:${two(at.second)}';
+    if (r.lastUploadOk) {
+      return '上次上报：成功 ${r.lastUploadSent} 条 $time（${r.lastUploadHost}）';
+    }
+    final why = r.lastUploadError.isNotEmpty
+        ? r.lastUploadError
+        : 'HTTP ${r.lastUploadStatus ?? '-'}';
+    return '上次上报：失败 $why $time（${r.lastUploadHost}），待发 ${r.pendingCount} 条';
+  }
+
+  Future<void> _uploadNow() async {
+    await LogReporter.instance.flush();
+    if (mounted) setState(() {});
+  }
+
   void _onUploadChanged(bool value) {
     LogReporter.instance.setEnabled(value);
     setState(() => _uploadEnabled = value);
@@ -111,6 +131,14 @@ class _LogCenterPageState extends State<LogCenterPage> {
                           ClipboardData(text: _deviceId));
                       showAppToast(context, '设备号已复制');
                     },
+            ),
+          ),
+          ListTile(
+            title: const Text('上报状态'),
+            subtitle: Text(_uploadStatusText),
+            trailing: TextButton(
+              onPressed: _uploadNow,
+              child: const Text('立即上报'),
             ),
           ),
           Expanded(

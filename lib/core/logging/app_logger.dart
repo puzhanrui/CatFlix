@@ -554,9 +554,12 @@ class AppLogger {
     // warn/error + 带 [stage= 的 info 阶段日志同步入队
     // 远程上报（R93；fire-and-forget），普通 info/debug
     // 不报；入队恒为 O(1) 且内部自行脱敏。
-    if (level == LogLevel.warn ||
-        level == LogLevel.error ||
-        (level == LogLevel.info && safe.contains('[stage='))) {
+    LogReporter.instance.localLogSink ??=
+        (m) => info(m, screen: '日志', operation: 'log-upload');
+    if (operation != 'log-upload' &&
+        (level == LogLevel.warn ||
+            level == LogLevel.error ||
+            (level == LogLevel.info && safe.contains('[stage=')))) {
       try {
         LogReporter.instance.enqueue(
           level.name,
