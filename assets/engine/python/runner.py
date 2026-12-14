@@ -5,6 +5,7 @@ import http.server
 import importlib.util
 import inspect
 import json
+import logging
 import os
 import re
 import runpy
@@ -359,12 +360,7 @@ class _ServiceLogTee:
                 line = line.strip()
                 if not line:
                     continue
-                with _services_lock:
-                    records = list(_services.values())
-                if records:
-                    tail = records[-1].setdefault('log_tail', [])
-                    tail.append(line[:300])
-                    del tail[:-50]
+                _append_service_log(line)
         except Exception:
             pass
         return len(str(text))
@@ -380,6 +376,34 @@ class _ServiceLogTee:
         return False
 
 
+def _append_service_log(line):
+    # R94：环形缓冲 300 行带递增序号，svcLogs 增量取；
+    # 单行截 500 字，脱敏在 Dart 侧统一做。
+    line = str(line).strip()
+    if not line:
+        return
+    with _services_lock:
+        records = list(_services.values())
+    if not records:
+        return
+    record = records[-1]
+    seq = int(record.get('log_seq') or 0) + 1
+    record['log_seq'] = seq
+    tail = record.setdefault('log_tail', [])
+    tail.append([seq, line[:500]])
+    del tail[:-300]
+
+
+class _ServiceLogHandler(logging.Handler):
+    """R94：脚本用 logging 输出时同样收进环形缓冲。"""
+
+    def emit(self, record):
+        try:
+            _append_service_log(self.format(record))
+        except Exception:
+            pass
+
+
 def _install_stdout_tee():
     global _stdout_tee_installed
     if _stdout_tee_installed:
@@ -388,6 +412,9 @@ def _install_stdout_tee():
     try:
         sys.stdout = _ServiceLogTee(sys.stdout)
         sys.stderr = _ServiceLogTee(sys.stderr)
+        handler = _ServiceLogHandler()
+        handler.setLevel(logging.DEBUG)
+        logging.getLogger().addHandler(handler)
     except Exception:
         pass
 
@@ -411,7 +438,9 @@ def _service_status(record):
         'port': int(record.get('bound_port') or record.get('port') or 0),
         'captured': record.get('server') is not None,
         'error': record.get('error') or '',
-        'logTail': list(record.get('log_tail') or [])[-20:],
+        'logTail': [item[1] for item in
+                    list(record.get('log_tail') or [])[-20:]],
+        'logSeq': int(record.get('log_seq') or 0),
     }
 
 
@@ -444,6 +473,7 @@ def service_start(key, path, argv):
             'error': '',
             'stop_requested': False,
             'log_tail': [],
+            'log_seq': 0,
         }
         # argv 里第一个纯数字参数即 Dart 选定的端口（位置参数
         # 或 --port 值两种拼法都命中），仅作状态回报兜底，
@@ -510,8 +540,29 @@ def service_status(key):
         record = _services.get(key)
     if record is None:
         return {'state': 'none', 'alive': False, 'port': 0,
-                'captured': False, 'error': '', 'logTail': []}
+                'captured': False, 'error': '', 'logTail': [],
+                'logSeq': 0}
     return _service_status(record)
+
+
+def service_logs(key, since=0):
+    """R94：增量取服务脚本日志（print/logging 捕获）。
+
+    since 为上次拿到的最大序号；返回 seq>since 的行
+    （最多 120 行）与当前最大序号。无记录回空。
+    """
+    with _services_lock:
+        record = _services.get(key)
+    if record is None:
+        return {'lines': [], 'seq': 0}
+    try:
+        since = int(since or 0)
+    except Exception:
+        since = 0
+    items = [item for item in list(record.get('log_tail') or [])
+             if int(item[0]) > since][-120:]
+    return {'lines': [item[1] for item in items],
+            'seq': int(record.get('log_seq') or 0)}
 
 
 def service_stop(key):

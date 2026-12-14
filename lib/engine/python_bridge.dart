@@ -59,6 +59,7 @@ class PythonBridge {
   static const String opSvcStart = 'svcStart';
   static const String opSvcStop = 'svcStop';
   static const String opSvcStatus = 'svcStatus';
+  static const String opSvcLogs = 'svcLogs';
 
   /// runner.call 支持的 method（runner.py method 表）。
   static const Set<String> methods = <String>{
@@ -293,6 +294,17 @@ class PythonBridge {
       'key': key,
     }).timeout(const Duration(seconds: 10));
     return _serviceResult(resp, 'svcStatus');
+  }
+
+  /// R94 op=svcLogs：增量取服务脚本日志（since 序号之后）。
+  Future<Map<String, dynamic>> serviceLogs(String key,
+      {int since = 0}) async {
+    final resp = await call(<String, dynamic>{
+      'op': opSvcLogs,
+      'key': key,
+      'since': since,
+    }).timeout(const Duration(seconds: 10));
+    return _serviceResult(resp, 'svcLogs');
   }
 
   Map<String, dynamic> _serviceResult(

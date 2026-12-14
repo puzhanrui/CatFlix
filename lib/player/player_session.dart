@@ -13,6 +13,7 @@ import '../core/logging/app_logger.dart';
 import '../core/models/play_result.dart';
 import '../core/root_messenger.dart';
 import '../data/store.dart';
+import '../engine/python_service_source.dart';
 import '../data/user_library.dart';
 import 'avplayer_controller.dart';
 import 'media_kit_controller.dart';
@@ -1599,6 +1600,12 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
             _liveProbeOkUrls.add(line.url);
           } else if (probe.hint != null) {
             _liveFailureHint ??= probe.hint;
+          }
+          if (!probe.ok) {
+            // R94：本机服务源清单失败时收源自身日志+/diag，
+            // 定位设备注册/上游失败（限频在管理器内）。
+            unawaited(PythonServiceSource.instance
+                .dumpDiagnostics(reason: 'playlist-probe-failed'));
           }
           AppLogger.instance.info(
               '[stage=live-playlist-probe-done] ok=${probe.ok} '

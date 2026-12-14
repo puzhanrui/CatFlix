@@ -47,6 +47,7 @@ class PyShapeInfo {
     required this.portArgEvidence,
     required this.supportsNo4k,
     required this.supportsNoEngine,
+    required this.supportsDataDir,
     required this.hasHealthRoute,
     required this.hasAllM3uRoute,
   });
@@ -79,6 +80,11 @@ class PyShapeInfo {
   /// supportsNo4k 相同：只认它自己的参数声明/手工
   /// argv 判断。
   final bool supportsNoEngine;
+
+  /// R94：脚本声明 --data-dir（持久化目录参数）。声明才传，
+  /// 指向脚本目录下可写子目录，避免设备状态文件因目录
+  /// 不可写落不下来、每次冷启动重新注册。判定同上。
+  final bool supportsDataDir;
   final bool hasHealthRoute;
   final bool hasAllM3uRoute;
 
@@ -87,11 +93,12 @@ class PyShapeInfo {
       'serveForever=$hasServeForever mainGuard=$hasMainGuard '
       'portArg=${portArgStyle.name}($portArgEvidence) '
       'no4k=$supportsNo4k noEngine=$supportsNoEngine '
+      'dataDir=$supportsDataDir '
       'health=$hasHealthRoute allM3u=$hasAllM3uRoute';
 
   /// 按脚本自带约定拼 argv：[脚本路径, 端口, 自带开关…]。
   /// 无端口约定返回 null（调用方给可读错误，不猜端口）。
-  List<String>? argvFor(String path, int port) {
+  List<String>? argvFor(String path, int port, {String? dataDir}) {
     final argv = <String>[path];
     switch (portArgStyle) {
       case PyPortArgStyle.positional:
@@ -110,6 +117,9 @@ class PyShapeInfo {
     } else if (supportsNo4k) {
       argv.add('--no-4k');
     }
+    if (supportsDataDir && dataDir != null && dataDir.isNotEmpty) {
+      argv.addAll(<String>['--data-dir', dataDir]);
+    }
     return argv;
   }
 
@@ -127,6 +137,7 @@ class PyShapeInfo {
         portArgEvidence: evidence,
         supportsNo4k: supportsNo4k,
         supportsNoEngine: supportsNoEngine,
+        supportsDataDir: supportsDataDir,
         hasHealthRoute: hasHealthRoute,
         hasAllM3uRoute: hasAllM3uRoute,
       );
@@ -144,6 +155,7 @@ class PyShapeInfo {
         portArgEvidence: portArgEvidence,
         supportsNo4k: false,
         supportsNoEngine: supportsNoEngine,
+        supportsDataDir: supportsDataDir,
         hasHealthRoute: hasHealthRoute,
         hasAllM3uRoute: hasAllM3uRoute,
       );
@@ -163,6 +175,23 @@ class PyShapeInfo {
         portArgEvidence: portArgEvidence,
         supportsNo4k: supportsNo4k,
         supportsNoEngine: false,
+        supportsDataDir: supportsDataDir,
+        hasHealthRoute: hasHealthRoute,
+        hasAllM3uRoute: hasAllM3uRoute,
+      );
+  /// R94：--data-dir 被拒时去掉重试的有效形态。
+  PyShapeInfo withoutDataDir() => PyShapeInfo(
+        shape: shape,
+        hasSpiderClass: hasSpiderClass,
+        hasSpiderFunctions: hasSpiderFunctions,
+        hasHttpServer: hasHttpServer,
+        hasServeForever: hasServeForever,
+        hasMainGuard: hasMainGuard,
+        portArgStyle: portArgStyle,
+        portArgEvidence: portArgEvidence,
+        supportsNo4k: supportsNo4k,
+        supportsNoEngine: supportsNoEngine,
+        supportsDataDir: false,
         hasHealthRoute: hasHealthRoute,
         hasAllM3uRoute: hasAllM3uRoute,
       );
@@ -222,6 +251,7 @@ PyShapeInfo classifyPySourceText(String text) {
     portArgEvidence: portArg.$2,
     supportsNo4k: _detectOwnFlag(text, '--no-4k'),
     supportsNoEngine: _detectOwnFlag(text, '--no-engine'),
+    supportsDataDir: _detectOwnFlag(text, '--data-dir'),
     hasHealthRoute: text.contains('/health'),
     hasAllM3uRoute: text.contains('/all.m3u'),
   );
@@ -377,6 +407,10 @@ class PythonServiceSource extends ChangeNotifier {
   bool _running = false;
   bool _busy = false;
   String _lastError = '';
+
+  /// R94：源日志增量游标与诊断限频。
+  int _logSeq = 0;
+  DateTime? _lastDiagAt;
 
   /// R76 并发启动互斥：进行中的启动（冷启动恢复与手动
   /// 换源可能同时启动同一服务，真机日志 attempt 计数
@@ -557,9 +591,24 @@ class PythonServiceSource extends ChangeNotifier {
       var styleSwitched = false;
       var no4kDropped = false;
       var noEngineDropped = false;
+      var dataDirDropped = false;
+      // R94：脚本声明 --data-dir 时指向脚本目录下可写
+      // 子目录（localsources 沙盒内），设备状态持久化。
+      String? dataDir;
+      if (effectiveShape.supportsDataDir) {
+        try {
+          final dir = Directory(
+              '${File(path).parent.path}/.catflix-data');
+          await dir.create(recursive: true);
+          dataDir = dir.path;
+        } catch (_) {
+          dataDir = null;
+        }
+      }
       for (var attempt = 1; attempt <= 3; attempt++) {
         final port = await _pickFreePort();
-        final argv = effectiveShape.argvFor(path, port)!;
+        final argv = effectiveShape.argvFor(path, port,
+            dataDir: dataDirDropped ? null : dataDir)!;
         AppLogger.instance.info(
           '服务型 PY 源启动[stage=py-service-start] name=$entryName '
           'run=$runId attempt=$attempt port=$port '
@@ -600,6 +649,12 @@ class PythonServiceSource extends ChangeNotifier {
             screen: '订阅',
             operation: 'pyService',
           );
+          _logSeq = 0;
+          // R94：启动后延时收一轮源自身日志（设备注册等
+          // 异步初始化在 /health 就绪后才跑）。
+          unawaited(Future<void>.delayed(
+              const Duration(seconds: 6),
+              () => dumpDiagnostics(reason: 'started')));
           return _liveSource(entryName);
         } catch (e) {
           lastFailure = e;
@@ -618,7 +673,20 @@ class PythonServiceSource extends ChangeNotifier {
           // unrecognized 明确点名 --no-4k 先去掉它；
           // 其余参数类失败换另一种端口传参约定。
           final failureText = '$e';
-          if (!noEngineDropped &&
+          if (!dataDirDropped &&
+              effectiveShape.supportsDataDir &&
+              failureText.contains('unrecognized arguments') &&
+              failureText.contains('--data-dir')) {
+            dataDirDropped = true;
+            effectiveShape = effectiveShape.withoutDataDir();
+            attempt--;
+            AppLogger.instance.warn(
+              '服务型 PY 源 --data-dir 被脚本拒绝，去掉后重试'
+              '[stage=py-service-argv-fallback] name=$entryName',
+              screen: '订阅',
+              operation: 'pyService',
+            );
+          } else if (!noEngineDropped &&
               effectiveShape.supportsNoEngine &&
               failureText.contains('unrecognized arguments') &&
               failureText.contains('--no-engine')) {
@@ -902,6 +970,81 @@ class PythonServiceSource extends ChangeNotifier {
     final port = socket.port;
     await socket.close();
     return port;
+  }
+
+  /// R94：把源自身日志增量 + /diag 摘要写进 App 运行
+  /// 日志。启动后与频道播放失败时调用，60 秒限频防刷屏。
+  /// 脱敏：完整 URL 只留 scheme://host，疑似令牌长串打码。
+  Future<void> dumpDiagnostics({required String reason}) async {
+    if (_entryId.isEmpty) return;
+    final now = DateTime.now();
+    if (_lastDiagAt != null &&
+        now.difference(_lastDiagAt!) <
+            const Duration(seconds: 60)) {
+      return;
+    }
+    _lastDiagAt = now;
+    try {
+      final result = await PythonBridge.instance
+          .serviceLogs(_entryId, since: _logSeq);
+      final lines = (result['lines'] as List?)
+              ?.map((e) => e.toString())
+              .toList() ??
+          const <String>[];
+      _logSeq = (result['seq'] as num?)?.toInt() ?? _logSeq;
+      AppLogger.instance.info(
+        '服务型 PY 源日志[stage=py-service-log] '
+        'reason=$reason lines=${lines.length} seq=$_logSeq',
+        screen: '直播',
+        operation: 'pyService',
+      );
+      for (final line in lines) {
+        AppLogger.instance.info(
+          '[stage=py-service-log] ${_redactServiceLog(line)}',
+          screen: '直播',
+          operation: 'pyService',
+        );
+      }
+    } catch (_) {
+      // 日志拉取失败不影响播放链。
+    }
+    if (_port > 0) {
+      try {
+        final resp = await http
+            .get(Uri.parse('http://127.0.0.1:$_port/diag'))
+            .timeout(const Duration(seconds: 3));
+        if (resp.statusCode == 200) {
+          var body = utf8.decode(resp.bodyBytes,
+              allowMalformed: true);
+          if (body.length > 3000) {
+            body = '${body.substring(0, 3000)}…(截断)';
+          }
+          AppLogger.instance.info(
+            '服务型 PY 源诊断[stage=py-service-diag] '
+            'reason=$reason ${_redactServiceLog(body)}',
+            screen: '直播',
+            operation: 'pyService',
+          );
+        }
+      } catch (_) {
+        // 无 /diag 静默跳过。
+      }
+    }
+  }
+
+  static String _redactServiceLog(String text) {
+    var out = text.replaceAllMapped(
+      RegExp(r'https?://[^\s/]+[^\s]*'),
+      (m) {
+        final uri = Uri.tryParse(m.group(0) ?? '');
+        return uri == null
+            ? '[url]'
+            : '${uri.scheme}://${uri.host}/…';
+      },
+    );
+    out = out.replaceAll(
+        RegExp(r'[A-Za-z0-9_\-]{32,}'), '[redacted]');
+    return out;
   }
 
   /// 脚本日志尾（诊断用，失败时拼进日志）。

@@ -118,6 +118,9 @@ def _handle(request):
         return runner.service_stop(request['key'])
     if op == 'svcStatus':
         return runner.service_status(request['key'])
+    if op == 'svcLogs':
+        return runner.service_logs(request['key'],
+                                   request.get('since', 0))
     raise ValueError('unknown op %s' % op)
 
 
