@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../api/node_cat_client.dart';
@@ -117,6 +118,10 @@ class _LivePageState extends State<LivePage> {
   /// 变化自动失效，不串源）。
   static final Map<String, List<_SpiderChannel>> _spiderCache =
       <String, List<_SpiderChannel>>{};
+
+  /// R99：本地服务型源频道预热记录（源 playlist 地址 → 上轮
+  /// 预热时刻），同一源 5 分钟内只预热一轮，跨页面保留。
+  static final Map<String, DateTime> _prewarmAt = <String, DateTime>{};
 
   LiveRegistry get _registry => LiveRegistry.instance;
 
@@ -255,6 +260,7 @@ class _LivePageState extends State<LivePage> {
         _channels = channels;
         _loading = false;
       });
+      _prewarmLoopback(source, channels);
     } catch (e) {
       if (!mounted) return;
       if (_currentSource?.url != source.url) return;
@@ -263,6 +269,56 @@ class _LivePageState extends State<LivePage> {
         _error = e.toString();
         _loading = false;
       });
+    }
+  }
+
+  /// R99：本地服务型源频道预热。源高码率拉取要十几秒，
+  /// 点开才拉必然等；进直播页先对前 8 个 loopback 频道
+  /// 后台依次请求 playlist（间隔约 1 秒启动、单请求
+  /// 超时 25 秒、失败静默），触发源提前拉取，用户点
+  /// 频道时等待显著缩短。不阻塞 UI、不弹框；同一源
+  /// 5 分钟内只预热一轮。非 loopback 源不预热。
+  void _prewarmLoopback(
+      LiveSourceEntry source, List<LiveChannel> channels) {
+    final targets = channels
+        .where((c) {
+          final uri = Uri.tryParse(c.url);
+          return uri != null &&
+              (uri.host == '127.0.0.1' || uri.host == 'localhost');
+        })
+        .take(8)
+        .toList(growable: false);
+    if (targets.isEmpty) return;
+    final last = _prewarmAt[source.url];
+    final now = DateTime.now();
+    if (last != null && now.difference(last).inMinutes < 5) return;
+    _prewarmAt[source.url] = now;
+    unawaited(() async {
+      for (final channel in targets) {
+        unawaited(_prewarmOne(channel));
+        await Future<void>.delayed(const Duration(seconds: 1));
+      }
+    }());
+  }
+
+  Future<void> _prewarmOne(LiveChannel channel) async {
+    try {
+      final response = await http
+          .get(Uri.parse(channel.url), headers: channel.headers)
+          .timeout(const Duration(seconds: 25));
+      AppLogger.instance.info(
+        '[stage=live-prewarm] channel=${channel.name} '
+        'status=${response.statusCode}',
+        screen: '直播',
+        operation: 'livePrewarm',
+      );
+    } catch (e) {
+      AppLogger.instance.info(
+        '[stage=live-prewarm] channel=${channel.name} '
+        'status=error error=${e.runtimeType}',
+        screen: '直播',
+        operation: 'livePrewarm',
+      );
     }
   }
 

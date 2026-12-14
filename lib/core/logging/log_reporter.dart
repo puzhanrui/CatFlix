@@ -34,7 +34,9 @@ const String _kPrefCrashMarker = 'log.crash.reported';
 const int _kQueueLimit = 2000;
 
 /// 单批上报条数（Workers 端限制单批 ≤200）。
-const int _kBatchSize = 100;
+/// R99：100 条长日志单批触发服务端 KV 子请求上限返回 500，
+/// 降为 20 条小批（flush 每轮多批续发，队列/回队不变）。
+const int _kBatchSize = 20;
 
 /// 单次 flush 最多发几批，避免后台任务无限循环。
 const int _kMaxBatchesPerFlush = 20;
