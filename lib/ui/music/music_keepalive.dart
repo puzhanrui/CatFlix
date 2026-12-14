@@ -103,6 +103,7 @@ class MusicKeepAlive extends ChangeNotifier
   String _artworkUrl = '';
   bool _isPlaying = false;
   bool _hasNext = false;
+  bool _hasPrev = false;
   Timer? _pollTimer;
   bool _polling = false;
 
@@ -171,6 +172,14 @@ class MusicKeepAlive extends ChangeNotifier
   bool _lastEnded = false;
   bool _lastPaused = false;
   bool _hasMsNext = false;
+  bool _hasMsPrev = false;
+  // R102：探针选中元素的 src 类型与页面媒体元素总数，
+  // bg-check 带回证明选的是真音乐元素（脱敏）。
+  String _lastSrcKind = '';
+  int _lastElCount = 0;
+  // R102：bg-keepalive-state 上次记录的状态签名，
+  // 只在变化时记，不再每轮刷。
+  String _lastKeepaliveStateKey = '';
   int _bgNextAttempts = 0;
   bool _bgNextInFlight = false;
   DateTime? _lastBgCheckLogAt;
@@ -199,6 +208,7 @@ class MusicKeepAlive extends ChangeNotifier
   String get artworkUrl => _artworkUrl;
   bool get isPlaying => _isPlaying;
   bool get hasNext => _hasNext;
+  bool get hasPrev => _hasPrev;
   bool get hasMetadata => _trackTitle.isNotEmpty;
 
   @override
@@ -219,8 +229,7 @@ class MusicKeepAlive extends ChangeNotifier
         try {
           final state =
               await _nativeChannel.invokeMethod('start');
-          _log('[stage=music-keepalive] bg-keepalive-state '
-              'at=prestart $state');
+          _logKeepaliveState('prestart', state);
         } catch (e) {
           _log('[stage=music-keepalive] native-sync-failed $e');
         }
@@ -304,6 +313,9 @@ class MusicKeepAlive extends ChangeNotifier
       case 'next':
         playNext();
         break;
+      case 'prev':
+        playPrev();
+        break;
     }
   }
 
@@ -330,8 +342,7 @@ class MusicKeepAlive extends ChangeNotifier
         if (_isPlaying) {
           var state =
               await _nativeChannel.invokeMethod('start');
-          _log('[stage=music-keepalive] bg-keepalive-state '
-              'at=sync $state');
+          _logKeepaliveState('sync', state);
           // R92：会话没激活/静音没播（inactive 预启动时
           // setActive 可能失败），进后台立刻重试一次。
           final map = state as Map?;
@@ -340,8 +351,7 @@ class MusicKeepAlive extends ChangeNotifier
                   map?['silentPlaying'] != true)) {
             state =
                 await _nativeChannel.invokeMethod('start');
-            _log('[stage=music-keepalive] bg-keepalive-state '
-                'at=sync-retry $state');
+            _logKeepaliveState('sync-retry', state);
           }
         } else {
           await _nativeChannel.invokeMethod('stopSilent');
@@ -425,6 +435,7 @@ class MusicKeepAlive extends ChangeNotifier
           'playing=$_isPlaying userPaused=$_userPaused '
           'ended=$_lastEnded paused=$_lastPaused '
           'ct=$_lastCt dur=$_lastDuration '
+          'srcKind=$_lastSrcKind els=$_lastElCount '
           'attempts=$_bgResumeAttempts');
     }
     if (generation != _generation ||
@@ -437,8 +448,11 @@ class MusicKeepAlive extends ChangeNotifier
     // R93：播完判定优先于打断恢复——ended，或已播到
     // 尾（ct>=dur-1.5）且转暂停，触发下一首；其余
     // 暂停走既有 bg-resume 恢复本曲。
-    final nearEnd = _lastDuration > 0 &&
-        _lastCt >= _lastDuration - 1.5;
+    // R102：ct 差 dur <2 秒且 ct>10 判播到尾（探针
+    // 选对真音乐元素后 ct/dur 才可信，见 cfPickAudio）。
+    final nearEnd = _lastDuration > 20 &&
+        _lastCt > 10 &&
+        _lastDuration - _lastCt < 2;
     if (_lastEnded || nearEnd) {
       await _bgNextTrack(generation, source);
       return;
@@ -524,7 +538,8 @@ class MusicKeepAlive extends ChangeNotifier
     try {
       await controller.runJavaScript('''
 (function(){
-  var a=document.querySelector('audio,video');
+  $_pickAudioJs
+  var a=cfPickAudio();
   if(a&&a.paused&&!a.ended){
     try{
       var p=a.play();
@@ -561,6 +576,17 @@ class MusicKeepAlive extends ChangeNotifier
     _loading = false;
     _log('[stage=music-keepalive] loading-cleared reason=$reason');
     notifyListeners();
+  }
+
+  /// R102：bg-keepalive-state 只在状态变化时记。
+  /// 原生 start 每轮探针同步都回状态，逐条记会每 2 秒
+  /// 刷一条淹没关键日志；签名不变不记。
+  void _logKeepaliveState(String at, Object? state) {
+    final key = '$state';
+    if (key == _lastKeepaliveStateKey) return;
+    _lastKeepaliveStateKey = key;
+    _log('[stage=music-keepalive] bg-keepalive-state '
+        'at=$at $state');
   }
 
   void _log(String message) => AppLogger.instance.info(
@@ -774,6 +800,10 @@ class MusicKeepAlive extends ChangeNotifier
     _lastEnded = false;
     _lastPaused = false;
     _hasMsNext = false;
+    _hasMsPrev = false;
+    _lastSrcKind = '';
+    _lastElCount = 0;
+    _lastKeepaliveStateKey = '';
     _lastCt = 0;
     _lastCtJumpAt = null;
     _clearMetadata();
@@ -797,6 +827,7 @@ class MusicKeepAlive extends ChangeNotifier
     _artworkUrl = '';
     _isPlaying = false;
     _hasNext = false;
+    _hasPrev = false;
   }
 
   /// R84：每 2 秒探针读一次页面曲目/播放状态（全屏与
@@ -826,10 +857,62 @@ function cfFindNext(){
 }
 ''';
 
+  /// R102：页面里找「上一首」按钮（与 cfFindNext 同口径）。
+  static const String _findPrevJs = '''
+function cfFindPrev(){
+  var els=document.querySelectorAll('button,[role="button"]');
+  for(var i=0;i<els.length;i++){
+    var e=els[i];
+    var s=((e.getAttribute('aria-label')||'')+' '+(e.title||'')+' '+(e.textContent||'')).toLowerCase();
+    if(s.indexOf('上一首')>=0||s.indexOf('previous')>=0||s.indexOf('prev')>=0){return e;}
+  }
+  return null;
+}
+''';
+
+  /// R102：选真正在播音乐的媒体元素。真机日志证明页面
+  /// 第一个 audio 元素是 dur=13、ct 恒 0 的静音保活/
+  /// 预览元素，旧探针 querySelector 只取第一个，
+  /// ended 永不触发、后台自动下一首从不执行。改枚举
+  /// 全部 audio/video 打分选最高：长时长、未暂停、
+  /// 已结束（播完待切歌）加分；data: 源、短时长、
+  /// muted/volume=0 大幅扣分（静音保活特征）。
+  static const String _pickAudioJs = '''
+function cfSrcKind(src){
+  if(!src){return 'none';}
+  if(src.indexOf('data:')===0){return 'data';}
+  if(src.indexOf('blob:')===0){return 'blob';}
+  try{return new URL(src).host;}catch(e){return 'other';}
+}
+function cfPickAudio(){
+  var els=document.querySelectorAll('audio,video');
+  var best=null,bestScore=-100000;
+  for(var i=0;i<els.length;i++){
+    var e=els[i];
+    var src=e.currentSrc||e.src||'';
+    var dur=isFinite(e.duration)?e.duration:0;
+    var score=0;
+    if(dur>60){score+=100;}
+    else if(dur>20){score+=40;}
+    else if(dur>0){score-=60;}
+    if(!e.paused&&!e.ended){score+=50;}
+    if(e.ended&&dur>20){score+=45;}
+    if(e.currentTime>10){score+=20;}
+    if(src.indexOf('data:')===0){score-=100;}
+    if(e.muted||e.volume===0){score-=80;}
+    if(!src){score-=30;}
+    if(score>bestScore){bestScore=score;best=e;}
+  }
+  return best;
+}
+''';
+
   static const String _probeJs = '''
 (function(){
   try{
     $_findNextJs
+    $_findPrevJs
+    $_pickAudioJs
     // R93：钩住页面之后注册的 mediaSession nexttrack
     // handler（mediaSession 本身不暴露已注册 handler，
     // 只能捕获注册动作；页面若在探针首次运行前已注册
@@ -841,12 +924,13 @@ function cfFindNext(){
         var orig=navigator.mediaSession.setActionHandler.bind(navigator.mediaSession);
         navigator.mediaSession.setActionHandler=function(action,handler){
           if(action==='nexttrack'){window.__cfMsNext=handler;}
+          if(action==='previoustrack'){window.__cfMsPrev=handler;}
           return orig(action,handler);
         };
       }
     }catch(e3){}
     var m=(navigator.mediaSession&&navigator.mediaSession.metadata)||null;
-    var a=document.querySelector('audio,video');
+    var a=cfPickAudio();
     // R90 诊断（只读）：给 audio 元素挂一次性事件监听，
     // 记录最近事件序列（名@相对秒），探针带回后清空；
     // 区分页面自停（emptied/error/stalled 后 pause）与
@@ -898,6 +982,9 @@ function cfFindNext(){
       paused:a?!!a.paused:false,
       dur:(a&&isFinite(a.duration))?Math.round(a.duration):0,
       msNext:!!window.__cfMsNext,
+      msPrev:!!window.__cfMsPrev,
+      srcKind:a?cfSrcKind(a.currentSrc||a.src||''):'',
+      els:document.querySelectorAll('audio,video').length,
       ct:a?Math.round(a.currentTime||0):0,
       pr:pr,
       ev:ev,
@@ -905,10 +992,11 @@ function cfFindNext(){
       srcHost:srcHost,
       rs:a?a.readyState:-1,
       ns:a?a.networkState:-1,
-      next:!!cfFindNext()
+      next:!!cfFindNext(),
+      prev:!!cfFindPrev()||!!window.__cfMsPrev
     });
   }catch(e){
-    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,paused:false,dur:0,msNext:false,ct:0,pr:'',ev:'',srcCh:false,srcHost:'',rs:-1,ns:-1,next:false});
+    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,paused:false,dur:0,msNext:false,msPrev:false,srcKind:'',els:0,ct:0,pr:'',ev:'',srcCh:false,srcHost:'',rs:-1,ns:-1,next:false,prev:false});
   }
 })()
 ''';
@@ -939,6 +1027,7 @@ function cfFindNext(){
       final art = (map['art'] as String? ?? '').trim();
       final playing = map['playing'] == true;
       final next = map['next'] == true;
+      final prev = map['prev'] == true;
       final ctNow = (map['ct'] as num?)?.toInt() ?? 0;
       // R93：后台切歌判定字段先落状态（下方相等早退
       // 不得吞掉 ended/dur 变化）。
@@ -946,6 +1035,9 @@ function cfFindNext(){
       _lastEnded = map['ended'] == true;
       _lastPaused = map['paused'] == true;
       _hasMsNext = map['msNext'] == true;
+      _hasMsPrev = map['msPrev'] == true;
+      _lastSrcKind = (map['srcKind'] as String? ?? '').trim();
+      _lastElCount = (map['els'] as num?)?.toInt() ?? 0;
       if (playing) {
         // 新曲在播：后台恢复/切歌计数重置，下一首
         // 播完时重新有预算。
@@ -1027,7 +1119,8 @@ function cfFindNext(){
           artist == _trackArtist &&
           art == _artworkUrl &&
           playing == _isPlaying &&
-          next == _hasNext) {
+          next == _hasNext &&
+          prev == _hasPrev) {
         return;
       }
       _trackTitle = title;
@@ -1035,6 +1128,7 @@ function cfFindNext(){
       _artworkUrl = art;
       _isPlaying = playing;
       _hasNext = next;
+      _hasPrev = prev;
       if (hadMeta != hasMetadata) {
         // 只记有无元数据，不记歌名/封面地址。
         _log('[stage=music-keepalive] metadata '
@@ -1159,7 +1253,8 @@ function cfFindNext(){
       try {
         await controller.runJavaScript('''
 (function(){
-  var a=document.querySelector('audio,video');
+  $_pickAudioJs
+  var a=cfPickAudio();
   if(a){ if(a.paused){a.play();}else{a.pause();} return; }
   var els=document.querySelectorAll('button,[role="button"]');
   for(var i=0;i<els.length;i++){
@@ -1187,6 +1282,35 @@ function cfFindNext(){
 (function(){
   $_findNextJs
   var b=cfFindNext();
+  if(b){b.click();}
+})()
+''');
+      } catch (_) {}
+      await Future<void>.delayed(const Duration(milliseconds: 800));
+      await _pollMetadata();
+    }());
+  }
+
+  /// R102 迷你条上一首：优先调用探针钩到的 mediaSession
+  /// previoustrack handler，否则点页面自身的上一首按钮
+  /// （探针确认存在才画钮）；点完稍等再探针刷新曲目。
+  void playPrev() {
+    final controller = _controller;
+    if (controller == null) return;
+    _log('[stage=music-keepalive] play-prev '
+        'via=${_hasMsPrev ? 'handler' : 'button'}');
+    unawaited(() async {
+      try {
+        await controller.runJavaScript('''
+(function(){
+  try{
+    if(window.__cfMsPrev){
+      window.__cfMsPrev({action:'previoustrack'});
+      return;
+    }
+  }catch(e){}
+  $_findPrevJs
+  var b=cfFindPrev();
   if(b){b.click();}
 })()
 ''');
@@ -1688,6 +1812,13 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
                       ],
                     ),
                   ),
+                  if (keepAlive.hasPrev)
+                    _miniIconButton(
+                      icon: Icons.skip_previous,
+                      tooltip: '上一首',
+                      color: titleColor,
+                      onPressed: keepAlive.playPrev,
+                    ),
                   _miniIconButton(
                     icon: keepAlive.isPlaying
                         ? Icons.pause
