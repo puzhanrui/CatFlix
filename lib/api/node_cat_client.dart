@@ -332,6 +332,12 @@ class NodeCatClient {
     // 连接被拒统一走宿主自愈重试（绝对 api 子集站除外）。
     final healable =
         !site.api.startsWith('http://') && !site.api.startsWith('https://');
+    // R117：站点 ext 此前只给 PY/JS 子集，猫源蜘蛛拿不到。
+    // TG搜 类站的频道/规则配置常在 ext 里，缺了就搜空。
+    // body 无 ext 且站点 ext 非空时原样透传（字符串形态）。
+    if (site.ext.isNotEmpty && !body.containsKey('ext')) {
+      body = {...body, 'ext': site.ext};
+    }
     final resp = await _sendWithHeal(
       () => _client
           .post(
@@ -396,11 +402,41 @@ class NodeCatClient {
     return decoded;
   }
 
+  /// R117：搜索空结果时拉源 Worker 出站摘要一轮定性：
+  /// 没请求=源没发/配置缺失；t.me 非 200 或字节极小=被拦；
+  /// 200 大字节仍空=源解析/关键词形态问题。
+  Future<void> _logOutbound(Site site, int sinceMs) async {
+    final list = await manager.outboundSince(sinceMs);
+    if (list.isEmpty) {
+      AppLogger.instance.info(
+        '[stage=engine-outbound] site=${site.name} count=0 '
+        'note=no-outbound-request',
+        screen: '搜索',
+        operation: 'engine-outbound',
+      );
+      return;
+    }
+    final summary = list
+        .map((r) => '${r['host']}/${r['pathCat']} ${r['method']} '
+            'status=${r['status']} bytes=${r['bytes']} '
+            'ua=${r['hasUA']}${r['uaAdded'] == true ? '+added' : ''} '
+            'cookie=${r['hasCookie']} via=${r['via']} ms=${r['ms']}'
+            '${r['err'] != null ? ' err=${r['err']}' : ''}')
+        .join(' | ');
+    AppLogger.instance.info(
+      '[stage=engine-outbound] site=${site.name} '
+      'count=${list.length} $summary',
+      screen: '搜索',
+      operation: 'engine-outbound',
+    );
+  }
+
   /// 搜索：POST /spider/{key}/{type}/search {kw,wd,key}。
   /// 猫源生态不同版本分别读取 body.wd / body.key / body.kw，三者同时携带以兼容。
   Future<List<VideoItem>> search(Site site, String keyword) async {
     // R115：引擎搜索日志（站名/关键词长度/请求类别/
     // 状态/条数/空原因），不记完整带参 URL/cookie。
+    final searchStartMs = DateTime.now().millisecondsSinceEpoch;
     final apiCat = _apiCategory(site.api);
     String hostCat;
     try {
@@ -485,6 +521,7 @@ class NodeCatClient {
           ? data.keys.map((e) => e.toString()).take(12).join(',')
           : data.runtimeType.toString();
       logSearch('200', 0, 'no-list topKeys=$topKeys');
+      await _logOutbound(site, searchStartMs);
       return const [];
     }
     final list = rawList;
@@ -512,6 +549,7 @@ class NodeCatClient {
         items.length,
         'listKey=$listKey raw=${list.length} firstKeys=$firstKeys'
         '${items.isEmpty ? (list.isEmpty ? ' list-empty' : ' all-filtered') : ''}');
+    if (items.isEmpty) await _logOutbound(site, searchStartMs);
     return items;
   }
 

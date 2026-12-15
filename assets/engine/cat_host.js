@@ -24,6 +24,130 @@ globalThis.catServerFactory = (handle) => {
   return server;
 };
 globalThis.catDartServerPort = () => 0;
+// R117：出站请求诊断 + Telegram 域 UA 补齐。TG搜 引擎 200 返回空，
+// 需区分源没发请求/被 t.me 拦/响应形态。只记 host、路径类别、
+// 方法、状态、字节数、UA/cookie 有无，不记完整带参 URL/cookie/关键词。
+const __cfBrowserUA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 15_3_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.4 Mobile/15E148 Safari/604.1';
+function __cfPathCat(u) {
+  try {
+    const seg = new URL(u).pathname.split('/').filter(Boolean);
+    if (!seg.length) return 'root';
+    const first = seg[0].replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24);
+    return first || 'other';
+  } catch (_) { return 'unparsed'; }
+}
+function __cfIsTelegram(host) {
+  return host === 't.me' || host === 'telegram.me' || host.endsWith('.telegram.org') || host === 'telegram.org';
+}
+function __cfRecord(rec) {
+  try { parentPort.postMessage({ outbound: rec }); } catch (_) {}
+}
+(function __cfInstrument() {
+  const https = require('https');
+  for (const mod of [http, https]) {
+    const origRequest = mod.request;
+    mod.request = function (...args) {
+      const started = Date.now();
+      let urlStr = '', method = 'GET', headers = {};
+      try {
+        const a0 = args[0], a1 = args[1];
+        const opts = (a0 && typeof a0 === 'object' && !(a0 instanceof URL)) ? a0
+          : (a1 && typeof a1 === 'object' && typeof a1 !== 'function') ? a1 : {};
+        if (typeof a0 === 'string' || a0 instanceof URL) urlStr = String(a0);
+        else if (opts.href) urlStr = String(opts.href);
+        else urlStr = (opts.protocol || (mod === https ? 'https:' : 'http:')) + '//' +
+          (opts.hostname || opts.host || '') + (opts.path || '/');
+        method = String(opts.method || 'GET').toUpperCase();
+        headers = opts.headers || {};
+        const host = new URL(urlStr).hostname;
+        const hasUA = Object.keys(headers).some((k) => k.toLowerCase() === 'user-agent');
+        if (!hasUA && __cfIsTelegram(host)) {
+          if (opts.headers) opts.headers['User-Agent'] = __cfBrowserUA;
+          else opts.headers = { 'User-Agent': __cfBrowserUA };
+          if (typeof a0 === 'string' || a0 instanceof URL) {
+            if (typeof a1 === 'function') args.splice(1, 0, opts);
+            else if (!a1) args.push(opts);
+          }
+        }
+      } catch (_) {}
+      const req = origRequest.apply(this, args);
+      try {
+        const host = (() => { try { return new URL(urlStr).hostname; } catch (_) { return 'unparsed'; } })();
+        if (host !== '127.0.0.1' && host !== 'localhost') {
+          const hasUA = Object.keys(headers).some((k) => k.toLowerCase() === 'user-agent');
+          const hasCookie = Object.keys(headers).some((k) => k.toLowerCase() === 'cookie');
+          req.on('response', (res) => {
+            const len = Number(res.headers['content-length'] || -1);
+            __cfRecord({ ts: started, host, pathCat: __cfPathCat(urlStr), method,
+              status: res.statusCode || 0, bytes: Number.isFinite(len) ? len : -1,
+              hasUA, hasCookie, uaAdded: !hasUA && __cfIsTelegram(host),
+              ms: Date.now() - started, via: 'http' });
+          });
+          req.on('error', (e) => {
+            __cfRecord({ ts: started, host, pathCat: __cfPathCat(urlStr), method,
+              status: 0, bytes: -1, hasUA, hasCookie,
+              uaAdded: !hasUA && __cfIsTelegram(host),
+              ms: Date.now() - started, via: 'http',
+              err: String((e && e.code) || 'error').slice(0, 32) });
+          });
+        }
+      } catch (_) {}
+      return req;
+    };
+    mod.get = function (...args) {
+      const req = mod.request.apply(this, args);
+      req.end();
+      return req;
+    };
+  }
+  if (typeof globalThis.fetch === 'function') {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async function (input, init) {
+      const started = Date.now();
+      let urlStr = '', method = 'GET', hasUA = false, hasCookie = false, uaAdded = false;
+      try {
+        urlStr = typeof input === 'string' ? input : String((input && input.url) || input);
+        method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+        const hdrs = new Headers((init && init.headers) || (input && input.headers) || {});
+        hasUA = hdrs.has('user-agent');
+        hasCookie = hdrs.has('cookie');
+        const host = new URL(urlStr).hostname;
+        if (!hasUA && __cfIsTelegram(host)) {
+          hdrs.set('user-agent', __cfBrowserUA);
+          uaAdded = true;
+          init = Object.assign({}, init, { headers: hdrs });
+          if (typeof input !== 'string' && input && input.url) {
+            input = new Request(input, init);
+            init = undefined;
+          }
+        }
+      } catch (_) {}
+      const host = (() => { try { return new URL(urlStr).hostname; } catch (_) { return 'unparsed'; } })();
+      try {
+        const res = await origFetch.call(this, input, init);
+        if (host !== '127.0.0.1' && host !== 'localhost') {
+          let bytes = Number(res.headers.get('content-length') || -1);
+          if (!Number.isFinite(bytes) || bytes < 0) {
+            try { bytes = (await res.clone().arrayBuffer()).byteLength; } catch (_) { bytes = -1; }
+          }
+          __cfRecord({ ts: started, host, pathCat: __cfPathCat(urlStr), method,
+            status: res.status, bytes, hasUA, hasCookie, uaAdded,
+            ms: Date.now() - started, via: 'fetch' });
+        }
+        return res;
+      } catch (e) {
+        if (host !== '127.0.0.1' && host !== 'localhost') {
+          __cfRecord({ ts: started, host, pathCat: __cfPathCat(urlStr), method,
+            status: 0, bytes: -1, hasUA, hasCookie, uaAdded,
+            ms: Date.now() - started, via: 'fetch',
+            err: String((e && e.cause && e.cause.code) || (e && e.code) || 'error').slice(0, 32) });
+        }
+        throw e;
+      }
+    };
+  }
+})();
+
 try {
   const configFile = path.join(workerData.dir, 'index.config.js');
   const loaded = fs.existsSync(configFile) ? require(configFile) : {};
@@ -163,7 +287,14 @@ function load(id, dir) {
     if (sources.get(id) && sources.get(id).worker === worker) sources.delete(id);
     worker.terminate();
   });
-  sources.set(id, { worker, ready });
+  const entry = { worker, ready, outbound: [] };
+  worker.on('message', (m) => {
+    if (m && m.outbound) {
+      entry.outbound.push(m.outbound);
+      if (entry.outbound.length > 100) entry.outbound.splice(0, entry.outbound.length - 100);
+    }
+  });
+  sources.set(id, entry);
   return ready;
 }
 
@@ -191,6 +322,12 @@ const controlServer = http.createServer((req, res) => {
     try {
       const body = text ? JSON.parse(text) : {};
       if (req.url === '/load') return send(200, { port: await load(String(body.id), String(body.dir)) });
+      if (req.url === '/outbound') {
+        const entry = sources.get(String(body.id));
+        const since = Number(body.since || 0);
+        const list = entry ? entry.outbound.filter((r) => r.ts >= since) : [];
+        return send(200, { ok: true, outbound: list.slice(-30) });
+      }
       if (req.url === '/unload') {
         const running = sources.get(String(body.id));
         sources.delete(String(body.id));

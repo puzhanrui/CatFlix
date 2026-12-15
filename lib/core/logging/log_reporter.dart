@@ -25,8 +25,8 @@ const String kLogIngestToken =
 /// 上报携带的 App 版本，与 pubspec / iOS CFBundleVersion 对齐。
 /// R106：带 R 轮次后缀（dong 要求日志能分轮次），以后每轮
 /// 与 kDiagVersion 同步更新本值与 kLogDiagVersion。
-const String kLogAppVersion = '2.0.0+64-R116';
-const String kLogDiagVersion = 'v64-R116';
+const String kLogAppVersion = '2.0.0+64-R117';
+const String kLogDiagVersion = 'v64-R117';
 
 const String kLogUploadEnabledPrefKey = 'log.upload.enabled';
 const String _kPrefDeviceId = 'log.device.id';
@@ -254,6 +254,7 @@ class LogReporter {
   // 刷爆上报队列；error/warn 本就全收不受此表影响。
   static const List<String> _kKeyStagePrefixes = <String>[
     '[stage=engine-search',
+    '[stage=engine-outbound',
     '[stage=search-',
     '[stage=detail',
     '[stage=spider-',

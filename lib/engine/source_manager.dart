@@ -76,6 +76,12 @@ class SourceManager {
 
   bool get hasActive => _activeId.isNotEmpty && _activePort > 0;
 
+  /// R117：当前源出站请求摘要（搜索空结果定性用）。
+  Future<List<Map<String, dynamic>>> outboundSince(int sinceMs) =>
+      _activeId.isEmpty
+          ? Future.value(const [])
+          : _host.outboundSince(_activeId, sinceMs);
+
   /// 本地 UI 代次保护计数（不发给宿主，cat_host.js 无 generation 概念）。
   int _generation = 0;
   int get generation => _generation;

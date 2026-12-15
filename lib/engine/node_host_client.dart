@@ -116,6 +116,28 @@ class NodeHostClient {
     }
   }
 
+  /// R117：取源 Worker 出站请求摘要（宿主环形缓冲，只含
+  /// host/路径类别/状态/字节/UA 有无）。失败返回空，不抛。
+  Future<List<Map<String, dynamic>>> outboundSince(
+      String id, int sinceMs) async {
+    try {
+      final resp = await _client
+          .post(_uri('/outbound'),
+              headers: _headers,
+              body: jsonEncode({'id': id, 'since': sinceMs}))
+          .timeout(const Duration(seconds: 3));
+      if (resp.statusCode != 200) return const [];
+      final body = jsonDecode(resp.body);
+      if (body is Map && body['outbound'] is List) {
+        return (body['outbound'] as List)
+            .whereType<Map>()
+            .map((m) => m.map((k, v) => MapEntry(k.toString(), v)))
+            .toList();
+      }
+    } catch (_) {}
+    return const [];
+  }
+
   /// R76：单次 /ping 探活（不轮询），供自愈判定「宿主是否真死」
   /// 与 ensureReady 的已启动复检。短超时，活着时毫秒级返回。
   /// R79：失败时同步刷新 [lastPingRefused]。
