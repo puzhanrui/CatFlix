@@ -68,7 +68,14 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R112';
+const String kDiagVersion = 'v64-R113';
+
+/// R113：平台表 Apple Music 入口判定（源自带站名/
+/// 资源名含 Apple Music）。只有该行改开原生音乐页，
+/// 其他音乐/网页行保持原打开网页行为，不破坏源
+/// 自带内容规则。
+bool _isAppleMusicEntryName(String name) =>
+    name.toLowerCase().contains('apple music');
 
 /// R27：豆瓣图床（img*.doubanio.com）有防盗链，无 Referer 会 403，
 /// 首页海报/轮播此前不带 header 导致整片黑/灰占位（录屏实证）。
@@ -749,15 +756,29 @@ class _HomePageState extends State<HomePage> {
             },
             // R85：独立网页音乐资源行点按 = 关弹层打开保活
             // 音乐页（不换猫源，换源也不停播）。
+            // R113：Apple Music 行改开原生音乐页（网页
+            // 退后台解析，选歌经原生页「打开网页」进）；
+            // 其他音乐资源行保持原行为。
             onOpenMusicEntry: (entry) {
               Navigator.pop(sheetCtx);
+              final appleMusic = _isAppleMusicEntryName(entry.name);
               AppLogger.instance.info(
                 '[stage=home-platform-music-entry] name=${entry.name} '
-                'host=${Uri.tryParse(entry.address)?.host ?? '-'}',
+                'host=${Uri.tryParse(entry.address)?.host ?? '-'} '
+                'nativePage=$appleMusic',
                 screen: '首页',
                 operation: 'home-platform-sheet',
               );
-              MusicResources.openEntry(entry);
+              if (appleMusic) {
+                MusicKeepAlive.instance.openNativePage(
+                  title: entry.name.isEmpty ? 'Apple Music' : entry.name,
+                  url: entry.address,
+                  siteKey: 'music:${entry.id}',
+                  sourceId: '',
+                );
+              } else {
+                MusicResources.openEntry(entry);
+              }
             },
             onOpenConfig: () {
               Navigator.pop(sheetCtx);
@@ -838,12 +859,26 @@ class _HomePageState extends State<HomePage> {
                   operation: 'home-platform-sheet',
                 );
                 if (url != null) {
-                  MusicKeepAlive.instance.open(
-                    title: site.fullName.isEmpty ? '网页' : site.fullName,
-                    url: url,
-                    siteKey: site.key,
-                    sourceId: widget.store.activeSourceId,
-                  );
+                  // R113：Apple Music 网页站改开原生音乐
+                  // 页（入口地址仍是源声明的 homeUrl，
+                  // 原生页「打开网页」按此打开选歌）；
+                  // 其他网页站保持直接打开网页。
+                  if (_isAppleMusicEntryName(site.fullName)) {
+                    MusicKeepAlive.instance.openNativePage(
+                      title: site.fullName,
+                      url: url,
+                      siteKey: site.key,
+                      sourceId: widget.store.activeSourceId,
+                    );
+                  } else {
+                    MusicKeepAlive.instance.open(
+                      title:
+                          site.fullName.isEmpty ? '网页' : site.fullName,
+                      url: url,
+                      siteKey: site.key,
+                      sourceId: widget.store.activeSourceId,
+                    );
+                  }
                   return;
                 }
               }
@@ -1760,8 +1795,12 @@ class _PlatformSheetState extends State<_PlatformSheet> {
               const SizedBox(height: 2),
               Text(
                 _isKeepAliveSite(site)
-                    ? '保活中 · 点按回到页面'
-                    : '网页 · 返回不中断播放',
+                    ? (_isAppleMusicEntryName(site.fullName)
+                        ? '保活中 · 点按打开播放页'
+                        : '保活中 · 点按回到页面')
+                    : (_isAppleMusicEntryName(site.fullName)
+                        ? '点按打开播放页'
+                        : '网页 · 返回不中断播放'),
                 style:
                     const TextStyle(fontSize: 11, color: AppTheme.pink),
                 maxLines: 1,
@@ -1911,8 +1950,12 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                         const SizedBox(height: 3),
                         Text(
                           active
-                              ? '保活中 · 点按回到页面'
-                              : '网页音乐 · 返回后继续播放',
+                              ? (_isAppleMusicEntryName(entry.name)
+                                  ? '保活中 · 点按打开播放页'
+                                  : '保活中 · 点按回到页面')
+                              : (_isAppleMusicEntryName(entry.name)
+                                  ? '点按打开播放页 · 选歌在网页内'
+                                  : '网页音乐 · 返回后继续播放'),
                           style: TextStyle(
                               fontSize: 13, color: context.text2),
                           maxLines: 1,
@@ -2166,8 +2209,12 @@ class _PlatformSheetState extends State<_PlatformSheet> {
                     const SizedBox(height: 3),
                     Text(
                       active
-                          ? '保活中 · 点按回到页面'
-                          : '网页入口 · 返回后继续播放',
+                          ? (_isAppleMusicEntryName(site.fullName)
+                              ? '保活中 · 点按打开播放页'
+                              : '保活中 · 点按回到页面')
+                          : (_isAppleMusicEntryName(site.fullName)
+                              ? '点按打开播放页 · 选歌在网页内'
+                              : '网页入口 · 返回后继续播放'),
                       style: TextStyle(
                           fontSize: 13, color: context.text2),
                       maxLines: 1,

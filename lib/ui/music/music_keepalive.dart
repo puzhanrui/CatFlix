@@ -86,6 +86,21 @@ class MusicKeepAlive extends ChangeNotifier
   String _sourceId = '';
   String _url = '';
   bool _visible = false;
+
+  /// R113：原生音乐页是否呈现（覆盖层内全屏页，网页
+  /// WebView 留在树里退后台继续解析地址/切歌，不销毁）。
+  /// 与 _visible（网页全屏）互斥：开原生页关网页呈现，
+  /// 打开网页关原生页；两者都关时只剩迷你条（有会话时）。
+  bool _nativePageVisible = false;
+
+  /// R113：原生页对应的入口（平台表 Apple Music 行或
+  /// 迷你条当前会话）。尚未打开过网页/无当前曲目时靠它
+  /// 经「打开网页」去选歌；与当前会话不匹配时原生页
+  /// 显示诚实空状态，不拿其他会话的曲目冒充。
+  String _nativePageEntryTitle = '';
+  String _nativePageEntryUrl = '';
+  String _nativePageEntrySiteKey = '';
+  String _nativePageEntrySourceId = '';
   bool _loading = false;
   String? _error;
 
@@ -265,7 +280,7 @@ class MusicKeepAlive extends ChangeNotifier
   /// ct 卡 0 老问题复现，且失败 URL 被永久拉黑。改：
   /// src 稳定 1.5 秒才交接（防抖期间页面元素只
   /// muted 不 pause，不影响页面解析）；失败先重探
-  /// 页面当前 src，不同则交新 URL，相同等 3 秒带
+  /// 页面当前 src，不同则交新 URL，相同等 1 秒带
   /// 完整请求头重试一次，仍失败才回退网页并只拉黑
   /// 该 URL 哈希 10 分钟（过期自动解除，页面 src
   /// 再变化重新走防抖交接）。
@@ -342,6 +357,56 @@ class MusicKeepAlive extends ChangeNotifier
   bool get hasNext => _hasNext;
   bool get hasPrev => _hasPrev;
   bool get hasMetadata => _trackTitle.isNotEmpty;
+
+  /// R113：原生音乐页状态（与迷你条/锁屏同一状态源，
+  /// 不另起播放状态；进度原生事件每秒、探针原生页
+  /// 期间每秒刷新）。
+  bool get nativePageVisible => _nativePageVisible;
+  bool get nativeActive => _nativeActive;
+  String get nativePageEntryTitle => _nativePageEntryTitle;
+
+  /// 原生页入口是否正是当前保活会话（同 URL，或同
+  /// siteKey 且 sourceId 不冲突；二维码先开的会话
+  /// siteKey 为空时靠 URL 判）。
+  bool get nativePageMatchesSession {
+    if (_controller == null) return false;
+    if (_nativePageEntryUrl.isNotEmpty &&
+        _url == _nativePageEntryUrl) {
+      return true;
+    }
+    return _nativePageEntrySiteKey.isNotEmpty &&
+        _siteKey == _nativePageEntrySiteKey &&
+        (_nativePageEntrySourceId.isEmpty ||
+            _sourceId.isEmpty ||
+            _sourceId == _nativePageEntrySourceId);
+  }
+
+  /// 原生页是否有可显示/可控制的当前曲目：入口匹配
+  /// 当前会话且探针读到真实曲目，或原生已接管（切歌
+  /// 瞬间元数据短暂为空时控制钮不闪没）。
+  bool get nativePageHasTrack =>
+      nativePageMatchesSession && (hasMetadata || _nativeActive);
+
+  /// 有会话但不是原生页入口的会话（正在播其他音乐页）。
+  bool get nativePageHasOtherSession =>
+      _controller != null && !nativePageMatchesSession;
+
+  /// 原生页「打开网页」是否可用：有入口地址，或已有
+  /// 匹配会话可直接呈现。
+  bool get nativePageCanOpenWeb =>
+      _nativePageEntryUrl.isNotEmpty || nativePageMatchesSession;
+
+  /// 当前进度秒：原生接管以原生事件为准，网页播放
+  /// 以探针 ct 为准。
+  double get positionSeconds =>
+      _nativeActive ? _nativeCt : _lastCtF;
+
+  /// 当前时长秒：原生 dur 优先，探针 dur 兜底；
+  /// 0 = 未知（原生页不画进度条，不编造）。
+  double get durationSeconds =>
+      (_nativeActive && _nativeDur > 0)
+          ? _nativeDur
+          : _lastDuration.toDouble();
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -1284,6 +1349,8 @@ class MusicKeepAlive extends ChangeNotifier
                 _siteKey == siteKey &&
                 _sourceId == sourceId));
     if (samePage) {
+      // R113：打开网页与原生页互斥。
+      _nativePageVisible = false;
       // 同一站重开：只重新呈现，绝不重载——重载会打断播放，
       // 正是本轮要修的问题。标题以最新站名为准。
       if (title.isNotEmpty) _title = title;
@@ -1315,6 +1382,7 @@ class MusicKeepAlive extends ChangeNotifier
     _sourceId = sourceId;
     _url = url;
     _visible = true;
+    _nativePageVisible = false;
     _error = null;
     _clearMetadata();
     _beginLoading(generation);
@@ -1406,13 +1474,139 @@ class MusicKeepAlive extends ChangeNotifier
     notifyListeners();
   }
 
-  /// 迷你条点按：重新呈现同一 WebView（不重载）。
+  /// 重新呈现同一 WebView（不重载）。R113 起迷你条
+  /// 点按改进原生页，本方法供原生页「打开网页」与
+  /// 网页呈现路径用；与原生页互斥。
   void show() {
-    if (_controller == null || _visible) return;
+    if (_controller == null) return;
+    _nativePageVisible = false;
+    if (_visible) {
+      notifyListeners();
+      return;
+    }
     _visible = true;
+    _startPolling();
     _log('[stage=music-keepalive] resume reused=true '
         'siteKey=$_siteKey addr=${_logAddr(_url)}');
     notifyListeners();
+  }
+
+  /// R113：打开原生音乐页（平台表 Apple Music 行）。
+  /// 只记入口并呈现原生页，不新建/不销毁 WebView：
+  /// 已有匹配会话时网页退后台继续解析地址，曲目/
+  /// 进度/控制与迷你条、锁屏同一状态源；尚未打开
+  /// 过网页时原生页诚实空状态，经「打开网页」选歌。
+  void openNativePage({
+    required String title,
+    required String url,
+    required String siteKey,
+    required String sourceId,
+  }) {
+    _nativePageEntryTitle = title;
+    _nativePageEntryUrl = url;
+    _nativePageEntrySiteKey = siteKey;
+    _nativePageEntrySourceId = sourceId;
+    _visible = false;
+    _nativePageVisible = true;
+    if (_controller != null) _startPolling();
+    _log('[stage=music-keepalive] native-page open '
+        'hasSession=${_controller != null} '
+        'matches=$nativePageMatchesSession '
+        'hasTrack=$nativePageHasTrack '
+        'host=${Uri.tryParse(url)?.host ?? '-'}');
+    notifyListeners();
+  }
+
+  /// R113：迷你条点按/上滑进原生页（入口即当前会话，
+  /// 替代原来直接进网页；网页入口保留在原生页内）。
+  void openNativePageForCurrent() {
+    if (_controller == null) return;
+    openNativePage(
+      title: _title,
+      url: _url,
+      siteKey: _siteKey,
+      sourceId: _sourceId,
+    );
+  }
+
+  /// R113：收起原生页回迷你条（无会话时整页关闭）。
+  /// 播放不断，WebView 不销毁。
+  void closeNativePage({String reason = 'dismiss'}) {
+    if (!_nativePageVisible) return;
+    _nativePageVisible = false;
+    if (_controller != null) _startPolling();
+    _log('[stage=music-keepalive] native-page close '
+        'reason=$reason hasSession=${_controller != null}');
+    notifyListeners();
+  }
+
+  /// R113：原生页「打开网页」：匹配会话直接呈现同一
+  /// WebView 选歌/搜索（不重载）；无会话或入口是
+  /// 另一个音乐页时按入口打开（换页语义同 open）。
+  /// 选完经网页顶栏音符钮或迷你条回原生页。
+  void openWebPageFromNativePage() {
+    if (nativePageMatchesSession) {
+      _log('[stage=music-keepalive] native-page open-web '
+          'reused=true');
+      show();
+      return;
+    }
+    if (_nativePageEntryUrl.isEmpty) return;
+    _log('[stage=music-keepalive] native-page open-web '
+        'reused=false '
+        'host=${Uri.tryParse(_nativePageEntryUrl)?.host ?? '-'}');
+    open(
+      title: _nativePageEntryTitle.isEmpty
+          ? '网页音乐'
+          : _nativePageEntryTitle,
+      url: _nativePageEntryUrl,
+      siteKey: _nativePageEntrySiteKey,
+      sourceId: _nativePageEntrySourceId,
+    );
+  }
+
+  /// R113：原生页进度条拖动 seek。原生接管走既有
+  /// nativeSeek 通道并同步页面 ct（防页面 seek 判定
+  /// 把旧页面进度当用户 seek 拉回）；网页播放直接
+  /// 写页面 audio currentTime。暂停闩锁不变。
+  void seekTo(double seconds) {
+    final controller = _controller;
+    if (controller == null) return;
+    var target = seconds < 0 ? 0.0 : seconds;
+    final dur = durationSeconds;
+    if (dur > 0 && target > dur) target = dur;
+    _log('[stage=music-keepalive] native-page seek '
+        'to=${target.round()} native=$_nativeActive');
+    if (_nativeActive) {
+      _nativeCt = target;
+      _lastCtF = target;
+      _lastCt = target.round();
+      _lastPageCtSyncAt = DateTime.now();
+      notifyListeners();
+      unawaited(() async {
+        try {
+          await _nativeChannel
+              .invokeMethod('nativeSeek', {'position': target});
+        } catch (_) {}
+        await _runPageAudioControl('sync-ct', ct: target);
+      }());
+      return;
+    }
+    _lastCtF = target;
+    _lastCt = target.round();
+    notifyListeners();
+    unawaited(() async {
+      try {
+        await controller.runJavaScript('''
+(function(){
+  $_pickAudioJs
+  var a=cfPickAudio();
+  if(a){try{a.currentTime=$target;}catch(e){}}
+})()
+''');
+      } catch (_) {}
+      await _pollMetadata();
+    }());
   }
 
   /// 刷新当前页（顶栏刷新钮/错误态重试）：同一 controller
@@ -1501,6 +1695,11 @@ class MusicKeepAlive extends ChangeNotifier
     _clearMetadata();
     _controller = null;
     _visible = false;
+    _nativePageVisible = false;
+    _nativePageEntryTitle = '';
+    _nativePageEntryUrl = '';
+    _nativePageEntrySiteKey = '';
+    _nativePageEntrySourceId = '';
     _loading = false;
     _error = null;
     _title = '';
@@ -1525,10 +1724,12 @@ class MusicKeepAlive extends ChangeNotifier
   /// R84：每 2 秒探针读一次页面曲目/播放状态（全屏与
   /// 迷你条期间都读，迷你条才跟得上切歌）。探针只读
   /// mediaSession 与 audio 元素，不改页面状态。
+  /// R113：原生页呈现期间改每 1 秒（网页播放时进度
+  /// 每秒更新；原生接管进度另有原生事件每秒）。
   void _startPolling() {
     _pollTimer?.cancel();
     _pollTimer = Timer.periodic(
-      const Duration(seconds: 2),
+      Duration(seconds: _nativePageVisible ? 1 : 2),
       (_) => unawaited(_pollMetadata()),
     );
     unawaited(_pollMetadata());
@@ -1903,6 +2104,9 @@ function cfPickAudio(){
           _hasPrev = prev;
           _syncNative();
           notifyListeners();
+        } else if (_nativePageVisible) {
+          // R113：原生页进度/状态每轮刷新。
+          notifyListeners();
         }
         return;
       }
@@ -1968,6 +2172,8 @@ function cfPickAudio(){
           playing == _isPlaying &&
           next == _hasNext &&
           prev == _hasPrev) {
+        // R113：曲目没变但原生页进度要每秒走。
+        if (_nativePageVisible) notifyListeners();
         return;
       }
       _trackTitle = title;
@@ -2508,8 +2714,10 @@ function cfPickAudio(){
 
   /// R110：原生失败不直接永久拉黑。先重探页面当前
   /// src：与失败 URL 不同（中间态已过去）→ 对新
-  /// URL 重新走防抖交接；相同 → 等 3 秒带完整
-  /// 请求头重试原生一次；重试仍失败 → 回退网页
+  /// URL 重新走防抖交接；相同 → 等 1 秒带完整
+  /// 请求头重试原生一次（R113 由 3 秒缩短，首次
+  /// -1100 重试才成功的残留少等 2 秒）；重试仍
+  /// 失败 → 回退网页
   /// 并只拉黑该 URL 哈希 10 分钟。等待期间页面
   /// 元素保持 mute 不出双声；用户暂停则取消重试、
   /// 恢复页面且不拉黑。
@@ -2573,10 +2781,10 @@ function cfPickAudio(){
     }
     if (!alreadyRetried && failedUrl.isNotEmpty) {
       _log('[stage=music-keepalive] native-failed-retry '
-          'in=3s host=$host');
+          'in=1s host=$host');
       _nativeRetryTimer?.cancel();
       _nativeRetryTimer =
-          Timer(const Duration(seconds: 3), () {
+          Timer(const Duration(seconds: 1), () {
         _nativeFailureHandling = false;
         if (generation != _generation ||
             _controller == null) {
@@ -2748,6 +2956,9 @@ function cfPickAudio(){
         _lastCtF = ct;
         _lastCt = ct.round();
         if (dur > 0) _lastDuration = dur.round();
+        // R113：原生页呈现时进度每秒刷新（迷你条不
+        // 显示进度，不必每秒重建）。
+        if (_nativePageVisible) notifyListeners();
         break;
       case 'ready':
         _log('[stage=music-keepalive] native-ready '
@@ -3161,6 +3372,14 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
       builder: (context, _) {
         final controller = keepAlive.controller;
         if (controller == null) {
+          // R113：无会话但原生页呈现 = 诚实空状态页
+          // （平台表 Apple Music 首次点开），经页内
+          // 「打开网页」去选歌；否则整层不挡触摸。
+          if (keepAlive.nativePageVisible) {
+            return const _NativeMusicPage(
+              key: ValueKey<String>('native-music-page'),
+            );
+          }
           return const IgnorePointer(child: SizedBox.expand());
         }
         final visible = keepAlive.visible;
@@ -3234,7 +3453,17 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
                   ),
                 ),
               ),
-            if (!visible) _buildMiniBar(keepAlive),
+            // R113：原生页呈现时网页退后台（上方 WebView
+            // opacity 0 留在树里继续解析），迷你条不画；
+            // 收起原生页才回迷你条。
+            if (keepAlive.nativePageVisible)
+              const Positioned.fill(
+                child: _NativeMusicPage(
+                  key: ValueKey<String>('native-music-page'),
+                ),
+              )
+            else if (!visible)
+              _buildMiniBar(keepAlive),
           ],
         );
       },
@@ -3286,6 +3515,17 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
+                // R113：从原生页进网页选歌后，一键回
+                // 原生播放页（仅入口匹配当前会话时画，
+                // 其他网页站不加此钮）。
+                if (keepAlive.nativePageMatchesSession) ...[
+                  _glassCircleButton(
+                    icon: Icons.music_note,
+                    tooltip: '打开播放页',
+                    onPressed: keepAlive.openNativePageForCurrent,
+                  ),
+                  const SizedBox(width: 10),
+                ],
                 _glassCircleButton(
                   icon: Icons.refresh,
                   tooltip: '刷新',
@@ -3391,7 +3631,7 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
             ? (keepAlive.trackArtist.isEmpty
                 ? '网页保活中'
                 : keepAlive.trackArtist)
-            : '网页保活中 · 点按回到页面';
+            : '网页保活中 · 点按打开播放页';
     return Positioned(
       left: 14,
       right: 14,
@@ -3403,7 +3643,8 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
         onVerticalDragEnd: (details) {
           final velocity = details.primaryVelocity ?? 0;
           if (_miniDragDy < -36 || velocity < -350) {
-            keepAlive.show();
+            // R113：上滑进原生页（替代原来进网页）。
+            keepAlive.openNativePageForCurrent();
           }
           _miniDragDy = 0;
         },
@@ -3411,7 +3652,8 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
           color: Colors.transparent,
           child: InkWell(
             borderRadius: BorderRadius.circular(29),
-            onTap: keepAlive.show,
+            // R113：点按进原生页，网页入口在原生页内。
+            onTap: keepAlive.openNativePageForCurrent,
             child: ClipRRect(
               borderRadius: BorderRadius.circular(29),
               child: BackdropFilter(
@@ -3551,6 +3793,542 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
       padding: EdgeInsets.zero,
       constraints: const BoxConstraints(minWidth: 38, minHeight: 44),
       onPressed: onPressed,
+    );
+  }
+}
+
+/// R113：原生音乐页（Flutter 全屏页，挂在保活覆盖层
+/// 内，网页 WebView 留在树里退后台解析地址）。
+///
+/// 数据诚实口径：歌名/歌手/封面/上一首/下一首有无
+/// 全部来自既有探针真实读回，进度/播放态与迷你条、
+/// 锁屏同一状态源（MusicKeepAlive）；探针拿不到播放
+/// 队列列表，故只显示「当前曲目」卡，不造假队列；
+/// 没数据的控件不画（无曲目无控制钮、时长未知无
+/// 进度条、无上一首/下一首入口不画对应钮）。
+/// 选歌/搜索仍在网页，经右上「打开网页」进入，
+/// 选完经网页顶栏音符钮或迷你条回本页。
+/// 下拉（或左上收起钮）收起回迷你条，播放不断。
+class _NativeMusicPage extends StatefulWidget {
+  const _NativeMusicPage({super.key});
+
+  @override
+  State<_NativeMusicPage> createState() => _NativeMusicPageState();
+}
+
+class _NativeMusicPageState extends State<_NativeMusicPage> {
+  /// 下拉收起累计位移（只向下跟手）。
+  double _dragDy = 0;
+
+  /// 进度条拖动中的临时值（松手才 seek，避免拖动
+  /// 期间每秒进度刷新把滑块拉回）。
+  double? _seekDragValue;
+
+  static String _formatTime(double seconds) {
+    if (!seconds.isFinite || seconds < 0) return '0:00';
+    final total = seconds.round();
+    final m = total ~/ 60;
+    final sec = total % 60;
+    return '$m:${sec.toString().padLeft(2, '0')}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final keepAlive = MusicKeepAlive.instance;
+    return AnimatedBuilder(
+      animation: keepAlive,
+      builder: (context, _) {
+        final dark = context.isDark;
+        final hasTrack = keepAlive.nativePageHasTrack;
+        final entryTitle = keepAlive.nativePageEntryTitle.isNotEmpty
+            ? keepAlive.nativePageEntryTitle
+            : (keepAlive.title.isEmpty ? '音乐' : keepAlive.title);
+        return GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onVerticalDragUpdate: (details) {
+            final next = _dragDy + details.delta.dy;
+            setState(() => _dragDy = next < 0 ? 0 : next);
+          },
+          onVerticalDragEnd: (details) {
+            final velocity = details.primaryVelocity ?? 0;
+            if (_dragDy > 110 || velocity > 650) {
+              keepAlive.closeNativePage(reason: 'swipe-down');
+            }
+            if (mounted) setState(() => _dragDy = 0);
+          },
+          child: Transform.translate(
+            offset: Offset(0, _dragDy),
+            child: Container(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    AppTheme.pink.withValues(alpha: dark ? 0.16 : 0.12),
+                    context.pageBg,
+                  ],
+                  stops: const [0, 0.45],
+                ),
+              ),
+              child: SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 4, 24, 16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 38,
+                          height: 5,
+                          decoration: BoxDecoration(
+                            color: context.text3
+                                .withValues(alpha: 0.55),
+                            borderRadius: BorderRadius.circular(3),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          IconButton(
+                            icon: const Icon(
+                                Icons.keyboard_arrow_down,
+                                size: 30),
+                            color: context.text1,
+                            tooltip: '收起',
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(
+                                minWidth: 40, minHeight: 40),
+                            onPressed: () =>
+                                keepAlive.closeNativePage(),
+                          ),
+                          Expanded(
+                            child: Text(
+                              entryTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: context.text2,
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          if (keepAlive.nativePageCanOpenWeb)
+                            TextButton.icon(
+                              onPressed:
+                                  keepAlive.openWebPageFromNativePage,
+                              icon: const Icon(Icons.language,
+                                  size: 17),
+                              label: const Text('打开网页'),
+                              style: TextButton.styleFrom(
+                                foregroundColor: AppTheme.pink,
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 4),
+                                minimumSize: const Size(0, 40),
+                                tapTargetSize:
+                                    MaterialTapTargetSize.shrinkWrap,
+                              ),
+                            )
+                          else
+                            const SizedBox(width: 40),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Expanded(
+                        child: Center(
+                          child: _buildCover(context, keepAlive,
+                              hasTrack: hasTrack),
+                        ),
+                      ),
+                      const SizedBox(height: 18),
+                      if (hasTrack)
+                        _buildTrackInfo(context, keepAlive)
+                      else
+                        _buildEmptyInfo(context, keepAlive),
+                      const SizedBox(height: 14),
+                      if (hasTrack) ...[
+                        _buildProgress(context, keepAlive),
+                        const SizedBox(height: 8),
+                        _buildControls(context, keepAlive),
+                        const SizedBox(height: 16),
+                        _buildCurrentCard(context, keepAlive),
+                      ],
+                      if (keepAlive.hasSession) ...[
+                        const SizedBox(height: 6),
+                        Center(
+                          child: TextButton(
+                            onPressed: () => keepAlive.stop(),
+                            style: TextButton.styleFrom(
+                              foregroundColor: context.text2,
+                            ),
+                            child: const Text('停止并关闭'),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// 大封面：探针真实 artwork，方形圆角卡；无封面/
+  /// 加载失败/空状态用粉色渐变音符占位，不编造图片。
+  /// 宽度随屏宽收（414pt 上限 340、375pt 约 327），
+  /// 高度由 Expanded 约束，不溢出。
+  Widget _buildCover(
+    BuildContext context,
+    MusicKeepAlive keepAlive, {
+    required bool hasTrack,
+  }) {
+    const placeholder = DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: [Color(0xFFFF9EBB), AppTheme.pink],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+      ),
+      child: Center(
+        child: Icon(Icons.music_note, color: Colors.white, size: 84),
+      ),
+    );
+    final showArt = hasTrack && keepAlive.artworkUrl.isNotEmpty;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        var size = constraints.maxWidth;
+        if (size > 340) size = 340;
+        if (constraints.maxHeight.isFinite &&
+            size > constraints.maxHeight) {
+          size = constraints.maxHeight;
+        }
+        if (size < 0) size = 0;
+        return Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(24),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.30),
+                blurRadius: 28,
+                offset: const Offset(0, 12),
+              ),
+            ],
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(24),
+            child: showArt
+                ? Image.network(
+                    keepAlive.artworkUrl,
+                    fit: BoxFit.cover,
+                    errorBuilder: (context, error, stackTrace) =>
+                        placeholder,
+                  )
+                : placeholder,
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildTrackInfo(
+      BuildContext context, MusicKeepAlive keepAlive) {
+    final title = keepAlive.trackTitle.isNotEmpty
+        ? keepAlive.trackTitle
+        : (keepAlive.title.isEmpty ? '正在播放' : keepAlive.title);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          title,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: context.text1,
+            fontSize: 22,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          keepAlive.trackArtist.isEmpty
+              ? '网页保活中'
+              : keepAlive.trackArtist,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+            color: AppTheme.pink,
+            fontSize: 16,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 诚实空状态：尚未打开网页/还没选歌/正在播其他
+  /// 音乐页时不造假曲目，主按钮去网页选歌。
+  Widget _buildEmptyInfo(
+      BuildContext context, MusicKeepAlive keepAlive) {
+    final other = keepAlive.nativePageHasOtherSession;
+    final hasSession = keepAlive.hasSession;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          other
+              ? '当前正在播放其他音乐页'
+              : (hasSession ? '还没有选歌' : '尚未播放'),
+          style: TextStyle(
+            color: context.text1,
+            fontSize: 22,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          other
+              ? '打开网页将切换到此入口，原播放会停止'
+              : '在网页里选歌后，回到这里控制播放',
+          style: TextStyle(color: context.text2, fontSize: 14),
+        ),
+        if (keepAlive.nativePageCanOpenWeb) ...[
+          const SizedBox(height: 16),
+          FilledButton.icon(
+            onPressed: keepAlive.openWebPageFromNativePage,
+            icon: const Icon(Icons.language, size: 18),
+            label: const Text('打开网页选歌'),
+            style: FilledButton.styleFrom(
+              backgroundColor: AppTheme.pink,
+              foregroundColor: Colors.white,
+              minimumSize: const Size(0, 48),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(24),
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  /// 进度条：时长未知不画条（不编造），只显示已播
+  /// 时间；可拖动，松手 seek 原生/网页（见 seekTo）。
+  Widget _buildProgress(
+      BuildContext context, MusicKeepAlive keepAlive) {
+    final dur = keepAlive.durationSeconds;
+    final pos = keepAlive.positionSeconds;
+    if (dur <= 0) {
+      return Row(
+        children: [
+          Text(
+            _formatTime(pos),
+            style: TextStyle(color: context.text2, fontSize: 12),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            '时长未知',
+            style: TextStyle(color: context.text3, fontSize: 12),
+          ),
+        ],
+      );
+    }
+    final value = (_seekDragValue ?? pos).clamp(0.0, dur);
+    return Column(
+      children: [
+        SliderTheme(
+          data: SliderTheme.of(context).copyWith(
+            trackHeight: 4,
+            activeTrackColor: AppTheme.pink,
+            inactiveTrackColor: context.chip,
+            thumbColor: AppTheme.pink,
+            overlayColor: AppTheme.pink.withValues(alpha: 0.16),
+            thumbShape:
+                const RoundSliderThumbShape(enabledThumbRadius: 8),
+            overlayShape:
+                const RoundSliderOverlayShape(overlayRadius: 16),
+          ),
+          child: Slider(
+            value: value,
+            min: 0,
+            max: dur,
+            onChanged: (v) => setState(() => _seekDragValue = v),
+            onChangeEnd: (v) {
+              setState(() => _seekDragValue = null);
+              keepAlive.seekTo(v);
+            },
+          ),
+        ),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              _formatTime(value),
+              style: TextStyle(color: context.text2, fontSize: 12),
+            ),
+            Text(
+              '-${_formatTime(dur - value)}',
+              style: TextStyle(color: context.text2, fontSize: 12),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  /// 上一首/播放暂停/下一首：与迷你条同一套方法，
+  /// 暂停闩锁不变；探针确认页面有对应钮才画，
+  /// 缺钮用等宽占位保持播放钮居中（占位不可点）。
+  Widget _buildControls(
+      BuildContext context, MusicKeepAlive keepAlive) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        if (keepAlive.hasPrev)
+          IconButton(
+            icon: const Icon(Icons.skip_previous, size: 38),
+            color: context.text1,
+            tooltip: '上一首',
+            onPressed: keepAlive.playPrev,
+          )
+        else
+          const SizedBox(width: 48),
+        const SizedBox(width: 18),
+        Material(
+          color: AppTheme.pink,
+          shape: const CircleBorder(),
+          child: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: keepAlive.togglePlay,
+            child: SizedBox(
+              width: 68,
+              height: 68,
+              child: Icon(
+                keepAlive.isPlaying
+                    ? Icons.pause
+                    : Icons.play_arrow,
+                color: Colors.white,
+                size: 36,
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 18),
+        if (keepAlive.hasNext)
+          IconButton(
+            icon: const Icon(Icons.skip_next, size: 38),
+            color: context.text1,
+            tooltip: '下一首',
+            onPressed: keepAlive.playNext,
+          )
+        else
+          const SizedBox(width: 48),
+      ],
+    );
+  }
+
+  /// 当前曲目卡：探针拿不到播放队列列表，只诚实
+  /// 显示当前曲目，队列在网页中管理，不造假列表。
+  Widget _buildCurrentCard(
+      BuildContext context, MusicKeepAlive keepAlive) {
+    const placeholder = ColoredBox(
+      color: AppTheme.pink,
+      child: Icon(Icons.music_note, color: Colors.white, size: 20),
+    );
+    final title = keepAlive.trackTitle.isNotEmpty
+        ? keepAlive.trackTitle
+        : (keepAlive.title.isEmpty ? '正在播放' : keepAlive.title);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          '当前曲目',
+          style: TextStyle(
+            color: context.text2,
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Container(
+          padding: const EdgeInsets.symmetric(
+              horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: context.surface,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: context.hairline,
+            ),
+          ),
+          child: Row(
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: SizedBox(
+                  width: 44,
+                  height: 44,
+                  child: keepAlive.artworkUrl.isEmpty
+                      ? placeholder
+                      : Image.network(
+                          keepAlive.artworkUrl,
+                          fit: BoxFit.cover,
+                          errorBuilder:
+                              (context, error, stackTrace) =>
+                                  placeholder,
+                        ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: context.text1,
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      keepAlive.trackArtist.isEmpty
+                          ? '网页保活中'
+                          : keepAlive.trackArtist,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          color: context.text2, fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(
+                keepAlive.isPlaying
+                    ? Icons.graphic_eq
+                    : Icons.pause_circle_outline,
+                color: AppTheme.pink,
+                size: 22,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          '播放列表在网页中管理',
+          style: TextStyle(color: context.text3, fontSize: 12),
+        ),
+      ],
     );
   }
 }
