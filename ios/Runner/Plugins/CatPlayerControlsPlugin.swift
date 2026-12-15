@@ -70,6 +70,23 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
     // 沿用上一首非空标题/艺人，不清空锁屏信息）。
     private var lastNowPlayingTitle = ""
     private var lastNowPlayingArtist = ""
+    // R109：原生 AVPlayer 接管音乐播放。网页只负责选歌/
+    // 解析 URL，探针把 audio src 交原生播放，网页元素
+    // pause+muted 防双声；播完/失败/进度经通道回 Dart，
+    // Dart 触发页面下一首或回退网页播放。URL 只在内存，
+    // 日志（Dart 侧）只记 host。
+    private var nativePlayer: AVPlayer?
+    private var nativeItem: AVPlayerItem?
+    private var nativeTimeObserver: Any?
+    private var nativeStatusObservation: NSKeyValueObservation?
+    private var nativeActive = false
+    private var nativeTitle = ""
+    private var nativeArtist = ""
+    private var nativeArtworkUrl = ""
+    private var nativeStartPosition: Double = 0
+    private var nativeStallWork: DispatchWorkItem?
+    private var nativeEndedObserver: NSObjectProtocol?
+    private var nativeFailedObserver: NSObjectProtocol?
 
     static func register(with registrar: FlutterPluginRegistrar) {
         let instance = CatPlayerControlsPlugin()
@@ -113,6 +130,26 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
                 result(true)
             case "updateNowPlaying":
                 self.updateNowPlaying(args)
+                result(true)
+            case "nativePlay":
+                result(self.nativePlay(args))
+            case "nativePause":
+                self.nativePlayer?.pause()
+                self.sendNativeEvent("paused", reason: "dart")
+                result(true)
+            case "nativeResume":
+                self.activateSessionForNative()
+                self.nativePlayer?.play()
+                self.sendNativeEvent("playing", reason: "dart")
+                result(true)
+            case "nativeSeek":
+                let pos = (args["position"] as? NSNumber)?.doubleValue ?? 0
+                self.nativePlayer?.seek(
+                    to: CMTime(seconds: max(pos, 0),
+                               preferredTimescale: 600))
+                result(true)
+            case "nativeStop":
+                self.nativeStop()
                 result(true)
             case "getBrightness":
                 result(Double(UIScreen.main.brightness))
@@ -332,10 +369,16 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         silentStopWork?.cancel()
         silentStopWork = nil
         silentPlayer?.stop()
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        // R109：原生接管播放中回前台不清除锁屏信息，
+        // 原生进度观察者持续维护 NowPlaying。
+        if !nativeActive {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        }
     }
 
     private func stopMusicKeepAlive() {
+        // R109：关闭音乐会话同时停原生播放器。
+        nativeStop()
         endBgBridge()
         for work in bgCheckWorks { work.cancel() }
         bgCheckWorks = []
@@ -485,20 +528,54 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         center.pauseCommand.isEnabled = true
         center.togglePlayPauseCommand.isEnabled = true
         center.nextTrackCommand.isEnabled = true
+        center.previousTrackCommand.isEnabled = true
+        // R109：原生接管时播放/暂停直接控制 AVPlayer 并
+        // 经 nativeEvent 同步 Dart 闩锁；下一首/上一首仍
+        // 回 Dart 触发页面 handler，页面换 src 后原生
+        // 自动接新 URL。非原生时维持旧转发路径。
         center.playCommand.addTarget { [weak self] _ in
-            self?.sendRemote("play")
+            guard let self = self else { return .success }
+            if self.nativeActive {
+                self.activateSessionForNative()
+                self.nativePlayer?.play()
+                self.sendNativeEvent("playing", reason: "remote")
+            } else {
+                self.sendRemote("play")
+            }
             return .success
         }
         center.pauseCommand.addTarget { [weak self] _ in
-            self?.sendRemote("pause")
+            guard let self = self else { return .success }
+            if self.nativeActive {
+                self.nativePlayer?.pause()
+                self.sendNativeEvent("paused", reason: "remote")
+            } else {
+                self.sendRemote("pause")
+            }
             return .success
         }
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            self?.sendRemote("toggle")
+            guard let self = self else { return .success }
+            if self.nativeActive {
+                if (self.nativePlayer?.rate ?? 0) > 0 {
+                    self.nativePlayer?.pause()
+                    self.sendNativeEvent("paused", reason: "remote")
+                } else {
+                    self.activateSessionForNative()
+                    self.nativePlayer?.play()
+                    self.sendNativeEvent("playing", reason: "remote")
+                }
+            } else {
+                self.sendRemote("toggle")
+            }
             return .success
         }
         center.nextTrackCommand.addTarget { [weak self] _ in
             self?.sendRemote("next")
+            return .success
+        }
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            self?.sendRemote("prev")
             return .success
         }
         // 音频中断（来电等）结束且系统建议恢复、且仍想保活
@@ -527,6 +604,218 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
     private func sendRemote(_ action: String) {
         musicChannel?.invokeMethod(
             "remoteCommand", arguments: ["action": action])
+    }
+
+
+    // MARK: - R109 原生 AVPlayer 接管
+
+    private func activateSessionForNative() {
+        setupRemoteCommands()
+        if !sessionActivated {
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setCategory(.playback, mode: .default,
+                                        options: [.mixWithOthers])
+                try session.setActive(true)
+                sessionActivated = true
+            } catch {
+                // 激活失败仍尝试播放，失败由 item 状态回传。
+            }
+        }
+    }
+
+    /// Dart 交接：url 为探针读到的 audio src（内存传递，
+    /// 不落日志），position 为页面当前进度（同曲续播/
+    /// 新曲 0），referer 为音乐页地址（防盗链，同样不
+    /// 落日志）。返回 false 表示参数不可用，Dart 回退
+    /// 网页播放；格式/网络失败经 nativeEvent failed 回传。
+    private func nativePlay(_ args: [String: Any]) -> Bool {
+        guard let urlString = args["url"] as? String,
+              let url = URL(string: urlString),
+              url.scheme == "https" || url.scheme == "http" else {
+            return false
+        }
+        activateSessionForNative()
+        nativeTitle = args["title"] as? String ?? ""
+        nativeArtist = args["artist"] as? String ?? ""
+        nativeArtworkUrl = args["artworkUrl"] as? String ?? ""
+        nativeStartPosition =
+            (args["position"] as? NSNumber)?.doubleValue ?? 0
+        var headers: [String: String] = [
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS "
+                + "15_3 like Mac OS X) AppleWebKit/605.1.15 "
+                + "(KHTML, like Gecko) Version/15.3 "
+                + "Mobile/15E148 Safari/604.1",
+        ]
+        if let referer = args["referer"] as? String,
+           !referer.isEmpty {
+            headers["Referer"] = referer
+        }
+        let asset = AVURLAsset(
+            url: url,
+            options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        let item = AVPlayerItem(asset: asset)
+        // 换曲：旧 item 观察者先拆，避免旧事件串扰新曲。
+        teardownNativeItemObservers()
+        nativeItem = item
+        if nativePlayer == nil {
+            nativePlayer = AVPlayer(playerItem: item)
+            nativePlayer?.automaticallyWaitsToMinimizeStalling = true
+            addNativeTimeObserver()
+        } else {
+            nativePlayer?.replaceCurrentItem(with: item)
+        }
+        nativeActive = true
+        nativeEndedObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item, queue: .main) { [weak self] _ in
+            guard let self = self, self.nativeItem === item else { return }
+            self.sendNativeEvent("ended", reason: "finished")
+        }
+        nativeFailedObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item, queue: .main) { [weak self] note in
+            guard let self = self, self.nativeItem === item else { return }
+            let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey]
+                as? NSError
+            self.sendNativeEvent(
+                "failed",
+                reason: "play-to-end-\(err?.domain ?? "unknown")-\(err?.code ?? 0)")
+        }
+        nativeStatusObservation = item.observe(
+            \.status, options: [.new]) { [weak self] observed, _ in
+            DispatchQueue.main.async {
+                guard let self = self,
+                      self.nativeItem === observed else { return }
+                if observed.status == .failed {
+                    let err = observed.error as NSError?
+                    self.sendNativeEvent(
+                        "failed",
+                        reason: "item-\(err?.domain ?? "unknown")-\(err?.code ?? 0)")
+                } else if observed.status == .readyToPlay {
+                    self.sendNativeEvent("ready", reason: "ready")
+                }
+            }
+        }
+        if nativeStartPosition > 1 {
+            nativePlayer?.seek(
+                to: CMTime(seconds: nativeStartPosition,
+                           preferredTimescale: 600))
+        }
+        nativePlayer?.play()
+        updateNativeNowPlaying()
+        sendNativeEvent("playing", reason: "handoff")
+        scheduleNativeStallCheck(item: item)
+        return true
+    }
+
+    /// 15 秒内进度未推进（缓冲卡死/格式不兼容未报错）
+    /// 判定失败回 Dart 回退网页播放，不无限等。
+    private func scheduleNativeStallCheck(item: AVPlayerItem) {
+        nativeStallWork?.cancel()
+        let startPos = nativeStartPosition
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.nativeActive,
+                  self.nativeItem === item,
+                  let player = self.nativePlayer else { return }
+            let ct = player.currentTime().seconds
+            if ct.isFinite, ct - startPos < 0.5,
+               player.rate == 0 || item.status != .readyToPlay {
+                self.sendNativeEvent("failed", reason: "stall")
+            }
+        }
+        nativeStallWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15,
+                                      execute: work)
+    }
+
+    private func addNativeTimeObserver() {
+        guard let player = nativePlayer else { return }
+        nativeTimeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 1, preferredTimescale: 600),
+            queue: .main) { [weak self] _ in
+            guard let self = self, self.nativeActive else { return }
+            self.updateNativeNowPlaying()
+            self.sendNativeEvent("progress", reason: "tick")
+        }
+    }
+
+    private func updateNativeNowPlaying() {
+        guard let player = nativePlayer else { return }
+        let ct = player.currentTime().seconds
+        let dur = player.currentItem?.duration.seconds ?? 0
+        var info = MPNowPlayingInfoCenter.default()
+            .nowPlayingInfo ?? [:]
+        if !nativeTitle.isEmpty {
+            info[MPMediaItemPropertyTitle] = nativeTitle
+            lastNowPlayingTitle = nativeTitle
+        }
+        if !nativeArtist.isEmpty {
+            info[MPMediaItemPropertyArtist] = nativeArtist
+            lastNowPlayingArtist = nativeArtist
+        }
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] =
+            ct.isFinite ? max(ct, 0) : 0
+        if dur.isFinite, dur > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = dur
+        }
+        info[MPNowPlayingInfoPropertyPlaybackRate] =
+            Double(player.rate)
+        info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = 1.0
+        info[MPNowPlayingInfoPropertyIsLiveStream] = false
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState =
+            player.rate > 0 ? .playing : .paused
+        // 封面复用既有缓存拉取路径（updateNowPlaying 内）。
+        if !nativeArtworkUrl.isEmpty,
+           nativeArtworkUrl != artworkCacheUrl {
+            updateNowPlaying([
+                "title": nativeTitle,
+                "artist": nativeArtist,
+                "artworkUrl": nativeArtworkUrl,
+                "playing": player.rate > 0,
+                "elapsed": ct.isFinite ? max(ct, 0) : 0,
+                "duration": dur.isFinite ? dur : 0,
+            ])
+        }
+    }
+
+    private func sendNativeEvent(_ type: String, reason: String) {
+        let ct = nativePlayer?.currentTime().seconds ?? 0
+        let dur = nativePlayer?.currentItem?.duration.seconds ?? 0
+        musicChannel?.invokeMethod("nativeEvent", arguments: [
+            "type": type,
+            "reason": reason,
+            "ct": ct.isFinite ? max(ct, 0) : 0,
+            "dur": dur.isFinite ? max(dur, 0) : 0,
+            "playing": (nativePlayer?.rate ?? 0) > 0,
+        ])
+    }
+
+    private func teardownNativeItemObservers() {
+        nativeStallWork?.cancel()
+        nativeStallWork = nil
+        nativeStatusObservation?.invalidate()
+        nativeStatusObservation = nil
+        if let observer = nativeEndedObserver {
+            NotificationCenter.default.removeObserver(observer)
+            nativeEndedObserver = nil
+        }
+        if let observer = nativeFailedObserver {
+            NotificationCenter.default.removeObserver(observer)
+            nativeFailedObserver = nil
+        }
+    }
+
+    private func nativeStop() {
+        teardownNativeItemObservers()
+        nativeActive = false
+        nativePlayer?.pause()
+        nativePlayer?.replaceCurrentItem(with: nil)
+        nativeItem = nil
+        nativeTitle = ""
+        nativeArtist = ""
+        nativeArtworkUrl = ""
     }
 
     private func keyWindow() -> UIWindow? {

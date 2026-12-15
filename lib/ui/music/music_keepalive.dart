@@ -249,6 +249,28 @@ class MusicKeepAlive extends ChangeNotifier
   bool _lastMuted = false;
   bool _stuckGraceUsed = false;
 
+  /// R109：原生 AVPlayer 接管播放（dong 已确认方向）。
+  /// WebView <audio> 后台切歌 ct 冻结，R103-R108 补丁
+  /// 均未解决；改原生持有播放、网页只选歌/解析 URL：
+  /// 探针检测到 audio src（http/https）且页面在播，
+  /// 把 src+元数据交原生 AVPlayer，网页元素 pause+
+  /// muted 防双声；原生播完通知触发页面下一首，页面
+  /// 换 src 后原生自动接新 URL；原生失败（格式/请求
+  /// 头/FLAC 等）回退网页播放。URL 只在内存传递，
+  /// 日志只记 host。_nativeFailedHashes 记失败过的
+  /// src 哈希，同一 URL 不反复交接死循环。
+  bool _nativeActive = false;
+  bool _nativePlaying = false;
+  String _nativeSrcHash = '';
+  double _nativeCt = 0;
+  double _nativeDur = 0;
+  bool _nativeHandoffInFlight = false;
+  final Set<String> _nativeFailedHashes = <String>{};
+  DateTime? _nativeHandoffAt;
+  DateTime? _lastPageCtSyncAt;
+  Timer? _nativeNextRetryTimer;
+  bool _nativeEndedAwaitingNext = false;
+
   /// R90：ct 回跳（切歌/切音质重载）时刻与上次 ct，
   /// 自愈计数按新一轮重置、visible-ct 护栏判定用。
   int _lastCt = 0;
@@ -363,6 +385,12 @@ class MusicKeepAlive extends ChangeNotifier
         }
       }());
     });
+    // R109：回前台立即把原生进度回写页面，歌词/进度
+    // 跟上；原生播放不中断。
+    if (_nativeActive) {
+      _lastPageCtSyncAt = DateTime.now();
+      unawaited(_runPageAudioControl('sync-ct', ct: _nativeCt));
+    }
     unawaited(_pollMetadata());
   }
 
@@ -373,6 +401,10 @@ class MusicKeepAlive extends ChangeNotifier
       final delay =
           (call.arguments as Map?)?['delay'];
       await _bgCheckOnce(_generation, 'native delay=$delay');
+      return;
+    }
+    if (call.method == 'nativeEvent') {
+      _onNativeEvent(call.arguments as Map?);
       return;
     }
     if (call.method != 'remoteCommand') return;
@@ -526,6 +558,18 @@ class MusicKeepAlive extends ChangeNotifier
       if (_logBgCheck(source)) {
         _log('[stage=music-keepalive] bg-stuck-blocked '
             'reason=user-paused ct=$_lastCt dur=$_lastDuration');
+      }
+      return;
+    }
+    // R109：原生接管中后台检查只探针确认页面状态，
+    // 不走网页卡住/切歌阶梯（播放由 AVPlayer 持有，
+    // 播完靠原生 ended 事件触发页面下一首）。
+    if (_nativeActive) {
+      if (_bgCheckCount % 6 == 0) {
+        _log('[stage=music-keepalive] bg-check '
+            'source=$source n=$_bgCheckCount native=true '
+            'nativePlaying=$_nativePlaying '
+            'ct=${_nativeCt.round()} dur=${_nativeDur.round()}');
       }
       return;
     }
@@ -1185,6 +1229,8 @@ class MusicKeepAlive extends ChangeNotifier
       // 旧页先 about:blank 掐断音频，再由代次 key 换掉
       // WebViewWidget 销毁旧平台视图，不与新页同时出声。
       unawaited(replaced.loadRequest(Uri.parse('about:blank')));
+      _stopNative('replace');
+      _nativeFailedHashes.clear();
     }
     final generation = ++_generation;
     _title = title;
@@ -1301,6 +1347,7 @@ class MusicKeepAlive extends ChangeNotifier
     _beginLoading(_generation);
     _log('[stage=music-keepalive] reload siteKey=$_siteKey '
         'addr=${_logAddr(_url)}');
+    _stopNative('reload');
     notifyListeners();
     unawaited(controller.reload());
   }
@@ -1372,6 +1419,8 @@ class MusicKeepAlive extends ChangeNotifier
     _bgEscalateExhaustedLogged = false;
     _stuckChecksAtRecover = 0;
     _lastSrcHash = '';
+    _stopNative('stop');
+    _nativeFailedHashes.clear();
     _clearMetadata();
     _controller = null;
     _visible = false;
@@ -1464,6 +1513,7 @@ function cfPickAudio(){
     if(!e.paused&&!e.ended){score+=50;}
     if(e.ended&&dur>20){score+=45;}
     if(e.currentTime>10){score+=20;}
+    if(e.__cfNative){score+=200;}
     if(src.indexOf('data:')===0){score-=100;}
     if(e.muted||e.volume===0){score-=80;}
     if(!src){score-=30;}
@@ -1570,6 +1620,7 @@ function cfPickAudio(){
       srcCh:srcCh,
       srcH:srcH,
       srcHost:srcHost,
+      srcUrl:(function(){var u=a?(a.currentSrc||a.src||''):'';return (u.indexOf('http://')===0||u.indexOf('https://')===0)?u:'';})(),
       muted:a?!!(a.muted||a.volume===0):false,
       rs:a?a.readyState:-1,
       ns:a?a.networkState:-1,
@@ -1577,7 +1628,7 @@ function cfPickAudio(){
       prev:!!cfFindPrev()||!!window.__cfMsPrev
     });
   }catch(e){
-    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,paused:false,dur:0,msNext:false,msPrev:false,srcKind:'',els:0,ct:0,ctf:0,err:0,pr:'',ev:'',srcCh:false,srcH:'',srcHost:'',muted:false,rs:-1,ns:-1,next:false,prev:false});
+    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,paused:false,dur:0,msNext:false,msPrev:false,srcKind:'',els:0,ct:0,ctf:0,err:0,pr:'',ev:'',srcCh:false,srcH:'',srcHost:'',srcUrl:'',muted:false,rs:-1,ns:-1,next:false,prev:false});
   }
 })()
 ''';
@@ -1695,6 +1746,42 @@ function cfPickAudio(){
             'escalateStep=$_bgEscalateStep ct=$ctNow');
       }
       _lastCt = ctNow;
+      // R109：原生交接判定（src 变化/首次播放）与页面
+      // 同步（用户页面暂停/seek/进度回写）。交接后网页
+      // 元素被 pause+muted，探针 playing=false 是预期
+      // 状态，下方跃迁/自愈逻辑在原生接管时整体跳过，
+      // _isPlaying 以原生状态为准（迷你条/同步签名）。
+      unawaited(_maybeNativeHandoff(
+        generation: generation,
+        srcUrl: (map['srcUrl'] as String? ?? '').trim(),
+        srcHash: srcHash,
+        pagePlaying: playing,
+        pageCt: _lastCtF,
+        title: title,
+        artist: artist,
+        art: art,
+      ));
+      if (_nativeActive) {
+        if (_isPlaying != _nativePlaying) {
+          _isPlaying = _nativePlaying;
+          notifyListeners();
+        }
+        // 元数据仍跟页面走（切歌后标题/封面更新）。
+        if (title != _trackTitle ||
+            artist != _trackArtist ||
+            art != _artworkUrl ||
+            next != _hasNext ||
+            prev != _hasPrev) {
+          _trackTitle = title;
+          _trackArtist = artist;
+          _artworkUrl = art;
+          _hasNext = next;
+          _hasPrev = prev;
+          _syncNative();
+          notifyListeners();
+        }
+        return;
+      }
       // R88：playing 跃迁单独记录+自愈判定（ct 只记秒数，
       // 不记歌名）。跃迁发生在下面相等早退之前判定，
       // playing 变化本身已使相等不成立，不会被早退吞掉。
@@ -1870,6 +1957,373 @@ function cfPickAudio(){
     });
   }
 
+  /// R109：原生交接判定。每轮探针调用：
+  /// - 未接管：页面在播 + src 为 http/https + 该 src
+  ///   未失败过 → 交接（同曲带页面进度续播）。
+  /// - 已接管且 src 哈希真变化（页面切歌/用户选歌）→
+  ///   原生接新 URL（页面进度仅 <3 秒才带）。
+  /// - 已接管且同 src 但页面元素自己播起来（交接 3 秒
+  ///   后）：判定用户在页面点了播放/暂停切换 → 暂停
+  ///   原生+上闩+重新 pause 页面，不双声。
+  /// - 已接管同 src 页面进度与原生差 >8 秒：判定用户
+  ///   在页面 seek → 原生跳到页面进度。
+  /// - 其余：每 5 秒把原生进度回写页面 currentTime，
+  ///   页面歌词/进度条尽量跟上（不 play 不 unmute）。
+  Future<void> _maybeNativeHandoff({
+    required int generation,
+    required String srcUrl,
+    required String srcHash,
+    required bool pagePlaying,
+    required double pageCt,
+    required String title,
+    required String artist,
+    required String art,
+  }) async {
+    if (generation != _generation || _controller == null) return;
+    if (_nativeHandoffInFlight) return;
+    if (srcUrl.isEmpty || srcHash.isEmpty) return;
+    final host = Uri.tryParse(srcUrl)?.host ?? '';
+    if (!_nativeActive) {
+      if (!pagePlaying || _userPaused) return;
+      if (_nativeFailedHashes.contains(srcHash)) return;
+      await _nativeHandoff(
+        generation: generation,
+        srcUrl: srcUrl,
+        srcHash: srcHash,
+        host: host,
+        position: pageCt,
+        title: title,
+        artist: artist,
+        art: art,
+      );
+      return;
+    }
+    if (srcHash != _nativeSrcHash) {
+      if (_nativeFailedHashes.contains(srcHash)) {
+        await _nativeFallback('new-src-known-failed');
+        return;
+      }
+      _nativeEndedAwaitingNext = false;
+      _nativeNextRetryTimer?.cancel();
+      await _nativeHandoff(
+        generation: generation,
+        srcUrl: srcUrl,
+        srcHash: srcHash,
+        host: host,
+        position: pageCt < 3 ? pageCt : 0,
+        title: title,
+        artist: artist,
+        art: art,
+      );
+      return;
+    }
+    // 单曲循环：原生播完后页面重播同一 src，重新交接。
+    if (_nativeEndedAwaitingNext && pagePlaying) {
+      _nativeEndedAwaitingNext = false;
+      _nativeNextRetryTimer?.cancel();
+      await _nativeHandoff(
+        generation: generation,
+        srcUrl: srcUrl,
+        srcHash: srcHash,
+        host: host,
+        position: pageCt < 3 ? pageCt : 0,
+        title: title,
+        artist: artist,
+        art: art,
+      );
+      return;
+    }
+    final handoffAt = _nativeHandoffAt;
+    if (pagePlaying &&
+        handoffAt != null &&
+        DateTime.now().difference(handoffAt).inSeconds >= 3 &&
+        !_nativeEndedAwaitingNext) {
+      _log('[stage=music-keepalive] native-page-toggle '
+          'action=pause ct=${_nativeCt.round()}');
+      _userPaused = true;
+      _lastToggleAt = DateTime.now();
+      try {
+        await _nativeChannel.invokeMethod('nativePause');
+      } catch (_) {}
+      await _runPageAudioControl('pause-mute');
+      return;
+    }
+    final lastSync = _lastPageCtSyncAt;
+    final justSynced = lastSync != null &&
+        DateTime.now().difference(lastSync).inSeconds < 2;
+    if (!justSynced &&
+        _nativePlaying &&
+        (pageCt - _nativeCt).abs() > 8 &&
+        pageCt > 0) {
+      _log('[stage=music-keepalive] native-page-seek '
+          'from=${_nativeCt.round()} to=${pageCt.round()}');
+      try {
+        await _nativeChannel
+            .invokeMethod('nativeSeek', {'position': pageCt});
+      } catch (_) {}
+      _lastPageCtSyncAt = DateTime.now();
+      return;
+    }
+    if (lastSync == null ||
+        DateTime.now().difference(lastSync).inSeconds >= 5) {
+      _lastPageCtSyncAt = DateTime.now();
+      await _runPageAudioControl('sync-ct', ct: _nativeCt);
+    }
+  }
+
+  Future<void> _nativeHandoff({
+    required int generation,
+    required String srcUrl,
+    required String srcHash,
+    required String host,
+    required double position,
+    required String title,
+    required String artist,
+    required String art,
+  }) async {
+    _nativeHandoffInFlight = true;
+    try {
+      await _runPageAudioControl('pause-mute');
+      final ok = await _nativeChannel.invokeMethod('nativePlay', {
+        'url': srcUrl,
+        'title': title.isNotEmpty ? title : _title,
+        'artist': artist,
+        'artworkUrl': art,
+        'position': position,
+        'referer': _url,
+      });
+      if (generation != _generation) return;
+      if (ok == true) {
+        _nativeActive = true;
+        _nativePlaying = true;
+        _isPlaying = true;
+        _nativeSrcHash = srcHash;
+        _nativeCt = position;
+        _nativeHandoffAt = DateTime.now();
+        _lastPageCtSyncAt = DateTime.now();
+        _log('[stage=music-keepalive] native-handoff '
+            'host=$host pos=${position.round()} '
+            'bg=$_appInBackground');
+        notifyListeners();
+      } else {
+        _log('[stage=music-keepalive] native-fallback '
+            'reason=handoff-rejected host=$host');
+        _nativeFailedHashes.add(srcHash);
+        _nativeActive = false;
+        await _runPageAudioControl('restore-play');
+      }
+    } catch (e) {
+      _log('[stage=music-keepalive] native-fallback '
+          'reason=channel-error host=$host');
+      _nativeFailedHashes.add(srcHash);
+      _nativeActive = false;
+      await _runPageAudioControl('restore-play');
+    } finally {
+      _nativeHandoffInFlight = false;
+    }
+  }
+
+  /// R109：原生失败回退网页播放：停原生、恢复页面
+  /// 元素 muted/volume 并 play（用户暂停闩锁下只恢复
+  /// 不 play）。页面进度已被回写同步，续播位置接近。
+  Future<void> _nativeFallback(String reason) async {
+    if (_nativeSrcHash.isNotEmpty) {
+      _nativeFailedHashes.add(_nativeSrcHash);
+    }
+    _log('[stage=music-keepalive] native-fallback '
+        'reason=$reason ct=${_nativeCt.round()} '
+        'userPaused=$_userPaused');
+    _nativeActive = false;
+    _nativePlaying = false;
+    _nativeEndedAwaitingNext = false;
+    _nativeNextRetryTimer?.cancel();
+    try {
+      await _nativeChannel.invokeMethod('nativeStop');
+    } catch (_) {}
+    await _runPageAudioControl(
+        _userPaused ? 'restore' : 'restore-play');
+    unawaited(_pollMetadata());
+  }
+
+  /// R109：页面 audio 元素控制。pause-mute 交接防双声
+  /// （记原 muted/volume 并标记 __cfNative 让探针仍
+  /// 选中它）；restore/restore-play 回退恢复；
+  /// sync-ct 只写 currentTime 不改播放状态。
+  Future<void> _runPageAudioControl(String action,
+      {double ct = 0}) async {
+    final controller = _controller;
+    if (controller == null) return;
+    try {
+      await controller.runJavaScript('''
+(function(){
+  $_pickAudioJs
+  var a=cfPickAudio();
+  if(!a){return;}
+  var act='$action';
+  if(act==='pause-mute'){
+    if(!a.__cfNative){
+      a.__cfPrevMuted=a.muted;
+      a.__cfPrevVolume=a.volume;
+    }
+    a.__cfNative=true;
+    try{a.pause();}catch(e){}
+    a.muted=true;
+  }else if(act==='restore'||act==='restore-play'){
+    a.__cfNative=false;
+    a.muted=!!a.__cfPrevMuted;
+    if(typeof a.__cfPrevVolume==='number'&&a.__cfPrevVolume>0){
+      a.volume=a.__cfPrevVolume;
+    }
+    if(act==='restore-play'&&!a.ended){
+      try{
+        var p=a.play();
+        if(p&&p.then){
+          p.then(function(){window.__cfPlayResult='ok';},
+                 function(e){window.__cfPlayResult=(e&&e.name)||'error';});
+        }
+      }catch(e2){window.__cfPlayResult=(e2&&e2.name)||'error';}
+    }
+  }else if(act==='sync-ct'){
+    try{
+      if(Math.abs((a.currentTime||0)-$ct)>2){
+        a.currentTime=$ct;
+      }
+    }catch(e3){}
+  }
+})()
+''');
+    } catch (_) {}
+  }
+
+  /// R109：原生事件（progress 每秒/playing/paused/
+  /// ended/failed/ready）。ended 触发页面下一首；
+  /// failed 回退网页；remote 暂停/播放同步闩锁。
+  void _onNativeEvent(Map? args) {
+    if (args == null) return;
+    final type = args['type'] as String? ?? '';
+    final reason = args['reason'] as String? ?? '';
+    final ct = (args['ct'] as num?)?.toDouble() ?? 0;
+    final dur = (args['dur'] as num?)?.toDouble() ?? 0;
+    if (!_nativeActive && type != 'failed') return;
+    switch (type) {
+      case 'progress':
+        _nativeCt = ct;
+        if (dur > 0) _nativeDur = dur;
+        _lastCtF = ct;
+        _lastCt = ct.round();
+        if (dur > 0) _lastDuration = dur.round();
+        break;
+      case 'ready':
+        _log('[stage=music-keepalive] native-ready '
+            'ct=${ct.round()} dur=${dur.round()}');
+        break;
+      case 'playing':
+        _nativePlaying = true;
+        _isPlaying = true;
+        if (reason == 'remote') _userPaused = false;
+        _log('[stage=music-keepalive] native-playing '
+            'reason=$reason ct=${ct.round()}');
+        notifyListeners();
+        break;
+      case 'paused':
+        _nativePlaying = false;
+        _isPlaying = false;
+        if (reason == 'remote') {
+          _userPaused = true;
+          _lastToggleAt = DateTime.now();
+        }
+        _log('[stage=music-keepalive] native-paused '
+            'reason=$reason ct=${ct.round()}');
+        notifyListeners();
+        break;
+      case 'ended':
+        _nativePlaying = false;
+        _log('[stage=music-keepalive] native-ended '
+            'ct=${ct.round()} dur=${dur.round()} '
+            'userPaused=$_userPaused');
+        if (!_userPaused) {
+          _nativeEndedAwaitingNext = true;
+          unawaited(_nativeNextTrack(_generation, retry: false));
+        }
+        break;
+      case 'failed':
+        unawaited(_nativeFallback(reason));
+        break;
+    }
+  }
+
+  /// R109：原生播完触发页面下一首。优先 mediaSession
+  /// nexttrack handler，否则点页面下一首按钮；JS 结果
+  /// 记 native-next-js ok/err（后台 JS 可能被冻结）。
+  /// 页面 10 秒未换 src 重试一次；换了 src 后探针
+  /// 交接自动接新 URL（_maybeNativeHandoff）。
+  Future<void> _nativeNextTrack(int generation,
+      {required bool retry}) async {
+    final controller = _controller;
+    if (controller == null || generation != _generation) return;
+    final beforeHash = _nativeSrcHash;
+    var result = 'err';
+    try {
+      final raw = await controller
+          .runJavaScriptReturningResult('''
+(function(){
+  try{
+    if(window.__cfMsNext){
+      window.__cfMsNext({action:'nexttrack'});
+      return 'handler';
+    }
+  }catch(e){return 'err-handler';}
+  $_findNextJs
+  var b=cfFindNext();
+  if(b){b.click();return 'button';}
+  return 'none';
+})()
+''');
+      result = '$raw'.replaceAll('"', '');
+    } catch (_) {
+      result = 'err';
+    }
+    _log('[stage=music-keepalive] native-next-js '
+        '${result.startsWith('err') || result == 'none' ? 'err' : 'ok'} '
+        'via=$result retry=$retry bg=$_appInBackground');
+    await Future<void>.delayed(
+        const Duration(milliseconds: 1200));
+    if (generation != _generation || _controller == null) return;
+    await _pollMetadata();
+    if (retry) return;
+    _nativeNextRetryTimer?.cancel();
+    _nativeNextRetryTimer =
+        Timer(const Duration(seconds: 10), () {
+      if (generation != _generation ||
+          _controller == null ||
+          _userPaused) {
+        return;
+      }
+      if (_nativeEndedAwaitingNext &&
+          _nativeSrcHash == beforeHash) {
+        _log('[stage=music-keepalive] native-next-js '
+            'retry-after-10s');
+        unawaited(_nativeNextTrack(generation, retry: true));
+      }
+    });
+  }
+
+  /// R109：停原生播放并清状态（关闭/换站/刷新时）。
+  void _stopNative(String reason) {
+    if (!_nativeActive && _nativeSrcHash.isEmpty) return;
+    _log('[stage=music-keepalive] native-stop reason=$reason');
+    _nativeActive = false;
+    _nativePlaying = false;
+    _nativeSrcHash = '';
+    _nativeEndedAwaitingNext = false;
+    _nativeNextRetryTimer?.cancel();
+    unawaited(() async {
+      try {
+        await _nativeChannel.invokeMethod('nativeStop');
+      } catch (_) {}
+    }());
+  }
+
   /// 迷你条暂停/播放：直接控制页面 audio 元素；没有
   /// audio 元素时尝试点页面自身的播放/暂停按钮。
   void togglePlay() {
@@ -1881,6 +2335,18 @@ function cfPickAudio(){
     _lastToggleAt = DateTime.now();
     if (_isPlaying) _userPaused = true;
     _log('[stage=music-keepalive] toggle-play playing=$_isPlaying');
+    // R109：原生接管时迷你条/锁屏转发直接控制原生，
+    // 页面元素保持 pause+muted；恢复播放解闩。
+    if (_nativeActive) {
+      if (!_isPlaying) _userPaused = false;
+      unawaited(() async {
+        try {
+          await _nativeChannel.invokeMethod(
+              _isPlaying ? 'nativePause' : 'nativeResume');
+        } catch (_) {}
+      }());
+      return;
+    }
     unawaited(() async {
       try {
         await controller.runJavaScript('''
