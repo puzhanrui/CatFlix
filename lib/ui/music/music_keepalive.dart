@@ -303,6 +303,11 @@ class MusicKeepAlive extends ChangeNotifier
   double _nativeCt = 0;
   double _nativeDur = 0;
   bool _nativeHandoffInFlight = false;
+  // R115：同一 src 哈希最近交接时刻，10 秒内只交接一次
+  // （探针 src 抖动/自动播放重复点击防重复交接循环）。
+  final Map<String, DateTime> _nativeHandoffAtByHash =
+      <String, DateTime>{};
+  bool _bgLadderSuppressedLogged = false;
   final Map<String, DateTime> _nativeFailedUntil =
       <String, DateTime>{};
   DateTime? _nativeHandoffAt;
@@ -733,6 +738,18 @@ class MusicKeepAlive extends ChangeNotifier
       }
       return;
     }
+    // R115：自动加载/交接/失败处理中不跑网页阶梯。
+    if (_bgLadderSuppressed) {
+      if (!_bgLadderSuppressedLogged) {
+        _bgLadderSuppressedLogged = true;
+        _log('[stage=music-keepalive] bg-ladder-suppressed '
+            'autoLoad=$_nativePageAutoLoading '
+            'handoff=$_nativeHandoffInFlight '
+            'failure=$_nativeFailureHandling');
+      }
+      return;
+    }
+    _bgLadderSuppressedLogged = false;
     // R106：metadata 为空连续计数（锁屏播完切歌后歌曲
     // 消失、锁屏信息为空的真机症状）。playing 但
     // metadata 空持续两次：先重发 NowPlaying（用站点名
@@ -837,7 +854,14 @@ class MusicKeepAlive extends ChangeNotifier
   /// bg-trackchange-wake；ct 已推进则静默解除。play
   /// 后仍卡由既有卡住采样恢复（load 重载→下一首）
   /// 接管，本唤醒每首只做一次不占恢复预算。
+  /// R115：原生接管/自动加载/失败处理期间禁用网页
+  /// wake/escalate 阶梯，避免与原生交接互相打架刷屏。
+  bool get _bgLadderSuppressed =>
+      _nativeActive || _nativePageAutoLoading ||
+      _nativeHandoffInFlight || _nativeFailureHandling;
+
   void _scheduleBgTrackWake(int generation) {
+    if (_bgLadderSuppressed) return;
     _bgTrackWakeTimer?.cancel();
     _bgTrackWakeArmed = true;
     _bgTrackWakeTimer = Timer(const Duration(seconds: 3), () {
@@ -846,6 +870,7 @@ class MusicKeepAlive extends ChangeNotifier
   }
 
   Future<void> _bgTrackWake(int generation) async {
+    if (_bgLadderSuppressed) { _bgTrackWakeArmed = false; return; }
     if (!_bgTrackWakeArmed ||
         generation != _generation ||
         _controller == null ||
@@ -910,6 +935,7 @@ class MusicKeepAlive extends ChangeNotifier
   }
 
   Future<void> _bgTrackWakeRetry(int generation) async {
+    if (_bgLadderSuppressed) { _bgTrackWakeArmed = false; return; }
     if (!_bgTrackWakeArmed ||
         generation != _generation ||
         _controller == null ||
@@ -954,6 +980,7 @@ class MusicKeepAlive extends ChangeNotifier
   /// 时已清），ct 从 0 起且 readyState<3 多等一轮；
   /// ct 距 dur 不足 1 秒直接下一首不等 ended。
   Future<void> _bgStuckCheck(int generation, String source) async {
+    if (_bgLadderSuppressed) return;
     final now = DateTime.now();
     final sampleCt = _bgSampleCt;
     final sampleAt = _bgSampleAt;
@@ -1084,6 +1111,7 @@ class MusicKeepAlive extends ChangeNotifier
   /// src/title 真换歌才重置阶梯。userPaused 再守一道。
   Future<void> _bgStuckRecover(
       int generation, String source, String reason) async {
+    if (_bgLadderSuppressed) return;
     if (_bgStuckInFlight || _userPaused) {
       _log('[stage=music-keepalive] bg-stuck-blocked '
           'reason=${_userPaused ? 'user-paused' : 'in-flight'} '
@@ -1671,6 +1699,12 @@ class MusicKeepAlive extends ChangeNotifier
       _finishNativePageAutoLoad(
           _nativeActive ? 'native-playing' : 'page-playing');
       notifyListeners();
+      return;
+    }
+    // R115：交接/失败处理中不重复点播放钮；原生已
+    // 交接（等出声/stall 判定）也不再点击。
+    if (_nativeHandoffInFlight || _nativeFailureHandling ||
+        _pendingNativeHash.isNotEmpty) {
       return;
     }
     if (_userPaused) {
@@ -2860,6 +2894,7 @@ function cfPickAudio(){
   /// R110：换站/关会话时清失败与防抖/重试状态。
   void _clearNativeFailureState() {
     _nativeFailedUntil.clear();
+    _nativeHandoffAtByHash.clear();
     _pendingNativeHash = '';
     _pendingNativeSince = null;
     _pendingNativeTimer?.cancel();
@@ -2887,6 +2922,17 @@ function cfPickAudio(){
     required String art,
     bool isRetry = false,
   }) async {
+    // R115：同一 src 哈希 10 秒内只交接一次（既有
+    // 失败重试 isRetry 除外，只重试一次后诚实失败）。
+    final lastHandoff = _nativeHandoffAtByHash[srcHash];
+    if (!isRetry && lastHandoff != null &&
+        DateTime.now().difference(lastHandoff) <
+            const Duration(seconds: 10)) {
+      _log('[stage=music-keepalive] native-handoff-deduped '
+          'host=$host bg=$_appInBackground');
+      return;
+    }
+    _nativeHandoffAtByHash[srcHash] = DateTime.now();
     _nativeHandoffInFlight = true;
     // R111：交接 pause-mute 页面元素引起的 UI 翻态
     // 不判用户暂停（见 _maybeNativeHandoff）。
@@ -3082,9 +3128,17 @@ function cfPickAudio(){
       });
       return;
     }
-    // 重试仍失败：临时拉黑 10 分钟 + 回退网页。
+    // 重试仍失败：临时拉黑 10 分钟。R115 自动加载
+    // 期间不回退网页 wake 阶梯，诚实停在原生页失败
+    // 态（保留打开网页/重试）；其余回退网页播放。
     _blockNativeHash(failedHash);
     _nativeFailureHandling = false;
+    if (_nativePageAutoLoading) {
+      await _runPageAudioControl('restore');
+      _failNativePageAutoLoad('native-handoff-$reason');
+      notifyListeners();
+      return;
+    }
     await _nativeFallback(reason, blockCurrent: false);
   }
 
@@ -3096,6 +3150,18 @@ function cfPickAudio(){
   /// 按 URL 哈希+过期判定）。
   Future<void> _nativeFallback(String reason,
       {bool blockCurrent = true}) async {
+    if (_nativePageAutoLoading) {
+      if (blockCurrent) _blockNativeHash(_nativeSrcHash);
+      _nativeActive = false;
+      _nativePlaying = false;
+      try {
+        await _nativeChannel.invokeMethod('nativeStop');
+      } catch (_) {}
+      await _runPageAudioControl('restore');
+      _failNativePageAutoLoad('native-fallback-$reason');
+      notifyListeners();
+      return;
+    }
     if (blockCurrent) _blockNativeHash(_nativeSrcHash);
     _log('[stage=music-keepalive] native-fallback '
         'reason=$reason ct=${_nativeCt.round()} '

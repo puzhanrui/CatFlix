@@ -52,10 +52,18 @@ class SearchBoard extends StatelessWidget {
     if (items.isEmpty) {
       // R15 保留：搜索中不显示「仍在搜索中…」误导空态，改骨架渐进。
       if (!progress.finished) return _skeletonGrid(context);
+      // R115：站内搜索空结果诚实文案，不留空白页。
+      final siteName = selectedKey == 'all'
+          ? ''
+          : (siteNames[selectedKey] ?? '');
       return EmptyState(
         icon: Icons.search_off_rounded,
-        title: '没有找到匹配资源',
-        message: '试试换一个片名或换源',
+        title: siteName.isEmpty
+            ? '没有找到匹配资源'
+            : '$siteName 没有找到匹配资源',
+        message: siteName.isEmpty
+            ? '试试换一个片名或换源'
+            : '该站本次搜索返回为空，试试换一个片名或点左栏「全部」看其他站',
         actionLabel: '用原名重试',
         onAction: onRetry,
       );

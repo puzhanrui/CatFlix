@@ -254,14 +254,41 @@ class NodeCatClient {
 
   /// site.api 形如 /spider/xxx/3；拼出 {type}/{method} 路径。
   /// 若 api 为绝对 URL，则直接用其 host/port（兼容历史源）。
+  /// R115：api 形态类别（日志定性 Invalid URL 用，
+  /// 只记类别不记完整地址）：empty/absolute/
+  /// protocol-relative/absolute-path/relative。
+  static String _apiCategory(String api) {
+    final a = api.trim();
+    if (a.isEmpty) return 'empty';
+    if (a.startsWith('http://') || a.startsWith('https://')) {
+      return Uri.tryParse(a)?.host.isNotEmpty == true
+          ? 'absolute'
+          : 'absolute-empty-host';
+    }
+    if (a.startsWith('//')) return 'protocol-relative';
+    if (a.startsWith('/')) return 'absolute-path';
+    return 'relative';
+  }
+
   Uri _spiderUri(Site site, String method) {
-    var api = site.api;
+    var api = site.api.trim();
     if (api.isEmpty) api = '/spider/${site.key}/3';
+    // R115：协议相对 //host/path 补 https；相对路径
+    // 补源 base（动态端口）；尾斜杠去重；路径段编码
+    // 防站名/中文拼出 Invalid URL。
+    if (api.startsWith('//')) api = 'https:$api';
     if (api.startsWith('http://') || api.startsWith('https://')) {
-      return Uri.parse('$api/$method');
+      final base = api.endsWith('/')
+          ? api.substring(0, api.length - 1)
+          : api;
+      return Uri.parse('$base/$method');
     }
     if (!api.startsWith('/')) api = '/$api';
-    return Uri.parse('$_base$api/$method');
+    final encoded = api
+        .split('/')
+        .map((seg) => seg.isEmpty ? seg : Uri.encodeComponent(seg))
+        .join('/');
+    return Uri.parse('$_base$encoded/$method');
   }
 
   /// 统一 POST /spider/{key}/{type}/{method}，body JSON。
@@ -342,25 +369,78 @@ class NodeCatClient {
   /// 搜索：POST /spider/{key}/{type}/search {kw,wd,key}。
   /// 猫源生态不同版本分别读取 body.wd / body.key / body.kw，三者同时携带以兼容。
   Future<List<VideoItem>> search(Site site, String keyword) async {
+    // R115：引擎搜索日志（站名/关键词长度/请求类别/
+    // 状态/条数/空原因），不记完整带参 URL/cookie。
+    final apiCat = _apiCategory(site.api);
+    String hostCat;
+    try {
+      hostCat = _spiderUri(site, 'search').host;
+    } catch (_) {
+      hostCat = 'invalid-uri';
+    }
+    void logSearch(String status, int count, String emptyReason) {
+      AppLogger.instance.info(
+        '[stage=engine-search] site=${site.name} '
+        'kwLen=${keyword.length} apiCat=$apiCat '
+        'host=$hostCat pathCat=spider-search '
+        'status=$status count=$count '
+        'emptyReason=$emptyReason',
+        screen: '搜索',
+        operation: 'engine-search',
+      );
+    }
+
     // R28：PY 源走 Python 桥（运行时不可用时桥抛明确错误，收集器只弃该源）。
-    if (site.isPython) return _python.search(site, keyword);
-    final data = await post(
-        site,
-        'search',
-        {
-          'kw': keyword,
-          'wd': keyword,
-          'key': keyword,
-        },
-        timeout: AppConfig.searchTimeout);
-    if (data is! Map) return const [];
+    if (site.isPython) {
+      try {
+        final items = await _python.search(site, keyword);
+        logSearch('py-ok', items.length,
+            items.isEmpty ? 'py-empty' : 'none');
+        return items;
+      } catch (e) {
+        logSearch('py-error', 0, 'error:${e.runtimeType}');
+        rethrow;
+      }
+    }
+    final dynamic data;
+    try {
+      data = await post(
+          site,
+          'search',
+          {
+            'kw': keyword,
+            'wd': keyword,
+            'key': keyword,
+          },
+          timeout: AppConfig.searchTimeout);
+    } catch (e) {
+      final msg = e.toString();
+      logSearch('error', 0,
+          msg.contains('Invalid URL')
+              ? 'invalid-url apiCat=$apiCat host=$hostCat'
+              : 'error:${e.runtimeType}');
+      rethrow;
+    }
+    if (data is! Map) {
+      logSearch('200', 0, 'not-map:${data.runtimeType}');
+      return const [];
+    }
     final list = data['list'];
-    if (list is! List) return const [];
-    return list
+    if (list is! List) {
+      logSearch('200', 0,
+          'list-${list == null ? 'absent' : list.runtimeType}');
+      return const [];
+    }
+    final items = list
         .whereType<Map<String, dynamic>>()
         .map((m) => VideoItem.fromJson(m))
         .where((it) => it.title.isNotEmpty)
         .toList();
+    logSearch('200', items.length,
+        items.isEmpty
+            ? (list.isEmpty ? 'list-empty' : 'all-filtered')
+            : 'none');
+    return items;
   }
 
   /// R76：蜘蛛首页：POST /spider/{key}/{type}/home {filter}。
