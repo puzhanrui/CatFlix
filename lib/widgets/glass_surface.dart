@@ -35,6 +35,7 @@ class GlassSurface extends StatelessWidget {
     this.borderOpacity = 0.18,
     this.borderColor,
     this.padding,
+    this.minLightTintOpacity = 0.72,
   });
 
   final Widget child;
@@ -54,6 +55,12 @@ class GlassSurface extends StatelessWidget {
   final Color? borderColor;
   final EdgeInsetsGeometry? padding;
 
+  /// R114：浅色面板白罩下限（R88 默认 0.72 防面板
+  /// 发灰）。顶部胶囊等小面积毛玻璃传更低值（如
+  /// 0.50），让模糊透出来不发实；面板类不传保持
+  /// 0.72。深色不受影响。
+  final double minLightTintOpacity;
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -70,12 +77,14 @@ class GlassSurface extends StatelessWidget {
             liquidGlass || tintOpacity >= 0.85 ? tintOpacity : 0.85;
         // R88：浅色下面板类（tint>0.4 的 sheet/菜单）白罩
         // 0.42 压在深色遮罩+内容上发灰发蒙（真机截图：
-        // 切换资源/切换平台面板），统一提到至少 0.72 白
-        // 毛玻璃；按钮类 ≤0.4 不动，深色全档不动。
+        // 切换资源/切换平台面板），统一提到至少
+        // minLightTintOpacity（默认 0.72）白毛玻璃；
+        // R114 顶部胶囊传 0.50 让模糊透出；按钮类
+        // ≤0.4 不动，深色全档不动。
         if (!context.isDark &&
             tintOpacity > 0.4 &&
-            effectiveTintOpacity < 0.72) {
-          effectiveTintOpacity = 0.72;
+            effectiveTintOpacity < minLightTintOpacity) {
+          effectiveTintOpacity = minLightTintOpacity;
         }
         final surface = Container(
           padding: padding,

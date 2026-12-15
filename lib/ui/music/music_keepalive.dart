@@ -101,6 +101,18 @@ class MusicKeepAlive extends ChangeNotifier
   String _nativePageEntryUrl = '';
   String _nativePageEntrySiteKey = '';
   String _nativePageEntrySourceId = '';
+
+  /// R114：原生页直达自动加载。点平台表 Apple Music
+  /// 进原生页时无会话/无曲目，后台隐藏加载该音乐源
+  /// 网页（不露面），探针就绪后自动续播/点播放，
+  /// 原生页显示真实加载状态；失败诚实显示并保留
+  /// 「打开网页」。不造假曲目/进度。
+  bool _nativePageAutoLoading = false;
+  bool _nativePageAutoLoadFailed = false;
+  Timer? _nativePageAutoLoadTimer;
+  DateTime? _nativePageAutoLoadStartedAt;
+  DateTime? _nativePageAutoPlayLastAt;
+  int _nativePageAutoPlayAttempts = 0;
   bool _loading = false;
   String? _error;
 
@@ -362,6 +374,12 @@ class MusicKeepAlive extends ChangeNotifier
   /// 不另起播放状态；进度原生事件每秒、探针原生页
   /// 期间每秒刷新）。
   bool get nativePageVisible => _nativePageVisible;
+
+  /// R114：原生页后台自动加载音源中 / 已失败（诚实
+  /// 状态，失败保留「打开网页」与重试入口）。
+  bool get nativePageAutoLoading => _nativePageAutoLoading;
+  bool get nativePageAutoLoadFailed =>
+      _nativePageAutoLoadFailed;
   bool get nativeActive => _nativeActive;
   String get nativePageEntryTitle => _nativePageEntryTitle;
 
@@ -1342,15 +1360,22 @@ class MusicKeepAlive extends ChangeNotifier
     required String url,
     required String siteKey,
     required String sourceId,
+
+    /// R114：false = 后台隐藏加载（原生页直达自动
+    /// 加载），网页不露面、原生页保持呈现；true 为
+    /// 既有全屏呈现语义。
+    bool showWebPage = true,
   }) {
+    if (showWebPage) _cancelNativePageAutoLoad('open-web');
     final samePage = _controller != null &&
         (_url == url ||
             (siteKey.isNotEmpty &&
                 _siteKey == siteKey &&
                 _sourceId == sourceId));
     if (samePage) {
-      // R113：打开网页与原生页互斥。
-      _nativePageVisible = false;
+      // R113：打开网页与原生页互斥；R114 隐藏加载
+      // 不动原生页呈现。
+      if (showWebPage) _nativePageVisible = false;
       // 同一站重开：只重新呈现，绝不重载——重载会打断播放，
       // 正是本轮要修的问题。标题以最新站名为准。
       if (title.isNotEmpty) _title = title;
@@ -1359,7 +1384,7 @@ class MusicKeepAlive extends ChangeNotifier
       // 判定才对得上；空值不覆盖已有身份。
       if (siteKey.isNotEmpty) _siteKey = siteKey;
       if (sourceId.isNotEmpty) _sourceId = sourceId;
-      _visible = true;
+      _visible = showWebPage;
       _startPolling();
       _log('[stage=music-keepalive] resume reused=true '
           'siteKey=$_siteKey addr=${_logAddr(_url)}');
@@ -1381,8 +1406,8 @@ class MusicKeepAlive extends ChangeNotifier
     _siteKey = siteKey;
     _sourceId = sourceId;
     _url = url;
-    _visible = true;
-    _nativePageVisible = false;
+    _visible = showWebPage;
+    if (showWebPage) _nativePageVisible = false;
     _error = null;
     _clearMetadata();
     _beginLoading(generation);
@@ -1452,6 +1477,12 @@ class MusicKeepAlive extends ChangeNotifier
               return;
             }
             _error = '页面加载失败（错误码 ${error.errorCode}），请重试';
+            // R114：自动加载期间主框架失败 = 直达失败，
+            // 原生页诚实显示并保留「打开网页」。
+            if (_nativePageAutoLoading) {
+              _failNativePageAutoLoad(
+                  'web-error-${error.errorCode}');
+            }
             notifyListeners();
           },
         ),
@@ -1479,6 +1510,7 @@ class MusicKeepAlive extends ChangeNotifier
   /// 网页呈现路径用；与原生页互斥。
   void show() {
     if (_controller == null) return;
+    _cancelNativePageAutoLoad('open-web');
     _nativePageVisible = false;
     if (_visible) {
       notifyListeners();
@@ -1492,10 +1524,12 @@ class MusicKeepAlive extends ChangeNotifier
   }
 
   /// R113：打开原生音乐页（平台表 Apple Music 行）。
-  /// 只记入口并呈现原生页，不新建/不销毁 WebView：
-  /// 已有匹配会话时网页退后台继续解析地址，曲目/
-  /// 进度/控制与迷你条、锁屏同一状态源；尚未打开
-  /// 过网页时原生页诚实空状态，经「打开网页」选歌。
+  /// R114 直达：无会话/无曲目时自动后台隐藏加载该
+  /// 音乐源网页并自动续播/点播放（探针判定，见
+  /// _maybeNativePageAutoPlay），不用先开网页选歌；
+  /// 已有匹配会话且在播/有曲目时直接呈现不重载。
+  /// 正在播其他音乐页时点此入口即切换到该源（原
+  /// 播放停止，与 open 换页语义一致）。
   void openNativePage({
     required String title,
     required String url,
@@ -1508,14 +1542,222 @@ class MusicKeepAlive extends ChangeNotifier
     _nativePageEntrySourceId = sourceId;
     _visible = false;
     _nativePageVisible = true;
-    if (_controller != null) _startPolling();
+    final alreadyPlaying = nativePageMatchesSession &&
+        (nativePageHasTrack || _isPlaying);
+    final needsLoad = url.isNotEmpty && !alreadyPlaying;
+    if (needsLoad) {
+      _nativePageAutoLoading = true;
+      _nativePageAutoLoadFailed = false;
+      _nativePageAutoPlayAttempts = 0;
+      _nativePageAutoPlayLastAt = null;
+      _nativePageAutoLoadStartedAt = DateTime.now();
+      _userPaused = false;
+      _log('[stage=music-keepalive] native-page autoload '
+          'start hasSession=${_controller != null} '
+          'matches=$nativePageMatchesSession '
+          'host=${Uri.tryParse(url)?.host ?? '-'}');
+      open(
+        title: title,
+        url: url,
+        siteKey: siteKey,
+        sourceId: sourceId,
+        showWebPage: false,
+      );
+      // open 隐藏加载不动呈现，这里再确认一次。
+      _visible = false;
+      _nativePageVisible = true;
+      _armNativePageAutoLoadTimeout();
+    } else if (_controller != null) {
+      _startPolling();
+    }
     _log('[stage=music-keepalive] native-page open '
         'hasSession=${_controller != null} '
         'matches=$nativePageMatchesSession '
         'hasTrack=$nativePageHasTrack '
+        'autoLoad=$needsLoad '
         'host=${Uri.tryParse(url)?.host ?? '-'}');
     notifyListeners();
   }
+
+  /// R114：自动加载 30 秒未出曲目播放判失败（页面
+  /// 可能要登录/手动选歌），原生页诚实显示失败并
+  /// 保留「打开网页」/重试，会话保留不销毁。
+  void _armNativePageAutoLoadTimeout() {
+    _nativePageAutoLoadTimer?.cancel();
+    _nativePageAutoLoadTimer =
+        Timer(const Duration(seconds: 30), () {
+      if (!_nativePageAutoLoading) return;
+      if (_isPlaying || _nativeActive) {
+        _finishNativePageAutoLoad('playing');
+        return;
+      }
+      _failNativePageAutoLoad('timeout');
+      notifyListeners();
+    });
+  }
+
+  void _finishNativePageAutoLoad(String reason) {
+    if (!_nativePageAutoLoading) return;
+    _nativePageAutoLoading = false;
+    _nativePageAutoLoadFailed = false;
+    _nativePageAutoLoadTimer?.cancel();
+    _nativePageAutoLoadTimer = null;
+    _log('[stage=music-keepalive] native-page autoload '
+        'success reason=$reason '
+        'attempts=$_nativePageAutoPlayAttempts');
+  }
+
+  void _failNativePageAutoLoad(String reason) {
+    if (!_nativePageAutoLoading &&
+        !_nativePageAutoLoadFailed) {
+      // 非自动加载期间的网页错误不污染原生页状态。
+      if (!_nativePageVisible) return;
+    }
+    _nativePageAutoLoading = false;
+    _nativePageAutoLoadFailed = true;
+    _nativePageAutoLoadTimer?.cancel();
+    _nativePageAutoLoadTimer = null;
+    _log('[stage=music-keepalive] native-page autoload '
+        'failed reason=$reason '
+        'attempts=$_nativePageAutoPlayAttempts');
+  }
+
+  void _cancelNativePageAutoLoad(String reason) {
+    if (!_nativePageAutoLoading &&
+        !_nativePageAutoLoadFailed) {
+      return;
+    }
+    _nativePageAutoLoading = false;
+    _nativePageAutoLoadFailed = false;
+    _nativePageAutoLoadTimer?.cancel();
+    _nativePageAutoLoadTimer = null;
+    _log('[stage=music-keepalive] native-page autoload '
+        'cancel reason=$reason');
+  }
+
+  /// R114：原生页失败态重试直达（同入口重新自动
+  /// 加载；会话已在则复用同一 WebView 不重载，
+  /// 只重新走自动播放判定）。
+  void retryNativePageAutoLoad() {
+    if (_nativePageEntryUrl.isEmpty) return;
+    _log('[stage=music-keepalive] native-page autoload '
+        'retry');
+    openNativePage(
+      title: _nativePageEntryTitle,
+      url: _nativePageEntryUrl,
+      siteKey: _nativePageEntrySiteKey,
+      sourceId: _nativePageEntrySourceId,
+    );
+  }
+
+  /// R114：自动加载期间每轮探针判定。页面自带续播
+  /// 已在播 = 成功；页面就绪（有 audio 元素/UI 状态/
+  /// 曲目元数据）但未播，先等 2 秒给页面自身续播，
+  /// 之后每 2.5 秒尝试一次自动播放（mediaSession
+  /// play handler → audio.play() → 页面播放钮，
+  /// 探针/JS 真实判定，不造假），最多 8 次；用户
+  /// 主动暂停闩锁中不尝试。成功后曲目/封面/进度
+  /// 经既有探针与原生交接自然出现。
+  void _maybeNativePageAutoPlay({
+    required int generation,
+    required bool pagePlaying,
+    required String title,
+  }) {
+    if (!_nativePageAutoLoading) return;
+    if (generation != _generation || _controller == null) {
+      return;
+    }
+    if (pagePlaying || (_nativeActive && _nativePlaying)) {
+      _finishNativePageAutoLoad(
+          _nativeActive ? 'native-playing' : 'page-playing');
+      notifyListeners();
+      return;
+    }
+    if (_userPaused) {
+      _cancelNativePageAutoLoad('user-paused');
+      notifyListeners();
+      return;
+    }
+    final started = _nativePageAutoLoadStartedAt;
+    if (started == null) return;
+    final elapsed = DateTime.now().difference(started);
+    if (elapsed < const Duration(seconds: 2)) return;
+    final ready = _lastElCount > 0 ||
+        _lastPageUiState.isNotEmpty ||
+        title.isNotEmpty ||
+        !_loading;
+    if (!ready) return;
+    final last = _nativePageAutoPlayLastAt;
+    if (last != null &&
+        DateTime.now().difference(last) <
+            const Duration(milliseconds: 2500)) {
+      return;
+    }
+    if (_nativePageAutoPlayAttempts >= 8) return;
+    _nativePageAutoPlayAttempts++;
+    _nativePageAutoPlayLastAt = DateTime.now();
+    final attempt = _nativePageAutoPlayAttempts;
+    unawaited(() async {
+      var action = 'none';
+      try {
+        final raw = await _controller
+            ?.runJavaScriptReturningResult(
+                _autoPlayJs);
+        action = '$raw'.replaceAll('"', '').trim();
+      } catch (_) {
+        action = 'error';
+      }
+      _log('[stage=music-keepalive] native-page autoplay '
+          'attempt=$attempt action=$action '
+          'hasTrack=${title.isNotEmpty} els=$_lastElCount');
+      await _pollMetadata();
+    }());
+  }
+
+  /// R114：自动播放 JS。优先页面注册的 mediaSession
+  /// play handler（页面自带续播入口），其次已有 src
+  /// 的 audio 元素 play()，最后点页面播放钮（排除
+  /// 上一首/下一首/播放列表类按钮防误点）。返回实际
+  /// 动作名供日志判定，不记地址/曲目。
+  static const String _autoPlayJs = '''
+(function(){
+  try{
+    if(window.__cfMsPlay){
+      window.__cfMsPlay({action:'play'});
+      return 'ms-play';
+    }
+  }catch(e){}
+  $_pickAudioJs
+  var a=cfPickAudio();
+  if(a&&(a.currentSrc||a.src)&&a.paused&&!a.ended){
+    try{
+      var p=a.play();
+      if(p&&p.catch){p.catch(function(){});}
+      return 'audio-play';
+    }catch(e2){}
+  }
+  var els=document.querySelectorAll('button,[role="button"]');
+  for(var i=0;i<els.length;i++){
+    var e=els[i];
+    var s=((e.getAttribute('aria-label')||'')+' '+
+      (e.title||'')+' '+(e.textContent||''))
+      .toLowerCase().trim();
+    if(!s||s.length>40){continue;}
+    if(s.indexOf('下一首')>=0||s.indexOf('上一首')>=0||
+       s.indexOf('next')>=0||s.indexOf('prev')>=0||
+       s.indexOf('播放列表')>=0||s.indexOf('playlist')>=0||
+       s.indexOf('暂停')>=0||s.indexOf('pause')>=0){
+      continue;
+    }
+    if(s.indexOf('播放')>=0||s==='play'||
+       s.indexOf('play ')===0||s.indexOf(' play')>=0){
+      e.click();
+      return 'button-click';
+    }
+  }
+  return 'none';
+})()
+''';
 
   /// R113：迷你条点按/上滑进原生页（入口即当前会话，
   /// 替代原来直接进网页；网页入口保留在原生页内）。
@@ -1696,6 +1938,10 @@ class MusicKeepAlive extends ChangeNotifier
     _controller = null;
     _visible = false;
     _nativePageVisible = false;
+    _nativePageAutoLoading = false;
+    _nativePageAutoLoadFailed = false;
+    _nativePageAutoLoadTimer?.cancel();
+    _nativePageAutoLoadTimer = null;
     _nativePageEntryTitle = '';
     _nativePageEntryUrl = '';
     _nativePageEntrySiteKey = '';
@@ -1817,6 +2063,7 @@ function cfPickAudio(){
         window.__cfMsHooked=true;
         var orig=navigator.mediaSession.setActionHandler.bind(navigator.mediaSession);
         navigator.mediaSession.setActionHandler=function(action,handler){
+          if(action==='play'){window.__cfMsPlay=handler;}
           if(action==='nexttrack'){window.__cfMsNext=handler;}
           if(action==='previoustrack'){window.__cfMsPrev=handler;}
           return orig(action,handler);
@@ -2086,6 +2333,14 @@ function cfPickAudio(){
       if (pageUiState.isNotEmpty) {
         _lastPageUiState = pageUiState;
       }
+      // R114：原生页直达自动加载判定（成功/自动播放
+      // 尝试），在原生接管早退之前，保证交接后也能
+      // 判成功收尾。
+      _maybeNativePageAutoPlay(
+        generation: generation,
+        pagePlaying: playing,
+        title: title,
+      );
       if (_nativeActive) {
         if (_isPlaying != _nativePlaying) {
           _isPlaying = _nativePlaying;
@@ -4073,19 +4328,42 @@ class _NativeMusicPageState extends State<_NativeMusicPage> {
     );
   }
 
-  /// 诚实空状态：尚未打开网页/还没选歌/正在播其他
-  /// 音乐页时不造假曲目，主按钮去网页选歌。
+  /// R114：无曲目状态。自动加载中显示「正在加载
+  /// 音源…」真实状态（后台隐藏加载网页+自动播放
+  /// 中）；失败诚实显示并保留打开网页/重试；其余
+  /// 沿 R113 诚实空状态，不造假曲目。
   Widget _buildEmptyInfo(
       BuildContext context, MusicKeepAlive keepAlive) {
+    final autoLoading = keepAlive.nativePageAutoLoading;
+    final autoFailed = keepAlive.nativePageAutoLoadFailed;
     final other = keepAlive.nativePageHasOtherSession;
     final hasSession = keepAlive.hasSession;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (autoLoading) ...[
+          const Center(
+            child: SizedBox(
+              width: 28,
+              height: 28,
+              child: CircularProgressIndicator(
+                strokeWidth: 3,
+                color: AppTheme.pink,
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+        ],
         Text(
-          other
-              ? '当前正在播放其他音乐页'
-              : (hasSession ? '还没有选歌' : '尚未播放'),
+          autoLoading
+              ? '正在加载音源…'
+              : autoFailed
+                  ? '音源未能自动播放'
+                  : other
+                      ? '当前正在播放其他音乐页'
+                      : (hasSession ? '还没有选歌' : '尚未播放'),
+          textAlign:
+              autoLoading ? TextAlign.center : TextAlign.start,
           style: TextStyle(
             color: context.text1,
             fontSize: 22,
@@ -4094,12 +4372,18 @@ class _NativeMusicPageState extends State<_NativeMusicPage> {
         ),
         const SizedBox(height: 4),
         Text(
-          other
-              ? '打开网页将切换到此入口，原播放会停止'
-              : '在网页里选歌后，回到这里控制播放',
+          autoLoading
+              ? '正在后台打开音乐源并恢复播放'
+              : autoFailed
+                  ? '可能需要登录或手动选歌，可打开网页处理'
+                  : other
+                      ? '打开网页将切换到此入口，原播放会停止'
+                      : '在网页里选歌后，回到这里控制播放',
+          textAlign:
+              autoLoading ? TextAlign.center : TextAlign.start,
           style: TextStyle(color: context.text2, fontSize: 14),
         ),
-        if (keepAlive.nativePageCanOpenWeb) ...[
+        if (!autoLoading && keepAlive.nativePageCanOpenWeb) ...[
           const SizedBox(height: 16),
           FilledButton.icon(
             onPressed: keepAlive.openWebPageFromNativePage,
@@ -4114,6 +4398,16 @@ class _NativeMusicPageState extends State<_NativeMusicPage> {
               ),
             ),
           ),
+          if (autoFailed) ...[
+            const SizedBox(height: 8),
+            TextButton(
+              onPressed: keepAlive.retryNativePageAutoLoad,
+              style: TextButton.styleFrom(
+                foregroundColor: AppTheme.pink,
+              ),
+              child: const Text('重试自动播放'),
+            ),
+          ],
         ],
       ],
     );
