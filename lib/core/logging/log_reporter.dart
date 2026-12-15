@@ -23,7 +23,10 @@ const String kLogIngestToken =
     '48a2b061e2639ea9bee325cbea1f7daf9250c6fc5333f3ac';
 
 /// 上报携带的 App 版本，与 pubspec / iOS CFBundleVersion 对齐。
-const String kLogAppVersion = '2.0.0+64';
+/// R106：带 R 轮次后缀（dong 要求日志能分轮次），以后每轮
+/// 与 kDiagVersion 同步更新本值与 kLogDiagVersion。
+const String kLogAppVersion = '2.0.0+64-R106';
+const String kLogDiagVersion = 'v64-R106';
 
 const String kLogUploadEnabledPrefKey = 'log.upload.enabled';
 const String _kPrefDeviceId = 'log.device.id';
@@ -225,6 +228,15 @@ class LogReporter {
     final ready = _readyCompleter;
     if (ready != null && !ready.isCompleted) ready.complete();
 
+    // R106：boot 日志带轮次版本号，远程日志一眼分轮次。
+    enqueue(
+      'info',
+      ts: localLogTimestampNow(),
+      screen: '启动',
+      operation: 'boot',
+      message: '[stage=boot] version=$kLogAppVersion '
+          'diag=$kLogDiagVersion',
+    );
     _timer?.cancel();
     _timer = Timer.periodic(_kFlushInterval, (_) => unawaited(flush()));
     unawaited(_reportCrashSnapshot());

@@ -182,7 +182,15 @@ class MusicKeepAlive extends ChangeNotifier
   String _lastKeepaliveStateKey = '';
   int _bgNextAttempts = 0;
   bool _bgNextInFlight = false;
-  DateTime? _lastBgCheckLogAt;
+  // R106：bg-check 日志节流改按次数/状态变化（检查本身
+  // 双通道约每 5 秒，旧 30 秒日志节流让真机日志看不出
+  // 检查到底跑没跑、采样凑没凑齐）。
+  int _bgCheckCount = 0;
+  String _lastBgCheckStateKey = '';
+  // R106：换歌后首次采样标记（见 _bgStuckCheck）。
+  bool _firstSampleAfterTrackChange = false;
+  // R106：metadata 为空连续检查计数（锁屏信息消失恢复）。
+  int _emptyMetaChecks = 0;
 
   /// R103：后台卡住恢复。真机日志（2026-12-14 21:44-
   /// 21:46）切后台后页面已切到下一首，但新歌连续
@@ -284,6 +292,9 @@ class MusicKeepAlive extends ChangeNotifier
       _bgSampleAt = null;
       _stuckChecks = 0;
       _errorChecks = 0;
+      _bgCheckCount = 0;
+      _lastBgCheckStateKey = '';
+      _emptyMetaChecks = 0;
       _foregroundReleaseTimer?.cancel();
       _foregroundReleaseTimer = null;
       _log('[stage=music-keepalive] app-background '
@@ -462,35 +473,50 @@ class MusicKeepAlive extends ChangeNotifier
     }
     _lastBgCheckAt = now;
     await _pollMetadata();
-    // R93：周期检查在播时日志节流（30 秒一条证明检查
-    // 在跑），不在播/已结束每次都记，定位切歌卡点。
-    final lastLog = _lastBgCheckLogAt;
-    if (!_isPlaying ||
-        lastLog == null ||
-        now.difference(lastLog) >= const Duration(seconds: 30)) {
-      _lastBgCheckLogAt = now;
-      _log('[stage=music-keepalive] bg-check source=$source '
-          'playing=$_isPlaying userPaused=$_userPaused '
-          'ended=$_lastEnded paused=$_lastPaused '
-          'ct=$_lastCt dur=$_lastDuration '
-          'err=$_lastErrCode rs=$_lastRs ns=$_lastNs '
-          'srcKind=$_lastSrcKind els=$_lastElCount '
-          'attempts=$_bgResumeAttempts '
-          'stuckAttempts=$_stuckAttempts');
-    }
+    _bgCheckCount++;
     if (generation != _generation ||
         _controller == null ||
-        !_appInBackground ||
-        _userPaused) {
+        !_appInBackground) {
       return;
+    }
+    // R106：userPaused 闩锁绝不恢复，但把被挡原因记进
+    // 日志（旧版静默 return，真机分不清没跑还是被挡）。
+    if (_userPaused) {
+      if (_logBgCheck(source)) {
+        _log('[stage=music-keepalive] bg-stuck-blocked '
+            'reason=user-paused ct=$_lastCt dur=$_lastDuration');
+      }
+      return;
+    }
+    // R106：metadata 为空连续计数（锁屏播完切歌后歌曲
+    // 消失、锁屏信息为空的真机症状）。playing 但
+    // metadata 空持续两次：先重发 NowPlaying（用站点名
+    // 保底不让锁屏空白）；ct 同时卡住（<1 秒或已有卡住
+    // 采样）再走卡住恢复，ct 正常推进时只重发不切歌。
+    if (_isPlaying && !hasMetadata) {
+      _emptyMetaChecks++;
+    } else {
+      _emptyMetaChecks = 0;
     }
     // R103：playing=true 不再直接放行——新歌加载失败/
     // 卡住时元素仍报 playing（ct 卡 0、error 连续），
     // 须采样 ct 判定是否真在推进（见 _bgStuckCheck）。
     if (_isPlaying) {
       await _bgStuckCheck(generation, source);
+      _logBgCheck(source);
+      if (_emptyMetaChecks >= 2 &&
+          generation == _generation &&
+          _appInBackground &&
+          !_userPaused) {
+        _emptyMetaChecks = 0;
+        _republishNowPlaying('meta-empty');
+        if (_lastCtF < 1 || _stuckChecks > 0) {
+          await _bgStuckRecover(generation, source, 'meta-empty');
+        }
+      }
       return;
     }
+    _logBgCheck(source);
     // R93：播完判定优先于打断恢复——ended，或已播到
     // 尾（ct>=dur-1.5）且转暂停，触发下一首；其余
     // 暂停走既有 bg-resume 恢复本曲。
@@ -519,6 +545,46 @@ class MusicKeepAlive extends ChangeNotifier
     await _pollMetadata();
   }
 
+  /// R106：bg-check 日志。检查双通道约每 5 秒（原生
+  /// scheduleBgCheckTick + Dart periodic，见
+  /// _scheduleBgChecks），日志只在状态变化或每 6 次记
+  /// 一条防刷屏；muted/srcKind/stuckChecks/eligible/
+  /// metaHas 全带上，真机能看清采样与门槛判定。
+  bool _logBgCheck(String source) {
+    final eligible = _lastSrcKind != 'data' && !_lastMuted;
+    final key = '$_isPlaying|$_userPaused|$_lastEnded|'
+        '$_lastPaused|$_lastErrCode|$_lastRs|$_lastSrcKind|'
+        '$_lastMuted|$hasMetadata|$_stuckChecks|$_errorChecks';
+    if (key == _lastBgCheckStateKey && _bgCheckCount % 6 != 0) {
+      return false;
+    }
+    _lastBgCheckStateKey = key;
+    _log('[stage=music-keepalive] bg-check source=$source '
+        'n=$_bgCheckCount '
+        'playing=$_isPlaying userPaused=$_userPaused '
+        'ended=$_lastEnded paused=$_lastPaused '
+        'ct=$_lastCt dur=$_lastDuration '
+        'err=$_lastErrCode rs=$_lastRs ns=$_lastNs '
+        'srcKind=$_lastSrcKind els=$_lastElCount '
+        'muted=$_lastMuted eligible=$eligible '
+        'metaHas=$hasMetadata emptyMeta=$_emptyMetaChecks '
+        'stuckChecks=$_stuckChecks errorChecks=$_errorChecks '
+        'attempts=$_bgResumeAttempts '
+        'stuckAttempts=$_stuckAttempts');
+    return true;
+  }
+
+  /// R106：重新发布 NowPlaying（清同步键强制重发，
+  /// metadata 空时 _syncNative 用站点名保底），避免
+  /// 锁屏播放信息空白。仅后台调用（_syncNative 自带门）。
+  void _republishNowPlaying(String reason) {
+    _log('[stage=music-keepalive] nowplaying-republish '
+        'reason=$reason metaHas=$hasMetadata '
+        'playing=$_isPlaying ct=$_lastCt');
+    _nativeSyncKey = '';
+    _syncNative();
+  }
+
   /// R103：后台 playing 态卡住判定。采样 ct 与时刻，
   /// 与上次后台检查对比：ct 增量 >=0.5 秒为真推进，
   /// 清卡住/error 计数；ct 连续两次检查不增长（或
@@ -541,10 +607,38 @@ class MusicKeepAlive extends ChangeNotifier
       return;
     }
     final errorState = _lastErrCode > 0 || _lastDuration == 0;
-    // R105：换歌后首次采样只记录不计数（采样基线在
-    // 换歌时已清，此处 sampleCt 为空即首轮）。
-    if (sampleCt == null || sampleAt == null) return;
+    final eligible = _lastSrcKind != 'data' && !_lastMuted;
+    // R106：换歌后首次采样不再只记录——真机（R105
+    // 09:44）新歌 ct=0/dur=13 不推进，首采样被清零
+    // 规则吞掉、下一采样用户已回前台，永远凑不齐两次。
+    // 改：换歌后 ct=0、playing（调用方已保证）、
+    // rs>=3、eligible 时首采样即算第 1 次卡住采样，
+    // 下一次 ct 仍不推进即判定卡住触发恢复；条件不
+    // 满足记 bg-stuck-blocked 原因，不静默。
+    if (sampleCt == null || sampleAt == null) {
+      if (_firstSampleAfterTrackChange) {
+        _firstSampleAfterTrackChange = false;
+        if (_lastCtF < 0.5 && _lastRs >= 3 && eligible) {
+          _stuckChecks = 1;
+          if (errorState) _errorChecks = 1;
+          _log('[stage=music-keepalive] bg-stuck-sample '
+              'first-after-track-change stuckChecks=1 '
+              'ct=$_lastCt dur=$_lastDuration rs=$_lastRs '
+              'srcKind=$_lastSrcKind muted=$_lastMuted');
+        } else {
+          _log('[stage=music-keepalive] bg-stuck-blocked '
+              'reason=first-sample ct=$_lastCt '
+              'dur=$_lastDuration rs=$_lastRs '
+              'srcKind=$_lastSrcKind muted=$_lastMuted '
+              'eligible=$eligible');
+        }
+      }
+      return;
+    }
     if (now.difference(sampleAt) < const Duration(seconds: 3)) {
+      _log('[stage=music-keepalive] bg-stuck-blocked '
+          'reason=sample-interval ct=$_lastCt '
+          'stuckChecks=$_stuckChecks');
       return;
     }
     // R105：ct 已接近 dur 且 dur>0，源卡住不发 ended
@@ -570,10 +664,13 @@ class MusicKeepAlive extends ChangeNotifier
     // R105：选中元素是 data: 源或 muted/volume=0
     // （静音保活元素）时不判定，避免误伤；真歌
     // dur<=20 时 srcKind 记入恢复日志证明选对元素。
-    final eligible = _lastSrcKind != 'data' && !_lastMuted;
+    // R106：被门槛挡住记 bg-stuck-blocked 原因。
     if (!eligible) {
       _stuckChecks = 0;
       _errorChecks = 0;
+      _log('[stage=music-keepalive] bg-stuck-blocked '
+          'reason=not-eligible srcKind=$_lastSrcKind '
+          'muted=$_lastMuted ct=$_lastCt dur=$_lastDuration');
       return;
     }
     // R105：刚切歌加载宽限——ct 还在 0 附近且
@@ -584,6 +681,9 @@ class MusicKeepAlive extends ChangeNotifier
         _lastRs < 3 &&
         !_stuckGraceUsed) {
       _stuckGraceUsed = true;
+      _log('[stage=music-keepalive] bg-stuck-blocked '
+          'reason=loading-grace ct=$_lastCt rs=$_lastRs '
+          'stuckChecks=$_stuckChecks');
       return;
     }
     if (!advanced && errorState) {
@@ -620,12 +720,18 @@ class MusicKeepAlive extends ChangeNotifier
   /// userPaused 时调用方已拦截，此处再守一道。
   Future<void> _bgStuckRecover(
       int generation, String source, String reason) async {
-    if (_bgStuckInFlight || _userPaused) return;
+    if (_bgStuckInFlight || _userPaused) {
+      _log('[stage=music-keepalive] bg-stuck-blocked '
+          'reason=${_userPaused ? 'user-paused' : 'in-flight'} '
+          'recover=$reason ct=$_lastCt');
+      return;
+    }
     if (_stuckAttempts >= 3) {
-      _log('[stage=music-keepalive] bg-stuck-recover '
-          'result=giveup reason=$reason '
+      _log('[stage=music-keepalive] bg-stuck-blocked '
+          'reason=attempts-exhausted recover=$reason '
           'ct=$_lastCt dur=$_lastDuration err=$_lastErrCode '
           'rs=$_lastRs ns=$_lastNs srcKind=$_lastSrcKind');
+      _republishNowPlaying('giveup');
       return;
     }
     _bgStuckInFlight = true;
@@ -639,6 +745,8 @@ class MusicKeepAlive extends ChangeNotifier
         'ct=$_lastCt dur=$_lastDuration err=$_lastErrCode '
         'rs=$_lastRs ns=$_lastNs srcKind=$_lastSrcKind '
         'source=$source');
+    // R106：恢复动作同时重发 NowPlaying，锁屏不空白。
+    _republishNowPlaying(reason);
     try {
       if (action == 'play-retry') {
         await _runPlayAudio(force: true);
@@ -1024,6 +1132,10 @@ class MusicKeepAlive extends ChangeNotifier
     _bgStuckInFlight = false;
     _lastMuted = false;
     _stuckGraceUsed = false;
+    _bgCheckCount = 0;
+    _lastBgCheckStateKey = '';
+    _firstSampleAfterTrackChange = false;
+    _emptyMetaChecks = 0;
     _clearMetadata();
     _controller = null;
     _visible = false;
@@ -1293,13 +1405,18 @@ function cfPickAudio(){
       // R103：换歌（title/src 变化）重置卡住恢复预算
       // 与采样，新歌重新有 3 次恢复机会。
       if (srcChanged ||
-          (title.isNotEmpty && title != _trackTitle)) {
+          (title != _trackTitle &&
+              (title.isNotEmpty || _trackTitle.isNotEmpty))) {
         _stuckAttempts = 0;
         _stuckChecks = 0;
         _errorChecks = 0;
         _stuckGraceUsed = false;
         _bgSampleCt = null;
         _bgSampleAt = null;
+        // R106：标记换歌后首采样（title 变空也算换歌，
+        // 锁屏信息消失症状正是切歌后 metadata 变空）。
+        _firstSampleAfterTrackChange = true;
+        _emptyMetaChecks = 0;
       }
       _lastCt = ctNow;
       // R88：playing 跃迁单独记录+自愈判定（ct 只记秒数，
