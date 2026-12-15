@@ -25,8 +25,8 @@ const String kLogIngestToken =
 /// 上报携带的 App 版本，与 pubspec / iOS CFBundleVersion 对齐。
 /// R106：带 R 轮次后缀（dong 要求日志能分轮次），以后每轮
 /// 与 kDiagVersion 同步更新本值与 kLogDiagVersion。
-const String kLogAppVersion = '2.0.0+64-R115';
-const String kLogDiagVersion = 'v64-R115';
+const String kLogAppVersion = '2.0.0+64-R116';
+const String kLogDiagVersion = 'v64-R116';
 
 const String kLogUploadEnabledPrefKey = 'log.upload.enabled';
 const String _kPrefDeviceId = 'log.device.id';
@@ -246,17 +246,59 @@ class LogReporter {
   /// R100：info 只上报关键 stage 白名单。服务端每条日志
   /// 一次 KV 写，免费额度易耗尽（真机持续 500）；error/warn
   /// 全收，其余 stage info 只留本地运行日志不上报。
+  // R116：补齐此前已埋但不在白名单的诊断 stage（engine-search
+  // 首当其冲——R115 搜索诊断日志因此从未上报）。按功能组前缀
+  // 收口：搜索/详情/蜘蛛/直播/引擎宿主/Python/JS 子集/HTML/
+  // 导入/配置/首页/代理/播放恢复/内核/本地/短剧/字幕等。
+  // 高频低价值的 cache-hit/miss、proxy-segment 仍不收，避免
+  // 刷爆上报队列；error/warn 本就全收不受此表影响。
   static const List<String> _kKeyStagePrefixes = <String>[
+    '[stage=engine-search',
+    '[stage=search-',
+    '[stage=detail',
+    '[stage=spider-',
     '[stage=py-service',
-    '[stage=live-wait',
-    '[stage=live-prewarm',
-    '[stage=live-transport',
+    '[stage=python',
+    '[stage=node-host',
+    '[stage=js-subset',
+    '[stage=local-js',
+    '[stage=html-',
+    '[stage=import',
+    '[stage=config-',
+    '[stage=home-',
+    '[stage=live',
     '[stage=bg-check',
     '[stage=bg-next-track',
     '[stage=music',
     '[stage=swap',
-    '[stage=config-qr',
     '[stage=push-',
+    '[stage=proxy',
+    '[stage=recovery',
+    '[stage=re-resolve',
+    '[stage=restore-',
+    '[stage=kernel',
+    '[stage=mpv-',
+    '[stage=avplayer-',
+    '[stage=playback',
+    '[stage=prepare',
+    '[stage=open',
+    '[stage=episode-',
+    '[stage=stall',
+    '[stage=first-frame',
+    '[stage=short-',
+    '[stage=subtitle-',
+    '[stage=pan-',
+    '[stage=cover-',
+    '[stage=dock',
+    '[stage=local',
+    '[stage=source-edit',
+    '[stage=store-',
+    '[stage=manager',
+    '[stage=refresh',
+    '[stage=line-switch',
+    '[stage=skip-',
+    '[stage=background-',
+    '[stage=log-rate-limit',
     '[stage=boot',
     '[stage=crash',
   ];

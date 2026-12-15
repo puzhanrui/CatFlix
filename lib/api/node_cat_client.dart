@@ -278,9 +278,39 @@ class NodeCatClient {
     // 防站名/中文拼出 Invalid URL。
     if (api.startsWith('//')) api = 'https:$api';
     if (api.startsWith('http://') || api.startsWith('https://')) {
-      final base = api.endsWith('/')
+      var base = api.endsWith('/')
           ? api.substring(0, api.length - 1)
           : api;
+      // R116：绝对 api 带空格/中文/查询串时直接拼 /method 会
+      // 产出 Invalid URL 或把 method 拼进 query（TG搜² 500
+      // 定性方向）。只在含非 ASCII/空格时逐段编码路径，
+      // 查询串/片段不属于蜘蛛端点路径，拼 method 前剥掉；
+      // 正常绝对 api 原样不动，不影响已工作的站。
+      final q = base.indexOf('?');
+      final frag = base.indexOf('#');
+      var cut = base.length;
+      if (q >= 0 && q < cut) cut = q;
+      if (frag >= 0 && frag < cut) cut = frag;
+      if (cut < base.length) {
+        base = base.substring(0, cut);
+        if (base.endsWith('/')) base = base.substring(0, base.length - 1);
+      }
+      if (base.codeUnits.any((c) => c > 127 || c == 32)) {
+        final schemeEnd = base.indexOf('://') + 3;
+        final pathStart = base.indexOf('/', schemeEnd);
+        if (pathStart >= 0) {
+          final head = base.substring(0, pathStart);
+          final encodedPath = base
+              .substring(pathStart)
+              .split('/')
+              .map((seg) =>
+                  seg.isEmpty ? seg : Uri.encodeComponent(seg))
+              .join('/');
+          base = '$head$encodedPath';
+        } else {
+          base = base.replaceAll(' ', '%20');
+        }
+      }
       return Uri.parse('$base/$method');
     }
     if (!api.startsWith('/')) api = '/$api';
@@ -421,25 +451,67 @@ class NodeCatClient {
               : 'error:${e.runtimeType}');
       rethrow;
     }
-    if (data is! Map) {
-      logSearch('200', 0, 'not-map:${data.runtimeType}');
+    // R116：返回形态兼容放宽——顶层直接是 List、list/data/
+    // result/results/items 任一字段、data 再嵌一层 list，
+    // 盘搜类蜘蛛常见后几种；此前只认 data['list']，形态不符
+    // 即整站返回空且无报错（TG搜 全局搜空的嫌疑之一）。
+    List<dynamic>? rawList;
+    var listKey = 'none';
+    if (data is List) {
+      rawList = data;
+      listKey = 'top-list';
+    } else if (data is Map) {
+      for (final k in const ['list', 'data', 'result', 'results', 'items']) {
+        final v = data[k];
+        if (v is List) {
+          rawList = v;
+          listKey = k;
+          break;
+        }
+        if (v is Map) {
+          for (final k2 in const ['list', 'result', 'results', 'items']) {
+            if (v[k2] is List) {
+              rawList = v[k2] as List<dynamic>;
+              listKey = '$k.$k2';
+              break;
+            }
+          }
+          if (rawList != null) break;
+        }
+      }
+    }
+    if (rawList == null) {
+      final topKeys = data is Map
+          ? data.keys.map((e) => e.toString()).take(12).join(',')
+          : data.runtimeType.toString();
+      logSearch('200', 0, 'no-list topKeys=$topKeys');
       return const [];
     }
-    final list = data['list'];
-    if (list is! List) {
-      logSearch('200', 0,
-          'list-${list == null ? 'absent' : list.runtimeType}');
-      return const [];
-    }
+    final list = rawList;
+    // 条目可能是 Map<dynamic,dynamic>（嵌套解码），统一转
+    // Map<String,dynamic> 再解析，不因泛型不符整条丢弃。
     final items = list
-        .whereType<Map<String, dynamic>>()
-        .map((m) => VideoItem.fromJson(m))
-        .where((it) => it.title.isNotEmpty)
+        .whereType<Map>()
+        .map((m) => VideoItem.fromJson(
+            m.map((k, v) => MapEntry(k.toString(), v))))
+        // R116：只丢真正无 id 且无名的条目；盘搜条目常只有
+        // 链接 id 或只有文件名，此前 title 为空即丢过严。
+        .where((it) => it.title.isNotEmpty || it.id.isNotEmpty)
         .toList();
-    logSearch('200', items.length,
-        items.isEmpty
-            ? (list.isEmpty ? 'list-empty' : 'all-filtered')
-            : 'none');
+    final firstKeys = list.whereType<Map>().isEmpty
+        ? 'none'
+        : list
+            .whereType<Map>()
+            .first
+            .keys
+            .map((e) => e.toString())
+            .take(12)
+            .join(',');
+    logSearch(
+        '200',
+        items.length,
+        'listKey=$listKey raw=${list.length} firstKeys=$firstKeys'
+        '${items.isEmpty ? (list.isEmpty ? ' list-empty' : ' all-filtered') : ''}');
     return items;
   }
 

@@ -115,7 +115,8 @@ class MatchCollector {
       searched++;
       final prefix = _prefixOf(entry.siteKey, sites);
       final items = entry.items
-          .where((it) => it.title.isNotEmpty)
+          // R116：与引擎层同口径，只丢无 id 且无名条目。
+          .where((it) => it.title.isNotEmpty || it.id.isNotEmpty)
           .map((it) => it.copyWith(siteKey: entry.siteKey, categoryPrefix: prefix))
           .toList();
 

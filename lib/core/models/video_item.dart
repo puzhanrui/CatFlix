@@ -54,9 +54,24 @@ class VideoItem {
   }
 
   factory VideoItem.fromJson(Map<String, dynamic> json, {String siteKey = '', String categoryPrefix = ''}) {
-    final title = (json['title'] ?? json['name'] ?? json['vod_name'] ?? '').toString();
+    // R116：字段别名放宽（盘搜条目常见 file_name/filename
+    // 作名、url/link 作 id）；取首个非空，不编造。
+    final title = _firstNonEmpty(json, const <String>[
+      'vod_name',
+      'title',
+      'name',
+      'file_name',
+      'filename',
+      'vod_title',
+    ]);
     return VideoItem(
-      id: (json['id'] ?? json['vod_id'] ?? '').toString(),
+      id: _firstNonEmpty(json, const <String>[
+        'vod_id',
+        'id',
+        'url',
+        'link',
+        'share_url',
+      ]),
       title: title,
       pic: (json['pic'] ?? json['cover'] ?? json['vod_pic'] ?? '').toString(),
       // R77 回放增补：vod_remarks 提前——它是 TVBox 标准附注字段
