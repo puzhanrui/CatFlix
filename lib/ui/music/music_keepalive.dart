@@ -303,6 +303,18 @@ class MusicKeepAlive extends ChangeNotifier
   Timer? _nativeRetryTimer;
   String _nativeRetryHash = '';
   double _nativeRetryCt = 0;
+  // R111：页面播放按钮/mediaSession 状态（playing/
+  // paused/空）与页面标题。原生接管后页面元素被我们
+  // pause，页面 UI 多显示播放态，用户点播放使元素
+  // play 不能再误判为暂停意图（见 _maybeNativeHandoff
+  // 以原生状态+点击前 UI 状态判定）；页面标题作
+  // NowPlaying metadata 为空时的兜底（只内存）。
+  String _lastPageUiState = '';
+  String _lastPageDocTitle = '';
+  // R111：我们 pause-mute 页面元素后，页面 UI 可能随
+  // pause 事件翻到暂停态；此窗口内的 UI 跃迁是我们
+  // 所为，不判用户暂停意图。
+  DateTime? _expectPagePauseUntil;
 
   /// R90：ct 回跳（切歌/切音质重载）时刻与上次 ct，
   /// 自愈计数按新一轮重置、visible-ct 护栏判定用。
@@ -343,6 +355,10 @@ class MusicKeepAlive extends ChangeNotifier
     // 释放，误启误停不打断（原生已 mixWithOthers）。
     // 用户已主动暂停时不预启动。
     if (state == AppLifecycleState.inactive) {
+      // R111：下拉控制中心/通知中心触发 inactive，原生
+      // 接管中立即补发 NowPlaying，第一次下拉也有播放
+      // 界面（不等探针/进度观察者下一轮）。
+      if (_nativeActive) _publishNativeNowPlaying('inactive');
       if (_appInBackground || !_isPlaying || _userPaused) return;
       _log('[stage=music-keepalive] bg-prestart');
       unawaited(() async {
@@ -384,6 +400,9 @@ class MusicKeepAlive extends ChangeNotifier
           'playing=$_isPlaying');
       _nativeSyncKey = '';
       _syncNative();
+      // R111：切后台再补发一次 NowPlaying（原生接管时
+      // 标题/封面/rate 以原生状态为准）。
+      if (_nativeActive) _publishNativeNowPlaying('background');
       _scheduleBgChecks(_generation, _isPlaying && !_userPaused);
       return;
     }
@@ -461,6 +480,31 @@ class MusicKeepAlive extends ChangeNotifier
         playPrev();
         break;
     }
+  }
+
+  /// R111：请原生立即发布 NowPlaying（handoff/ready
+  /// 由 Swift 侧发布，切后台/inactive 由此处补发）。
+  /// title 只传真实曲目名（可空），页面标题单独传作
+  /// 兜底，Swift 侧按曲目名→缓存→页面标题取舍；
+  /// 日志由 Swift 经 nativeEvent 回传 nowplaying-publish
+  /// （只记 hasTitle/hasArtwork/rate，不记内容）。
+  void _publishNativeNowPlaying(String reason) {
+    unawaited(() async {
+      try {
+        await _nativeChannel.invokeMethod('publishNowPlaying', {
+          'reason': reason,
+          'title': _trackTitle,
+          'artist': _trackArtist,
+          'artworkUrl': _artworkUrl,
+          'pageTitle': _lastPageDocTitle.isNotEmpty
+              ? _lastPageDocTitle
+              : _title,
+          'playing': _nativePlaying,
+          'elapsed': _nativeCt,
+          'duration': _nativeDur,
+        });
+      } catch (_) {}
+    }());
   }
 
   /// R90：前台只缓存元数据（探针字段本身即缓存），
@@ -1633,6 +1677,38 @@ function cfPickAudio(){
     if(m&&m.artwork&&m.artwork.length){
       art=m.artwork[m.artwork.length-1].src||'';
     }
+    // R111：页面播放 UI 状态。按钮 aria-label/title/
+    // 文本出现「暂停/pause」=UI 显示播放中，出现
+    // 「播放/play」=UI 显示已暂停；两者都有（隐藏按钮
+    // 并存）判不了留空，再退 mediaSession
+    // playbackState。只读不改页面。
+    var msState='';
+    try{
+      msState=(navigator.mediaSession&&
+        navigator.mediaSession.playbackState)||'';
+    }catch(e4){}
+    var btnState='';
+    try{
+      var bels=document.querySelectorAll('button,[role="button"]');
+      var hasPauseBtn=false,hasPlayBtn=false;
+      for(var bi=0;bi<bels.length;bi++){
+        var be=bels[bi];
+        var bl=((be.getAttribute('aria-label')||'')+' '+
+          (be.title||'')+' '+(be.textContent||''))
+          .toLowerCase().trim();
+        if(!bl||bl.length>40){continue;}
+        if(bl.indexOf('暂停')>=0||bl==='pause'||
+           bl.indexOf('pause ')===0||
+           bl.indexOf(' pause')>=0){hasPauseBtn=true;}
+        if(bl.indexOf('播放')>=0||bl==='play'||
+           bl.indexOf('play ')===0||
+           bl.indexOf(' play')>=0){hasPlayBtn=true;}
+      }
+      if(hasPauseBtn&&!hasPlayBtn){btnState='playing';}
+      else if(hasPlayBtn&&!hasPauseBtn){btnState='paused';}
+    }catch(e5){}
+    var uiState=btnState||
+      ((msState==='playing'||msState==='paused')?msState:'');
     return JSON.stringify({
       t:m?(m.title||''):'',
       ar:m?(m.artist||''):'',
@@ -1658,11 +1734,14 @@ function cfPickAudio(){
       muted:a?!!(a.muted||a.volume===0):false,
       rs:a?a.readyState:-1,
       ns:a?a.networkState:-1,
+      ui:uiState,
+      ms:msState,
+      docT:document.title||'',
       next:!!cfFindNext(),
       prev:!!cfFindPrev()||!!window.__cfMsPrev
     });
   }catch(e){
-    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,paused:false,dur:0,msNext:false,msPrev:false,srcKind:'',els:0,ct:0,ctf:0,err:0,pr:'',ev:'',srcCh:false,srcH:'',srcHost:'',srcUrl:'',cookie:'',muted:false,rs:-1,ns:-1,next:false,prev:false});
+    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,paused:false,dur:0,msNext:false,msPrev:false,srcKind:'',els:0,ct:0,ctf:0,err:0,pr:'',ev:'',srcCh:false,srcH:'',srcHost:'',srcUrl:'',cookie:'',muted:false,rs:-1,ns:-1,ui:'',ms:'',docT:'',next:false,prev:false});
   }
 })()
 ''';
@@ -1692,6 +1771,10 @@ function cfPickAudio(){
       final artist = (map['ar'] as String? ?? '').trim();
       final art = (map['art'] as String? ?? '').trim();
       final playing = map['playing'] == true;
+      // R111：页面 UI 状态与页面标题（判定口径见探针）。
+      final pageUiState = (map['ui'] as String? ?? '').trim();
+      final docTitle = (map['docT'] as String? ?? '').trim();
+      if (docTitle.isNotEmpty) _lastPageDocTitle = docTitle;
       final next = map['next'] == true;
       final prev = map['prev'] == true;
       final ctNow = (map['ct'] as num?)?.toInt() ?? 0;
@@ -1795,7 +1878,13 @@ function cfPickAudio(){
         artist: artist,
         art: art,
         cookie: (map['cookie'] as String? ?? '').trim(),
+        pageUiState: pageUiState,
+        prevPageUiState: _lastPageUiState,
       ));
+      // R111：本轮 UI 状态留作下一轮的「点击前状态」。
+      if (pageUiState.isNotEmpty) {
+        _lastPageUiState = pageUiState;
+      }
       if (_nativeActive) {
         if (_isPlaying != _nativePlaying) {
           _isPlaying = _nativePlaying;
@@ -2001,9 +2090,17 @@ function cfPickAudio(){
   ///   哈希真变化）先防抖：稳定 1.5 秒才交原生，
   ///   中间态 URL 不交、不拉黑；防抖期间页面元素
   ///   只 muted 防双声、不 pause，不影响页面解析。
-  /// - 已接管且同 src 但页面元素自己播起来（交接
-  ///   3 秒后）：判定用户在页面点了播放/暂停切换
-  ///   → 暂停原生+上闩+重新 pause 页面，不双声。
+  /// - R111 已接管且同 src 页面元素自己播起来（交接
+  ///   3 秒后）：以原生状态为准判定——原生已暂停=
+  ///   用户点播放→恢复原生；原生播放中且点击前页面
+  ///   UI 显示播放态=用户点的是暂停钮（页面因元素被
+  ///   我们 pause 而误调 play）→暂停原生；其余（UI
+  ///   显示暂停态/判不了）默认元素 play=要播放，原生
+  ///   本就在播则保持播放、只重新 pause 页面防双声。
+  ///   旧版一律判暂停，真机页面点播放反而把原生
+  ///   暂停、反复 native-page-toggle action=pause。
+  ///   页面 UI 由播放态跃迁暂停态（元素未播、非我们
+  ///   pause-mute 所为、页面可见）同样判暂停意图。
   /// - 已接管同 src 页面进度与原生差 >8 秒：判定
   ///   用户在页面 seek → 原生跳到页面进度。
   /// - 其余：每 5 秒把原生进度回写页面
@@ -2018,6 +2115,8 @@ function cfPickAudio(){
     required String artist,
     required String art,
     required String cookie,
+    required String pageUiState,
+    required String prevPageUiState,
   }) async {
     if (generation != _generation || _controller == null) return;
     if (cookie.isNotEmpty) _lastPageCookie = cookie;
@@ -2100,18 +2199,75 @@ function cfPickAudio(){
       return;
     }
     final handoffAt = _nativeHandoffAt;
-    if (pagePlaying &&
-        handoffAt != null &&
+    final sinceHandoffOk = handoffAt != null &&
         DateTime.now().difference(handoffAt).inSeconds >= 3 &&
-        !_nativeEndedAwaitingNext) {
+        !_nativeEndedAwaitingNext;
+    if (sinceHandoffOk && pagePlaying) {
+      // R111：判定口径见上方注释。无论哪种结论都重新
+      // pause+mute 页面元素防双声，并记 expect 窗口，
+      // 页面 UI 随 pause 翻态不被误判为用户暂停。
+      _expectPagePauseUntil =
+          DateTime.now().add(const Duration(seconds: 5));
+      _lastToggleAt = DateTime.now();
+      if (!_nativePlaying) {
+        _log('[stage=music-keepalive] native-page-toggle '
+            'action=play reason=native-paused '
+            'ui=$pageUiState prevUi=$prevPageUiState '
+            'ct=${_nativeCt.round()}');
+        _userPaused = false;
+        try {
+          await _nativeChannel.invokeMethod('nativeResume');
+          _nativePlaying = true;
+          _isPlaying = true;
+          notifyListeners();
+        } catch (_) {}
+      } else if (prevPageUiState == 'playing' &&
+          _visible &&
+          !_appInBackground) {
+        _log('[stage=music-keepalive] native-page-toggle '
+            'action=pause reason=ui-playing '
+            'ui=$pageUiState prevUi=$prevPageUiState '
+            'ct=${_nativeCt.round()}');
+        _userPaused = true;
+        try {
+          await _nativeChannel.invokeMethod('nativePause');
+          _nativePlaying = false;
+          _isPlaying = false;
+          notifyListeners();
+        } catch (_) {}
+      } else {
+        _log('[stage=music-keepalive] native-page-toggle '
+            'action=keep-playing reason=element-play '
+            'ui=$pageUiState prevUi=$prevPageUiState '
+            'ct=${_nativeCt.round()}');
+        _userPaused = false;
+      }
+      await _runPageAudioControl('pause-mute');
+      return;
+    }
+    if (sinceHandoffOk &&
+        !pagePlaying &&
+        _nativePlaying &&
+        _visible &&
+        !_appInBackground &&
+        prevPageUiState == 'playing' &&
+        pageUiState == 'paused' &&
+        (_expectPagePauseUntil == null ||
+            DateTime.now().isAfter(_expectPagePauseUntil!))) {
+      // R111：用户点页面暂停钮，页面对已 pause 的元素
+      // 调 pause 无事件，只剩 UI 跃迁可判；我们
+      // pause-mute 引起的翻态在 expect 窗口内已排除。
       _log('[stage=music-keepalive] native-page-toggle '
-          'action=pause ct=${_nativeCt.round()}');
+          'action=pause reason=ui-transition '
+          'ct=${_nativeCt.round()}');
       _userPaused = true;
       _lastToggleAt = DateTime.now();
       try {
         await _nativeChannel.invokeMethod('nativePause');
+        _nativePlaying = false;
+        _isPlaying = false;
+        notifyListeners();
       } catch (_) {}
-      await _runPageAudioControl('pause-mute');
       return;
     }
     final lastSync = _lastPageCtSyncAt;
@@ -2252,6 +2408,8 @@ function cfPickAudio(){
     _nativeRetryTimer = null;
     _nativeRetryHash = '';
     _nativeFailureHandling = false;
+    _lastPageUiState = '';
+    _expectPagePauseUntil = null;
     _lastProbeSrcUrl = '';
     _lastProbeSrcHash = '';
     _lastPageCookie = '';
@@ -2269,6 +2427,10 @@ function cfPickAudio(){
     bool isRetry = false,
   }) async {
     _nativeHandoffInFlight = true;
+    // R111：交接 pause-mute 页面元素引起的 UI 翻态
+    // 不判用户暂停（见 _maybeNativeHandoff）。
+    _expectPagePauseUntil =
+        DateTime.now().add(const Duration(seconds: 5));
     // 失败重探/重试需要失败 URL 本体（只内存）。
     _nativeSrcUrl = srcUrl;
     _nativeSrcHash = srcHash;
@@ -2288,6 +2450,9 @@ function cfPickAudio(){
         'title': title.isNotEmpty ? title : _title,
         'artist': artist,
         'artworkUrl': art,
+        'pageTitle': _lastPageDocTitle.isNotEmpty
+            ? _lastPageDocTitle
+            : _title,
         'position': position,
         'referer': origin.isNotEmpty ? '$origin/' : _url,
         'origin': origin,
@@ -2401,6 +2566,8 @@ function cfPickAudio(){
         artist: _lastProbeArtist,
         art: _lastProbeArt,
         cookie: _lastPageCookie,
+        pageUiState: _lastPageUiState,
+        prevPageUiState: _lastPageUiState,
       );
       return;
     }
@@ -2433,6 +2600,8 @@ function cfPickAudio(){
             artist: _lastProbeArtist,
             art: _lastProbeArt,
             cookie: _lastPageCookie,
+        pageUiState: _lastPageUiState,
+        prevPageUiState: _lastPageUiState,
           ));
           return;
         }
@@ -2548,8 +2717,21 @@ function cfPickAudio(){
     final reason = args['reason'] as String? ?? '';
     final ct = (args['ct'] as num?)?.toDouble() ?? 0;
     final dur = (args['dur'] as num?)?.toDouble() ?? 0;
-    if (!_nativeActive && type != 'failed') return;
+    if (!_nativeActive &&
+        type != 'failed' &&
+        type != 'nowplaying') {
+      return;
+    }
     switch (type) {
+      case 'nowplaying':
+        // R111：Swift 发布 NowPlaying 回执，只记有无
+        // 标题/封面与 rate，不记内容。
+        _log('[stage=music-keepalive] nowplaying-publish '
+            'reason=$reason '
+            'hasTitle=${args['hasTitle'] == true} '
+            'hasArtwork=${args['hasArtwork'] == true} '
+            'rate=${(args['rate'] as num?)?.toDouble() ?? 0}');
+        break;
       case 'progress':
         _nativeCt = ct;
         // R110：重试后进度真推进，清重试标记；

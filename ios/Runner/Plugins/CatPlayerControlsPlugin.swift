@@ -83,6 +83,13 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
     private var nativeTitle = ""
     private var nativeArtist = ""
     private var nativeArtworkUrl = ""
+    // R111：页面标题（NowPlaying metadata 为空兜底）、
+    // 原生播放意图（缓冲期 rate 仍为 0 时发布 rate=1，
+    // 控制中心/锁屏第一次下拉就有播放界面）、发布
+    // 日志去重键（tick 每秒发布只在状态变化时记）。
+    private var nativePageTitle = ""
+    private var nativeIntendedPlaying = false
+    private var lastNowPlayingPublishKey = ""
     private var nativeStartPosition: Double = 0
     private var nativeStallWork: DispatchWorkItem?
     private var nativeEndedObserver: NSObjectProtocol?
@@ -134,13 +141,38 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
             case "nativePlay":
                 result(self.nativePlay(args))
             case "nativePause":
+                self.nativeIntendedPlaying = false
                 self.nativePlayer?.pause()
+                self.updateNativeNowPlaying(reason: "pause")
                 self.sendNativeEvent("paused", reason: "dart")
                 result(true)
             case "nativeResume":
                 self.activateSessionForNative()
+                self.nativeIntendedPlaying = true
                 self.nativePlayer?.play()
+                self.updateNativeNowPlaying(
+                    reason: "resume", forcePlaying: true)
                 self.sendNativeEvent("playing", reason: "dart")
+                result(true)
+            case "publishNowPlaying":
+                // R111：Dart 切后台/inactive 补发。真实曲目
+                // 字段非空才覆盖，页面标题只作兜底。
+                if let t = args["title"] as? String, !t.isEmpty {
+                    self.nativeTitle = t
+                }
+                if let a = args["artist"] as? String, !a.isEmpty {
+                    self.nativeArtist = a
+                }
+                if let art = args["artworkUrl"] as? String,
+                   !art.isEmpty {
+                    self.nativeArtworkUrl = art
+                }
+                if let pt = args["pageTitle"] as? String,
+                   !pt.isEmpty {
+                    self.nativePageTitle = pt
+                }
+                self.updateNativeNowPlaying(
+                    reason: args["reason"] as? String ?? "publish")
                 result(true)
             case "nativeSeek":
                 let pos = (args["position"] as? NSNumber)?.doubleValue ?? 0
@@ -450,7 +482,8 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         }
     }
 
-    private func updateNowPlaying(_ args: [String: Any]) {
+    private func updateNowPlaying(
+        _ args: [String: Any], logReason: String? = "sync") {
         setupRemoteCommands()
         var title = args["title"] as? String ?? ""
         var artist = args["artist"] as? String ?? ""
@@ -476,6 +509,11 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = existing
             MPNowPlayingInfoCenter.default().playbackState =
                 playing ? .playing : .paused
+            if let logReason = logReason {
+                self.logNowPlayingPublish(
+                    reason: logReason, info: existing,
+                    rate: playing ? 1.0 : 0.0)
+            }
             return
         }
         var info: [String: Any] = [
@@ -496,6 +534,11 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState =
             playing ? .playing : .paused
+        if let logReason = logReason {
+            logNowPlayingPublish(
+                reason: logReason, info: info,
+                rate: playing ? 1.0 : 0.0)
+        }
         // 封面异步拉取，回来且仍是当前曲目才补上；失败就
         // 无封面，不编造。只拉 https/http 探针给的地址。
         if !artworkUrl.isEmpty, artworkUrl != artworkCacheUrl,
@@ -537,7 +580,10 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
             guard let self = self else { return .success }
             if self.nativeActive {
                 self.activateSessionForNative()
+                self.nativeIntendedPlaying = true
                 self.nativePlayer?.play()
+                self.updateNativeNowPlaying(
+                    reason: "remote-play", forcePlaying: true)
                 self.sendNativeEvent("playing", reason: "remote")
             } else {
                 self.sendRemote("play")
@@ -547,7 +593,9 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         center.pauseCommand.addTarget { [weak self] _ in
             guard let self = self else { return .success }
             if self.nativeActive {
+                self.nativeIntendedPlaying = false
                 self.nativePlayer?.pause()
+                self.updateNativeNowPlaying(reason: "remote-pause")
                 self.sendNativeEvent("paused", reason: "remote")
             } else {
                 self.sendRemote("pause")
@@ -557,12 +605,18 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
             guard let self = self else { return .success }
             if self.nativeActive {
-                if (self.nativePlayer?.rate ?? 0) > 0 {
+                if self.nativeIntendedPlaying {
+                    self.nativeIntendedPlaying = false
                     self.nativePlayer?.pause()
+                    self.updateNativeNowPlaying(
+                        reason: "remote-pause")
                     self.sendNativeEvent("paused", reason: "remote")
                 } else {
                     self.activateSessionForNative()
+                    self.nativeIntendedPlaying = true
                     self.nativePlayer?.play()
+                    self.updateNativeNowPlaying(
+                        reason: "remote-play", forcePlaying: true)
                     self.sendNativeEvent("playing", reason: "remote")
                 }
             } else {
@@ -641,6 +695,8 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         nativeTitle = args["title"] as? String ?? ""
         nativeArtist = args["artist"] as? String ?? ""
         nativeArtworkUrl = args["artworkUrl"] as? String ?? ""
+        nativePageTitle = args["pageTitle"] as? String ?? ""
+        nativeIntendedPlaying = true
         nativeStartPosition =
             (args["position"] as? NSNumber)?.doubleValue ?? 0
         // R110：请求头补全，尽量与页面 audio 请求同
@@ -689,12 +745,15 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item, queue: .main) { [weak self] _ in
             guard let self = self, self.nativeItem === item else { return }
+            self.nativeIntendedPlaying = false
+            self.updateNativeNowPlaying(reason: "ended")
             self.sendNativeEvent("ended", reason: "finished")
         }
         nativeFailedObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime,
             object: item, queue: .main) { [weak self] note in
             guard let self = self, self.nativeItem === item else { return }
+            self.nativeIntendedPlaying = false
             let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey]
                 as? NSError
             self.sendNativeEvent(
@@ -707,11 +766,17 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
                 guard let self = self,
                       self.nativeItem === observed else { return }
                 if observed.status == .failed {
+                    self.nativeIntendedPlaying = false
                     let err = observed.error as NSError?
                     self.sendNativeEvent(
                         "failed",
                         reason: "item-\(err?.domain ?? "unknown")-\(err?.code ?? 0)")
                 } else if observed.status == .readyToPlay {
+                    // R111：ready 后立即再发布一次（此时
+                    // 时长已知），控制中心/锁屏不空白。
+                    self.updateNativeNowPlaying(
+                        reason: "ready",
+                        forcePlaying: self.nativeIntendedPlaying)
                     self.sendNativeEvent("ready", reason: "ready")
                 }
             }
@@ -722,7 +787,12 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
                            preferredTimescale: 600))
         }
         nativePlayer?.play()
-        updateNativeNowPlaying()
+        // R111：handoff 后立即发布 NowPlaying，不等
+        // ready/探针/进度观察者；缓冲期 rate 强制 1，
+        // metadata 空用缓存/页面标题兜底（见
+        // updateNativeNowPlaying）。
+        updateNativeNowPlaying(
+            reason: "handoff", forcePlaying: true)
         sendNativeEvent("playing", reason: "handoff")
         scheduleNativeStallCheck(item: item)
         return true
@@ -759,44 +829,109 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         }
     }
 
-    private func updateNativeNowPlaying() {
+    /// R111：原生 NowPlaying 发布。handoff/ready 后
+    /// 立即调用（不等探针/进度观察者），切后台/
+    /// inactive 由 Dart publishNowPlaying 补发；
+    /// metadata 为空时标题按缓存上一首→页面标题
+    /// 兜底、歌手/封面沿用缓存，rate 以播放意图
+    /// 为准（缓冲期 player.rate 仍为 0 也发布 1），
+    /// 第一次下拉控制中心/锁屏就有播放界面。每次
+    /// 非 tick 发布经 nativeEvent 回执 Dart 记
+    /// nowplaying-publish（只记 hasTitle/hasArtwork/
+    /// rate，不记内容）。
+    private func updateNativeNowPlaying(
+        reason: String = "tick",
+        forcePlaying: Bool? = nil) {
         guard let player = nativePlayer else { return }
+        setupRemoteCommands()
         let ct = player.currentTime().seconds
         let dur = player.currentItem?.duration.seconds ?? 0
         var info = MPNowPlayingInfoCenter.default()
             .nowPlayingInfo ?? [:]
-        if !nativeTitle.isEmpty {
-            info[MPMediaItemPropertyTitle] = nativeTitle
-            lastNowPlayingTitle = nativeTitle
+        let title = !nativeTitle.isEmpty
+            ? nativeTitle
+            : (!lastNowPlayingTitle.isEmpty
+                ? lastNowPlayingTitle : nativePageTitle)
+        if !title.isEmpty {
+            info[MPMediaItemPropertyTitle] = title
+            lastNowPlayingTitle = title
         }
-        if !nativeArtist.isEmpty {
-            info[MPMediaItemPropertyArtist] = nativeArtist
-            lastNowPlayingArtist = nativeArtist
+        let artist = !nativeArtist.isEmpty
+            ? nativeArtist : lastNowPlayingArtist
+        if !artist.isEmpty {
+            info[MPMediaItemPropertyArtist] = artist
+            lastNowPlayingArtist = artist
+        }
+        // 封面：缓存图与当前曲目匹配、或新曲封面未到
+        // 时沿用缓存封面兜底，不让界面空白。
+        if let image = artworkCacheImage,
+           nativeArtworkUrl.isEmpty ||
+            nativeArtworkUrl == artworkCacheUrl ||
+            info[MPMediaItemPropertyArtwork] == nil {
+            info[MPMediaItemPropertyArtwork] =
+                MPMediaItemArtwork(boundsSize: image.size) {
+                    _ in image
+                }
         }
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] =
-            ct.isFinite ? max(ct, 0) : 0
+            ct.isFinite ? max(ct, 0) : max(nativeStartPosition, 0)
         if dur.isFinite, dur > 0 {
             info[MPMediaItemPropertyPlaybackDuration] = dur
         }
-        info[MPNowPlayingInfoPropertyPlaybackRate] =
-            Double(player.rate)
+        let playing = forcePlaying ?? nativeIntendedPlaying
+        let rate = playing ? 1.0 : 0.0
+        info[MPNowPlayingInfoPropertyPlaybackRate] = rate
         info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = 1.0
         info[MPNowPlayingInfoPropertyIsLiveStream] = false
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState =
-            player.rate > 0 ? .playing : .paused
-        // 封面复用既有缓存拉取路径（updateNowPlaying 内）。
+            playing ? .playing : .paused
+        logNowPlayingPublish(
+            reason: reason, info: info, rate: rate)
+        // 封面复用既有缓存拉取路径（updateNowPlaying
+        // 内）；该路径重建 info 时标题走缓存兜底，
+        // 不覆盖页面标题兜底结果（已写入缓存）。
         if !nativeArtworkUrl.isEmpty,
            nativeArtworkUrl != artworkCacheUrl {
             updateNowPlaying([
-                "title": nativeTitle,
-                "artist": nativeArtist,
+                "title": title,
+                "artist": artist,
                 "artworkUrl": nativeArtworkUrl,
-                "playing": player.rate > 0,
+                "playing": playing,
                 "elapsed": ct.isFinite ? max(ct, 0) : 0,
                 "duration": dur.isFinite ? dur : 0,
-            ])
+            ], logReason: nil)
         }
+    }
+
+    /// R111：NowPlaying 发布回执。tick（进度观察者
+    /// 每秒）只在 hasTitle/hasArtwork/rate 变化时记，
+    /// 其余 reason（handoff/ready/background/
+    /// inactive/pause/resume/remote/ended/sync）每次
+    /// 都记，真机能证明发布时机。只记有无与 rate，
+    /// 不记标题/歌手/封面内容。
+    private func logNowPlayingPublish(
+        reason: String, info: [String: Any], rate: Double) {
+        let hasTitle =
+            !(info[MPMediaItemPropertyTitle] as? String ?? "")
+                .isEmpty
+        let hasArtwork =
+            info[MPMediaItemPropertyArtwork] != nil
+        let key = "\(hasTitle)|\(hasArtwork)|\(rate)"
+        if reason == "tick", key == lastNowPlayingPublishKey {
+            return
+        }
+        lastNowPlayingPublishKey = key
+        musicChannel?.invokeMethod("nativeEvent", arguments: [
+            "type": "nowplaying",
+            "reason": reason,
+            "hasTitle": hasTitle,
+            "hasArtwork": hasArtwork,
+            "rate": rate,
+            "ct": 0,
+            "dur": 0,
+            "playing": rate > 0,
+        ])
     }
 
     private func sendNativeEvent(_ type: String, reason: String) {
@@ -835,6 +970,8 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         nativeTitle = ""
         nativeArtist = ""
         nativeArtworkUrl = ""
+        nativePageTitle = ""
+        nativeIntendedPlaying = false
     }
 
     private func keyWindow() -> UIWindow? {
