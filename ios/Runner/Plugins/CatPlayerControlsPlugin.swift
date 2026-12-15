@@ -66,6 +66,10 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
     private var bgCheckWorks: [DispatchWorkItem] = []
     private var artworkCacheUrl = ""
     private var artworkCacheImage: UIImage?
+    // R108：NowPlaying 防消失缓存（切歌 metadata 变空时
+    // 沿用上一首非空标题/艺人，不清空锁屏信息）。
+    private var lastNowPlayingTitle = ""
+    private var lastNowPlayingArtist = ""
 
     static func register(with registrar: FlutterPluginRegistrar) {
         let instance = CatPlayerControlsPlugin()
@@ -343,8 +347,11 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         silentStopWork = nil
         silentPlayer?.stop()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        MPNowPlayingInfoCenter.default().playbackState = .stopped
         artworkCacheUrl = ""
         artworkCacheImage = nil
+        lastNowPlayingTitle = ""
+        lastNowPlayingArtist = ""
     }
 
     /// R92：极低音量非零采样 1 秒 WAV（8kHz/16bit/单声道，
@@ -402,22 +409,50 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
 
     private func updateNowPlaying(_ args: [String: Any]) {
         setupRemoteCommands()
-        let title = args["title"] as? String ?? ""
-        let artist = args["artist"] as? String ?? ""
+        var title = args["title"] as? String ?? ""
+        var artist = args["artist"] as? String ?? ""
         let artworkUrl = args["artworkUrl"] as? String ?? ""
         let playing = (args["playing"] as? NSNumber)?.boolValue ?? false
+        let elapsed = (args["elapsed"] as? NSNumber)?.doubleValue ?? 0
+        let duration = (args["duration"] as? NSNumber)?.doubleValue ?? 0
+        // R108：切歌后 metadata 变空/ct=0 冻结时不清空：
+        // 标题/艺人沿用缓存非空值；全空且已有信息则
+        // 保留现有 nowPlayingInfo 只更新 rate/elapsed，
+        // 锁屏不显示「未在播放」。
+        if !title.isEmpty { lastNowPlayingTitle = title }
+        if !artist.isEmpty { lastNowPlayingArtist = artist }
+        if title.isEmpty { title = lastNowPlayingTitle }
+        if artist.isEmpty { artist = lastNowPlayingArtist }
+        if title.isEmpty,
+           var existing = MPNowPlayingInfoCenter.default().nowPlayingInfo,
+           !existing.isEmpty {
+            existing[MPNowPlayingInfoPropertyPlaybackRate] =
+                playing ? 1.0 : 0.0
+            existing[MPNowPlayingInfoPropertyElapsedPlaybackTime] =
+                max(elapsed, 0)
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = existing
+            MPNowPlayingInfoCenter.default().playbackState =
+                playing ? .playing : .paused
+            return
+        }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: artist,
             MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: max(elapsed, 0),
             MPNowPlayingInfoPropertyIsLiveStream: false,
         ]
+        if duration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+        }
         if artworkUrl == artworkCacheUrl, let image = artworkCacheImage {
             info[MPMediaItemPropertyArtwork] =
                 MPMediaItemArtwork(boundsSize: image.size) { _ in image }
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState =
+            playing ? .playing : .paused
         // 封面异步拉取，回来且仍是当前曲目才补上；失败就
         // 无封面，不编造。只拉 https/http 探针给的地址。
         if !artworkUrl.isEmpty, artworkUrl != artworkCacheUrl,
@@ -430,8 +465,9 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
                 DispatchQueue.main.async {
                     guard self.artworkCacheUrl == artworkUrl else { return }
                     self.artworkCacheImage = image
-                    var current =
-                        MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+                    guard var current =
+                        MPNowPlayingInfoCenter.default().nowPlayingInfo,
+                        !current.isEmpty else { return }
                     current[MPMediaItemPropertyArtwork] =
                         MPMediaItemArtwork(boundsSize: image.size) { _ in image }
                     MPNowPlayingInfoCenter.default().nowPlayingInfo = current

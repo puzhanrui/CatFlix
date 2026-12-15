@@ -199,6 +199,22 @@ class MusicKeepAlive extends ChangeNotifier
   // _scheduleBgTrackWake），之后仍卡走既有卡住恢复。
   Timer? _bgTrackWakeTimer;
   bool _bgTrackWakeArmed = false;
+  // R108：后台卡住升级阶梯。真机（R107 17:36）切歌后
+  // ct=0 冻结 60 秒，唤醒 play() 每约 6 秒重复无效，
+  // bg-stuck-sample 每次 first-after-track-change
+  // stuckChecks=1 被反复重置、更强恢复永不触发。根源：
+  // src 变空（emptied/error 重载）后恢复非空被探针当
+  // 换歌，title 变空同理，计数/预算清零并重武装唤醒。
+  // 改：只有非空 src 哈希真变化或非空 title 真变化才
+  // 算换歌清零；同一首内 stuckChecks 单调累积，阶梯
+  // step1 play 唤醒→step2 load+play→step3 seek0.5+play
+  // →step4 下一首→耗尽，每首只走一遍不循环刷。
+  int _bgEscalateStep = 0;
+  bool _bgEscalateExhausted = false;
+  bool _bgEscalateExhaustedLogged = false;
+  int _stuckChecksAtRecover = 0;
+  String _lastSrcHash = '';
+  DateTime? _lastTrackChangeAt;
 
   /// R103：后台卡住恢复。真机日志（2026-12-14 21:44-
   /// 21:46）切后台后页面已切到下一首，但新歌连续
@@ -300,6 +316,10 @@ class MusicKeepAlive extends ChangeNotifier
       _bgSampleAt = null;
       _stuckChecks = 0;
       _errorChecks = 0;
+      _bgEscalateStep = 0;
+      _bgEscalateExhausted = false;
+      _bgEscalateExhaustedLogged = false;
+      _stuckChecksAtRecover = 0;
       _bgCheckCount = 0;
       _lastBgCheckStateKey = '';
       _emptyMetaChecks = 0;
@@ -389,7 +409,7 @@ class MusicKeepAlive extends ChangeNotifier
     final has = _controller != null;
     if (has && !_appInBackground) return;
     final key = '$has|$_isPlaying|$_trackTitle|$_trackArtist|'
-        '$_artworkUrl|$_title|$_appInBackground';
+        '$_artworkUrl|$_title|$_appInBackground|$_bgEscalateStep';
     if (key == _nativeSyncKey) return;
     _nativeSyncKey = key;
     unawaited(() async {
@@ -415,11 +435,20 @@ class MusicKeepAlive extends ChangeNotifier
         } else {
           await _nativeChannel.invokeMethod('stopSilent');
         }
+        // R108：切歌后 ct=0 冻结、阶梯恢复期间也保持
+        // playing=true/elapsed=ct 下发，原生侧 rate=1、
+        // 不清空，锁屏不显示「未在播放」；用户暂停
+        // 闩锁下仍如实 rate=0。
         await _nativeChannel.invokeMethod('updateNowPlaying', {
           'title': hasMetadata ? _trackTitle : _title,
           'artist': _trackArtist,
           'artworkUrl': _artworkUrl,
-          'playing': _isPlaying,
+          'playing': _isPlaying ||
+              (_appInBackground &&
+                  !_userPaused &&
+                  _bgEscalateStep > 0),
+          'elapsed': _lastCtF,
+          'duration': _lastDuration.toDouble(),
         });
       } catch (e) {
         _log('[stage=music-keepalive] native-sync-failed $e');
@@ -643,6 +672,11 @@ class MusicKeepAlive extends ChangeNotifier
       return;
     }
     _bgTrackWakeArmed = false;
+    if (_bgEscalateStep >= 1) return;
+    _bgEscalateStep = 1;
+    _log('[stage=music-keepalive] bg-escalate step=1 '
+        'action=play result=started ct=$_lastCt '
+        'dur=$_lastDuration err=$_lastErrCode rs=$_lastRs');
     _log('[stage=music-keepalive] bg-trackchange-wake '
         'ct=$_lastCt dur=$_lastDuration err=$_lastErrCode '
         'rs=$_lastRs ns=$_lastNs srcKind=$_lastSrcKind');
@@ -659,11 +693,13 @@ class MusicKeepAlive extends ChangeNotifier
     _log('[stage=music-keepalive] bg-trackchange-wake '
         'result=play-retried playing=$_isPlaying '
         'ct=$_lastCt dur=$_lastDuration err=$_lastErrCode');
-    // play 后 ct 仍冻结：把卡住采样直接置 1，下一次
-    // 后台检查（约 5 秒）仍不推进即触发卡住恢复，
-    // 不再从零攒采样。
+    _log('[stage=music-keepalive] bg-escalate step=1 '
+        'action=play result=${_lastCtF >= 0.5 ? 'ct-advanced' : 'ct-stuck'} '
+        'ct=$_lastCt stuckChecks=$_stuckChecks');
+    // R108：play 后 ct 仍冻结只累积采样、绝不把已有
+    // 计数清回 1；下一次后台检查仍不推进即升级 step2。
     if (_lastCtF < 0.5) {
-      _stuckChecks = 1;
+      if (_stuckChecks < 1) _stuckChecks = 1;
       _bgSampleCt = _lastCtF;
       _bgSampleAt = DateTime.now();
     }
@@ -687,13 +723,18 @@ class MusicKeepAlive extends ChangeNotifier
     final eligible = _lastSrcKind != 'data' && !_lastMuted;
     _bgTrackWakeArmed = false;
     if (_lastCtF >= 0.5 || !eligible || _lastRs < 3) return;
+    if (_bgEscalateStep >= 1) return;
+    _bgEscalateStep = 1;
+    _log('[stage=music-keepalive] bg-escalate step=1 '
+        'action=play result=started retry=1 ct=$_lastCt '
+        'dur=$_lastDuration err=$_lastErrCode rs=$_lastRs');
     _log('[stage=music-keepalive] bg-trackchange-wake '
         'retry=1 ct=$_lastCt dur=$_lastDuration '
         'err=$_lastErrCode rs=$_lastRs ns=$_lastNs '
         'srcKind=$_lastSrcKind');
     _republishNowPlaying('trackchange-wake');
     await _runPlayAudio(force: true);
-    _stuckChecks = 1;
+    if (_stuckChecks < 1) _stuckChecks = 1;
     _bgSampleCt = _lastCtF;
     _bgSampleAt = DateTime.now();
   }
@@ -715,8 +756,8 @@ class MusicKeepAlive extends ChangeNotifier
     _bgSampleCt = _lastCtF;
     _bgSampleAt = now;
     if (_lastEnded) {
-      _stuckChecks = 0;
-      _errorChecks = 0;
+      // ended 由 bg-check 暂停路径切下一首；此处不清
+      // 阶梯/计数，防同一首内反复重置（R108）。
       return;
     }
     final errorState = _lastErrCode > 0 || _lastDuration == 0;
@@ -732,10 +773,10 @@ class MusicKeepAlive extends ChangeNotifier
       if (_firstSampleAfterTrackChange) {
         _firstSampleAfterTrackChange = false;
         if (_lastCtF < 0.5 && _lastRs >= 3 && eligible) {
-          _stuckChecks = 1;
-          if (errorState) _errorChecks = 1;
+          _stuckChecks++;
+          if (errorState) _errorChecks++;
           _log('[stage=music-keepalive] bg-stuck-sample '
-              'first-after-track-change stuckChecks=1 '
+              'first-after-track-change stuckChecks=$_stuckChecks '
               'ct=$_lastCt dur=$_lastDuration rs=$_lastRs '
               'srcKind=$_lastSrcKind muted=$_lastMuted');
         }
@@ -761,8 +802,6 @@ class MusicKeepAlive extends ChangeNotifier
         _lastDuration - _lastCtF < 1 &&
         _lastSrcKind != 'data' &&
         !_lastMuted) {
-      _stuckChecks = 0;
-      _errorChecks = 0;
       _bgSampleCt = _lastCtF;
       _bgSampleAt = DateTime.now();
       await _bgStuckRecover(generation, source, 'near-end');
@@ -772,6 +811,10 @@ class MusicKeepAlive extends ChangeNotifier
     if (advanced && _lastErrCode == 0) {
       _stuckChecks = 0;
       _errorChecks = 0;
+      _stuckChecksAtRecover = 0;
+      _bgEscalateStep = 0;
+      _bgEscalateExhausted = false;
+      _bgEscalateExhaustedLogged = false;
       _stuckGraceUsed = false;
       return;
     }
@@ -780,8 +823,6 @@ class MusicKeepAlive extends ChangeNotifier
     // dur<=20 时 srcKind 记入恢复日志证明选对元素。
     // R106：被门槛挡住记 bg-stuck-blocked 原因。
     if (!eligible) {
-      _stuckChecks = 0;
-      _errorChecks = 0;
       _log('[stage=music-keepalive] bg-stuck-blocked '
           'reason=not-eligible srcKind=$_lastSrcKind '
           'muted=$_lastMuted ct=$_lastCt dur=$_lastDuration');
@@ -810,10 +851,14 @@ class MusicKeepAlive extends ChangeNotifier
     } else {
       _stuckChecks = 0;
     }
-    if (_stuckChecks >= 2 || _errorChecks >= 2) {
-      _stuckChecks = 0;
+    if ((_stuckChecks >= 2 &&
+            _stuckChecks - _stuckChecksAtRecover >=
+                (_bgEscalateStep == 0 ? 2 : 1)) ||
+        _errorChecks >= 2) {
+      _stuckChecksAtRecover = _stuckChecks;
       _errorChecks = 0;
-      // 恢复后以当前 ct 为新基线，下一轮重新确认。
+      // 恢复后以当前 ct 为新基线；stuckChecks 同一首内
+      // 单调累积不清零，阶梯靠 _bgEscalateStep 升级。
       _bgSampleCt = _lastCtF;
       _bgSampleAt = DateTime.now();
       await _bgStuckRecover(
@@ -826,12 +871,13 @@ class MusicKeepAlive extends ChangeNotifier
     }
   }
 
-  /// R103：卡住恢复动作。同一首最多 3 次：第 1 次对
-  /// 选中元素强制 play() 重试（error 时 JS 先 load()
-  /// 换源重载），仍卡的后续轮次触发下一首（复用
-  /// handler/按钮机制，force 绕过 bg-next 自身 2 次
-  /// 上限但仍受本计数约束）。换歌在探针处重置计数。
-  /// userPaused 时调用方已拦截，此处再守一道。
+  /// R108：卡住升级阶梯（后台、非用户暂停）。同一首
+  /// 只走一遍：step1 play 唤醒（_bgTrackWake 已执行时
+  /// 从 step2 起）→step2 元素 load() 重载后 play()→
+  /// step3 seek 到 0.5 秒再 play()→step4 页面下一首
+  /// handler/按钮→仍无效记 bg-escalate-exhausted 停
+  /// 手不循环刷。near-end 直接 step4。ct 真推进或非空
+  /// src/title 真换歌才重置阶梯。userPaused 再守一道。
   Future<void> _bgStuckRecover(
       int generation, String source, String reason) async {
     if (_bgStuckInFlight || _userPaused) {
@@ -840,48 +886,111 @@ class MusicKeepAlive extends ChangeNotifier
           'recover=$reason ct=$_lastCt');
       return;
     }
-    if (_stuckAttempts >= 3) {
-      _log('[stage=music-keepalive] bg-stuck-blocked '
-          'reason=attempts-exhausted recover=$reason '
-          'ct=$_lastCt dur=$_lastDuration err=$_lastErrCode '
-          'rs=$_lastRs ns=$_lastNs srcKind=$_lastSrcKind');
-      _republishNowPlaying('giveup');
+    if (_bgEscalateExhausted) {
+      if (!_bgEscalateExhaustedLogged) {
+        _bgEscalateExhaustedLogged = true;
+        _log('[stage=music-keepalive] bg-stuck-blocked '
+            'reason=escalate-exhausted recover=$reason '
+            'ct=$_lastCt stuckChecks=$_stuckChecks');
+      }
       return;
     }
+    final step = reason == 'near-end' ? 4 : _bgEscalateStep + 1;
+    if (step > 4) {
+      _bgEscalateExhausted = true;
+      _log('[stage=music-keepalive] bg-escalate-exhausted '
+          'reason=$reason ct=$_lastCt dur=$_lastDuration '
+          'err=$_lastErrCode rs=$_lastRs ns=$_lastNs '
+          'srcKind=$_lastSrcKind stuckChecks=$_stuckChecks');
+      _republishNowPlaying('escalate-exhausted');
+      return;
+    }
+    _bgEscalateStep = step;
     _bgStuckInFlight = true;
     _stuckAttempts++;
     final attempt = _stuckAttempts;
-    final action = (attempt == 1 && reason != 'near-end')
-        ? 'play-retry'
-        : 'next-track';
+    final action = switch (step) {
+      1 => 'play',
+      2 => 'load-play',
+      3 => 'seek-play',
+      _ => 'next-track',
+    };
+    _log('[stage=music-keepalive] bg-escalate step=$step '
+        'action=$action result=started reason=$reason '
+        'ct=$_lastCt dur=$_lastDuration err=$_lastErrCode '
+        'rs=$_lastRs ns=$_lastNs srcKind=$_lastSrcKind '
+        'stuckChecks=$_stuckChecks source=$source');
     _log('[stage=music-keepalive] bg-stuck-recover '
         'attempt=$attempt action=$action reason=$reason '
         'ct=$_lastCt dur=$_lastDuration err=$_lastErrCode '
         'rs=$_lastRs ns=$_lastNs srcKind=$_lastSrcKind '
         'source=$source');
-    // R106：恢复动作同时重发 NowPlaying，锁屏不空白。
     _republishNowPlaying(reason);
     try {
-      if (action == 'play-retry') {
-        await _runPlayAudio(force: true);
-        await Future<void>.delayed(
-            const Duration(milliseconds: 1500));
-        if (generation != _generation ||
-            _controller == null ||
-            !_appInBackground) {
-          return;
-        }
-        await _pollMetadata();
-        _log('[stage=music-keepalive] bg-stuck-recover '
-            'attempt=$attempt result=play-retried '
-            'playing=$_isPlaying ct=$_lastCt '
-            'dur=$_lastDuration err=$_lastErrCode');
-      } else {
+      if (step == 4) {
         await _bgNextTrack(generation, source, force: true);
+      } else if (step == 1) {
+        await _runPlayAudio(force: true);
+      } else {
+        await _runEscalateAudio(step);
       }
+      await Future<void>.delayed(
+          const Duration(milliseconds: 1500));
+      if (generation != _generation ||
+          _controller == null ||
+          !_appInBackground) {
+        return;
+      }
+      await _pollMetadata();
+      _log('[stage=music-keepalive] bg-escalate step=$step '
+          'action=$action '
+          'result=${_lastCtF >= 0.5 ? 'ct-advanced' : 'ct-stuck'} '
+          'playing=$_isPlaying ct=$_lastCt '
+          'dur=$_lastDuration err=$_lastErrCode '
+          'stuckChecks=$_stuckChecks');
+      _log('[stage=music-keepalive] bg-stuck-recover '
+          'attempt=$attempt result=$action-done '
+          'playing=$_isPlaying ct=$_lastCt '
+          'dur=$_lastDuration err=$_lastErrCode');
     } finally {
       _bgStuckInFlight = false;
     }
+  }
+
+  /// R108：阶梯 step2/3 的元素级动作。step2 load()
+  /// 重载当前 src 后延迟 play()；step3 seek 到 0.5 秒
+  /// 再 play()。play Promise 结果经探针 pr 带回记
+  /// auto-resume-result。只动探针选中的真音乐元素。
+  Future<void> _runEscalateAudio(int step) async {
+    final controller = _controller;
+    if (controller == null) return;
+    try {
+      await controller.runJavaScript('''
+(function(){
+  $_pickAudioJs
+  var a=cfPickAudio();
+  if(!a||a.ended){return;}
+  function cfPlay(){
+    try{
+      var p=a.play();
+      if(p&&p.then){
+        p.then(function(){window.__cfPlayResult='ok';},
+               function(e){window.__cfPlayResult=(e&&e.name)||'error';});
+      }else{window.__cfPlayResult='ok';}
+    }catch(e){window.__cfPlayResult=(e&&e.name)||'error';}
+  }
+  try{
+    if($step===2){
+      a.load();
+      setTimeout(cfPlay,800);
+    }else{
+      try{a.currentTime=0.5;}catch(e1){}
+      cfPlay();
+    }
+  }catch(e2){window.__cfPlayResult=(e2&&e2.name)||'error';}
+})()
+''');
+    } catch (_) {}
   }
 
   /// R93：后台触发下一首（判定口径见字段注释）。
@@ -1258,6 +1367,11 @@ class MusicKeepAlive extends ChangeNotifier
     _lastBgCheckStateKey = '';
     _firstSampleAfterTrackChange = false;
     _emptyMetaChecks = 0;
+    _bgEscalateStep = 0;
+    _bgEscalateExhausted = false;
+    _bgEscalateExhaustedLogged = false;
+    _stuckChecksAtRecover = 0;
+    _lastSrcHash = '';
     _clearMetadata();
     _controller = null;
     _visible = false;
@@ -1390,6 +1504,7 @@ function cfPickAudio(){
     var ev='';
     var srcCh=false;
     var srcHost='';
+    var srcH='';
     if(a){
       if(!a.__cfHooked){
         a.__cfHooked=true;
@@ -1411,10 +1526,20 @@ function cfPickAudio(){
         window.__cfEv=[];
       }
       var src=a.currentSrc||a.src||'';
-      if(src&&window.__cfSrc!==undefined&&window.__cfSrc!==src){
-        srcCh=true;
+      // R108：src 变空（emptied/error 重载）不更新
+      // __cfSrc，恢复非空不再误报换歌反复重置卡住
+      // 计数；srcH 为不可逆哈希只判真变化不记 URL。
+      if(src){
+        var h=5381;
+        for(var j=0;j<src.length;j++){
+          h=((h<<5)+h+src.charCodeAt(j))>>>0;
+        }
+        srcH=h.toString(16);
+        if(window.__cfSrc&&window.__cfSrc!==src){
+          srcCh=true;
+        }
+        window.__cfSrc=src;
       }
-      window.__cfSrc=src;
       try{srcHost=src?new URL(src).host:'';}catch(e2){srcHost='';}
     }
     // R89：带回上次自愈 play() 的 Promise 结果并清掉，
@@ -1443,6 +1568,7 @@ function cfPickAudio(){
       pr:pr,
       ev:ev,
       srcCh:srcCh,
+      srcH:srcH,
       srcHost:srcHost,
       muted:a?!!(a.muted||a.volume===0):false,
       rs:a?a.readyState:-1,
@@ -1451,7 +1577,7 @@ function cfPickAudio(){
       prev:!!cfFindPrev()||!!window.__cfMsPrev
     });
   }catch(e){
-    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,paused:false,dur:0,msNext:false,msPrev:false,srcKind:'',els:0,ct:0,ctf:0,err:0,pr:'',ev:'',srcCh:false,srcHost:'',muted:false,rs:-1,ns:-1,next:false,prev:false});
+    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,paused:false,dur:0,msNext:false,msPrev:false,srcKind:'',els:0,ct:0,ctf:0,err:0,pr:'',ev:'',srcCh:false,srcH:'',srcHost:'',muted:false,rs:-1,ns:-1,next:false,prev:false});
   }
 })()
 ''';
@@ -1524,26 +1650,49 @@ function cfPickAudio(){
         _lastCtJumpAt = DateTime.now();
         _autoResumeAttempts = 0;
       }
-      // R103：换歌（title/src 变化）重置卡住恢复预算
-      // 与采样，新歌重新有 3 次恢复机会。
-      if (srcChanged ||
-          (title != _trackTitle &&
-              (title.isNotEmpty || _trackTitle.isNotEmpty))) {
+      // R108：只有非空 src 哈希真变化、或非空 title
+      // 真变化才算换歌清零。src/title 变空再恢复
+      // （emptied/error 重载、metadata 抖动）是同一首，
+      // 不得重置 stuckChecks/阶梯、不得重武装唤醒——
+      // R107 真机正是被此反复清回 stuckChecks=1、
+      // play 唤醒每约 6 秒重复、更强恢复永不触发。
+      final srcHash = (map['srcH'] as String? ?? '').trim();
+      final trueSrcChange = srcHash.isNotEmpty &&
+          _lastSrcHash.isNotEmpty &&
+          srcHash != _lastSrcHash;
+      if (srcHash.isNotEmpty) _lastSrcHash = srcHash;
+      final trueTitleChange = title.isNotEmpty &&
+          _trackTitle.isNotEmpty &&
+          title != _trackTitle;
+      final lastChange = _lastTrackChangeAt;
+      final sameTransition = lastChange != null &&
+          DateTime.now().difference(lastChange) <
+              const Duration(seconds: 4);
+      if ((trueSrcChange || trueTitleChange) &&
+          !sameTransition) {
+        _lastTrackChangeAt = DateTime.now();
         _stuckAttempts = 0;
         _stuckChecks = 0;
         _errorChecks = 0;
+        _stuckChecksAtRecover = 0;
+        _bgEscalateStep = 0;
+        _bgEscalateExhausted = false;
+        _bgEscalateExhaustedLogged = false;
         _stuckGraceUsed = false;
         _bgSampleCt = null;
         _bgSampleAt = null;
-        // R106：标记换歌后首采样（title 变空也算换歌，
-        // 锁屏信息消失症状正是切歌后 metadata 变空）。
         _firstSampleAfterTrackChange = true;
         _emptyMetaChecks = 0;
-        // R107：后台换歌武装即时唤醒（前台网页自己播，
-        // 不介入；用户暂停闩锁下不武装）。
         if (_appInBackground && !_userPaused) {
           _scheduleBgTrackWake(generation);
         }
+      } else if ((srcChanged ||
+              (title.isEmpty && _trackTitle.isNotEmpty)) &&
+          (_stuckChecks > 0 || _bgEscalateStep > 0)) {
+        _log('[stage=music-keepalive] bg-trackchange-ignored '
+            'srcChanged=$srcChanged titleEmpty=${title.isEmpty} '
+            'stuckChecks=$_stuckChecks '
+            'escalateStep=$_bgEscalateStep ct=$ctNow');
       }
       _lastCt = ctNow;
       // R88：playing 跃迁单独记录+自愈判定（ct 只记秒数，
