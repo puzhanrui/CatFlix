@@ -626,9 +626,11 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
 
     /// Dart 交接：url 为探针读到的 audio src（内存传递，
     /// 不落日志），position 为页面当前进度（同曲续播/
-    /// 新曲 0），referer 为音乐页地址（防盗链，同样不
-    /// 落日志）。返回 false 表示参数不可用，Dart 回退
-    /// 网页播放；格式/网络失败经 nativeEvent failed 回传。
+    /// 新曲 0），referer/origin 为音乐页 origin、cookie
+    /// 为页面 document.cookie 非 HttpOnly 部分（防盗链/
+    /// 短时效链接校验，同样不落日志）。返回 false 表示
+    /// 参数不可用，Dart 走失败重探/重试；格式/网络
+    /// 失败经 nativeEvent failed 回传。
     private func nativePlay(_ args: [String: Any]) -> Bool {
         guard let urlString = args["url"] as? String,
               let url = URL(string: urlString),
@@ -641,15 +643,32 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         nativeArtworkUrl = args["artworkUrl"] as? String ?? ""
         nativeStartPosition =
             (args["position"] as? NSNumber)?.doubleValue ?? 0
+        // R110：请求头补全，尽量与页面 audio 请求同
+        // 口径（UA/Referer/Origin/Accept/Cookie），
+        // 短时效/防盗链链接不因原生请求缺头被拒
+        // （-1100）。Range 给初始 bytes=0- 兼容只认
+        // Range 请求的音频 CDN；AVPlayer 后续分段
+        // 请求由系统接管。全部只内存传递、不落日志。
         var headers: [String: String] = [
             "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS "
                 + "15_3 like Mac OS X) AppleWebKit/605.1.15 "
                 + "(KHTML, like Gecko) Version/15.3 "
                 + "Mobile/15E148 Safari/604.1",
+            "Accept": "audio/*,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Range": "bytes=0-",
         ]
         if let referer = args["referer"] as? String,
            !referer.isEmpty {
             headers["Referer"] = referer
+        }
+        if let origin = args["origin"] as? String,
+           !origin.isEmpty {
+            headers["Origin"] = origin
+        }
+        if let cookie = args["cookie"] as? String,
+           !cookie.isEmpty {
+            headers["Cookie"] = cookie
         }
         let asset = AVURLAsset(
             url: url,

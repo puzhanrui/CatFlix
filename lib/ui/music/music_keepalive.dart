@@ -257,19 +257,52 @@ class MusicKeepAlive extends ChangeNotifier
   /// muted 防双声；原生播完通知触发页面下一首，页面
   /// 换 src 后原生自动接新 URL；原生失败（格式/请求
   /// 头/FLAC 等）回退网页播放。URL 只在内存传递，
-  /// 日志只记 host。_nativeFailedHashes 记失败过的
-  /// src 哈希，同一 URL 不反复交接死循环。
+  /// 日志只记 host。
+  ///
+  /// R110：真机切歌时页面 src 几秒内反复变化，R109
+  /// 对每个中间 URL 立即交接，其中间态/短时效 URL
+  /// 原生报 NSURLErrorDomain -1100 后回退网页、后台
+  /// ct 卡 0 老问题复现，且失败 URL 被永久拉黑。改：
+  /// src 稳定 1.5 秒才交接（防抖期间页面元素只
+  /// muted 不 pause，不影响页面解析）；失败先重探
+  /// 页面当前 src，不同则交新 URL，相同等 3 秒带
+  /// 完整请求头重试一次，仍失败才回退网页并只拉黑
+  /// 该 URL 哈希 10 分钟（过期自动解除，页面 src
+  /// 再变化重新走防抖交接）。
   bool _nativeActive = false;
   bool _nativePlaying = false;
   String _nativeSrcHash = '';
+  String _nativeSrcUrl = '';
   double _nativeCt = 0;
   double _nativeDur = 0;
   bool _nativeHandoffInFlight = false;
-  final Set<String> _nativeFailedHashes = <String>{};
+  final Map<String, DateTime> _nativeFailedUntil =
+      <String, DateTime>{};
   DateTime? _nativeHandoffAt;
   DateTime? _lastPageCtSyncAt;
   Timer? _nativeNextRetryTimer;
   bool _nativeEndedAwaitingNext = false;
+  // R110 防抖待交接候选（URL/cookie 只在内存，日志
+  // 只记 host）。
+  String _pendingNativeHash = '';
+  DateTime? _pendingNativeSince;
+  Timer? _pendingNativeTimer;
+  String _pendingMutedHash = '';
+  // R110 最近一轮探针的 src/元数据/cookie，失败重探
+  // 时与失败 URL 对比。
+  String _lastProbeSrcUrl = '';
+  String _lastProbeSrcHash = '';
+  String _lastProbeTitle = '';
+  String _lastProbeArtist = '';
+  String _lastProbeArt = '';
+  double _lastProbeCt = 0;
+  String _lastPageCookie = '';
+  // R110 失败处理/重试状态：同一 URL 只重试一次，
+  // 进度推进超过重试位置 5 秒后才清重试标记。
+  bool _nativeFailureHandling = false;
+  Timer? _nativeRetryTimer;
+  String _nativeRetryHash = '';
+  double _nativeRetryCt = 0;
 
   /// R90：ct 回跳（切歌/切音质重载）时刻与上次 ct，
   /// 自愈计数按新一轮重置、visible-ct 护栏判定用。
@@ -1230,7 +1263,7 @@ class MusicKeepAlive extends ChangeNotifier
       // WebViewWidget 销毁旧平台视图，不与新页同时出声。
       unawaited(replaced.loadRequest(Uri.parse('about:blank')));
       _stopNative('replace');
-      _nativeFailedHashes.clear();
+      _clearNativeFailureState();
     }
     final generation = ++_generation;
     _title = title;
@@ -1420,7 +1453,7 @@ class MusicKeepAlive extends ChangeNotifier
     _stuckChecksAtRecover = 0;
     _lastSrcHash = '';
     _stopNative('stop');
-    _nativeFailedHashes.clear();
+    _clearNativeFailureState();
     _clearMetadata();
     _controller = null;
     _visible = false;
@@ -1621,6 +1654,7 @@ function cfPickAudio(){
       srcH:srcH,
       srcHost:srcHost,
       srcUrl:(function(){var u=a?(a.currentSrc||a.src||''):'';return (u.indexOf('http://')===0||u.indexOf('https://')===0)?u:'';})(),
+      cookie:(function(){try{return document.cookie||'';}catch(e4){return '';}})(),
       muted:a?!!(a.muted||a.volume===0):false,
       rs:a?a.readyState:-1,
       ns:a?a.networkState:-1,
@@ -1628,7 +1662,7 @@ function cfPickAudio(){
       prev:!!cfFindPrev()||!!window.__cfMsPrev
     });
   }catch(e){
-    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,paused:false,dur:0,msNext:false,msPrev:false,srcKind:'',els:0,ct:0,ctf:0,err:0,pr:'',ev:'',srcCh:false,srcH:'',srcHost:'',srcUrl:'',muted:false,rs:-1,ns:-1,next:false,prev:false});
+    return JSON.stringify({t:'',ar:'',art:'',playing:false,ended:false,paused:false,dur:0,msNext:false,msPrev:false,srcKind:'',els:0,ct:0,ctf:0,err:0,pr:'',ev:'',srcCh:false,srcH:'',srcHost:'',srcUrl:'',cookie:'',muted:false,rs:-1,ns:-1,next:false,prev:false});
   }
 })()
 ''';
@@ -1760,6 +1794,7 @@ function cfPickAudio(){
         title: title,
         artist: artist,
         art: art,
+        cookie: (map['cookie'] as String? ?? '').trim(),
       ));
       if (_nativeActive) {
         if (_isPlaying != _nativePlaying) {
@@ -1809,7 +1844,11 @@ function cfPickAudio(){
           // 直到观察到再次播放。visible-ct>10 护栏
           // 保留作第二道（_maybeAutoResume 内）。
           final rs = (map['rs'] as num?)?.toInt() ?? -1;
-          if (_visible &&
+          // R110：原生失败处理期间页面元素是我们
+          // pause+mute 的，其 pause 不是用户意图，
+          // 不上闩、不自愈，等重探/重试/回退决定。
+          if (!_nativeFailureHandling &&
+              _visible &&
               !_appInBackground &&
               rs >= 3 &&
               ct > 3 &&
@@ -1828,7 +1867,7 @@ function cfPickAudio(){
           final inBgEntryWindow = _appInBackground &&
               bgEntry != null &&
               DateTime.now().difference(bgEntry).inSeconds < 5;
-          if (!inBgEntryWindow) {
+          if (!inBgEntryWindow && !_nativeFailureHandling) {
             _maybeAutoResume(generation, ct);
           }
         }
@@ -1957,18 +1996,18 @@ function cfPickAudio(){
     });
   }
 
-  /// R109：原生交接判定。每轮探针调用：
-  /// - 未接管：页面在播 + src 为 http/https + 该 src
-  ///   未失败过 → 交接（同曲带页面进度续播）。
-  /// - 已接管且 src 哈希真变化（页面切歌/用户选歌）→
-  ///   原生接新 URL（页面进度仅 <3 秒才带）。
-  /// - 已接管且同 src 但页面元素自己播起来（交接 3 秒
-  ///   后）：判定用户在页面点了播放/暂停切换 → 暂停
-  ///   原生+上闩+重新 pause 页面，不双声。
-  /// - 已接管同 src 页面进度与原生差 >8 秒：判定用户
-  ///   在页面 seek → 原生跳到页面进度。
-  /// - 其余：每 5 秒把原生进度回写页面 currentTime，
-  ///   页面歌词/进度条尽量跟上（不 play 不 unmute）。
+  /// R109/R110：原生交接判定。每轮探针调用：
+  /// - 候选 src（未接管时页面在播 / 已接管时 src
+  ///   哈希真变化）先防抖：稳定 1.5 秒才交原生，
+  ///   中间态 URL 不交、不拉黑；防抖期间页面元素
+  ///   只 muted 防双声、不 pause，不影响页面解析。
+  /// - 已接管且同 src 但页面元素自己播起来（交接
+  ///   3 秒后）：判定用户在页面点了播放/暂停切换
+  ///   → 暂停原生+上闩+重新 pause 页面，不双声。
+  /// - 已接管同 src 页面进度与原生差 >8 秒：判定
+  ///   用户在页面 seek → 原生跳到页面进度。
+  /// - 其余：每 5 秒把原生进度回写页面
+  ///   currentTime，页面歌词/进度条尽量跟上。
   Future<void> _maybeNativeHandoff({
     required int generation,
     required String srcUrl,
@@ -1978,15 +2017,33 @@ function cfPickAudio(){
     required String title,
     required String artist,
     required String art,
+    required String cookie,
   }) async {
     if (generation != _generation || _controller == null) return;
-    if (_nativeHandoffInFlight) return;
+    if (cookie.isNotEmpty) _lastPageCookie = cookie;
+    if (srcUrl.isNotEmpty && srcHash.isNotEmpty) {
+      _lastProbeSrcUrl = srcUrl;
+      _lastProbeSrcHash = srcHash;
+      _lastProbeTitle = title;
+      _lastProbeArtist = artist;
+      _lastProbeArt = art;
+      _lastProbeCt = pageCt;
+    }
+    if (_nativeHandoffInFlight || _nativeFailureHandling) return;
     if (srcUrl.isEmpty || srcHash.isEmpty) return;
     final host = Uri.tryParse(srcUrl)?.host ?? '';
     if (!_nativeActive) {
-      if (!pagePlaying || _userPaused) return;
-      if (_nativeFailedHashes.contains(srcHash)) return;
-      await _nativeHandoff(
+      if (!pagePlaying || _userPaused) {
+        await _cancelNativeDebounce(restorePage: true);
+        return;
+      }
+      if (_nativeHashBlocked(srcHash)) {
+        // 临时拉黑期内网页播放；防抖时 muted 过的
+        // 元素恢复出声，不被静音卡住。
+        await _cancelNativeDebounce(restorePage: true);
+        return;
+      }
+      await _debounceNativeHandoff(
         generation: generation,
         srcUrl: srcUrl,
         srcHash: srcHash,
@@ -1999,13 +2056,17 @@ function cfPickAudio(){
       return;
     }
     if (srcHash != _nativeSrcHash) {
-      if (_nativeFailedHashes.contains(srcHash)) {
-        await _nativeFallback('new-src-known-failed');
+      if (_nativeHashBlocked(srcHash)) {
+        // 新 src 在 10 分钟临时拉黑期内：回退网页
+        // 播新曲，不延长拉黑、不拉黑旧曲。
+        await _cancelNativeDebounce(restorePage: false);
+        await _nativeFallback('new-src-blocked-temp',
+            blockCurrent: false);
         return;
       }
       _nativeEndedAwaitingNext = false;
       _nativeNextRetryTimer?.cancel();
-      await _nativeHandoff(
+      await _debounceNativeHandoff(
         generation: generation,
         srcUrl: srcUrl,
         srcHash: srcHash,
@@ -2017,11 +2078,16 @@ function cfPickAudio(){
       );
       return;
     }
+    // 页面 src 回到原生当前曲：中间态候选作废。
+    if (_pendingNativeHash.isNotEmpty &&
+        _pendingNativeHash != srcHash) {
+      await _cancelNativeDebounce(restorePage: false);
+    }
     // 单曲循环：原生播完后页面重播同一 src，重新交接。
     if (_nativeEndedAwaitingNext && pagePlaying) {
       _nativeEndedAwaitingNext = false;
       _nativeNextRetryTimer?.cancel();
-      await _nativeHandoff(
+      await _debounceNativeHandoff(
         generation: generation,
         srcUrl: srcUrl,
         srcHash: srcHash,
@@ -2071,7 +2137,13 @@ function cfPickAudio(){
     }
   }
 
-  Future<void> _nativeHandoff({
+  /// R110：handoff 防抖。同一 src 连续稳定满 1.5
+  /// 秒才真正交接；期间 src 再变化则换候选重新
+  /// 计时，中间态 URL 不交、不拉黑。防抖期间页面
+  /// 元素只 muted 防双声、不 pause（mute-only），
+  /// 页面解析/加载不受影响。到期主动探针确认
+  /// src 仍是候选才交接，不交过期 URL。
+  Future<void> _debounceNativeHandoff({
     required int generation,
     required String srcUrl,
     required String srcHash,
@@ -2081,55 +2153,318 @@ function cfPickAudio(){
     required String artist,
     required String art,
   }) async {
+    final since = _pendingNativeSince;
+    if (_pendingNativeHash == srcHash && since != null) {
+      if (DateTime.now().difference(since) >=
+          const Duration(milliseconds: 1500)) {
+        _pendingNativeHash = '';
+        _pendingNativeSince = null;
+        _pendingNativeTimer?.cancel();
+        _pendingNativeTimer = null;
+        _pendingMutedHash = '';
+        await _nativeHandoff(
+          generation: generation,
+          srcUrl: srcUrl,
+          srcHash: srcHash,
+          host: host,
+          position: position,
+          title: title,
+          artist: artist,
+          art: art,
+        );
+      }
+      return;
+    }
+    _pendingNativeHash = srcHash;
+    _pendingNativeSince = DateTime.now();
+    _log('[stage=music-keepalive] native-handoff-debounce '
+        'host=$host bg=$_appInBackground');
+    if (_pendingMutedHash != srcHash) {
+      _pendingMutedHash = srcHash;
+      await _runPageAudioControl('mute-only');
+    }
+    _pendingNativeTimer?.cancel();
+    _pendingNativeTimer =
+        Timer(const Duration(milliseconds: 1550), () {
+      if (generation != _generation || _controller == null) {
+        return;
+      }
+      if (_polling) {
+        // 探针正忙：稍后再探，不错过防抖到期。
+        _pendingNativeTimer =
+            Timer(const Duration(milliseconds: 400), () {
+          if (generation == _generation &&
+              _controller != null) {
+            unawaited(_pollMetadata());
+          }
+        });
+        return;
+      }
+      unawaited(_pollMetadata());
+    });
+  }
+
+  /// R110：取消防抖候选。restorePage=true 时把
+  /// mute-only 过的页面元素恢复出声（不 play，
+  /// 页面自身播放状态不变）。
+  Future<void> _cancelNativeDebounce(
+      {required bool restorePage}) async {
+    final hadPending = _pendingNativeHash.isNotEmpty;
+    _pendingNativeHash = '';
+    _pendingNativeSince = null;
+    _pendingNativeTimer?.cancel();
+    _pendingNativeTimer = null;
+    if (restorePage && _pendingMutedHash.isNotEmpty) {
+      _pendingMutedHash = '';
+      await _runPageAudioControl('restore');
+    } else if (!hadPending) {
+      _pendingMutedHash = '';
+    }
+  }
+
+  /// R110：URL 哈希是否在 10 分钟临时拉黑期内；
+  /// 过期自动解除。
+  bool _nativeHashBlocked(String srcHash) {
+    final until = _nativeFailedUntil[srcHash];
+    if (until == null) return false;
+    if (DateTime.now().isAfter(until)) {
+      _nativeFailedUntil.remove(srcHash);
+      return false;
+    }
+    return true;
+  }
+
+  void _blockNativeHash(String srcHash) {
+    if (srcHash.isEmpty) return;
+    _nativeFailedUntil[srcHash] =
+        DateTime.now().add(const Duration(minutes: 10));
+  }
+
+  /// R110：换站/关会话时清失败与防抖/重试状态。
+  void _clearNativeFailureState() {
+    _nativeFailedUntil.clear();
+    _pendingNativeHash = '';
+    _pendingNativeSince = null;
+    _pendingNativeTimer?.cancel();
+    _pendingNativeTimer = null;
+    _pendingMutedHash = '';
+    _nativeRetryTimer?.cancel();
+    _nativeRetryTimer = null;
+    _nativeRetryHash = '';
+    _nativeFailureHandling = false;
+    _lastProbeSrcUrl = '';
+    _lastProbeSrcHash = '';
+    _lastPageCookie = '';
+  }
+
+  Future<void> _nativeHandoff({
+    required int generation,
+    required String srcUrl,
+    required String srcHash,
+    required String host,
+    required double position,
+    required String title,
+    required String artist,
+    required String art,
+    bool isRetry = false,
+  }) async {
     _nativeHandoffInFlight = true;
+    // 失败重探/重试需要失败 URL 本体（只内存）。
+    _nativeSrcUrl = srcUrl;
+    _nativeSrcHash = srcHash;
     try {
       await _runPageAudioControl('pause-mute');
+      // R110：Referer/Origin 用音乐页 origin，cookie
+      // 为探针读到的 document.cookie 非 HttpOnly
+      // 部分；全部只内存传递、不落日志。
+      final pageUri = Uri.tryParse(_url);
+      final origin = (pageUri != null &&
+              (pageUri.scheme == 'http' ||
+                  pageUri.scheme == 'https'))
+          ? pageUri.origin
+          : '';
       final ok = await _nativeChannel.invokeMethod('nativePlay', {
         'url': srcUrl,
         'title': title.isNotEmpty ? title : _title,
         'artist': artist,
         'artworkUrl': art,
         'position': position,
-        'referer': _url,
+        'referer': origin.isNotEmpty ? '$origin/' : _url,
+        'origin': origin,
+        'cookie': _lastPageCookie,
       });
       if (generation != _generation) return;
       if (ok == true) {
         _nativeActive = true;
         _nativePlaying = true;
         _isPlaying = true;
-        _nativeSrcHash = srcHash;
         _nativeCt = position;
         _nativeHandoffAt = DateTime.now();
         _lastPageCtSyncAt = DateTime.now();
+        if (isRetry) {
+          _nativeRetryHash = srcHash;
+          _nativeRetryCt = position;
+        } else if (_nativeRetryHash != srcHash) {
+          _nativeRetryHash = '';
+        }
         _log('[stage=music-keepalive] native-handoff '
             'host=$host pos=${position.round()} '
-            'bg=$_appInBackground');
+            'retry=$isRetry bg=$_appInBackground');
         notifyListeners();
       } else {
-        _log('[stage=music-keepalive] native-fallback '
-            'reason=handoff-rejected host=$host');
-        _nativeFailedHashes.add(srcHash);
-        _nativeActive = false;
-        await _runPageAudioControl('restore-play');
+        await _handleNativeFailure(
+          generation: generation,
+          reason: 'handoff-rejected',
+          failedHash: srcHash,
+          failedUrl: srcUrl,
+          position: position,
+          title: title,
+          artist: artist,
+          art: art,
+          alreadyRetried: isRetry,
+        );
       }
     } catch (e) {
-      _log('[stage=music-keepalive] native-fallback '
-          'reason=channel-error host=$host');
-      _nativeFailedHashes.add(srcHash);
-      _nativeActive = false;
-      await _runPageAudioControl('restore-play');
+      await _handleNativeFailure(
+        generation: generation,
+        reason: 'channel-error',
+        failedHash: srcHash,
+        failedUrl: srcUrl,
+        position: position,
+        title: title,
+        artist: artist,
+        art: art,
+        alreadyRetried: isRetry,
+      );
     } finally {
       _nativeHandoffInFlight = false;
     }
   }
 
-  /// R109：原生失败回退网页播放：停原生、恢复页面
-  /// 元素 muted/volume 并 play（用户暂停闩锁下只恢复
-  /// 不 play）。页面进度已被回写同步，续播位置接近。
-  Future<void> _nativeFallback(String reason) async {
-    if (_nativeSrcHash.isNotEmpty) {
-      _nativeFailedHashes.add(_nativeSrcHash);
+  /// R110：原生失败不直接永久拉黑。先重探页面当前
+  /// src：与失败 URL 不同（中间态已过去）→ 对新
+  /// URL 重新走防抖交接；相同 → 等 3 秒带完整
+  /// 请求头重试原生一次；重试仍失败 → 回退网页
+  /// 并只拉黑该 URL 哈希 10 分钟。等待期间页面
+  /// 元素保持 mute 不出双声；用户暂停则取消重试、
+  /// 恢复页面且不拉黑。
+  Future<void> _handleNativeFailure({
+    required int generation,
+    required String reason,
+    required String failedHash,
+    required String failedUrl,
+    required double position,
+    required String title,
+    required String artist,
+    required String art,
+    required bool alreadyRetried,
+  }) async {
+    if (_nativeFailureHandling) return;
+    _nativeFailureHandling = true;
+    _nativeActive = false;
+    _nativePlaying = false;
+    final host = Uri.tryParse(failedUrl)?.host ?? '';
+    _log('[stage=music-keepalive] native-failed '
+        'reason=$reason host=$host '
+        'retried=$alreadyRetried ct=${position.round()}');
+    try {
+      await _nativeChannel.invokeMethod('nativeStop');
+    } catch (_) {}
+    if (generation != _generation || _controller == null) {
+      _nativeFailureHandling = false;
+      return;
     }
+    if (_userPaused) {
+      _nativeFailureHandling = false;
+      await _runPageAudioControl('restore');
+      return;
+    }
+    // 重探页面当前 src（探针结果落 _lastProbe*）。
+    await _pollMetadata();
+    if (generation != _generation || _controller == null) {
+      _nativeFailureHandling = false;
+      return;
+    }
+    if (_lastProbeSrcHash.isNotEmpty &&
+        _lastProbeSrcHash != failedHash &&
+        _lastProbeSrcUrl.isNotEmpty) {
+      _nativeFailureHandling = false;
+      _log('[stage=music-keepalive] native-failed-resrc '
+          'action=debounce-new-src');
+      await _maybeNativeHandoff(
+        generation: generation,
+        srcUrl: _lastProbeSrcUrl,
+        srcHash: _lastProbeSrcHash,
+        pagePlaying: !_userPaused,
+        pageCt: _lastProbeCt,
+        title: _lastProbeTitle,
+        artist: _lastProbeArtist,
+        art: _lastProbeArt,
+        cookie: _lastPageCookie,
+      );
+      return;
+    }
+    if (!alreadyRetried && failedUrl.isNotEmpty) {
+      _log('[stage=music-keepalive] native-failed-retry '
+          'in=3s host=$host');
+      _nativeRetryTimer?.cancel();
+      _nativeRetryTimer =
+          Timer(const Duration(seconds: 3), () {
+        _nativeFailureHandling = false;
+        if (generation != _generation ||
+            _controller == null) {
+          return;
+        }
+        if (_userPaused) {
+          unawaited(_runPageAudioControl('restore'));
+          return;
+        }
+        // 等待期间页面已换 src：交新 URL 不重试旧的。
+        if (_lastProbeSrcHash.isNotEmpty &&
+            _lastProbeSrcHash != failedHash &&
+            _lastProbeSrcUrl.isNotEmpty) {
+          unawaited(_maybeNativeHandoff(
+            generation: generation,
+            srcUrl: _lastProbeSrcUrl,
+            srcHash: _lastProbeSrcHash,
+            pagePlaying: true,
+            pageCt: _lastProbeCt,
+            title: _lastProbeTitle,
+            artist: _lastProbeArtist,
+            art: _lastProbeArt,
+            cookie: _lastPageCookie,
+          ));
+          return;
+        }
+        unawaited(_nativeHandoff(
+          generation: generation,
+          srcUrl: failedUrl,
+          srcHash: failedHash,
+          host: host,
+          position: position,
+          title: title,
+          artist: artist,
+          art: art,
+          isRetry: true,
+        ));
+      });
+      return;
+    }
+    // 重试仍失败：临时拉黑 10 分钟 + 回退网页。
+    _blockNativeHash(failedHash);
+    _nativeFailureHandling = false;
+    await _nativeFallback(reason, blockCurrent: false);
+  }
+
+  /// R109/R110：原生失败回退网页播放：停原生、恢复
+  /// 页面元素 muted/volume 并 play（用户暂停闩锁下
+  /// 只恢复不 play）。blockCurrent=true 时把当前
+  /// src 哈希临时拉黑 10 分钟；回退后页面 src 再
+  /// 变化会重新走防抖交接，不被旧拉黑挡住（拉黑
+  /// 按 URL 哈希+过期判定）。
+  Future<void> _nativeFallback(String reason,
+      {bool blockCurrent = true}) async {
+    if (blockCurrent) _blockNativeHash(_nativeSrcHash);
     _log('[stage=music-keepalive] native-fallback '
         'reason=$reason ct=${_nativeCt.round()} '
         'userPaused=$_userPaused');
@@ -2160,7 +2495,16 @@ function cfPickAudio(){
   var a=cfPickAudio();
   if(!a){return;}
   var act='$action';
-  if(act==='pause-mute'){
+  if(act==='mute-only'){
+    // R110 防抖期：只 muted 防双声、不 pause，
+    // 页面解析/加载不受影响；标记让探针仍选中它。
+    if(!a.__cfNative){
+      a.__cfPrevMuted=a.muted;
+      a.__cfPrevVolume=a.volume;
+    }
+    a.__cfNative=true;
+    a.muted=true;
+  }else if(act==='pause-mute'){
     if(!a.__cfNative){
       a.__cfPrevMuted=a.muted;
       a.__cfPrevVolume=a.volume;
@@ -2208,6 +2552,13 @@ function cfPickAudio(){
     switch (type) {
       case 'progress':
         _nativeCt = ct;
+        // R110：重试后进度真推进，清重试标记；
+        // 之后再失败可重新走一轮重探/重试。
+        if (_nativeRetryHash.isNotEmpty &&
+            _nativeRetryHash == _nativeSrcHash &&
+            ct > _nativeRetryCt + 5) {
+          _nativeRetryHash = '';
+        }
         if (dur > 0) _nativeDur = dur;
         _lastCtF = ct;
         _lastCt = ct.round();
@@ -2247,7 +2598,24 @@ function cfPickAudio(){
         }
         break;
       case 'failed':
-        unawaited(_nativeFallback(reason));
+        // R110：失败走重探/重试/临时拉黑，不直接
+        // 永久拉黑回退（-1100 多为中间态 URL）。
+        if (_nativeSrcHash.isEmpty ||
+            _nativeFailureHandling) {
+          break;
+        }
+        unawaited(_handleNativeFailure(
+          generation: _generation,
+          reason: reason,
+          failedHash: _nativeSrcHash,
+          failedUrl: _nativeSrcUrl,
+          position: _nativeCt,
+          title: _trackTitle,
+          artist: _trackArtist,
+          art: _artworkUrl,
+          alreadyRetried:
+              _nativeRetryHash == _nativeSrcHash,
+        ));
         break;
     }
   }
@@ -2310,11 +2678,23 @@ function cfPickAudio(){
 
   /// R109：停原生播放并清状态（关闭/换站/刷新时）。
   void _stopNative(String reason) {
+    // R110：防抖/失败重试待办也要一并取消，哪怕
+    // 原生尚未接管。
+    _pendingNativeHash = '';
+    _pendingNativeSince = null;
+    _pendingNativeTimer?.cancel();
+    _pendingNativeTimer = null;
+    _pendingMutedHash = '';
+    _nativeRetryTimer?.cancel();
+    _nativeRetryTimer = null;
+    _nativeFailureHandling = false;
     if (!_nativeActive && _nativeSrcHash.isEmpty) return;
     _log('[stage=music-keepalive] native-stop reason=$reason');
     _nativeActive = false;
     _nativePlaying = false;
     _nativeSrcHash = '';
+    _nativeSrcUrl = '';
+    _nativeRetryHash = '';
     _nativeEndedAwaitingNext = false;
     _nativeNextRetryTimer?.cancel();
     unawaited(() async {
