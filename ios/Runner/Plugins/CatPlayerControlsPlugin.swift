@@ -88,6 +88,10 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
     // 控制中心/锁屏第一次下拉就有播放界面）、发布
     // 日志去重键（tick 每秒发布只在状态变化时记）。
     private var nativePageTitle = ""
+    // R112：原生独占会话标记。mixWithOthers 表示不做主
+    // 音频，系统不把本 App 当 Now Playing 应用显示
+    // （R111 真机：信息发了锁屏/控制中心无界面）。
+    private var nativeSessionExclusive = false
     private var nativeIntendedPlaying = false
     private var lastNowPlayingPublishKey = ""
     private var nativeStartPosition: Double = 0
@@ -170,6 +174,9 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
                 if let pt = args["pageTitle"] as? String,
                    !pt.isEmpty {
                     self.nativePageTitle = pt
+                }
+                if self.nativeActive {
+                    self.activateSessionForNative()
                 }
                 self.updateNativeNowPlaying(
                     reason: args["reason"] as? String ?? "publish")
@@ -276,6 +283,13 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         // 进后台瞬间，真机表现为切后台就暂停）。
         // 视频后台播放的 setBackgroundPlayback 不改，
         // 避免其它 App 声音与视频重叠。
+        // R112：原生接管期间不重启静音保活、不把独占
+        // 会话降回 mixWithOthers；原生本身保活，两个
+        // 播放器竞争会让系统不认 Now Playing 应用。
+        if nativeActive {
+            silentPlayer?.stop()
+            return true
+        }
         if !sessionActivated {
             let session = AVAudioSession.sharedInstance()
             do {
@@ -651,7 +665,15 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
             // R88：中断后会话已被系统停用，清激活标记让
             // start 重新 setCategory/setActive 一次。
             self.sessionActivated = false
-            _ = self.startMusicKeepAlive()
+            self.nativeSessionExclusive = false
+            if self.nativeActive {
+                self.activateSessionForNative()
+                if self.nativeIntendedPlaying {
+                    self.nativePlayer?.play()
+                }
+            } else {
+                _ = self.startMusicKeepAlive()
+            }
         }
     }
 
@@ -663,19 +685,50 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
 
     // MARK: - R109 原生 AVPlayer 接管
 
+    /// R112：原生播放用独占会话 .playback/default
+    /// 不带 mixWithOthers，系统才把本 App 当 Now
+    /// Playing 应用在锁屏/控制中心显示；同时停静音
+    /// 保活避免竞争。远程命令/beginReceiving 在首次
+    /// publish 前完成（setupRemoteCommands）。
     private func activateSessionForNative() {
         setupRemoteCommands()
-        if !sessionActivated {
-            let session = AVAudioSession.sharedInstance()
+        silentStopWork?.cancel()
+        silentStopWork = nil
+        silentPlayer?.stop()
+        let session = AVAudioSession.sharedInstance()
+        if !nativeSessionExclusive ||
+            session.categoryOptions.contains(.mixWithOthers) ||
+            session.category != .playback {
             do {
                 try session.setCategory(.playback, mode: .default,
-                                        options: [.mixWithOthers])
+                                        options: [])
                 try session.setActive(true)
                 sessionActivated = true
+                nativeSessionExclusive = true
             } catch {
                 // 激活失败仍尝试播放，失败由 item 状态回传。
             }
+        } else {
+            try? session.setActive(true)
         }
+    }
+
+    /// R112：原生停止/回退网页后恢复 mixWithOthers
+    /// 策略并按需重启静音保活（网页音频共存口径）。
+    private func restoreWebAudioSession() {
+        guard nativeSessionExclusive else { return }
+        nativeSessionExclusive = false
+        guard silentWanted else { return }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default,
+                                    options: [.mixWithOthers])
+            try session.setActive(true)
+            sessionActivated = true
+        } catch {
+            sessionActivated = false
+        }
+        _ = startMusicKeepAlive()
     }
 
     /// Dart 交接：url 为探针读到的 audio src（内存传递，
@@ -917,7 +970,12 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
                 .isEmpty
         let hasArtwork =
             info[MPMediaItemPropertyArtwork] != nil
-        let key = "\(hasTitle)|\(hasArtwork)|\(rate)"
+        let session = AVAudioSession.sharedInstance()
+        let mix = session.categoryOptions.contains(.mixWithOthers)
+        let infoNonEmpty =
+            !(MPNowPlayingInfoCenter.default()
+                .nowPlayingInfo?.isEmpty ?? true)
+        let key = "\(hasTitle)|\(hasArtwork)|\(rate)|\(mix)|\(infoNonEmpty)"
         if reason == "tick", key == lastNowPlayingPublishKey {
             return
         }
@@ -928,6 +986,9 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
             "hasTitle": hasTitle,
             "hasArtwork": hasArtwork,
             "rate": rate,
+            "sessionCategory": session.category.rawValue,
+            "mixWithOthers": mix,
+            "infoNonEmpty": infoNonEmpty,
             "ct": 0,
             "dur": 0,
             "playing": rate > 0,
@@ -972,6 +1033,8 @@ final class CatPlayerControlsPlugin: NSObject, FlutterPlugin {
         nativeArtworkUrl = ""
         nativePageTitle = ""
         nativeIntendedPlaying = false
+        // R112：回退网页/停止后恢复原会话策略+静音。
+        restoreWebAudioSession()
     }
 
     private func keyWindow() -> UIWindow? {

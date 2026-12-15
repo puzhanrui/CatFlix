@@ -2730,7 +2730,10 @@ function cfPickAudio(){
             'reason=$reason '
             'hasTitle=${args['hasTitle'] == true} '
             'hasArtwork=${args['hasArtwork'] == true} '
-            'rate=${(args['rate'] as num?)?.toDouble() ?? 0}');
+            'rate=${(args['rate'] as num?)?.toDouble() ?? 0} '
+            'session=${args['sessionCategory']} '
+            'mix=${args['mixWithOthers'] == true} '
+            'infoNonEmpty=${args['infoNonEmpty'] == true}');
         break;
       case 'progress':
         _nativeCt = ct;
