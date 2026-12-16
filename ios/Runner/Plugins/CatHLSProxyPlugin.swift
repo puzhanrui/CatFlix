@@ -554,7 +554,13 @@ final class CatHLSProxyServer {
 
         var req = URLRequest(url: target.real)
         req.httpMethod = method
-        req.timeoutInterval = 20   // 空闲超时，与 session 配置一致
+        // R123：上游是本机引擎流（127.0.0.1/localhost，源引擎
+        // 现拉现转）时首字节可达 15s+，空闲超时放宽到 60s，
+        // 字节在流动不掐断；远程上游保持 20s 死连接快断。
+        let upstreamHost = (target.real.host ?? "").lowercased()
+        req.timeoutInterval =
+            (upstreamHost == "127.0.0.1" || upstreamHost == "localhost")
+            ? 60 : 20
         // 客户端请求头先行，蜘蛛 headers 覆盖同名（Cookie/
         // Referer/UA 以蜘蛛为准）；Range/If-Range 是播放器
         // 的 seek 语义，最后原样转发、不截断、不被蜘蛛覆盖。

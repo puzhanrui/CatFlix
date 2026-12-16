@@ -111,6 +111,17 @@ class AppConfig {
   static const Duration playFirstFrameActivityExtension =
       Duration(seconds: 8);
 
+  /// R123：本机引擎流（播放地址 host 为 127.0.0.1/localhost，
+  /// 源引擎在本机转流）首帧预算。真机日志：代理 206 但首字节
+  /// 15.5s、261KB 后 AVPlayer 被 12s 首帧超时杀掉——本机流
+  /// 上游是源引擎现拉现转，首字节慢是常态，字节在流动就不该
+  /// 杀。基础 45s + 活动延长 30s，只对 loopback 流生效，
+  /// 普通远程流预算不变。
+  static const Duration loopbackPlayFirstFrameTimeout =
+      Duration(seconds: 45);
+  static const Duration loopbackPlayFirstFrameActivityExtension =
+      Duration(seconds: 30);
+
   /// R44：停内核/释放控制器的等待上限。stop/dispose 挂起绝不阻塞
   /// 恢复梯子与切集：超时记 stage 日志后继续，迟到结果按 generation
   /// 丢弃。

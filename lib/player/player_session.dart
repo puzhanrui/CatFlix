@@ -234,6 +234,10 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
   _Transport _preparedTransport = _Transport.proxy;
   bool _opening = false;
 
+  /// R123：本机引擎流预热去重键（同一 URL 本会话只预热一次，
+  /// 恢复梯子重试不重复预热浪费首字节等待）。
+  String _prewarmedLoopbackUrl = '';
+
   /// 打开进行中又收到刷新/换集时排队的下一次打开参数（只留最新
   /// 一次）。没有它，加载期点下一集会被 _opening 守卫吞掉，
   /// 会话停在新集标题+旧集画面。
@@ -1047,6 +1051,69 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  /// R123：是否本机引擎流（host 为 loopback 的 http(s) 点播
+  /// 地址）。源引擎在本机现拉现转，首字节慢（真机 15.5s）、
+  /// MPV 直连易 Failed to open；按此特征走慢流策略（预热+
+  /// 放宽首帧预算+梯子跳过直连步），不按站名写死，全类受益。
+  bool _isLoopbackStream(PlayResult line) {
+    if (isLive) return false;
+    final uri = Uri.tryParse(line.url);
+    if (uri == null) return false;
+    if (uri.scheme != 'http' && uri.scheme != 'https') return false;
+    const loopback = <String>{'127.0.0.1', 'localhost', '::1'};
+    return loopback.contains(uri.host.toLowerCase());
+  }
+
+  /// R123：本机引擎流预热——进内核前先 Range 拉首段（256KB
+  /// 封顶），把源引擎上游首拉/转流的等待吸收在预热里，内核
+  /// 随后打开命中引擎缓存/已建立的上游连接，首字节明显变快。
+  /// 预热失败不阻塞打开（慢流预算兜底）；只记状态/首字节
+  /// 耗时/字节数，不记带参 URL。
+  Future<void> _prewarmLoopbackStream(PlayResult line) async {
+    if (_prewarmedLoopbackUrl == line.url) return;
+    _prewarmedLoopbackUrl = line.url;
+    final started = DateTime.now();
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10);
+    var status = -1;
+    var bytes = 0;
+    var ttfbMs = -1;
+    try {
+      final req = await client
+          .getUrl(Uri.parse(line.url))
+          .timeout(const Duration(seconds: 35));
+      _effectiveHeaders(line).forEach((k, v) {
+        if (k.toLowerCase() != 'range') req.headers.set(k, v);
+      });
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-262143');
+      final resp = await req.close().timeout(const Duration(seconds: 35));
+      status = resp.statusCode;
+      ttfbMs = DateTime.now().difference(started).inMilliseconds;
+      await for (final chunk
+          in resp.timeout(const Duration(seconds: 20))) {
+        bytes += chunk.length;
+        if (bytes >= 262144) break;
+      }
+    } catch (e) {
+      AppLogger.instance.warn(
+          '[stage=loopback-stream-prewarm] status=$status '
+          'ttfbMs=$ttfbMs bytes=$bytes '
+          'elapsed=${DateTime.now().difference(started).inMilliseconds}ms '
+          'error=${e.runtimeType}，继续打开走慢流预算',
+          screen: '播放',
+          operation: 'playback');
+      client.close(force: true);
+      return;
+    }
+    client.close(force: true);
+    AppLogger.instance.info(
+        '[stage=loopback-stream-prewarm] status=$status '
+        'ttfbMs=$ttfbMs bytes=$bytes '
+        'elapsed=${DateTime.now().difference(started).inMilliseconds}ms',
+        screen: '播放',
+        operation: 'playback');
+  }
+
   /// R44：一次打开尝试（手动打开与恢复梯子共用）：有界停双内核 →
   /// 按 transport 准备（proxy/direct/file）→ 内核打开并布防看门狗。
   /// 尝试的 (kernel,transport,urlGeneration) 记入已试集合，梯子
@@ -1124,6 +1191,13 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
       _invalidateRecovery('play-url-rejected');
       _finalizeFailure(target, reason);
       throw const _StaleOpen();
+    }
+    // R123：本机引擎流先预热首字节再进内核（见
+    // _prewarmLoopbackStream）；预热耗时不计入首帧预算
+    // （kernel-open 时刻在 _openWithKernel 内重新起算）。
+    if (_isLoopbackStream(line)) {
+      await _prewarmLoopbackStream(line);
+      if (stale() || seq != _attemptSeq) throw const _StaleOpen();
     }
     // P03 安全链：proxy 把 m3u8/分片/KEY 改写为本地 http；
     // direct（forceDirect）跳过代理改写、直连真实地址（梯子第
@@ -1218,13 +1292,22 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
     if (prepared == null) throw '[stage=prepare] 播放地址尚未准备好';
     final openStartedAt = DateTime.now();
     _kernelOpenStartedAt = openStartedAt;
+    // R123：本机引擎慢流首帧预算放宽（45+30s），普通流不变。
+    final slowStream = _line != null && _isLoopbackStream(_line!);
+    final firstFrameBase = slowStream
+        ? AppConfig.loopbackPlayFirstFrameTimeout
+        : AppConfig.playFirstFrameTimeout;
+    final firstFrameExtension = slowStream
+        ? AppConfig.loopbackPlayFirstFrameActivityExtension
+        : AppConfig.playFirstFrameActivityExtension;
     _armedAttemptSeq = seq;
     AppLogger.instance.info(
         '[stage=kernel-open] kernel=${targetKernel.label} '
         'startAt=${startAt.inSeconds}s transport=${_preparedTransport.label} '
         'proxied=${prepared.proxied} attemptSeq=$seq '
-        'plannedBase=${AppConfig.playFirstFrameTimeout.inSeconds}s '
-        'plannedExtended=${(AppConfig.playFirstFrameTimeout + AppConfig.playFirstFrameActivityExtension).inSeconds}s',
+        'slowStream=$slowStream '
+        'plannedBase=${firstFrameBase.inSeconds}s '
+        'plannedExtended=${(firstFrameBase + firstFrameExtension).inSeconds}s',
         screen: '播放',
         operation: 'playback');
     notifyListeners();
@@ -1245,6 +1328,8 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
       safety.watch(
         startAt: startAt,
         startedAt: openStartedAt,
+        baseBudget: firstFrameBase,
+        activityExtension: firstFrameExtension,
         onFirstFrame: () {
           if (seq == _attemptSeq) {
             _markFirstFrame(PlayKernel.mpv, mpv.lastPosition);
@@ -1263,16 +1348,15 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
               failedKernel: PlayKernel.mpv));
         },
       );
-      final remaining = openStartedAt
-          .add(AppConfig.playFirstFrameTimeout)
-          .difference(DateTime.now());
+      final remaining =
+          openStartedAt.add(firstFrameBase).difference(DateTime.now());
       await mpv
           .open(prepared, startAt: startAt)
           .timeout(remaining.isNegative ? Duration.zero : remaining,
               onTimeout: () {
         throw TimeoutException(
             '[stage=mpv-open-timeout] '
-            'planned=${AppConfig.playFirstFrameTimeout.inSeconds}s '
+            'planned=${firstFrameBase.inSeconds}s '
             'elapsed=${DateTime.now().difference(openStartedAt).inMilliseconds}ms '
             '未完成 open');
       });
@@ -1301,7 +1385,10 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
     } else {
       // AVPlayer 看门狗在控制器内部 open 入口布防（先于释放旧
       // controller），预算基准同样传 kernel-open 时刻。
-      await av.open(prepared, startAt: startAt, openStartedAt: openStartedAt);
+      await av.open(prepared,
+          startAt: startAt,
+          openStartedAt: openStartedAt,
+          slowStream: slowStream);
       // R56：同 MPV 分支，被取代的迟到 initialize 静默返回。
       if (seq != _attemptSeq) return;
       if (stale()) {
@@ -2412,7 +2499,11 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
           reResolve: true,
           label: '${current.label}/proxy/re-resolve',
         ),
-      if (current == PlayKernel.mpv || autoSwitch)
+      // R123：本机引擎流跳过 MPV 直连步——直连与代理打的是
+      // 同一个本机地址，直连缺代理的 Range 转发/头注入易
+      // Failed to open，白浪费一轮首字节等待；代理步已覆盖。
+      if ((current == PlayKernel.mpv || autoSwitch) &&
+          !(_line != null && _isLoopbackStream(_line!)))
         (
           kernel: PlayKernel.mpv,
           transport: _Transport.direct,

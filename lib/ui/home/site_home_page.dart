@@ -30,10 +30,21 @@ import '../search/search_page.dart';
 /// + 站内搜索入口，不留空白页。站内搜索保留在右上搜索图标，
 /// 进既有作用域搜索页（左栏预选该站），行为不变。
 class SiteHomePage extends StatefulWidget {
-  const SiteHomePage({super.key, required this.store, required this.site});
+  const SiteHomePage({
+    super.key,
+    required this.store,
+    required this.site,
+    this.returnToPlatformSheet = false,
+  });
 
   final Store store;
   final Site site;
+
+  /// R123：从平台表（点 TMDB 胶囊下拉选站点）进来时为 true：
+  /// 左上返回/右滑返回回到平台表选站点状态（pop 带结果，
+  /// 首页收到后重开平台表），不落回媒体页首页。其他入口
+  /// 进来保持普通返回，不造假状态。
+  final bool returnToPlatformSheet;
 
   @override
   State<SiteHomePage> createState() => _SiteHomePageState();
@@ -275,9 +286,23 @@ class _SiteHomePageState extends State<SiteHomePage> {
     ));
   }
 
+  /// R123：统一返回动作——左上按钮与右滑手势（PopScope
+  /// 拦截系统返回）都走这里，保证两条路径行为一致。
+  void _handleBack() {
+    Navigator.of(context)
+        .pop(widget.returnToPlatformSheet ? true : null);
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
+    // R123：returnToPlatformSheet 时 PopScope 拦截右滑/系统
+    // 返回，改走 _handleBack 带结果 pop；普通入口不拦截。
+    return PopScope<bool>(
+      canPop: !widget.returnToPlatformSheet,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop) _handleBack();
+      },
+      child: Scaffold(
       body: SafeArea(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -287,6 +312,7 @@ class _SiteHomePageState extends State<SiteHomePage> {
             Expanded(child: _body(context)),
           ],
         ),
+      ),
       ),
     );
   }
@@ -302,7 +328,7 @@ class _SiteHomePageState extends State<SiteHomePage> {
             icon: Icon(Icons.arrow_back_ios_new,
                 size: 20, color: context.text1),
             tooltip: '返回',
-            onPressed: () => Navigator.of(context).maybePop(),
+            onPressed: _handleBack,
           ),
           Expanded(
             child: Text(

@@ -69,7 +69,7 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R122';
+const String kDiagVersion = 'v64-R123';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -912,12 +912,23 @@ class _HomePageState extends State<HomePage> {
                 screen: '首页',
                 operation: 'home-platform-sheet',
               );
-              Navigator.of(context).push(MaterialPageRoute<void>(
+              // R123：站点首页返回（左上/右滑）回到平台表选
+              // 站点状态，不落媒体页首页——push 带结果，返回
+              // true 时重开平台表（站点清单/选中态由 Store
+              // 现值重建，不造假滚动位置）。
+              unawaited(Navigator.of(context)
+                  .push<bool>(MaterialPageRoute<bool>(
                 builder: (_) => SiteHomePage(
                   store: widget.store,
                   site: site,
+                  returnToPlatformSheet: true,
                 ),
-              ));
+              ))
+                  .then((backToSheet) {
+                if (backToSheet == true && context.mounted) {
+                  _showPlatformSheet(context);
+                }
+              }));
             },
           ),
         ),

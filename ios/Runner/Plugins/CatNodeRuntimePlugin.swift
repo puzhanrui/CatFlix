@@ -197,11 +197,20 @@ final class CatNodeRuntimePlugin: NSObject, FlutterPlugin {
         let dir = (tmpDir as NSString).appendingPathComponent("sources/\(id)")
         do {
             try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            // R123 换源提速：同源重复部署且字节未变时跳过写盘
+            // （大源 index.js 数 MB，atomic 写+落盘是 deploy
+            // 阶段主要成本）；字节不同才写，红线不改内容不变。
             let index = (dir as NSString).appendingPathComponent("index.js")
-            try bytes.data.write(to: URL(fileURLWithPath: index), options: .atomic)
+            let existing = try? Data(contentsOf: URL(fileURLWithPath: index))
+            if existing != bytes.data {
+                try bytes.data.write(to: URL(fileURLWithPath: index), options: .atomic)
+            }
             if let cfg = args["configBytes"] as? FlutterStandardTypedData {
                 let config = (dir as NSString).appendingPathComponent("index.config.js")
-                try cfg.data.write(to: URL(fileURLWithPath: config), options: .atomic)
+                let existingCfg = try? Data(contentsOf: URL(fileURLWithPath: config))
+                if existingCfg != cfg.data {
+                    try cfg.data.write(to: URL(fileURLWithPath: config), options: .atomic)
+                }
             }
             return dir
         } catch {

@@ -97,12 +97,21 @@ class AvPlayerController {
   /// startAt > 0 时从断点续播。[openStartedAt] 是 kernel-open 时刻，
   /// 看门狗/initialize 预算以它为基准。
   Future<void> open(PreparedPlay prepared,
-      {Duration startAt = Duration.zero, DateTime? openStartedAt}) async {
+      {Duration startAt = Duration.zero,
+      DateTime? openStartedAt,
+      bool slowStream = false}) async {
     final generation = ++_openGeneration;
     final startedAt = openStartedAt ?? DateTime.now();
     _openStartedAt = startedAt;
-    final base = AppConfig.playFirstFrameTimeout;
-    final extendedTotal = base + AppConfig.playFirstFrameActivityExtension;
+    // R123：本机引擎慢流首字节可达 15s+，12s 预算会把正在
+    // 流动的 206 流杀掉；slowStream 用放宽预算（45+30s）。
+    final base = slowStream
+        ? AppConfig.loopbackPlayFirstFrameTimeout
+        : AppConfig.playFirstFrameTimeout;
+    final extendedTotal = base +
+        (slowStream
+            ? AppConfig.loopbackPlayFirstFrameActivityExtension
+            : AppConfig.playFirstFrameActivityExtension);
     // R44：入口先日志、先布防，旧 controller 释放排在后面且有上限。
     AppLogger.instance.info(
         '[stage=avplayer-open-start] startAt=${startAt.inSeconds}s '

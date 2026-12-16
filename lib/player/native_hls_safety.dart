@@ -42,6 +42,8 @@ class NativeHlsSafety {
     required VoidCallback onFirstFrame,
     Duration startAt = Duration.zero,
     DateTime? startedAt,
+    Duration? baseBudget,
+    Duration? activityExtension,
   }) {
     _watchdog?.cancel();
     _errorSub?.cancel();
@@ -51,8 +53,10 @@ class NativeHlsSafety {
     _extended = false;
     var gotFrame = false;
     final openStartedAt = startedAt ?? DateTime.now();
-    final base = AppConfig.playFirstFrameTimeout;
-    final extendedTotal = base + AppConfig.playFirstFrameActivityExtension;
+    // R123：本机引擎慢流由调用方传入放宽预算，缺省普通预算。
+    final base = baseBudget ?? AppConfig.playFirstFrameTimeout;
+    final extendedTotal =
+        base + (activityExtension ?? AppConfig.playFirstFrameActivityExtension);
 
     AppLogger.instance.info(
         '[stage=mpv-watchdog-plan] base=${base.inSeconds}s '

@@ -597,6 +597,24 @@ function load(id, dir) {
     const ports = [];
     let collectTimer = null;
     let settled = false;
+    let probing = false;
+    // R123 换源提速：端口一上报就立即探测 /config，合法业务口
+    // 直接 settle，不再干等 300ms 收集窗口（旧版每次 /load
+    // 固定多等窗口）。探测不合法（管理口先到）则落回收集
+    // 窗口+逐口探测的原逻辑，多端口源正确性不变；/config
+    // 探测结果源内有缓存，Dart 验活再拉不重复付首拉成本。
+    const trySettleFast = async (port) => {
+      if (settled || probing) return;
+      probing = true;
+      let ok = false;
+      try { ok = await probeSites(port, 800); } catch (_) { ok = false; }
+      probing = false;
+      if (settled || !ok) return;
+      settled = true;
+      clearTimeout(timer);
+      if (collectTimer) clearTimeout(collectTimer);
+      resolve(port);
+    };
     const settle = async () => {
       if (settled) return;
       settled = true;
@@ -626,6 +644,7 @@ function load(id, dir) {
       }
       if (settled || ports.includes(m.port)) return;
       ports.push(m.port);
+      trySettleFast(m.port);
       // 每收到新端口就续一个收集窗口，给同一批端口上报留出时间。
       if (collectTimer) clearTimeout(collectTimer);
       collectTimer = setTimeout(settle, PORT_COLLECT_WINDOW_MS);

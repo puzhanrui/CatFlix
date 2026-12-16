@@ -712,13 +712,10 @@ class SourceManager {
     _activeWorkerAlive = true;
     _generation++;
 
-    // 5) 验活成功后 unload 旧源（100ms 内），保证失败时旧源一直活着。
-    // R79：unload 超时收紧到 2s——新源已提交，宿主挂起时
-    // 不能让旧源卸载把快照/「已切换」提示拖住 5s。
-    if (!isFirst && oldId.isNotEmpty && oldId != id) {
-      await _host.unload(oldId, timeout: const Duration(seconds: 2));
-      await _bridge.deleteSourceDir(oldId, tmpDir: _tmpDir);
-    }
+    // R123 换源提速：快照先发（见下 _changed.add），旧源
+    // unload/删目录移到快照之后——新源已提交，旧源清理不该
+    // 挡住 UI 刷新与「已切换」提示。清理仍 await 在 return
+    // 前完成，避免快速换回旧源时删目录与重新部署竞态。
 
     // R38 O4：配置页路径嗅探（detectConfigPath）不再在快照前 await——
     // 它只决定配置页 WebView 打开哪个路径，最多拖 6s（2 路径 × 3s），
@@ -733,6 +730,14 @@ class SourceManager {
     ));
     unawaited(_probe.detectConfigPath(newPort));
     _logStageMs('swap-total', totalSw, '$oldId->$id sites=${_sites.length}');
+    // 5) 快照已发后再 unload 旧源（R123，见上）；失败时旧源
+    // 一直活着的语义不变（走到这里新源已验活提交）。
+    if (!isFirst && oldId.isNotEmpty && oldId != id) {
+      final cleanupSw = Stopwatch()..start();
+      await _host.unload(oldId, timeout: const Duration(seconds: 2));
+      await _bridge.deleteSourceDir(oldId, tmpDir: _tmpDir);
+      _logStageMs('swap-cleanup', cleanupSw, 'oldId=$oldId');
+    }
     AppLogger.instance.info(
       '换源成功 $oldId -> $id @ $newPort, sites=${_sites.length}',
       screen: '源管理', operation: 'swap',
