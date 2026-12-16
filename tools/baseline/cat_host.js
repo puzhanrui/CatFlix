@@ -42,17 +42,41 @@ function __cfIsTelegram(host) {
 function __cfRecord(rec) {
   try { parentPort.postMessage({ outbound: rec }); } catch (_) {}
 }
+function __cfIsRedirect(status) {
+  return status === 301 || status === 302 || status === 303 ||
+    status === 307 || status === 308;
+}
+function __cfNextMethod(status, method) {
+  if (status === 303 && method !== 'HEAD') return 'GET';
+  if ((status === 301 || status === 302) && method === 'POST') return 'GET';
+  return method;
+}
+function __cfMergeCookie(existing, setCookie) {
+  const jar = new Map();
+  const put = (pair) => {
+    const i = pair.indexOf('=');
+    if (i <= 0) return;
+    jar.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
+  };
+  if (existing) String(existing).split(';').forEach((p) => put(p.trim()));
+  const list = Array.isArray(setCookie) ? setCookie
+    : (setCookie ? [setCookie] : []);
+  for (const sc of list) put(String(sc).split(';')[0].trim());
+  return Array.from(jar.entries()).map((e) => e[0] + '=' + e[1]).join('; ');
+}
 (function __cfInstrument() {
   const https = require('https');
   for (const mod of [http, https]) {
     const origRequest = mod.request;
     mod.request = function (...args) {
       const started = Date.now();
-      let urlStr = '', method = 'GET', headers = {};
+      let urlStr = '', method = 'GET', headers = {}, reqOpts = {};
+      let userCallback = null;
       try {
-        const a0 = args[0], a1 = args[1];
+        const a0 = args[0], a1 = args[1], a2 = args[2];
         const opts = (a0 && typeof a0 === 'object' && !(a0 instanceof URL)) ? a0
           : (a1 && typeof a1 === 'object' && typeof a1 !== 'function') ? a1 : {};
+        reqOpts = opts;
         if (typeof a0 === 'string' || a0 instanceof URL) urlStr = String(a0);
         else if (opts.href) urlStr = String(opts.href);
         else urlStr = (opts.protocol || (mod === https ? 'https:' : 'http:')) + '//' +
@@ -64,9 +88,22 @@ function __cfRecord(rec) {
         if (!hasUA && __cfIsTelegram(host)) {
           if (opts.headers) opts.headers['User-Agent'] = __cfBrowserUA;
           else opts.headers = { 'User-Agent': __cfBrowserUA };
+          headers = opts.headers;
           if (typeof a0 === 'string' || a0 instanceof URL) {
             if (typeof a1 === 'function') args.splice(1, 0, opts);
             else if (!a1) args.push(opts);
+          }
+        }
+        // R118: Telegram 域跳转跟随需要截获 response,回调形式先摘下
+        // 当作 response 监听统一处理;非 Telegram 域完全走原路径,
+        // 靠 302 Location 取直链的源不受影响。
+        if (__cfIsTelegram(host)) {
+          for (let i = args.length - 1; i >= 0; i--) {
+            if (typeof args[i] === 'function') {
+              userCallback = args[i];
+              args.splice(i, 1);
+              break;
+            }
           }
         }
       } catch (_) {}
@@ -76,20 +113,198 @@ function __cfRecord(rec) {
         if (host !== '127.0.0.1' && host !== 'localhost') {
           const hasUA = Object.keys(headers).some((k) => k.toLowerCase() === 'user-agent');
           const hasCookie = Object.keys(headers).some((k) => k.toLowerCase() === 'cookie');
-          req.on('response', (res) => {
-            const len = Number(res.headers['content-length'] || -1);
-            __cfRecord({ ts: started, host, pathCat: __cfPathCat(urlStr), method,
-              status: res.statusCode || 0, bytes: Number.isFinite(len) ? len : -1,
-              hasUA, hasCookie, uaAdded: !hasUA && __cfIsTelegram(host),
-              ms: Date.now() - started, via: 'http' });
-          });
-          req.on('error', (e) => {
-            __cfRecord({ ts: started, host, pathCat: __cfPathCat(urlStr), method,
-              status: 0, bytes: -1, hasUA, hasCookie,
+          const record = (h, p, m, status, bytes, hop, err) => {
+            __cfRecord({ ts: started, host: h, pathCat: __cfPathCat(p), method: m,
+              status, bytes, hasUA, hasCookie,
               uaAdded: !hasUA && __cfIsTelegram(host),
-              ms: Date.now() - started, via: 'http',
-              err: String((e && e.code) || 'error').slice(0, 32) });
-          });
+              ms: Date.now() - started, via: 'http', hop,
+              ...(err ? { err } : {}) });
+          };
+          if (!__cfIsTelegram(host)) {
+            req.on('response', (res) => {
+              const len = Number(res.headers['content-length'] || -1);
+              record(host, urlStr, method, res.statusCode || 0,
+                Number.isFinite(len) ? len : -1, 0);
+            });
+            req.on('error', (e) => {
+              record(host, urlStr, method, 0, -1, 0,
+                String((e && e.code) || 'error').slice(0, 32));
+            });
+          } else {
+            // R118: t.me/s 回 307 空体,源的 http 库不跟随就拿到空列表。
+            // 宿主层跟随最多 5 跳:合并 Set-Cookie、保留 UA 等请求头、
+            // 303(及 301/302 的 POST)转 GET、相对 Location 补全;
+            // 每跳记状态/字节。请求体缓冲上限 5MB 供 307/308 重放。
+            const state = {
+              url: urlStr, method, hop: 0, done: false,
+              headers: Object.assign({}, headers),
+              chunks: [], bodyBytes: 0, bodyOverflow: false,
+              listeners: [], current: req,
+            };
+            if (userCallback) state.listeners.push(userCallback);
+            const origOn = req.on.bind(req);
+            const origOnce = req.once.bind(req);
+            const origWrite = req.write.bind(req);
+            const origEnd = req.end.bind(req);
+            const origSetHeader = req.setHeader ? req.setHeader.bind(req) : null;
+            const deliver = (res) => {
+              if (state.done) return;
+              state.done = true;
+              const ls = state.listeners.slice();
+              state.listeners = [];
+              if (!ls.length) { try { res.resume(); } catch (_) {} return; }
+              for (const fn of ls) { try { fn(res); } catch (_) {} }
+            };
+            const fail = (e) => {
+              if (state.done) return;
+              state.done = true;
+              try { req.emit('error', e); } catch (_) {}
+            };
+            const attach = (hopReq) => {
+              state.current = hopReq;
+              hopReq.on('response', (res) => {
+                const status = res.statusCode || 0;
+                const len = Number(res.headers['content-length'] || -1);
+                let hopHost = host;
+                try { hopHost = new URL(state.url).hostname; } catch (_) {}
+                record(hopHost, state.url, state.method, status,
+                  Number.isFinite(len) ? len : -1, state.hop);
+                const location = res.headers.location;
+                if (!__cfIsRedirect(status) || !location || state.hop >= 5) {
+                  deliver(res);
+                  return;
+                }
+                let nextUrl;
+                try { nextUrl = new URL(location, state.url); }
+                catch (_) { deliver(res); return; }
+                const nextMethod = __cfNextMethod(status, state.method);
+                const nextHeaders = Object.assign({}, state.headers);
+                const cookieKey = Object.keys(nextHeaders)
+                  .find((k) => k.toLowerCase() === 'cookie');
+                const merged = __cfMergeCookie(
+                  cookieKey ? nextHeaders[cookieKey] : '',
+                  res.headers['set-cookie']);
+                if (merged) nextHeaders[cookieKey || 'Cookie'] = merged;
+                if (nextMethod === 'GET' && state.method !== 'GET') {
+                  for (const k of Object.keys(nextHeaders)) {
+                    const lk = k.toLowerCase();
+                    if (lk === 'content-length' || lk === 'content-type' ||
+                        lk === 'transfer-encoding') delete nextHeaders[k];
+                  }
+                }
+                if (nextUrl.hostname !== hopHost) {
+                  for (const k of Object.keys(nextHeaders)) {
+                    if (k.toLowerCase() === 'authorization') delete nextHeaders[k];
+                  }
+                }
+                res.resume();
+                res.on('end', () => {
+                  if (state.done) return;
+                  state.hop += 1;
+                  state.url = nextUrl.toString();
+                  state.method = nextMethod;
+                  state.headers = nextHeaders;
+                  const nextMod = nextUrl.protocol === 'https:' ? https : http;
+                  const nextOpts = {
+                    protocol: nextUrl.protocol,
+                    hostname: nextUrl.hostname,
+                    port: nextUrl.port || undefined,
+                    path: nextUrl.pathname + nextUrl.search,
+                    method: nextMethod,
+                    headers: nextHeaders,
+                  };
+                  if (reqOpts.rejectUnauthorized !== undefined) {
+                    nextOpts.rejectUnauthorized = reqOpts.rejectUnauthorized;
+                  }
+                  if (nextUrl.username) {
+                    nextOpts.auth = decodeURIComponent(nextUrl.username) + ':' +
+                      decodeURIComponent(nextUrl.password || '');
+                  }
+                  let nextReq;
+                  try { nextReq = nextMod.request(nextOpts); }
+                  catch (e) { fail(e); return; }
+                  attach(nextReq);
+                  if (nextMethod !== 'GET' && nextMethod !== 'HEAD' &&
+                      !state.bodyOverflow) {
+                    for (const c of state.chunks) {
+                      try { nextReq.write(c); } catch (_) {}
+                    }
+                  }
+                  nextReq.end();
+                });
+              });
+              hopReq.on('error', (e) => {
+                let hopHost = host;
+                try { hopHost = new URL(state.url).hostname; } catch (_) {}
+                record(hopHost, state.url, state.method, 0, -1, state.hop,
+                  String((e && e.code) || 'error').slice(0, 32));
+                if (hopReq === req) {
+                  // 首跳错误走 req 自身的 error 事件,监听者已挂在 req 上
+                  if (!state.done) state.done = true;
+                  return;
+                }
+                fail(e);
+              });
+            };
+            attach(req);
+            const capture = (chunk, encoding) => {
+              if (chunk === undefined || chunk === null) return;
+              try {
+                const buf = Buffer.isBuffer(chunk) ? chunk
+                  : Buffer.from(String(chunk),
+                      typeof encoding === 'string' ? encoding : 'utf8');
+                state.bodyBytes += buf.length;
+                if (state.bodyBytes > 5 * 1024 * 1024) {
+                  state.bodyOverflow = true;
+                  state.chunks = [];
+                } else if (!state.bodyOverflow) state.chunks.push(buf);
+              } catch (_) { state.bodyOverflow = true; }
+            };
+            req.write = function (chunk, encoding, cb) {
+              capture(chunk, encoding);
+              return origWrite(chunk, encoding, cb);
+            };
+            req.end = function (chunk, encoding, cb) {
+              if (chunk !== undefined && typeof chunk !== 'function') {
+                capture(chunk, encoding);
+              }
+              return origEnd(chunk, encoding, cb);
+            };
+            if (origSetHeader) {
+              req.setHeader = function (name, value) {
+                try { state.headers[name] = value; } catch (_) {}
+                return origSetHeader(name, value);
+              };
+            }
+            const origAbort = req.abort ? req.abort.bind(req) : null;
+            const origDestroy = req.destroy ? req.destroy.bind(req) : null;
+            if (origAbort) req.abort = function () {
+              try {
+                if (state.current && state.current !== req) state.current.abort();
+              } catch (_) {}
+              return origAbort();
+            };
+            if (origDestroy) req.destroy = function (e) {
+              try {
+                if (state.current && state.current !== req) state.current.destroy(e);
+              } catch (_) {}
+              return origDestroy(e);
+            };
+            const intercept = (origFn) => function (event, fn) {
+              if (event === 'response' && typeof fn === 'function' && !state.done) {
+                state.listeners.push(fn);
+                return req;
+              }
+              return origFn(event, fn);
+            };
+            req.on = intercept(origOn);
+            req.addListener = req.on;
+            req.once = intercept(origOnce);
+            if (req.prependListener) {
+              const origPrepend = req.prependListener.bind(req);
+              req.prependListener = intercept(origPrepend);
+            }
+          }
         }
       } catch (_) {}
       return req;
@@ -105,43 +320,113 @@ function __cfRecord(rec) {
     globalThis.fetch = async function (input, init) {
       const started = Date.now();
       let urlStr = '', method = 'GET', hasUA = false, hasCookie = false, uaAdded = false;
+      let hdrs = new Headers();
+      let body = init && init.body !== undefined ? init.body : undefined;
+      const redirectMode = (init && init.redirect) ||
+        (input && input.redirect) || 'follow';
       try {
         urlStr = typeof input === 'string' ? input : String((input && input.url) || input);
         method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
-        const hdrs = new Headers((init && init.headers) || (input && input.headers) || {});
+        hdrs = new Headers((init && init.headers) || (input && input.headers) || {});
         hasUA = hdrs.has('user-agent');
         hasCookie = hdrs.has('cookie');
-        const host = new URL(urlStr).hostname;
-        if (!hasUA && __cfIsTelegram(host)) {
+        const host0 = new URL(urlStr).hostname;
+        if (!hasUA && __cfIsTelegram(host0)) {
           hdrs.set('user-agent', __cfBrowserUA);
           uaAdded = true;
-          init = Object.assign({}, init, { headers: hdrs });
-          if (typeof input !== 'string' && input && input.url) {
-            input = new Request(input, init);
-            init = undefined;
-          }
+        }
+        if (body === undefined && input && typeof input === 'object' &&
+            input.method && String(input.method).toUpperCase() !== 'GET' &&
+            String(input.method).toUpperCase() !== 'HEAD' &&
+            typeof input.clone === 'function') {
+          try { body = await input.clone().arrayBuffer(); } catch (_) {}
         }
       } catch (_) {}
       const host = (() => { try { return new URL(urlStr).hostname; } catch (_) { return 'unparsed'; } })();
+      const external = host !== '127.0.0.1' && host !== 'localhost';
+      const record = (u, m, status, bytes, hop, err) => {
+        if (!external) return;
+        let h = host;
+        try { h = new URL(u).hostname; } catch (_) {}
+        __cfRecord({ ts: started, host: h, pathCat: __cfPathCat(u), method: m,
+          status, bytes, hasUA, hasCookie, uaAdded,
+          ms: Date.now() - started, via: 'fetch', hop,
+          ...(err ? { err } : {}) });
+      };
+      // R118: 手动跟随跳转(最多 5 跳)以便合并 Set-Cookie 并逐跳记录;
+      // 源显式 redirect:'manual' 时 Telegram 域仍跟随(t.me/s 307 空体
+      // 正是 TG搜 空列表根源),非 Telegram 域尊重源的 manual 意图
+      // (靠 Location 取直链的源)。redirect:'error' 原样透传。
+      const follow = redirectMode !== 'error' &&
+        (redirectMode !== 'manual' || __cfIsTelegram(host));
+      let curUrl = urlStr, curMethod = method, curBody = body;
+      const replayable = curBody === undefined || curBody === null ||
+        typeof curBody === 'string' || Buffer.isBuffer(curBody) ||
+        curBody instanceof ArrayBuffer || ArrayBuffer.isView(curBody) ||
+        (typeof URLSearchParams !== 'undefined' && curBody instanceof URLSearchParams);
       try {
-        const res = await origFetch.call(this, input, init);
-        if (host !== '127.0.0.1' && host !== 'localhost') {
-          let bytes = Number(res.headers.get('content-length') || -1);
-          if (!Number.isFinite(bytes) || bytes < 0) {
-            try { bytes = (await res.clone().arrayBuffer()).byteLength; } catch (_) { bytes = -1; }
+        for (let hop = 0; ; hop++) {
+          const hopInit = Object.assign({}, init, {
+            signal: (init && init.signal) || (input && input.signal) || undefined,
+            method: curMethod, headers: hdrs,
+            redirect: follow ? 'manual' : redirectMode,
+          });
+          if (curMethod === 'GET' || curMethod === 'HEAD') delete hopInit.body;
+          else if (curBody !== undefined) hopInit.body = curBody;
+          const res = await origFetch.call(this, curUrl, hopInit);
+          const location = res.headers.get('location');
+          const isRedirect = __cfIsRedirect(res.status) && !!location;
+          if (!follow || !isRedirect || hop >= 5) {
+            if (external) {
+              let bytes = Number(res.headers.get('content-length') || -1);
+              if (!Number.isFinite(bytes) || bytes < 0) {
+                // R118: 无 content-length 时只量前 3MB 就停,大流/视频不被诊断拖住;
+                // 量满上限记 bytes=3145728 表示至少这么大。
+                try {
+                  const reader = res.clone().body.getReader();
+                  let total = 0;
+                  for (;;) {
+                    const part = await reader.read();
+                    if (part.done) break;
+                    total += part.value.byteLength;
+                    if (total >= 3145728) { try { reader.cancel().catch(() => {}); } catch (_) {} break; }
+                  }
+                  bytes = total;
+                } catch (_) { bytes = -1; }
+              }
+              record(curUrl, curMethod, res.status, bytes, hop);
+            }
+            return res;
           }
-          __cfRecord({ ts: started, host, pathCat: __cfPathCat(urlStr), method,
-            status: res.status, bytes, hasUA, hasCookie, uaAdded,
-            ms: Date.now() - started, via: 'fetch' });
+          const len = Number(res.headers.get('content-length') || -1);
+          record(curUrl, curMethod, res.status,
+            Number.isFinite(len) ? len : -1, hop);
+          let nextUrl;
+          try { nextUrl = new URL(location, curUrl); }
+          catch (_) { return res; }
+          const nextMethod = __cfNextMethod(res.status, curMethod);
+          if (nextMethod !== 'GET' && nextMethod !== 'HEAD' && !replayable) {
+            return res;
+          }
+          const setCookie = typeof res.headers.getSetCookie === 'function'
+            ? res.headers.getSetCookie() : res.headers.get('set-cookie');
+          const merged = __cfMergeCookie(hdrs.get('cookie') || '', setCookie);
+          if (merged) hdrs.set('cookie', merged);
+          if (nextMethod === 'GET' && curMethod !== 'GET') {
+            hdrs.delete('content-length');
+            hdrs.delete('content-type');
+            curBody = undefined;
+          }
+          if (nextUrl.hostname !== new URL(curUrl).hostname) {
+            hdrs.delete('authorization');
+          }
+          try { if (res.body) await res.body.cancel(); } catch (_) {}
+          curUrl = nextUrl.toString();
+          curMethod = nextMethod;
         }
-        return res;
       } catch (e) {
-        if (host !== '127.0.0.1' && host !== 'localhost') {
-          __cfRecord({ ts: started, host, pathCat: __cfPathCat(urlStr), method,
-            status: 0, bytes: -1, hasUA, hasCookie, uaAdded,
-            ms: Date.now() - started, via: 'fetch',
-            err: String((e && e.cause && e.cause.code) || (e && e.code) || 'error').slice(0, 32) });
-        }
+        record(curUrl, curMethod, 0, -1, 0,
+          String((e && e.cause && e.cause.code) || (e && e.code) || 'error').slice(0, 32));
         throw e;
       }
     };
@@ -326,7 +611,7 @@ const controlServer = http.createServer((req, res) => {
         const entry = sources.get(String(body.id));
         const since = Number(body.since || 0);
         const list = entry ? entry.outbound.filter((r) => r.ts >= since) : [];
-        return send(200, { ok: true, outbound: list.slice(-30) });
+        return send(200, { ok: true, outbound: list.slice(-100) });
       }
       if (req.url === '/unload') {
         const running = sources.get(String(body.id));

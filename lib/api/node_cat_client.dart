@@ -416,16 +416,35 @@ class NodeCatClient {
       );
       return;
     }
-    final summary = list
+    // R118: 全局搜时 62 个源共用一个 Worker,出站记录混在一起,
+    // TG搜 的 t.me 请求会被刷掉。Telegram 域单独拎出来排前面并计数:
+    // tg=0 说明源根本没请求 t.me(配置/ext 问题),tg>0 看状态与字节定性。
+    bool isTg(Map<String, dynamic> r) {
+      final h = '${r['host']}';
+      return h == 't.me' ||
+          h == 'telegram.me' ||
+          h == 'telegram.org' ||
+          h.endsWith('.telegram.org');
+    }
+
+    final tg = list.where(isTg).toList();
+    final other = list.where((r) => !isTg(r)).toList();
+    final shown = <Map<String, dynamic>>[
+      ...tg.take(10),
+      ...other.take(5),
+    ];
+    final summary = shown
         .map((r) => '${r['host']}/${r['pathCat']} ${r['method']} '
             'status=${r['status']} bytes=${r['bytes']} '
             'ua=${r['hasUA']}${r['uaAdded'] == true ? '+added' : ''} '
             'cookie=${r['hasCookie']} via=${r['via']} ms=${r['ms']}'
+            '${(r['hop'] as num? ?? 0) > 0 ? ' hop=${r['hop']}' : ''}'
             '${r['err'] != null ? ' err=${r['err']}' : ''}')
         .join(' | ');
     AppLogger.instance.info(
       '[stage=engine-outbound] site=${site.name} '
-      'count=${list.length} $summary',
+      'count=${list.length} tg=${tg.length} other=${other.length} '
+      '$summary',
       screen: '搜索',
       operation: 'engine-outbound',
     );
