@@ -55,13 +55,15 @@ function __cfNextMethod(status, method) {
 // 直接跟随报 ERR_INVALID_PROTOCOL。tg resolve 转回 https://t.me/s/频道
 // 并保留 q 等查询参数;其他非 http scheme 定性后诚实停止该跳。
 // 转换最多一次,防 https->tg->https 循环。只记 scheme/host/路径类别。
+// 注意:本段在 workerCode 模板字符串内,禁止写反斜杠转义(会被模板吞掉,
+// R119 正则因此变成非法正则、所有源 /load 失败);需要时用 split 等无转义写法。
 function __cfRedirectTarget(location, base, convertedOnce) {
   let u;
   try { u = new URL(location, base); } catch (_) { return { stop: 'unparsed' }; }
   const scheme = u.protocol.replace(/:$/, '').toLowerCase();
   if (scheme === 'http' || scheme === 'https') return { url: u, scheme };
   const isResolve = scheme === 'tg' &&
-    (u.hostname === 'resolve' || u.pathname.replace(/^\/+/, '') === 'resolve');
+    (u.hostname === 'resolve' || u.pathname.split('/').filter(Boolean)[0] === 'resolve');
   if (isResolve) {
     if (convertedOnce) return { stop: 'tg-loop', scheme };
     const domain = u.searchParams.get('domain') || '';
