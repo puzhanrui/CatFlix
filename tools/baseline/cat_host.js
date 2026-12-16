@@ -37,7 +37,7 @@ function __cfPathCat(u) {
   } catch (_) { return 'unparsed'; }
 }
 function __cfIsTelegram(host) {
-  return host === 't.me' || host === 'telegram.me' || host.endsWith('.telegram.org') || host === 'telegram.org';
+  return host === 't.me' || host === 'telegram.me' || host === 'telegram.dog' || host.endsWith('.telegram.org') || host === 'telegram.org';
 }
 function __cfRecord(rec) {
   try { parentPort.postMessage({ outbound: rec }); } catch (_) {}
@@ -51,29 +51,43 @@ function __cfNextMethod(status, method) {
   if ((status === 301 || status === 302) && method === 'POST') return 'GET';
   return method;
 }
-// R119: t.me/s 307 的 Location 可能是 tg://resolve?domain=频道&q=关键词,
-// 直接跟随报 ERR_INVALID_PROTOCOL。tg resolve 转回 https://t.me/s/频道
-// 并保留 q 等查询参数;其他非 http scheme 定性后诚实停止该跳。
-// 转换最多一次,防 https->tg->https 循环。只记 scheme/host/路径类别。
+// R119/R121: t.me/s 307 的 Location 可能是 tg://resolve?domain=频道
+// 或 turrit://resolve?domain=频道(R120 真机日志 loc=turrit:stop-non-http,
+// turrit 是第三方 Telegram 客户端 scheme),直接跟随报 ERR_INVALID_PROTOCOL。
+// 转回 t.me/s 会再次 307 到 app scheme 形成循环,故改走备用域名
+// telegram.me/s/频道,再被跳 app scheme 时走 telegram.dog/s/频道,
+// 两次转换后停止防循环。保留 q 等查询参数,Location 没带 q 时
+// 从原请求 URL 补。其他非 http scheme 定性后诚实停止该跳。
+// 只记 scheme/host/路径类别。
 // 注意:本段在 workerCode 模板字符串内,禁止写反斜杠转义(会被模板吞掉,
 // R119 正则因此变成非法正则、所有源 /load 失败);需要时用 split 等无转义写法。
-function __cfRedirectTarget(location, base, convertedOnce) {
+function __cfRedirectTarget(location, base, convertedCount) {
   let u;
   try { u = new URL(location, base); } catch (_) { return { stop: 'unparsed' }; }
   const scheme = u.protocol.replace(/:$/, '').toLowerCase();
   if (scheme === 'http' || scheme === 'https') return { url: u, scheme };
-  const isResolve = scheme === 'tg' &&
+  const isResolve = (scheme === 'tg' || scheme === 'turrit') &&
     (u.hostname === 'resolve' || u.pathname.split('/').filter(Boolean)[0] === 'resolve');
   if (isResolve) {
-    if (convertedOnce) return { stop: 'tg-loop', scheme };
+    const count = Number(convertedCount) || 0;
+    if (count >= 2) return { stop: 'tg-loop', scheme };
     const domain = u.searchParams.get('domain') || '';
     if (!/^[A-Za-z0-9_]{1,64}$/.test(domain)) {
       return { stop: 'tg-no-domain', scheme };
     }
-    const next = new URL('https://t.me/s/' + domain);
+    let baseUrl = null;
+    try { baseUrl = new URL(base); } catch (_) {}
+    const baseHost = baseUrl ? baseUrl.hostname : '';
+    if (baseHost === 'telegram.dog') return { stop: 'tg-loop', scheme };
+    const nextHost = baseHost === 'telegram.me' ? 'telegram.dog' : 'telegram.me';
+    const next = new URL('https://' + nextHost + '/s/' + domain);
     u.searchParams.forEach((v, k) => {
       if (k !== 'domain') next.searchParams.set(k, v);
     });
+    if (!next.searchParams.has('q') && baseUrl &&
+        baseUrl.searchParams.get('q')) {
+      next.searchParams.set('q', baseUrl.searchParams.get('q'));
+    }
     return { url: next, scheme, converted: true };
   }
   return { stop: 'non-http', scheme };
@@ -163,7 +177,7 @@ function __cfMergeCookie(existing, setCookie) {
             // 303(及 301/302 的 POST)转 GET、相对 Location 补全;
             // 每跳记状态/字节。请求体缓冲上限 5MB 供 307/308 重放。
             const state = {
-              url: urlStr, method, hop: 0, done: false, tgConverted: false,
+              url: urlStr, method, hop: 0, done: false, tgConverted: 0,
               headers: Object.assign({}, headers),
               chunks: [], bodyBytes: 0, bodyOverflow: false,
               listeners: [], current: req,
@@ -218,7 +232,7 @@ function __cfMergeCookie(existing, setCookie) {
                     } : {}) });
                 }
                 if (target.stop) { deliver(res); return; }
-                if (target.converted) state.tgConverted = true;
+                if (target.converted) state.tgConverted += 1;
                 const nextUrl = target.url;
                 const nextMethod = __cfNextMethod(status, state.method);
                 const nextHeaders = Object.assign({}, state.headers);
@@ -403,7 +417,7 @@ function __cfMergeCookie(existing, setCookie) {
       const follow = redirectMode !== 'error' &&
         (redirectMode !== 'manual' || __cfIsTelegram(host));
       let curUrl = urlStr, curMethod = method, curBody = body;
-      let tgConverted = false;
+      let tgConverted = 0;
       const replayable = curBody === undefined || curBody === null ||
         typeof curBody === 'string' || Buffer.isBuffer(curBody) ||
         curBody instanceof ArrayBuffer || ArrayBuffer.isView(curBody) ||
@@ -460,7 +474,7 @@ function __cfMergeCookie(existing, setCookie) {
               } : {}) });
           }
           if (target.stop) return res;
-          if (target.converted) tgConverted = true;
+          if (target.converted) tgConverted += 1;
           const nextUrl = target.url;
           const nextMethod = __cfNextMethod(res.status, curMethod);
           if (nextMethod !== 'GET' && nextMethod !== 'HEAD' && !replayable) {
