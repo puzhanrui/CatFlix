@@ -439,7 +439,9 @@ class NodeCatClient {
             'ua=${r['hasUA']}${r['uaAdded'] == true ? '+added' : ''} '
             'cookie=${r['hasCookie']} via=${r['via']} ms=${r['ms']}'
             '${(r['hop'] as num? ?? 0) > 0 ? ' hop=${r['hop']}' : ''}'
-            '${r['err'] != null ? ' err=${r['err']}' : ''}')
+            '${r['err'] != null ? ' err=${r['err']}' : ''}'
+            '${r['locScheme'] != null ? ' loc=${r['locScheme']}:${r['locAction']}' : ''}'
+            '${r['locHost'] != null ? '->${r['locHost']}/${r['locPathCat']}' : ''}')
         .join(' | ');
     AppLogger.instance.info(
       '[stage=engine-outbound] site=${site.name} '

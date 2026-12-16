@@ -51,6 +51,31 @@ function __cfNextMethod(status, method) {
   if ((status === 301 || status === 302) && method === 'POST') return 'GET';
   return method;
 }
+// R119: t.me/s 307 的 Location 可能是 tg://resolve?domain=频道&q=关键词,
+// 直接跟随报 ERR_INVALID_PROTOCOL。tg resolve 转回 https://t.me/s/频道
+// 并保留 q 等查询参数;其他非 http scheme 定性后诚实停止该跳。
+// 转换最多一次,防 https->tg->https 循环。只记 scheme/host/路径类别。
+function __cfRedirectTarget(location, base, convertedOnce) {
+  let u;
+  try { u = new URL(location, base); } catch (_) { return { stop: 'unparsed' }; }
+  const scheme = u.protocol.replace(/:$/, '').toLowerCase();
+  if (scheme === 'http' || scheme === 'https') return { url: u, scheme };
+  const isResolve = scheme === 'tg' &&
+    (u.hostname === 'resolve' || u.pathname.replace(/^\/+/, '') === 'resolve');
+  if (isResolve) {
+    if (convertedOnce) return { stop: 'tg-loop', scheme };
+    const domain = u.searchParams.get('domain') || '';
+    if (!/^[A-Za-z0-9_]{1,64}$/.test(domain)) {
+      return { stop: 'tg-no-domain', scheme };
+    }
+    const next = new URL('https://t.me/s/' + domain);
+    u.searchParams.forEach((v, k) => {
+      if (k !== 'domain') next.searchParams.set(k, v);
+    });
+    return { url: next, scheme, converted: true };
+  }
+  return { stop: 'non-http', scheme };
+}
 function __cfMergeCookie(existing, setCookie) {
   const jar = new Map();
   const put = (pair) => {
@@ -136,7 +161,7 @@ function __cfMergeCookie(existing, setCookie) {
             // 303(及 301/302 的 POST)转 GET、相对 Location 补全;
             // 每跳记状态/字节。请求体缓冲上限 5MB 供 307/308 重放。
             const state = {
-              url: urlStr, method, hop: 0, done: false,
+              url: urlStr, method, hop: 0, done: false, tgConverted: false,
               headers: Object.assign({}, headers),
               chunks: [], bodyBytes: 0, bodyOverflow: false,
               listeners: [], current: req,
@@ -174,9 +199,25 @@ function __cfMergeCookie(existing, setCookie) {
                   deliver(res);
                   return;
                 }
-                let nextUrl;
-                try { nextUrl = new URL(location, state.url); }
-                catch (_) { deliver(res); return; }
+                const target = __cfRedirectTarget(
+                  location, state.url, state.tgConverted);
+                if (target.stop || target.converted) {
+                  __cfRecord({ ts: started, host: hopHost,
+                    pathCat: __cfPathCat(state.url), method: state.method,
+                    status, bytes: -1, hasUA, hasCookie,
+                    uaAdded: !hasUA && __cfIsTelegram(host),
+                    ms: Date.now() - started, via: 'http', hop: state.hop,
+                    locScheme: target.scheme || 'unparsed',
+                    locAction: target.converted ? 'tg-to-https'
+                      : 'stop-' + target.stop,
+                    ...(target.converted ? {
+                      locHost: target.url.hostname,
+                      locPathCat: __cfPathCat(target.url.toString()),
+                    } : {}) });
+                }
+                if (target.stop) { deliver(res); return; }
+                if (target.converted) state.tgConverted = true;
+                const nextUrl = target.url;
                 const nextMethod = __cfNextMethod(status, state.method);
                 const nextHeaders = Object.assign({}, state.headers);
                 const cookieKey = Object.keys(nextHeaders)
@@ -360,6 +401,7 @@ function __cfMergeCookie(existing, setCookie) {
       const follow = redirectMode !== 'error' &&
         (redirectMode !== 'manual' || __cfIsTelegram(host));
       let curUrl = urlStr, curMethod = method, curBody = body;
+      let tgConverted = false;
       const replayable = curBody === undefined || curBody === null ||
         typeof curBody === 'string' || Buffer.isBuffer(curBody) ||
         curBody instanceof ArrayBuffer || ArrayBuffer.isView(curBody) ||
@@ -401,9 +443,23 @@ function __cfMergeCookie(existing, setCookie) {
           const len = Number(res.headers.get('content-length') || -1);
           record(curUrl, curMethod, res.status,
             Number.isFinite(len) ? len : -1, hop);
-          let nextUrl;
-          try { nextUrl = new URL(location, curUrl); }
-          catch (_) { return res; }
+          const target = __cfRedirectTarget(location, curUrl, tgConverted);
+          if (target.stop || target.converted) {
+            __cfRecord({ ts: started, host, pathCat: __cfPathCat(curUrl),
+              method: curMethod, status: res.status, bytes: -1,
+              hasUA, hasCookie, uaAdded,
+              ms: Date.now() - started, via: 'fetch', hop,
+              locScheme: target.scheme || 'unparsed',
+              locAction: target.converted ? 'tg-to-https'
+                : 'stop-' + target.stop,
+              ...(target.converted ? {
+                locHost: target.url.hostname,
+                locPathCat: __cfPathCat(target.url.toString()),
+              } : {}) });
+          }
+          if (target.stop) return res;
+          if (target.converted) tgConverted = true;
+          const nextUrl = target.url;
           const nextMethod = __cfNextMethod(res.status, curMethod);
           if (nextMethod !== 'GET' && nextMethod !== 'HEAD' && !replayable) {
             return res;
