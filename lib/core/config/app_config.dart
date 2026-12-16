@@ -66,8 +66,8 @@ class AppConfig {
   static const Duration configCompanionTimeout = Duration(seconds: 6);
 
   /// R38 追加（缓存短路取远程 .md5 的超时）：.md5 文件只有 32 字节，
-  /// 无响应即认为取不到——.js 订阅退回按地址读缓存，.md5 订阅
-  /// 走完整链；绝不拿 30s 下载超时去等一个 32 字节文件，否则缓存
+  /// 无响应即认为取不到——js/md5 订阅都退回按地址读自证缓存
+  /// （R124）；绝不拿 30s 下载超时去等一个 32 字节文件，否则缓存
   /// 探针本身就把换源拖慢。只由 SourceSwapper._tryCachedSwap 用。
   /// R79：6s → 3s。真机日志点选到缓存命中约 3s，这段几乎全是
   /// 等远程 .md5；且 R79 起本地缓存读取与远程探针并行，探针

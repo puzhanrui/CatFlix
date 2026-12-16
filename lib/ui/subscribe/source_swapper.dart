@@ -330,8 +330,9 @@ class SourceSwapper {
       // 文件（32 字节，6s 超时）再按该 md5 读缓存自证——服务端原地更新
       // 了 JS 时 md5 变化即命中失败，不会继续用旧字节（O1 初版 .js 订阅
       // 不比对服务端的陈旧 trade-off 由此消除）；远程 .md5 取不到时
-      // .js 订阅退回按地址读最新一份缓存，.md5 订阅走完整链（完整链里
-      // .md5 取不到会硬失败）。见 [_tryCachedSwap]。
+      // js/md5 订阅都退回按地址读最新一份自证缓存（R124，旧版
+      // .md5 订阅硬走完整链、远程 TLS 坏时有缓存也失败）。
+      // 见 [_tryCachedSwap]。
       // R79：宿主已死闩锁时先快速判定——ensureReady 内只
       // 做 500ms /ping 复检（活着则解闩继续换源），仍死
       // 立即抛明确文案，不再先等远程 .md5 探针/下载才
@@ -357,39 +358,57 @@ class SourceSwapper {
 
       setStage('download');
       final jsUrl = descriptor.jsUrl ?? entry.address;
-      // R38 O2：JS、.md5、伴生 config 三路并发取（只比较 md5 时才需要
-      // JS 字节，取本身互不依赖）；三路取完再进 _finishSwap。最坏下载
-      // 阶段 90s（30+30+30 串行）→ 30s（取最慢一路）。
-      final jsFuture = http
-          .get(Uri.parse(jsUrl))
-          .timeout(AppConfig.sourceDownloadTimeout);
-      final md5Future =
-          descriptor.md5Url != null ? _fetchMd5File(descriptor.md5Url!) : null;
-      final configFuture = _tryFetchSourceConfig(jsUrl);
-      final resp = await jsFuture;
-      if (resp.statusCode != 200) throw 'JS 脚本下载失败 HTTP ${resp.statusCode}';
-      final bytes = Uint8List.fromList(resp.bodyBytes);
-
+      // R124：下载/md5 段失败先退回本地自证缓存（见
+      // _tryCacheFallbackSwap），无缓存才把原错误抛给外层。
+      // _finishSwap 不在此 try 内：部署/引擎失败换缓存字节
+      // 重跑同一后半段没有意义。
+      Uint8List bytes;
       String? expectedMd5;
-      if (md5Future != null) {
-        setStage('md5');
-        final md5Result = await md5Future;
-        if (descriptor.kind == SubscriptionKind.md5) {
-          // 直给 .md5 地址：校验文件拿不到/内容无效 = 校验链断裂，直接中止。
-          if (!md5Result.ok) {
-            throw 'MD5 校验文件下载失败${md5Result.statusCode != null ? ' HTTP ${md5Result.statusCode}' : '（网络错误）'}，已中止换源';
-          }
-          expectedMd5 = md5Result.md5;
-          if (expectedMd5 == null) {
-            throw 'MD5 校验文件内容无效（未找到 32 位 md5），已中止换源';
-          }
-        } else {
-          // .js 的伴随 .md5 是尽力校验，失败不阻断。
-          expectedMd5 = md5Result.md5;
+      Uint8List? configBytes;
+      try {
+        // R38 O2：JS、.md5、伴生 config 三路并发取（只比较 md5 时才需要
+        // JS 字节，取本身互不依赖）；三路取完再进 _finishSwap。最坏下载
+        // 阶段 90s（30+30+30 串行）→ 30s（取最慢一路）。
+        final jsFuture = http
+            .get(Uri.parse(jsUrl))
+            .timeout(AppConfig.sourceDownloadTimeout);
+        final md5Future = descriptor.md5Url != null
+            ? _fetchMd5File(descriptor.md5Url!)
+            : null;
+        final configFuture = _tryFetchSourceConfig(jsUrl);
+        final resp = await jsFuture;
+        if (resp.statusCode != 200) {
+          throw 'JS 脚本下载失败 HTTP ${resp.statusCode}';
         }
+        bytes = Uint8List.fromList(resp.bodyBytes);
+
+        if (md5Future != null) {
+          setStage('md5');
+          final md5Result = await md5Future;
+          if (descriptor.kind == SubscriptionKind.md5) {
+            // 直给 .md5 地址：校验文件拿不到/内容无效 = 本轮新字节
+            // 不可信，抛错走下方缓存兜底（无缓存才中止换源）。
+            if (!md5Result.ok) {
+              throw 'MD5 校验文件下载失败${md5Result.statusCode != null ? ' HTTP ${md5Result.statusCode}' : '（网络错误）'}，已中止换源';
+            }
+            expectedMd5 = md5Result.md5;
+            if (expectedMd5 == null) {
+              throw 'MD5 校验文件内容无效（未找到 32 位 md5），已中止换源';
+            }
+          } else {
+            // .js 的伴随 .md5 是尽力校验，失败不阻断。
+            expectedMd5 = md5Result.md5;
+          }
+        }
+        // 伴生 config 全程 fail-soft（见 _tryFetchSourceConfig），永不抛错。
+        configBytes = await configFuture;
+      } catch (e) {
+        final fallback = await _tryCacheFallbackSwap(
+            context, entry, subscriptions, setStage,
+            reason: stage, onProgress: onProgress);
+        if (fallback != null) return fallback;
+        rethrow;
       }
-      // 伴生 config 全程 fail-soft（见 _tryFetchSourceConfig），永不抛错。
-      final configBytes = await configFuture;
       return await _finishSwap(context, entry, bytes, subscriptions,
           expectedMd5: expectedMd5,
           configBytes: configBytes,
@@ -581,37 +600,58 @@ class SourceSwapper {
     }
     setStage('download');
     final jsUrl = spiderDesc.jsUrl ?? resolved;
-    // R38 O2：spider JS、伴随 .md5、伴生 config 三路并发（与主路径同理）；
-    // ;md5; 段已给期望 md5 时不再取 .md5 文件。
-    final jsFuture = http
-        .get(Uri.parse(jsUrl))
-        .timeout(AppConfig.sourceDownloadTimeout);
-    final md5Future = (expectedMd5 == null && spiderDesc.md5Url != null)
-        ? _fetchMd5File(spiderDesc.md5Url!)
-        : null;
-    final configFuture = _tryFetchSourceConfig(jsUrl);
-    final jsResp = await jsFuture;
-    if (jsResp.statusCode != 200) throw 'spider JS 下载失败 HTTP ${jsResp.statusCode}';
-    final bytes = Uint8List.fromList(jsResp.bodyBytes);
-    if (md5Future != null) {
-      setStage('md5');
-      final md5Result = await md5Future;
-      if (spiderDesc.kind == SubscriptionKind.md5) {
-        // spider 直给 .md5：与订阅直给 .md5 同规，校验链断裂即中止。
-        if (!md5Result.ok) {
-          throw 'spider 的 MD5 校验文件下载失败${md5Result.statusCode != null ? ' HTTP ${md5Result.statusCode}' : '（网络错误）'}，已中止换源';
-        }
-        expectedMd5 = md5Result.md5;
-        if (expectedMd5 == null) {
-          throw 'spider 的 MD5 校验文件内容无效（未找到 32 位 md5），已中止换源';
-        }
-      } else {
-        // .js 的伴随 .md5 是尽力校验，失败不阻断（与订阅主路径一致）。
-        expectedMd5 = md5Result.md5;
+    // R124：与订阅主路径同规，下载/md5 段失败退回按
+    // entry.address 落盘的本地自证缓存，无缓存才抛原错误。
+    Uint8List bytes;
+    Uint8List? configBytes;
+    var failStage = 'download';
+    try {
+      // R38 O2：spider JS、伴随 .md5、伴生 config 三路并发（与主路径同理）；
+      // ;md5; 段已给期望 md5 时不再取 .md5 文件。
+      final jsFuture = http
+          .get(Uri.parse(jsUrl))
+          .timeout(AppConfig.sourceDownloadTimeout);
+      final md5Future = (expectedMd5 == null && spiderDesc.md5Url != null)
+          ? _fetchMd5File(spiderDesc.md5Url!)
+          : null;
+      final configFuture = _tryFetchSourceConfig(jsUrl);
+      final jsResp = await jsFuture;
+      if (jsResp.statusCode != 200) {
+        throw 'spider JS 下载失败 HTTP ${jsResp.statusCode}';
       }
+      bytes = Uint8List.fromList(jsResp.bodyBytes);
+      if (md5Future != null) {
+        failStage = 'md5';
+        setStage('md5');
+        final md5Result = await md5Future;
+        if (spiderDesc.kind == SubscriptionKind.md5) {
+          // spider 直给 .md5：与订阅直给 .md5 同规，本轮新字节
+          // 不可信则抛错走缓存兜底（无缓存才中止）。
+          if (!md5Result.ok) {
+            throw 'spider 的 MD5 校验文件下载失败${md5Result.statusCode != null ? ' HTTP ${md5Result.statusCode}' : '（网络错误）'}，已中止换源';
+          }
+          expectedMd5 = md5Result.md5;
+          if (expectedMd5 == null) {
+            throw 'spider 的 MD5 校验文件内容无效（未找到 32 位 md5），已中止换源';
+          }
+        } else {
+          // .js 的伴随 .md5 是尽力校验，失败不阻断（与订阅主路径一致）。
+          expectedMd5 = md5Result.md5;
+        }
+      }
+      // 伴生 config 全程 fail-soft（见 _tryFetchSourceConfig），永不抛错。
+      configBytes = await configFuture;
+    } catch (e) {
+      final fallback = await _tryCacheFallbackSwap(
+          context, entry, subscriptions, setStage,
+          reason: 'spider-$failStage',
+          shouldAbort: shouldAbort,
+          configLiveExtract: configJson == null
+              ? null
+              : extractLiveFromConfig(configJson, baseUrl: configUrl));
+      if (fallback != null) return fallback;
+      rethrow;
     }
-    // 伴生 config 全程 fail-soft（见 _tryFetchSourceConfig），永不抛错。
-    final configBytes = await configFuture;
     return await _finishSwap(context, entry, bytes, subscriptions,
         expectedMd5: expectedMd5,
         configBytes: configBytes,
@@ -1004,9 +1044,11 @@ class SourceSwapper {
   /// 2. 取到 md5 → `readVerified(md5)`：命中即服务端没变，直接进
   ///    _finishSwap，跳过 JS 下载；未命中即服务端换了新版，走完整链
   ///    下载新版，绝不部署缓存里的旧版本字节。
-  /// 3. 远程 .md5 取不到：.md5 订阅 = 校验链断裂，返回 null 走完整链
-  ///    （完整链里 .md5 取不到会硬失败）；.js 订阅 = 伴随 .md5 尽力而
-  ///    为，退回 O1 初版的按地址读（`read(address)` 取最新一份自证字节）。
+  /// 3. 远程 .md5 取不到（R124）：js/md5 两种订阅都退回按地址读
+  ///    最新一份自证字节部署——缓存字节落盘时已按其 md5 自证，
+  ///    远程只是探活/查更新，取不到不等于缓存不可信。旧版 .md5
+  ///    订阅在此硬走完整链，远程 TLS 坏时明明有缓存也换源失败
+  ///    （2026-12-16 唐三/新的实测）。无缓存才返回 null 走完整链。
   /// 4. 伴生 config：缓存里有伴存（`readConfig`）直接用；没有才远程
   ///    取一次 `_tryFetchSourceConfig`（fail-soft，6s），不再像 O1 初版
   ///    那样缺伴存就直接以 configBytes=null 部署——smdl 类源缺 config
@@ -1062,16 +1104,12 @@ class SourceSwapper {
         : null;
     final remote = await remoteFuture;
     final remoteMd5 = (remote != null && remote.ok) ? remote.md5 : null;
-    // .md5 订阅：远程 md5 取不到/内容无效 = 校验链断裂，走完整链
-    // （完整链会硬失败，不在此静默部署缓存字节）。
-    if (descriptor.kind == SubscriptionKind.md5 && remoteMd5 == null) {
-      _logCacheProbe(probeSw, entry, 'miss-md5-unreachable',
-          detail: 'remoteMd5Ms=$remoteMs localReadMs=$localMs');
-      return null;
-    }
+    // R124：远程 md5 取不到/内容无效不再按 kind 分流——有本地
+    // 自证缓存就直接部署（下方 else 分支），无缓存才走完整链。
     Uint8List? bytes;
     String? cachedMd5;
     Future<Uint8List?>? configFuture;
+    var md5UnreachableFallback = false;
     if (remoteMd5 != null) {
       if (local != null && local.md5 == remoteMd5 && local.bytes.isNotEmpty) {
         bytes = local.bytes;
@@ -1093,13 +1131,19 @@ class SourceSwapper {
         configFuture = _cache.readConfig(remoteMd5);
       }
     } else {
-      // 远程 .md5 根本取不到（.js 订阅尽力校验）：退回按
+      // 远程 .md5 根本取不到（R124 起 js/md5 同规）：退回按
       // 地址读最新一份自证字节（已并行读好）。
       if (local == null || local.bytes.isEmpty) {
-        _logCacheProbe(probeSw, entry, 'miss-no-cache',
-          detail: 'remoteMd5Ms=$remoteMs localReadMs=$localMs');
+        _logCacheProbe(
+            probeSw,
+            entry,
+            descriptor.kind == SubscriptionKind.md5
+                ? 'miss-md5-unreachable'
+                : 'miss-no-cache',
+            detail: 'remoteMd5Ms=$remoteMs localReadMs=$localMs');
         return null;
       }
+      md5UnreachableFallback = true;
       bytes = local.bytes;
       cachedMd5 = local.md5;
       configFuture = Future<Uint8List?>.value(localConfig);
@@ -1112,10 +1156,14 @@ class SourceSwapper {
         : await _tryFetchSourceConfig(
             descriptor.jsUrl ?? entry.address,
           );
-    _logCacheProbe(probeSw, entry, 'hit',
+    _logCacheProbe(
+        probeSw,
+        entry,
+        md5UnreachableFallback ? 'hit-md5-unreachable-fallback' : 'hit',
         detail: 'remoteMd5Ms=$remoteMs localReadMs=$localMs');
     AppLogger.instance.info(
       '换源缓存命中[stage=cache-hit]：md5=$cachedMd5，跳过 JS 下载'
+      '${md5UnreachableFallback ? '（远程 md5 取不到，本地缓存兜底）' : ''}'
       '${configBytes != null ? '，伴生 config 已就绪' : '，无伴生 config'}',
       screen: '订阅',
       operation: 'swap',
@@ -1137,6 +1185,42 @@ class SourceSwapper {
       screen: '订阅',
       operation: 'swapTiming',
     );
+  }
+
+  /// R124：完整下载链失败（JS 下载抛错/非 200、.md5 校验文件
+  /// 取不到）时的本地缓存兜底。探针已判定服务端换了新版时
+  /// 本会优先下新版，下不下来退回旧缓存总比整单换源失败强；
+  /// 缓存字节落盘时已按 md5 自证，readEntry 再自证一次。
+  /// 无缓存返回 null，调用方原样抛原错误。reason 只记阶段
+  /// 类别，不记原始错误串（可能带订阅地址）。
+  Future<bool?> _tryCacheFallbackSwap(
+    BuildContext? context,
+    SubscriptionEntry entry,
+    SubscriptionManager subscriptions,
+    void Function(String) setStage, {
+    required String reason,
+    void Function(String)? onProgress,
+    bool Function()? shouldAbort,
+    LiveExtract? configLiveExtract,
+  }) async {
+    final local = await _cache.readEntry(entry.address);
+    if (local == null || local.bytes.isEmpty) return null;
+    final configBytes = await _cache.readConfig(local.md5);
+    AppLogger.instance.info(
+      '换源下载失败退回本地缓存[stage=swap-cache-fallback] '
+      'entryId=${entry.id} reason=$reason md5=${local.md5} '
+      'config=${configBytes != null}',
+      screen: '订阅',
+      operation: 'swap',
+    );
+    return await _finishSwap(context, entry, local.bytes, subscriptions,
+        expectedMd5: local.md5,
+        configBytes: configBytes,
+        setStage: setStage,
+        onProgress: onProgress,
+        shouldAbort: shouldAbort,
+        configLiveExtract: configLiveExtract,
+        knownMd5: local.md5);
   }
 
   /// .md5 文件一次取回的结果（R38 O2 并行取用）：ok=false 表示网络错/
