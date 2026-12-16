@@ -29,6 +29,7 @@ import '../search/search_page.dart';
 import '../tmdb/tmdb_settings_page.dart';
 import 'carousel.dart';
 import 'html_home_page.dart';
+import 'site_home_page.dart';
 import 'home_model.dart';
 import 'source_switch_sheet.dart';
 
@@ -68,7 +69,7 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R121';
+const String kDiagVersion = 'v64-R122';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -898,27 +899,23 @@ class _HomePageState extends State<HomePage> {
                 ));
                 return;
               }
-              // R76：普通站与音乐站进该站作用域搜索（左栏预选
-              // 该站、该站强制入池；音乐站结果走既有详情→播放
-              // 链，音频直链由现有播放器播）。结果点按进详情，
-              // 与底栏搜索按钮同一写法。
+              // R122：普通站与音乐站先开站点首页（分类标签+
+              // 列表，miraplay 同款）；旧版 R76 起写死进作用域
+              // 搜索页，带分类的站打开只有搜索框+历史、空白
+              // 一片（2026-12-16 用户截图对比 TG搜）。站内
+              // 搜索保留在站点首页右上搜索图标，进既有作用域
+              // 搜索页行为不变；海报点按进详情同旧链。
               AppLogger.instance.info(
-                '[stage=home-platform-site-search] siteKey=${site.key} '
+                '[stage=home-platform-site-home] siteKey=${site.key} '
                 'kind=${site.kind.name} searchable=${site.searchable} '
                 'type=${site.typeText}',
                 screen: '首页',
                 operation: 'home-platform-sheet',
               );
               Navigator.of(context).push(MaterialPageRoute<void>(
-                builder: (_) => SearchPage(
+                builder: (_) => SiteHomePage(
                   store: widget.store,
-                  initialSiteKey: site.key,
-                  onTapItem: (VideoItem item) {
-                    Navigator.of(context).push(MaterialPageRoute<void>(
-                      builder: (_) => VideoDetailPage(
-                          store: widget.store, target: item),
-                    ));
-                  },
+                  site: site,
                 ),
               ));
             },

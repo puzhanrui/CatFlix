@@ -652,51 +652,113 @@ class NodeCatClient {
         '${countAndKeys('list')}';
   }
 
+  /// R122：home/category 响应解包——与 R116 搜索同口径放宽：
+  /// 顶层 Map，或 data/result 再嵌一层 Map。旧版只认顶层
+  /// class/list，形态不符即整站分类为空、打开空白。
+  static Map? _unwrapMap(dynamic data) {
+    if (data is! Map) return null;
+    bool hasPayload(Map m) =>
+        m['class'] is List ||
+        m['classes'] is List ||
+        m['types'] is List ||
+        m['categories'] is List ||
+        m['list'] is List ||
+        m['items'] is List ||
+        m['results'] is List;
+    if (hasPayload(data)) return data;
+    for (final k in const ['data', 'result']) {
+      final v = data[k];
+      if (v is Map && hasPayload(v)) return v;
+    }
+    return data;
+  }
+
   /// R76：home JSON -> 分类 + 首页列表。条目预填 siteKey/角标，
   /// 调用方（直播页/详情）可直接按本站条目走 detail→play。
+  /// R122：分类字段别名放宽（class/classes/types/categories，
+  /// 项内 type_id/id/tid/value + type_name/name/title/label）；
+  /// type_id 为数字 0 时 toString 为 "0" 仍是合法分类，不丢。
   static SiteHomeResult parseHome(Site site, dynamic data) {
-    if (data is! Map) return const SiteHomeResult();
+    final map = _unwrapMap(data);
+    if (map == null) return const SiteHomeResult();
     final classes = <SiteClass>[];
-    final rawClass = data['class'];
+    dynamic rawClass;
+    for (final k in const ['class', 'classes', 'types', 'categories']) {
+      if (map[k] is List) {
+        rawClass = map[k];
+        break;
+      }
+    }
     if (rawClass is List) {
       for (final item in rawClass) {
         if (item is! Map) continue;
-        final id =
-            (item['type_id'] ?? item['id'] ?? item['tid'] ?? '').toString();
-        final name = (item['type_name'] ?? item['name'] ?? item['title'] ?? '')
+        final id = (item['type_id'] ??
+                item['id'] ??
+                item['tid'] ??
+                item['value'] ??
+                '')
+            .toString()
+            .trim();
+        final name = (item['type_name'] ??
+                item['name'] ??
+                item['title'] ??
+                item['label'] ??
+                '')
             .toString()
             .trim();
         if (id.isEmpty || name.isEmpty) continue;
+        if (classes.any((c) => c.typeId == id)) continue;
         classes.add(SiteClass(typeId: id, typeName: name));
       }
     }
     return SiteHomeResult(
       classes: List<SiteClass>.unmodifiable(classes),
-      list: _parseVodList(site, data['list']),
+      list: _parseVodList(site, _rawListOf(map)),
     );
+  }
+
+  /// R122：列表字段别名（list/items/results/data 任一为 List）。
+  static dynamic _rawListOf(Map map) {
+    for (final k in const ['list', 'items', 'results', 'data']) {
+      if (map[k] is List) return map[k];
+    }
+    return null;
   }
 
   /// R76：category JSON -> 一页条目 + 分页（page/pagecount 宽容
   /// 解析，缺失按单页处理，不编造总页数）。
+  /// R122：顶层直接是 List 时整表即一页（单页口径）。
   static SiteCategoryResult parseCategory(Site site, dynamic data,
       {int page = 1}) {
-    if (data is! Map) return SiteCategoryResult(page: page);
+    if (data is List) {
+      return SiteCategoryResult(
+          list: _parseVodList(site, data), page: page, pageCount: page);
+    }
+    final map = _unwrapMap(data);
+    if (map == null) return SiteCategoryResult(page: page);
     int parseInt(dynamic raw, int fallback) =>
         int.tryParse((raw ?? '').toString()) ?? fallback;
     return SiteCategoryResult(
-      list: _parseVodList(site, data['list']),
-      page: parseInt(data['page'], page),
-      pageCount: parseInt(data['pagecount'] ?? data['pageCount'], page),
+      list: _parseVodList(site, _rawListOf(map)),
+      page: parseInt(map['page'], page),
+      pageCount: parseInt(
+          map['pagecount'] ?? map['pageCount'] ?? map['totalPage'], page),
     );
   }
 
   static List<VideoItem> _parseVodList(Site site, dynamic raw) {
     if (raw is! List) return const <VideoItem>[];
+    // R122：条目可能是 Map<dynamic,dynamic>（嵌套解码），统一
+    // 转 Map<String,dynamic> 再解析（与 R116 搜索同口径），
+    // 旧版 whereType<Map<String,dynamic>> 会整条丢弃。
+    // 过滤与搜索一致：只丢无 id 且无名的条目。
     return raw
-        .whereType<Map<String, dynamic>>()
-        .map((m) => VideoItem.fromJson(m,
-            siteKey: site.key, categoryPrefix: site.categoryPrefix))
-        .where((it) => it.title.isNotEmpty)
+        .whereType<Map>()
+        .map((m) => VideoItem.fromJson(
+            m.map((k, v) => MapEntry(k.toString(), v)),
+            siteKey: site.key,
+            categoryPrefix: site.categoryPrefix))
+        .where((it) => it.title.isNotEmpty || it.id.isNotEmpty)
         .toList(growable: false);
   }
 
