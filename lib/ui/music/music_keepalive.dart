@@ -275,6 +275,15 @@ class MusicKeepAlive extends ChangeNotifier
   // 加载宽限（每首只宽限一轮）。
   bool _lastMuted = false;
   bool _stuckGraceUsed = false;
+  // R125：后台 error 卡死兜底计时。真机日志
+  // （2026-12-17 19:01-19:14）一首歌音源地址失效，
+  // 原生 stall 回退网页后元素 err=4/ct=0/dur=0，
+  // loading-grace 反复挡住卡住恢复约 13 分钟没切
+  // 下一首。err>0 且 ct<0.5 持续 45 秒（给页面自己
+  // 换源自救留足时间）仍不推进，直接触发下一首；
+  // 该计时不被 src/title 抖动重置，健康/暂停/回
+  // 前台/原生接管时清零。
+  DateTime? _bgErrorStuckSince;
 
   /// R109：原生 AVPlayer 接管播放（dong 已确认方向）。
   /// WebView <audio> 后台切歌 ct 冻结，R103-R108 补丁
@@ -496,6 +505,7 @@ class MusicKeepAlive extends ChangeNotifier
     }
     if (state != AppLifecycleState.resumed) return;
     _appInBackground = false;
+    _bgErrorStuckSince = null;
     _bgEntryAt = null;
     for (final timer in _bgCheckTimers) {
       timer.cancel();
@@ -720,6 +730,7 @@ class MusicKeepAlive extends ChangeNotifier
     // R106：userPaused 闩锁绝不恢复，但把被挡原因记进
     // 日志（旧版静默 return，真机分不清没跑还是被挡）。
     if (_userPaused) {
+      _bgErrorStuckSince = null;
       if (_logBgCheck(source)) {
         _log('[stage=music-keepalive] bg-stuck-blocked '
             'reason=user-paused ct=$_lastCt dur=$_lastDuration');
@@ -730,6 +741,7 @@ class MusicKeepAlive extends ChangeNotifier
     // 不走网页卡住/切歌阶梯（播放由 AVPlayer 持有，
     // 播完靠原生 ended 事件触发页面下一首）。
     if (_nativeActive) {
+      _bgErrorStuckSince = null;
       if (_bgCheckCount % 6 == 0) {
         _log('[stage=music-keepalive] bg-check '
             'source=$source n=$_bgCheckCount native=true '
@@ -750,6 +762,26 @@ class MusicKeepAlive extends ChangeNotifier
       return;
     }
     _bgLadderSuppressedLogged = false;
+    // R125：error 卡死兜底（见 _bgErrorStuckSince）。
+    // 放在 playing/暂停分支之前，两种形态都覆盖；
+    // 触发后计时重置为冷却，下一首也坏时再等 45 秒
+    // 才再跳，不连环跳歌。无下一首入口时
+    // _bgNextTrack 诚实记 no-entry，冷却防刷屏。
+    if (_lastErrCode > 0 && _lastCtF < 0.5) {
+      final since = _bgErrorStuckSince ??= DateTime.now();
+      if (DateTime.now().difference(since) >=
+          const Duration(seconds: 45)) {
+        _bgErrorStuckSince = DateTime.now();
+        _log('[stage=music-keepalive] bg-error-stuck-skip '
+            'err=$_lastErrCode ct=$_lastCt dur=$_lastDuration '
+            'rs=$_lastRs ns=$_lastNs srcKind=$_lastSrcKind '
+            'source=$source');
+        await _bgNextTrack(generation, source, force: true);
+        return;
+      }
+    } else {
+      _bgErrorStuckSince = null;
+    }
     // R106：metadata 为空连续计数（锁屏播完切歌后歌曲
     // 消失、锁屏信息为空的真机症状）。playing 但
     // metadata 空持续两次：先重发 NowPlaying（用站点名
@@ -1061,7 +1093,11 @@ class MusicKeepAlive extends ChangeNotifier
     }
     // R105：刚切歌加载宽限——ct 还在 0 附近且
     // readyState<3 时多等一轮，每首只宽限一次。
+    // R125：err>0 是加载失败不是加载中，不给宽限，
+    // 直接计 error 卡住走阶梯（真机 err=4 时宽限
+    // 反复触发、阶梯永不升级）。
     if (!advanced &&
+        _lastErrCode == 0 &&
         _lastCtF < 0.5 &&
         _lastRs >= 0 &&
         _lastRs < 3 &&
@@ -1957,6 +1993,7 @@ class MusicKeepAlive extends ChangeNotifier
     _bgStuckInFlight = false;
     _lastMuted = false;
     _stuckGraceUsed = false;
+    _bgErrorStuckSince = null;
     _bgCheckCount = 0;
     _lastBgCheckStateKey = '';
     _firstSampleAfterTrackChange = false;
@@ -2318,8 +2355,13 @@ function cfPickAudio(){
       final sameTransition = lastChange != null &&
           DateTime.now().difference(lastChange) <
               const Duration(seconds: 4);
+      // R125：error 态（err>0）下的 src/title 变化多
+      // 是页面对同一首坏歌换源重试，不算真换歌，不
+      // 重置卡住计数/阶梯/宽限；新歌真播起来 err 清
+      // 零且 ct 推进时由 advanced 路径统一重置。
       if ((trueSrcChange || trueTitleChange) &&
-          !sameTransition) {
+          !sameTransition &&
+          _lastErrCode == 0) {
         _lastTrackChangeAt = DateTime.now();
         _stuckAttempts = 0;
         _stuckChecks = 0;
@@ -2336,11 +2378,14 @@ function cfPickAudio(){
         if (_appInBackground && !_userPaused) {
           _scheduleBgTrackWake(generation);
         }
-      } else if ((srcChanged ||
-              (title.isEmpty && _trackTitle.isNotEmpty)) &&
+      } else if (((srcChanged ||
+                  (title.isEmpty && _trackTitle.isNotEmpty)) ||
+              ((trueSrcChange || trueTitleChange) &&
+                  _lastErrCode > 0)) &&
           (_stuckChecks > 0 || _bgEscalateStep > 0)) {
         _log('[stage=music-keepalive] bg-trackchange-ignored '
             'srcChanged=$srcChanged titleEmpty=${title.isEmpty} '
+            'err=$_lastErrCode '
             'stuckChecks=$_stuckChecks '
             'escalateStep=$_bgEscalateStep ct=$ctNow');
       }
