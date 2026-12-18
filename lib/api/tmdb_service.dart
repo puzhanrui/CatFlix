@@ -118,9 +118,12 @@ class TmdbService {
     // 竖版海报 w500，栏目卡片不受影响；hero 图走 heroPic 字段
     // （VideoItem 新增，见该文件 R64 注释）。
     final backdrop = (m['backdrop_path'] ?? '').toString();
+    // R129：轮播封面不够清晰（dong 真机反馈）——414pt@3x
+    // 屏宽 1242px，w780 横图被放大糊掉，改 w1280；无
+    // backdrop 回落竖版海报 w500→w780。栏目卡 pic 不变。
     final heroPic = backdrop.isEmpty
-        ? (poster.isEmpty ? '' : '$_imageBase/w500$poster')
-        : '$_imageBase/w780$backdrop';
+        ? (poster.isEmpty ? '' : '$_imageBase/w780$poster')
+        : '$_imageBase/w1280$backdrop';
     // R34 §九.2：TMDB 其实给了日期与评分，之前被丢弃——现在保留，
     // 首页轮播下方显示年份、TMDB 评分芯片；缺失时为空/null，不编造。
     final date = (m['release_date'] ?? m['first_air_date'] ?? '').toString();

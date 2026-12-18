@@ -72,19 +72,28 @@ class GlassSurface extends StatelessWidget {
             tintColor ?? (context.isDark ? Colors.black : Colors.white);
         final effectiveBorderColor =
             borderColor ?? (context.isDark ? Colors.white : Colors.black);
-        // 关液态玻璃：实心罩，tint 至少 0.85 保文字可读。
-        var effectiveTintOpacity =
-            liquidGlass || tintOpacity >= 0.85 ? tintOpacity : 0.85;
+        // R129：dong 真机反馈毛玻璃/所有按钮不够透明——
+        // 液态玻璃开时罩层统一乘 0.65（按钮 0.32→0.21、
+        // sheet 0.42→0.27、强罩 0.55→0.36），模糊与细边
+        // 不变保轮廓；关液态玻璃仍实心罩至少 0.85 保可读。
+        var effectiveTintOpacity = liquidGlass
+            ? tintOpacity * 0.65
+            : (tintOpacity >= 0.85 ? tintOpacity : 0.85);
         // R88：浅色下面板类（tint>0.4 的 sheet/菜单）白罩
         // 0.42 压在深色遮罩+内容上发灰发蒙（真机截图：
         // 切换资源/切换平台面板），统一提到至少
         // minLightTintOpacity（默认 0.72）白毛玻璃；
         // R114 顶部胶囊传 0.50 让模糊透出；按钮类
         // ≤0.4 不动，深色全档不动。
+        // R129：浅色下限同乘 0.65（面板 0.72→0.47、胶囊
+        // 0.50→0.33），否则下限会把透明度顶回去。
+        final lightFloor = liquidGlass
+            ? minLightTintOpacity * 0.65
+            : minLightTintOpacity;
         if (!context.isDark &&
             tintOpacity > 0.4 &&
-            effectiveTintOpacity < minLightTintOpacity) {
-          effectiveTintOpacity = minLightTintOpacity;
+            effectiveTintOpacity < lightFloor) {
+          effectiveTintOpacity = lightFloor;
         }
         final surface = Container(
           padding: padding,

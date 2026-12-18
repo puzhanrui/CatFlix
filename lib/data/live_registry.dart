@@ -288,11 +288,17 @@ class LiveRegistry extends ChangeNotifier {
   }
 
   /// 整体清空构成（内存 + 落盘 + 卸载子集 JS Worker）。
+  /// R129：独立服务订阅源不随构成清空消失（与
+  /// replaceForEntry 同口径）——此前删构成所属条目/
+  /// 构成与 active 不一致时 _clearAll 把已添加的服务
+  /// 订阅一并清掉，dong 反馈「已添加到直播订阅列表
+  /// 没有添加成功」。
   Future<void> _clearAll() async {
     final oldWorkers = _extraWorkerIds;
     _entryId = '';
     _entryName = '';
-    _sources = const <LiveSourceEntry>[];
+    _sources =
+        _sources.where((s) => s.origin == 'service').toList();
     _jarLiveCount = 0;
     _jarLiveNames = const <String>[];
     _extraWorkerIds = const <String>[];

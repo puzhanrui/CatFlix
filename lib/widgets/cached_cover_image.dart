@@ -41,6 +41,7 @@ class CachedCoverImage extends StatefulWidget {
     required this.url,
     this.headers,
     this.fit = BoxFit.cover,
+    this.filterQuality = FilterQuality.medium,
     required this.placeholder,
     this.errorBuilder,
   });
@@ -50,6 +51,10 @@ class CachedCoverImage extends StatefulWidget {
   /// 与旧 Image.network(headers:) 完全一致（如豆瓣 Referer）。
   final Map<String, String>? headers;
   final BoxFit fit;
+
+  /// R129：hero 大图传 high，缩放采样更细（默认 low
+  /// 放大时发糊）；栏目卡默认 medium。
+  final FilterQuality filterQuality;
 
   /// 无缓存且下载中（或 url 为空）时的占位，调用方原样传入
   /// 旧 loadingBuilder 的兜底 widget。
@@ -123,6 +128,7 @@ class _CachedCoverImageState extends State<CachedCoverImage> {
       return Image.memory(
         bytes,
         fit: widget.fit,
+        filterQuality: widget.filterQuality,
         gaplessPlayback: true,
         // 磁盘缓存字节若已损坏（魔数过但解码失败），回落
         // 占位并删坏文件，下次挂载重新下载。

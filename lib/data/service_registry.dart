@@ -389,6 +389,11 @@ class ServiceRegistry extends ChangeNotifier with WidgetsBindingObserver {
     await LiveRegistry.instance.addOrUpdateServiceSource(
       LiveSourceEntry(name: s.name, url: url, origin: 'service'),
     );
+    // R129：添加后回读校验，真的进了直播列表才报成功，
+    // 不再无条件 toast「已添加」。
+    final added = LiveRegistry.instance.sources.any((e) =>
+        e.origin == 'service' && e.name == s.name && e.url == url);
+    if (!added) throw '添加后未在直播列表中找到，请重试';
     AppLogger.instance.info(
       '服务订阅已加入直播列表[stage=py-service-subscribe] '
       'name=${s.name}',

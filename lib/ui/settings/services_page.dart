@@ -29,11 +29,16 @@ class _ServicesPageState extends State<ServicesPage> {
     super.initState();
     _registry.load();
     _registry.addListener(_onChanged);
+    // R129：直播列表变化（添加订阅成功/被清）即时刷新
+    // 按钮「已在直播订阅列表 ✓」状态，不靠手动 setState
+    // ——弹窗路径添加后此前状态不刷新，看着像没添加。
+    LiveRegistry.instance.addListener(_onChanged);
   }
 
   @override
   void dispose() {
     _registry.removeListener(_onChanged);
+    LiveRegistry.instance.removeListener(_onChanged);
     _searchController.dispose();
     super.dispose();
   }

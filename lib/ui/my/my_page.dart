@@ -6,6 +6,7 @@ import '../../data/store.dart';
 import '../../data/user_library.dart';
 import '../../services/trakt/trakt_models.dart';
 import '../../services/trakt/trakt_service.dart';
+import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 import '../detail/video_detail_page.dart';
 import '../home/home_page.dart' show picHeadersFor;
@@ -509,32 +510,73 @@ class _MyPageState extends State<MyPage> {
     );
   }
 
+  /// R129：历史删除/清空确认卡改毛玻璃（原 AlertDialog
+  /// 实心底，dong 反馈弹窗毛玻璃要更透明）：透明 Dialog +
+  /// GlassSurface（罩 0.42 经 R129 统一系数实际约 0.27），
+  /// barrier 压暗降到 0.25 让透明感透出来。
+  Future<bool?> _showGlassConfirm({
+    required String title,
+    required String content,
+    required String confirmLabel,
+  }) {
+    return showDialog<bool>(
+      context: context,
+      barrierColor: Colors.black.withOpacity(0.25),
+      builder: (dialogContext) => Dialog(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 36),
+        child: GlassSurface(
+          borderRadius: const BorderRadius.all(Radius.circular(20)),
+          tintOpacity: 0.42,
+          padding: const EdgeInsets.fromLTRB(20, 18, 20, 10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(title,
+                  style: TextStyle(
+                      color: dialogContext.text1,
+                      fontSize: 17,
+                      fontWeight: FontWeight.w600)),
+              const SizedBox(height: 10),
+              Text(content,
+                  style: TextStyle(
+                      color: dialogContext.text2, fontSize: 14)),
+              const SizedBox(height: 8),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(
+                    onPressed: () =>
+                        Navigator.of(dialogContext).pop(false),
+                    child: const Text('取消'),
+                  ),
+                  TextButton(
+                    onPressed: () =>
+                        Navigator.of(dialogContext).pop(true),
+                    child: Text(confirmLabel,
+                        style:
+                            const TextStyle(color: Color(0xFFF43F5E))),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> _confirmClearHistory() async {
     if (_history.isEmpty) {
       showAppToast(context, '没有可清空的观看历史');
       return;
     }
-    final bool? ok = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        backgroundColor: dialogContext.surface,
-        title: Text('清空观看历史',
-            style: TextStyle(color: dialogContext.text1, fontSize: 17)),
-        content: Text('将删除全部 ${_history.length} 条观看记录，收藏和追剧不受影响。',
-            style:
-                TextStyle(color: dialogContext.text2, fontSize: 14)),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('清空',
-                style: TextStyle(color: Color(0xFFF43F5E))),
-          ),
-        ],
-      ),
+    final bool? ok = await _showGlassConfirm(
+      title: '清空观看历史',
+      content: '将删除全部 ${_history.length} 条观看记录，收藏和追剧不受影响。',
+      confirmLabel: '清空',
     );
     if (ok != true || !mounted) return;
     await UserLibrary.instance.clearHistory();
@@ -694,26 +736,10 @@ class _MyPageState extends State<MyPage> {
   /// R127：历史单条删除（长按卡片/列表行，或列表行右侧删除钮）。
   /// 带确认，只删这一条；全部清空仍走右上垃圾桶+确认框。
   Future<void> _confirmDeleteHistory(_MyEntry entry) async {
-    final bool? ok = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        backgroundColor: dialogContext.surface,
-        title: Text('删除这条记录？',
-            style: TextStyle(color: dialogContext.text1, fontSize: 17)),
-        content: Text('「${entry.item.title}」将从观看历史移除，收藏和追剧不受影响。',
-            style: TextStyle(color: dialogContext.text2, fontSize: 14)),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('删除',
-                style: TextStyle(color: Color(0xFFF43F5E))),
-          ),
-        ],
-      ),
+    final bool? ok = await _showGlassConfirm(
+      title: '删除这条记录？',
+      content: '「${entry.item.title}」将从观看历史移除，收藏和追剧不受影响。',
+      confirmLabel: '删除',
     );
     if (ok != true || !mounted) return;
     await UserLibrary.instance.removeHistoryByKey(entry.key);

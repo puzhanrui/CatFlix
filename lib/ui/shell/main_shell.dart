@@ -295,9 +295,11 @@ class _MainShellState extends State<MainShell> {
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
             decoration: BoxDecoration(
+              // R129：底栏毛玻璃更透明（原黑 0.55/白 0.65
+              // 太实，dong 真机反馈），模糊 sigma 不变。
               color: dark
-                  ? Colors.black.withOpacity(0.55)
-                  : Colors.white.withOpacity(0.65),
+                  ? Colors.black.withOpacity(0.34)
+                  : Colors.white.withOpacity(0.44),
               borderRadius: BorderRadius.circular(31),
               border: Border.all(
                   color: dark
@@ -346,9 +348,11 @@ class _MainShellState extends State<MainShell> {
                     shape: BoxShape.circle,
                     // R87：选中圆底深色保持实测 (34,34,36)，
                     // 浅色用 chip 面；选中粉字不变。
+                    // R129：选中圆改半透明（原实心深灰），
+                    // 与更透明的底栏胶囊同口径。
                     color: context.isDark
-                        ? const Color(0xFF222224)
-                        : context.chip,
+                        ? Colors.white.withOpacity(0.18)
+                        : Colors.black.withOpacity(0.08),
                   )
                 : null,
             child: InkWell(

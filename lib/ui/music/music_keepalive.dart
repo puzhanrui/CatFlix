@@ -3922,7 +3922,8 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
         child: BackdropFilter(
           filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
           child: Material(
-            color: Colors.black.withOpacity(0.38),
+            // R129：音乐页毛玻璃圆钮更透明（原 0.38）。
+            color: Colors.black.withOpacity(0.24),
             shape: const CircleBorder(),
             child: InkWell(
               customBorder: const CircleBorder(),
@@ -4036,7 +4037,7 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
                         end: Alignment.centerRight,
                       ),
                 color: dark
-                    ? const Color(0xFF1C1C22).withValues(alpha: 0.62)
+                    ? const Color(0xFF1C1C22).withValues(alpha: 0.42)
                     : null,
                 borderRadius: BorderRadius.circular(29),
                 border: Border.all(

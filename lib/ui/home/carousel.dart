@@ -255,7 +255,16 @@ class _HeroCarouselState extends State<HeroCarousel> {
     // R64：hero 优先用 heroPic（TMDB backdrop w780 横幅，标题美术字
     // 在图内）；空时回落 pic（豆瓣/缓存老数据无 heroPic，走竖版海报
     // 旧行为，不留白）。
-    final pic = item.heroPic.isNotEmpty ? item.heroPic : item.pic;
+    // R129：老缓存快照里 heroPic 还是 w780/w500，显示时
+    // 就地升到 w1280/w780（仅 TMDB 图床/代理的 /t/p/
+    // 路径），不用等数据刷新封面就变清晰；新 URL 自然
+    // 走新磁盘缓存文件。
+    var pic = item.heroPic.isNotEmpty ? item.heroPic : item.pic;
+    if (pic.contains('image.tmdb.org') || pic.contains('/t/p/')) {
+      pic = pic
+          .replaceFirst('/w780/', '/w1280/')
+          .replaceFirst('/w500/', '/w780/');
+    }
     return GestureDetector(
       // R53：opaque 让整张 hero（含海报加载中/失败的占位区）都
       // 命中点按，不依赖子项（图片/渐变层）各自的 hit test。
@@ -271,6 +280,7 @@ class _HeroCarouselState extends State<HeroCarousel> {
             CachedCoverImage(
                 url: pic,
                 fit: BoxFit.cover,
+                filterQuality: FilterQuality.high,
                 headers: _picHeaders(pic),
                 placeholder: _fallback(),
                 // R38 F4：失败只记 host + 错误对象（不记完整 URL）；
