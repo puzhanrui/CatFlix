@@ -345,6 +345,15 @@ class ServiceRegistry extends ChangeNotifier with WidgetsBindingObserver {
         screen: '服务',
         operation: 'start',
       );
+      // R128：已在直播订阅列表的服务，启动/改端口重启后
+      // 订阅地址自动同步更新，不用重新添加。
+      if (LiveRegistry.instance.sources.any(
+          (e) => e.origin == 'service' && e.name == s.name)) {
+        await LiveRegistry.instance.addOrUpdateServiceSource(
+          LiveSourceEntry(
+              name: s.name, url: source.url, origin: 'service'),
+        );
+      }
       return source.url;
     } catch (e) {
       _lastError = e.toString();
