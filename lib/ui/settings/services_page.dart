@@ -249,46 +249,6 @@ class _ServicesPageState extends State<ServicesPage> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (!grid) ...[
-          const SizedBox(height: 4),
-          Row(
-            children: [
-              Icon(Icons.pin_outlined, size: 16, color: context.text3),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text('固定端口 ${service.fixedPort}',
-                    style: TextStyle(
-                        fontSize: 13, color: context.text2)),
-              ),
-              TextButton(
-                onPressed: () => _editPort(service),
-                child: const Text('修改'),
-              ),
-            ],
-          ),
-          Row(
-            children: [
-              Icon(Icons.play_circle_outline,
-                  size: 16, color: context.text3),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text('打开自动启动',
-                    style: TextStyle(
-                        fontSize: 13, color: context.text2)),
-              ),
-              Switch(
-                value: service.autoStart,
-                onChanged: (v) async {
-                  await _registry.updateSettings(service,
-                      autoStart: v);
-                  _toast(v
-                      ? '已开自动启动，下次打开 App 自动启动该服务'
-                      : '已关自动启动');
-                },
-              ),
-            ],
-          ),
-        ],
         if (running && url.isNotEmpty) ...[
               ListTile(
                 leading: const Icon(Icons.playlist_add),
@@ -634,6 +594,46 @@ class _ServicesPageState extends State<ServicesPage> {
             ],
           ),
         ],
+        if (!grid) ...[
+      const SizedBox(height: 4),
+      Row(
+        children: [
+          Icon(Icons.pin_outlined, size: 16, color: context.text3),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text('固定端口 ${service.fixedPort}',
+                style: TextStyle(
+                    fontSize: 13, color: context.text2)),
+          ),
+          TextButton(
+            onPressed: () => _editPort(service),
+            child: const Text('修改'),
+          ),
+        ],
+      ),
+      Row(
+        children: [
+          Icon(Icons.play_circle_outline,
+              size: 16, color: context.text3),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text('打开自动启动',
+                style: TextStyle(
+                    fontSize: 13, color: context.text2)),
+          ),
+          Switch(
+            value: service.autoStart,
+            onChanged: (v) async {
+              await _registry.updateSettings(service,
+                  autoStart: v);
+              _toast(v
+                  ? '已开自动启动，下次打开 App 自动启动该服务'
+                  : '已关自动启动');
+            },
+          ),
+        ],
+      ),
+    ],
         if (running && url.isNotEmpty) ...[
           const SizedBox(height: 10),
           Row(
