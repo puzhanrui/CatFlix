@@ -118,6 +118,155 @@ class _LivePageState extends State<LivePage> {
   static final Map<String, List<_SpiderChannel>> _spiderCache =
       <String, List<_SpiderChannel>>{};
 
+  LiveRegistry get _registry => LiveRegistry.instance;
+
+  bool get _spiderMode => widget.spiderSite != null;
+
+  NodeCatClient get _spiderClient =>
+      _client ??= NodeCatClient(manager: AppRuntime.instance.manager);
+
+  @override
+  void initState() {
+    super.initState();
+    if (_spiderMode) {
+      // 蜘蛛站模式不监听 registry 构成变化（与 lives 构成无关，
+      // 换源后本页站点已失效，用户返回重进即可）。
+      unawaited(_loadSpider(force: false));
+    } else {
+      _registry.addListener(_onRegistryChanged);
+      unawaited(_load(force: false));
+    }
+  }
+
+  @override
+  void dispose() {
+    _registry.removeListener(_onRegistryChanged);
+    _search.dispose();
+    _client?.dispose();
+    super.dispose();
+  }
+
+  void _onRegistryChanged() {
+    if (!mounted) return;
+    // 换源后构成变化：回到第一个直播源重新拉频道。
+    setState(() {
+      _sourceIndex = 0;
+      _groupFilter = null;
+      _catchupDaysAgo = null;
+      _channels = const <LiveChannel>[];
+      _error = null;
+    });
+    unawaited(_load(force: false));
+  }
+
+  LiveSourceEntry? get _currentSource {
+    final sources = _registry.sources;
+    if (sources.isEmpty) return null;
+    return sources[_sourceIndex.clamp(0, sources.length - 1)];
+  }
+
+  /// R75：服务型 PY 源进页先健康检查。服务崩了/冷启动恢复
+  /// 未完成（构成里是旧端口）时自动重启一次：管理器有记录
+  /// 走 restartCurrent（新端口重新登记构成），无记录走全链
+  /// 换源重建。重启成功后构成通知触发本页重拉，这里返回
+  /// true 表示本次 _load 已被重启接管。自动重启仍失败则
+  /// 落回正常拉取报错 + 手动重启入口，不循环。
+  Future<bool> _ensurePyServiceHealthy(LiveSourceEntry source) async {
+    if (source.origin != 'py-service') return false;
+    final manager = PythonServiceSource.instance;
+    if (manager.manages(_registry.entryId) &&
+        manager.running &&
+        await manager.checkHealth()) {
+      return false;
+    }
+    if (_autoRestartedService || _restartingService) return false;
+    _autoRestartedService = true;
+    AppLogger.instance.warn(
+      '服务型 PY 源不健康，自动重启一次[stage=py-service-auto-restart] '
+      'entry=${_registry.entryName} manages='
+      '${manager.manages(_registry.entryId)} running=${manager.running}',
+      screen: '直播',
+      operation: 'pyService',
+    );
+    return _restartPyService(manual: false);
+  }
+
+  /// R75：重启服务型 PY 源（自动一次/手动入口共用）。
+  Future<bool> _restartPyService({required bool manual}) async {
+    if (_restartingService) return false;
+    _restartingService = true;
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
+    try {
+      final manager = PythonServiceSource.instance;
+      var ok = false;
+      if (manager.manages(_registry.entryId)) {
+        ok = await manager.restartCurrent();
+      }
+      if (!ok) {
+        // 无服务记录（冷启动恢复未完成/失败）：全链换源重建，
+        // 激活链会重新启动服务并登记新端口构成。
+        await _refetchComposition();
+        ok = manager.manages(_registry.entryId) && manager.running;
+      }
+      if (ok && manual && mounted) {
+        showAppToast(context, '直播服务已重启');
+      }
+      return ok;
+    } catch (e) {
+      AppLogger.instance.error(
+        '服务型 PY 源重启失败[stage=py-service-restart] $e',
+        screen: '直播',
+        operation: 'pyService',
+      );
+      if (mounted) {
+        setState(() {
+          _channels = const <LiveChannel>[];
+          _error = '直播服务重启失败：$e';
+          _loading = false;
+        });
+      }
+      return true; // 错误已呈现，本次加载到此为止。
+    } finally {
+      _restartingService = false;
+    }
+  }
+
+  Future<void> _load({required bool force}) async {
+    final source = _currentSource;
+    if (source == null) return;
+    if (await _ensurePyServiceHealthy(source)) return;
+    if (!mounted) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final channels =
+          await _registry.fetchChannels(source, force: force);
+      if (!mounted) return;
+      // 拉取期间用户切了直播源：结果作废，等新源自己的加载。
+      if (_currentSource?.url != source.url) return;
+      setState(() {
+        _channels = channels;
+        _loading = false;
+      });
+      // R127：不再并行预热（见文件内说明）。
+    } catch (e) {
+      if (!mounted) return;
+      if (_currentSource?.url != source.url) return;
+      setState(() {
+        _channels = const <LiveChannel>[];
+        _error = e.toString();
+        _loading = false;
+      });
+    }
+  }
+
   // R127：原 R99/R100 进直播页并行预热前 8 个 loopback 频道已停用。
   // 2026-12-18 真机日志：8 频道并行预热全 503/OSError，抢 ysp
   // 单设备并发池（高码率并发上限 6 路、换台防抖 10s），用户随后
