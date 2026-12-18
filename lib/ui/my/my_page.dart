@@ -691,6 +691,35 @@ class _MyPageState extends State<MyPage> {
     );
   }
 
+  /// R127：历史单条删除（长按卡片/列表行，或列表行右侧删除钮）。
+  /// 带确认，只删这一条；全部清空仍走右上垃圾桶+确认框。
+  Future<void> _confirmDeleteHistory(_MyEntry entry) async {
+    final bool? ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: dialogContext.surface,
+        title: Text('删除这条记录？',
+            style: TextStyle(color: dialogContext.text1, fontSize: 17)),
+        content: Text('「${entry.item.title}」将从观看历史移除，收藏和追剧不受影响。',
+            style: TextStyle(color: dialogContext.text2, fontSize: 14)),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('删除',
+                style: TextStyle(color: Color(0xFFF43F5E))),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await UserLibrary.instance.removeHistoryByKey(entry.key);
+    if (mounted) showAppToast(context, '已删除这条记录');
+  }
+
   void _openDetail(_MyEntry entry) {
     Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) =>
@@ -703,6 +732,9 @@ class _MyPageState extends State<MyPage> {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: () => _openDetail(entry),
+      onLongPress: _tab == 'history'
+          ? () => _confirmDeleteHistory(entry)
+          : null,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -741,6 +773,9 @@ class _MyPageState extends State<MyPage> {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: () => _openDetail(entry),
+      onLongPress: _tab == 'history'
+          ? () => _confirmDeleteHistory(entry)
+          : null,
       child: Row(
         children: [
           SizedBox(
@@ -779,8 +814,18 @@ class _MyPageState extends State<MyPage> {
               ],
             ),
           ),
-          Icon(Icons.chevron_right_rounded,
-              size: 20, color: context.text3),
+          if (_tab == 'history')
+            IconButton(
+              icon: Icon(Icons.delete_outline_rounded,
+                  size: 20, color: context.text3),
+              padding: EdgeInsets.zero,
+              constraints:
+                  const BoxConstraints.tightFor(width: 38, height: 38),
+              onPressed: () => _confirmDeleteHistory(entry),
+            )
+          else
+            Icon(Icons.chevron_right_rounded,
+                size: 20, color: context.text3),
         ],
       ),
     );

@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/app_toast.dart';
+import '../../data/live_registry.dart';
 import '../../data/service_registry.dart';
 import '../../widgets/theme.dart';
 
@@ -40,10 +42,11 @@ class _ServicesPageState extends State<ServicesPage> {
     if (mounted) setState(() {});
   }
 
+  // R127：走全 App 黑药丸提示（showAppToast），不再用默认
+  // SnackBar——深色模式下是通栏白条、挡底部点击（dong 真机反馈）。
   void _toast(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(message)));
+    showAppToast(context, message);
   }
 
   Future<void> _addMenu() async {
@@ -509,12 +512,20 @@ class _ServicesPageState extends State<ServicesPage> {
                     try {
                       await _registry
                           .addToLiveSubscriptions(service);
-                      _toast('已添加到直播订阅列表');
+                      if (mounted) setState(() {});
+                      _toast('已添加到直播订阅列表，去直播页点'
+                          '「${service.name}」看频道');
                     } catch (e) {
                       _toast('添加失败：$e');
                     }
                   },
-                  child: const Text('添加到直播订阅列表'),
+                  child: Text(
+                    LiveRegistry.instance.sources.any((s) =>
+                            s.origin == 'service' &&
+                            s.name == service.name)
+                        ? '已在直播订阅列表 ✓'
+                        : '添加到直播订阅列表',
+                  ),
                 ),
               ),
               const SizedBox(width: 8),

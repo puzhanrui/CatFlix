@@ -467,6 +467,17 @@ class UserLibrary extends ChangeNotifier {
     await load();
   }
 
+  /// R127：按 key 删一条观看历史（单条删除）；不存在时不做任何事。
+  /// 只动历史表，收藏/追剧不受影响。
+  Future<void> removeHistoryByKey(String key) async {
+    await _ensureLoaded();
+    final idx = _history.indexWhere((e) => e.key == key);
+    if (idx < 0) return;
+    _history.removeAt(idx);
+    notifyListeners();
+    await _persist(_historyKey, _history);
+  }
+
   /// R36：按 key 删一条追剧；不存在时不做任何事。
   Future<void> removeFollowingByKey(String key) async {
     await _ensureLoaded();

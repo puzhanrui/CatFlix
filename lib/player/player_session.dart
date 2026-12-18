@@ -2078,7 +2078,9 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
         final retryAfter = result.retryAfterSeconds;
         delay = retryAfter != null
             ? Duration(seconds: retryAfter.clamp(1, 5).toInt())
-            : Duration(seconds: const <int>[2, 2, 3, 3, 5][(attempt - 1) % 5]);
+            // R127：503 是源在后台拉取，800ms 轮询更早发现就绪
+            // （旧 2/2/3/3/5s 退避白等数秒，真机 CCTV-1 等 14s）。
+            : const Duration(milliseconds: 800);
       } else if (status == 404) {
         hint = '频道地址不存在（404），本地服务无此频道';
         retryable = false;
