@@ -14,6 +14,7 @@ import '../settings/account_management_page.dart';
 import '../settings/general_settings_pages.dart';
 import '../settings/media_badge_settings_page.dart';
 import '../settings/pan_login_status_page.dart';
+import '../settings/services_page.dart';
 import 'data_storage_page.dart';
 import 'user_agreement_page.dart';
 
@@ -204,6 +205,20 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
               title: '资源（订阅与源）',
               subtitle: '添加 / 切换猫源与 PY 源、查看当前源站点',
               onTap: () => widget.store.setSelectedTab('resource'),
+            )
+          : null,
+      // R126：独立服务（ysp 类 py 常驻本地端口，订阅地址
+      // 加进直播列表治冷启动慢）。
+      _matches('服务 直播 ysp py 订阅地址', '独立 PY 服务启停与直播订阅地址')
+          ? _buildRow(
+              color: const Color(0xFF0A84FF),
+              icon: Icons.dns_outlined,
+              title: '服务',
+              subtitle: '独立 PY 服务启停与直播订阅地址',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                    builder: (_) => const ServicesPage()),
+              ),
             )
           : null,
       _matches('猫源配置与网盘登录', '打开当前源自带配置页，可在其中登录网盘')

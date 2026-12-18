@@ -24,6 +24,7 @@ import 'data/download_manager.dart';
 import 'core/app_toast.dart';
 import 'core/root_messenger.dart';
 import 'data/live_registry.dart';
+import 'data/service_registry.dart';
 import 'data/local_source_importer.dart';
 import 'data/local_source_store.dart';
 import 'data/store.dart';
@@ -1008,6 +1009,10 @@ Future<void> main() async {
   // R54：直播构成（SharedPreferences）在首帧前恢复，首页直播
   // 胶囊冷启动立即可见，不等源恢复；load() 内部 try/catch。
   await guard.run('LiveRegistry.load', () => LiveRegistry.instance.load());
+  // R126：独立服务列表恢复（只恢复列表不自动启动，保存后
+  // 保持关闭由用户启动）；load 内部 try/catch。
+  await guard.run(
+      'ServiceRegistry.load', () => ServiceRegistry.instance.load());
   // R55：首帧前校验直播构成所属条目与持久化 active 条目一致，
   // 不一致整体失效清空——首页直播胶囊不误显旧源直播（恢复链
   // 里还会再兜底校验一次）。读不到 active 时不清空（宁可保留

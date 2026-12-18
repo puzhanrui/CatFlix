@@ -220,7 +220,15 @@ class LiveRegistry extends ChangeNotifier {
     final oldWorkers = _extraWorkerIds;
     _entryId = entryId;
     _entryName = entryName;
-    _sources = extract.sources;
+    // R126：独立服务订阅源不随换源消失（服务常驻本地，
+    // 与当前猫源构成无关），合并保留在列表末尾。
+    final serviceSources =
+        _sources.where((s) => s.origin == 'service').toList();
+    _sources = <LiveSourceEntry>[
+      ...extract.sources,
+      ...serviceSources.where(
+          (s) => !extract.sources.any((e) => e.url == s.url)),
+    ];
     _jarLiveCount = extract.jarLiveCount;
     _jarLiveNames = extract.jarLiveNames;
     _extraWorkerIds = extraWorkerIds;
@@ -317,6 +325,31 @@ class LiveRegistry extends ChangeNotifier {
       AppLogger.instance.warn('直播构成持久化失败[stage=live-persist]: $e',
           screen: '直播', operation: 'persist');
     }
+  }
+
+  /// R126：服务页一键添加订阅地址：同名服务源更新地址
+  /// （端口重启会变），不重复加；不动当前源构成快照。
+  Future<void> addOrUpdateServiceSource(LiveSourceEntry source) async {
+    final next = <LiveSourceEntry>[
+      for (final s in _sources)
+        if (!(s.origin == 'service' && s.name == source.name)) s,
+      source,
+    ];
+    _sources = next;
+    _channelCache.remove(source.url);
+    notifyListeners();
+    await _persist();
+  }
+
+  /// R126：删除服务时同步移除其直播订阅源。
+  Future<void> removeServiceSource(String name) async {
+    final next = _sources
+        .where((s) => !(s.origin == 'service' && s.name == name))
+        .toList();
+    if (next.length == _sources.length) return;
+    _sources = next;
+    notifyListeners();
+    await _persist();
   }
 
   /// 拉取并解析一个直播源的频道列表。内存缓存命中直接返回

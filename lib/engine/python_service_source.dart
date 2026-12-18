@@ -408,6 +408,11 @@ class PythonServiceSource extends ChangeNotifier {
   bool _busy = false;
   String _lastError = '';
 
+  /// R126：独立服务标记（服务页启动）。独立服务不随换源
+  /// 停服、重启不整体替换直播构成，只更新服务订阅源。
+  bool _standalone = false;
+  bool get standalone => _standalone;
+
   /// R94：源日志增量游标与诊断限频。
   int _logSeq = 0;
   DateTime? _lastDiagAt;
@@ -438,6 +443,7 @@ class PythonServiceSource extends ChangeNotifier {
   String get playlistUrl => '$baseUrl/all.m3u';
 
   void _onRegistryChanged() {
+    if (_standalone) return;
     if (!_running || _entryId.isEmpty) return;
     final registryEntry = LiveRegistry.instance.entryId;
     if (registryEntry.isNotEmpty && registryEntry != _entryId) {
@@ -463,7 +469,9 @@ class PythonServiceSource extends ChangeNotifier {
     required String entryName,
     required String path,
     required PyShapeInfo shape,
+    bool standalone = false,
   }) async {
+    _standalone = standalone;
     final inFlight = _startInFlight;
     if (inFlight != null) {
       if (_startInFlightEntryId == entryId &&
@@ -500,6 +508,7 @@ class PythonServiceSource extends ChangeNotifier {
         entryName: entryName,
         path: path,
         shape: shape,
+        standalone: standalone,
       );
     }
     final runId = ++_startRunSeq;
@@ -759,7 +768,7 @@ class PythonServiceSource extends ChangeNotifier {
         url: playlistUrl,
         // origin 标记供直播页识别：健康检查/自动重启只对
         // 本机服务源做，普通远程列表源不走这条。
-        origin: 'py-service',
+        origin: _standalone ? 'service' : 'py-service',
       );
 
   /// 轮询 /health 直到就绪（上限 15 秒）。脚本线程早死
@@ -878,15 +887,26 @@ class PythonServiceSource extends ChangeNotifier {
       screen: '直播',
       operation: 'pyService',
     );
+    final wasStandalone = _standalone;
     await stop(reason: '重启');
     final source = await start(
       entryId: entryId,
       entryName: entryName,
       path: path,
       shape: shape,
+      standalone: wasStandalone,
     );
     // 验活频道列表再登记，登记的构成一定能拉到频道。
     await LiveRegistry.instance.fetchChannels(source, force: true);
+    if (wasStandalone) {
+      // R126：独立服务重启只更新服务订阅源地址（端口可能
+      // 变），不整体替换当前源直播构成。
+      await LiveRegistry.instance.addOrUpdateServiceSource(
+        LiveSourceEntry(
+            name: entryName, url: source.url, origin: 'service'),
+      );
+      return true;
+    }
     await LiveRegistry.instance.replaceForEntry(
       entryId: entryId,
       entryName: entryName,
@@ -958,6 +978,7 @@ class PythonServiceSource extends ChangeNotifier {
     _entryName = '';
     _path = '';
     _shape = null;
+    _standalone = false;
     _lastError = '';
     notifyListeners();
   }
