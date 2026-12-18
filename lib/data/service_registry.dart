@@ -32,6 +32,8 @@ class PyServiceEntry {
     required this.fileName,
     required this.path,
     this.remoteUrl = '',
+    this.fixedPort = 49817,
+    this.autoStart = false,
   });
 
   final String id;
@@ -44,12 +46,33 @@ class PyServiceEntry {
   /// 远程链接来源（本地导入为空串），服务页照截图显示。
   final String remoteUrl;
 
+  /// R128：固定端口（dong 要求订阅地址稳定、重启不变）。
+  /// 默认 49817，服务页可改；被占用时启动明确报错，
+  /// 不偷偷换端口（换了订阅地址就变了）。
+  final int fixedPort;
+
+  /// R128：打开自动启动（App 打开时自动启动该服务）。
+  final bool autoStart;
+
+  PyServiceEntry copyWith({int? fixedPort, bool? autoStart}) =>
+      PyServiceEntry(
+        id: id,
+        name: name,
+        fileName: fileName,
+        path: path,
+        remoteUrl: remoteUrl,
+        fixedPort: fixedPort ?? this.fixedPort,
+        autoStart: autoStart ?? this.autoStart,
+      );
+
   Map<String, dynamic> toJson() => <String, dynamic>{
         'id': id,
         'name': name,
         'fileName': fileName,
         'path': path,
         'remoteUrl': remoteUrl,
+        'fixedPort': fixedPort,
+        'autoStart': autoStart,
       };
 
   factory PyServiceEntry.fromJson(Map<String, dynamic> json) =>
@@ -59,6 +82,8 @@ class PyServiceEntry {
         fileName: (json['fileName'] ?? '').toString(),
         path: (json['path'] ?? '').toString(),
         remoteUrl: (json['remoteUrl'] ?? '').toString(),
+        fixedPort: (json['fixedPort'] as num?)?.toInt() ?? 49817,
+        autoStart: json['autoStart'] == true,
       );
 }
 
@@ -118,6 +143,36 @@ class ServiceRegistry extends ChangeNotifier with WidgetsBindingObserver {
         operation: 'restore',
       );
       notifyListeners();
+      // R128：打开自动启动的服务，App 打开即启动（引擎
+      // 单例，只启第一个标记的，其余如实记日志）。
+      final auto = _services.where((e) => e.autoStart).toList();
+      if (auto.isNotEmpty) {
+        if (auto.length > 1) {
+          AppLogger.instance.warn(
+            '多个服务开了自动启动，只启第一个'
+            '[stage=py-service-autostart] count=${auto.length}',
+            screen: '服务',
+            operation: 'autostart',
+          );
+        }
+        unawaited(() async {
+          try {
+            await setRunning(auto.first, true);
+            AppLogger.instance.info(
+              '自动启动服务已拉起[stage=py-service-autostart] '
+              'name=${auto.first.name} port=${auto.first.fixedPort}',
+              screen: '服务',
+              operation: 'autostart',
+            );
+          } catch (e) {
+            AppLogger.instance.warn(
+              '自动启动服务失败[stage=py-service-autostart]: $e',
+              screen: '服务',
+              operation: 'autostart',
+            );
+          }
+        }());
+      }
     } catch (e) {
       AppLogger.instance.warn(
         '独立服务列表恢复失败[stage=py-service-registry]: $e',
@@ -240,12 +295,17 @@ class ServiceRegistry extends ChangeNotifier with WidgetsBindingObserver {
     final dir = await _serviceDir(id);
     final file = File('${dir.path}/$fileName');
     await file.writeAsBytes(bytes, flush: true);
+    var port = 49817;
+    while (_services.any((e) => e.fixedPort == port)) {
+      port++;
+    }
     final entry = PyServiceEntry(
       id: id,
       name: _nameFromFile(fileName),
       fileName: fileName,
       path: file.path,
       remoteUrl: remoteUrl,
+      fixedPort: port,
     );
     _services = <PyServiceEntry>[..._services, entry];
     await _persist();
@@ -277,6 +337,7 @@ class ServiceRegistry extends ChangeNotifier with WidgetsBindingObserver {
         path: s.path,
         shape: shape,
         standalone: true,
+        fixedPort: s.fixedPort,
       );
       AppLogger.instance.info(
         '独立服务已启动[stage=py-service-start] name=${s.name} '
@@ -292,6 +353,24 @@ class ServiceRegistry extends ChangeNotifier with WidgetsBindingObserver {
       _busyId = '';
       notifyListeners();
     }
+  }
+
+  /// R128：改固定端口/自动启动，持久化。端口改动下次
+  /// 启动生效（运行中不热换，订阅地址保持当前端口）。
+  Future<void> updateSettings(
+    PyServiceEntry s, {
+    int? fixedPort,
+    bool? autoStart,
+  }) async {
+    _services = <PyServiceEntry>[
+      for (final e in _services)
+        if (e.id == s.id)
+          e.copyWith(fixedPort: fixedPort, autoStart: autoStart)
+        else
+          e,
+    ];
+    await _persist();
+    notifyListeners();
   }
 
   /// 一键添加到直播订阅列表（同名服务源更新地址不重复加）。

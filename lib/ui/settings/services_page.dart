@@ -175,6 +175,58 @@ class _ServicesPageState extends State<ServicesPage> {
     return result;
   }
 
+  Future<void> _editPort(PyServiceEntry service) async {
+    final controller =
+        TextEditingController(text: '${service.fixedPort}');
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('固定端口'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: controller,
+              autofocus: true,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(
+                  hintText: '如 49817（1024–65535）'),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              '固定后每次启动都用这个端口，订阅地址不变。'
+              '端口被占用时启动会明确报错，不会偷偷换端口。',
+              style: TextStyle(fontSize: 13),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    final port = int.tryParse(controller.text.trim());
+    controller.dispose();
+    if (ok != true) return;
+    if (port == null || port < 1024 || port > 65535) {
+      _toast('端口不对，填 1024–65535 的数字');
+      return;
+    }
+    await _registry.updateSettings(service, fixedPort: port);
+    _toast(_registry.isRunning(service)
+        ? '固定端口已改 $port，重启服务后生效，订阅地址随之更新'
+        : '固定端口已设 $port，启动后订阅地址 '
+            'http://127.0.0.1:$port/all.m3u');
+  }
+
   Future<void> _toggle(PyServiceEntry service, bool on) async {
     try {
       final url = await _registry.setRunning(service, on);
@@ -197,7 +249,47 @@ class _ServicesPageState extends State<ServicesPage> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (running && url.isNotEmpty) ...[
+            if (!grid) ...[
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              Icon(Icons.pin_outlined, size: 16, color: context.text3),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text('固定端口 ${service.fixedPort}',
+                    style: TextStyle(
+                        fontSize: 13, color: context.text2)),
+              ),
+              TextButton(
+                onPressed: () => _editPort(service),
+                child: const Text('修改'),
+              ),
+            ],
+          ),
+          Row(
+            children: [
+              Icon(Icons.play_circle_outline,
+                  size: 16, color: context.text3),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text('打开自动启动',
+                    style: TextStyle(
+                        fontSize: 13, color: context.text2)),
+              ),
+              Switch(
+                value: service.autoStart,
+                onChanged: (v) async {
+                  await _registry.updateSettings(service,
+                      autoStart: v);
+                  _toast(v
+                      ? '已开自动启动，下次打开 App 自动启动该服务'
+                      : '已关自动启动');
+                },
+              ),
+            ],
+          ),
+        ],
+        if (running && url.isNotEmpty) ...[
               ListTile(
                 leading: const Icon(Icons.playlist_add),
                 title: const Text('添加到直播订阅列表'),
@@ -502,6 +594,46 @@ class _ServicesPageState extends State<ServicesPage> {
             ),
           ],
         ),
+        if (!grid) ...[
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              Icon(Icons.pin_outlined, size: 16, color: context.text3),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text('固定端口 ${service.fixedPort}',
+                    style: TextStyle(
+                        fontSize: 13, color: context.text2)),
+              ),
+              TextButton(
+                onPressed: () => _editPort(service),
+                child: const Text('修改'),
+              ),
+            ],
+          ),
+          Row(
+            children: [
+              Icon(Icons.play_circle_outline,
+                  size: 16, color: context.text3),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text('打开自动启动',
+                    style: TextStyle(
+                        fontSize: 13, color: context.text2)),
+              ),
+              Switch(
+                value: service.autoStart,
+                onChanged: (v) async {
+                  await _registry.updateSettings(service,
+                      autoStart: v);
+                  _toast(v
+                      ? '已开自动启动，下次打开 App 自动启动该服务'
+                      : '已关自动启动');
+                },
+              ),
+            ],
+          ),
+        ],
         if (running && url.isNotEmpty) ...[
           const SizedBox(height: 10),
           Row(

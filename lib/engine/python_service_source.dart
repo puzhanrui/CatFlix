@@ -413,6 +413,11 @@ class PythonServiceSource extends ChangeNotifier {
   bool _standalone = false;
   bool get standalone => _standalone;
 
+  /// R128：固定端口（独立服务，0=自动选空闲端口）。
+  /// 固定时每次启动/重启都用同一端口，订阅地址稳定；
+  /// 被占用明确报错，不偷偷换端口。
+  int _fixedPort = 0;
+
   /// R94：源日志增量游标与诊断限频。
   int _logSeq = 0;
   DateTime? _lastDiagAt;
@@ -470,8 +475,10 @@ class PythonServiceSource extends ChangeNotifier {
     required String path,
     required PyShapeInfo shape,
     bool standalone = false,
+    int fixedPort = 0,
   }) async {
     _standalone = standalone;
+    _fixedPort = fixedPort;
     final inFlight = _startInFlight;
     if (inFlight != null) {
       if (_startInFlightEntryId == entryId &&
@@ -509,6 +516,7 @@ class PythonServiceSource extends ChangeNotifier {
         path: path,
         shape: shape,
         standalone: standalone,
+        fixedPort: fixedPort,
       );
     }
     final runId = ++_startRunSeq;
@@ -615,7 +623,34 @@ class PythonServiceSource extends ChangeNotifier {
         }
       }
       for (var attempt = 1; attempt <= 3; attempt++) {
-        final port = await _pickFreePort();
+        final int port;
+        if (_fixedPort > 0) {
+          // R128 固定端口：先探占用（重启时旧线程可能
+          // 还没释放，短重试几次），真被占明确报错，
+          // 不换端口偷偷改订阅地址。
+          var free = false;
+          for (var probe = 0; probe < 6 && !free; probe++) {
+            try {
+              final socket = await ServerSocket.bind(
+                  InternetAddress.loopbackIPv4, _fixedPort);
+              await socket.close();
+              free = true;
+            } catch (_) {
+              await Future<void>.delayed(
+                  const Duration(milliseconds: 400));
+            }
+          }
+          if (!free) {
+            throw PythonServiceException(
+              'py-service-port',
+              '固定端口 $_fixedPort 被占用，服务没启动。'
+                  '关掉占用该端口的程序，或在服务页改一个固定端口再启动',
+            );
+          }
+          port = _fixedPort;
+        } else {
+          port = await _pickFreePort();
+        }
         final argv = effectiveShape.argvFor(path, port,
             dataDir: dataDirDropped ? null : dataDir)!;
         AppLogger.instance.info(
@@ -895,6 +930,7 @@ class PythonServiceSource extends ChangeNotifier {
       path: path,
       shape: shape,
       standalone: wasStandalone,
+      fixedPort: _fixedPort,
     );
     // 验活频道列表再登记，登记的构成一定能拉到频道。
     await LiveRegistry.instance.fetchChannels(source, force: true);
