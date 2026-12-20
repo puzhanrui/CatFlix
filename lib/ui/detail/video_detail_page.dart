@@ -890,6 +890,10 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                                   _coverPlaceholder())
                           : _coverPlaceholder(),
                       // 海报底部向黑渐隐，接住标题与下方内容。
+                      // R130：下方通底罩变透后，渐变尾巴同步收浅
+                      // （0.35→0.22、0.85→0.55），免得封面底边
+                      // 压出一道深色带与下方毛玻璃脱节；标题自带
+                      // 阴影仍可读。
                       Container(
                         decoration: BoxDecoration(
                           gradient: LinearGradient(
@@ -897,8 +901,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                             end: Alignment.bottomCenter,
                             colors: [
                               Colors.transparent,
-                              Colors.black.withOpacity(0.35),
-                              Colors.black.withOpacity(0.85),
+                              Colors.black.withOpacity(0.22),
+                              Colors.black.withOpacity(0.55),
                             ],
                             stops: const [0.45, 0.75, 1.0],
                           ),
@@ -1045,13 +1049,17 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             errorBuilder: (_, __, ___) => Container(color: context.pageBg),
           ),
         ),
-        // R87：通底模糊海报罩随主题——深色黑罩 0.55 不变；浅色白罩
-        // 0.78 把背景抬成浅色调，下方深色文字才可读（hero 海报区
-        // 本身的黑渐变/白标题不走这里，保持原样）。
+        // R87：通底模糊海报罩随主题——深色黑罩、浅色白罩把背景
+        // 抬成对应色调，下方文字才可读（hero 海报区本身的黑渐变/
+        // 白标题不走这里）。
+        // R130：dong 真机反馈封面下面那片毛玻璃还要再透明一点——
+        // R129 只调了 GlassSurface 按钮罩，没动这层通底罩；
+        // 深色黑罩 0.55→0.35、浅色白罩 0.78→0.60，模糊海报
+        // 透出来更多，播放钮/圆钮/选集胶囊底下也跟着透。
         Container(
             color: context.isDark
-                ? Colors.black.withOpacity(0.55)
-                : Colors.white.withOpacity(0.78)),
+                ? Colors.black.withOpacity(0.35)
+                : Colors.white.withOpacity(0.60)),
       ],
     );
   }
