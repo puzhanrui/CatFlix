@@ -901,8 +901,8 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                             end: Alignment.bottomCenter,
                             colors: [
                               Colors.transparent,
-                              Colors.black.withOpacity(0.22),
-                              Colors.black.withOpacity(0.55),
+                              Colors.black.withOpacity(0.14),
+                              Colors.black.withOpacity(0.38),
                             ],
                             stops: const [0.45, 0.75, 1.0],
                           ),
@@ -1056,10 +1056,12 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         // R129 只调了 GlassSurface 按钮罩，没动这层通底罩；
         // 深色黑罩 0.55→0.35、浅色白罩 0.78→0.60，模糊海报
         // 透出来更多，播放钮/圆钮/选集胶囊底下也跟着透。
+        // R131：dong 画圈再调透一点（未装 R130 直接跳版）——
+        // 深色黑罩 0.35→0.20、浅色白罩 0.60→0.45。
         Container(
             color: context.isDark
-                ? Colors.black.withOpacity(0.35)
-                : Colors.white.withOpacity(0.60)),
+                ? Colors.black.withOpacity(0.20)
+                : Colors.white.withOpacity(0.45)),
       ],
     );
   }
