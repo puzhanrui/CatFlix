@@ -34,6 +34,7 @@ class GlassSurface extends StatelessWidget {
     this.sigma = 18,
     this.borderOpacity = 0.18,
     this.borderColor,
+    this.borderWidth = 0.8,
     this.padding,
     this.minLightTintOpacity = 0.72,
   });
@@ -53,6 +54,7 @@ class GlassSurface extends StatelessWidget {
   /// 描边颜色：null（默认）随主题（深白/浅黑）；显式传
   /// 则尊重调用方。
   final Color? borderColor;
+  final double borderWidth;
   final EdgeInsetsGeometry? padding;
 
   /// R114：浅色面板白罩下限（R88 默认 0.72 防面板
@@ -102,7 +104,7 @@ class GlassSurface extends StatelessWidget {
             borderRadius: borderRadius,
             border: Border.all(
               color: effectiveBorderColor.withValues(alpha: borderOpacity),
-              width: 0.8,
+              width: borderWidth,
             ),
           ),
           child: child,
@@ -117,6 +119,104 @@ class GlassSurface extends StatelessWidget {
               : surface,
         );
       },
+    );
+  }
+}
+
+/// R132：分组/资源卡片专用毛玻璃卡。dong 真机反馈资源页
+/// 资源卡片、设置页通用/账号与服务等分组卡片实心灰底
+/// 不好看，要求改毛玻璃透明。本组件 = GlassSurface
+/// （半透明罩 + BackdropFilter 模糊 + 细亮边），罩层
+/// 0.50（液态玻璃开时实际约 0.33），压在
+/// AmbientGlowBackground 的淡光晕上透出颜色，不再是
+/// 一块死灰；关液态玻璃时 GlassSurface 自动退实心罩
+/// 保可读。布局尺寸由 child 决定，本组件不自带尺寸。
+class GlassCard extends StatelessWidget {
+  const GlassCard({
+    super.key,
+    required this.child,
+    this.radius = 20,
+    this.borderColor,
+    this.borderWidth = 0.8,
+  });
+
+  final Widget child;
+  final double radius;
+
+  /// 显式描边色（如资源卡当前使用态蓝边）；null 走
+  /// GlassSurface 随主题的细亮边。
+  final Color? borderColor;
+  final double borderWidth;
+
+  @override
+  Widget build(BuildContext context) {
+    return GlassSurface(
+      borderRadius: BorderRadius.circular(radius),
+      tintOpacity: 0.50,
+      borderOpacity: borderColor == null ? 0.16 : 1.0,
+      borderColor: borderColor,
+      borderWidth: borderWidth,
+      child: child,
+    );
+  }
+}
+
+/// R132：页面氛围光晕底。纯黑底上毛玻璃透出来还是黑，
+/// 看不出玻璃感，故在资源/设置页底下垫两团很淡的品牌
+/// 色光晕（粉橙 + 蓝紫），GlassCard 模糊后透出淡淡
+/// 颜色；浅色下光晕更淡。只做背景、不挡触摸，内容
+/// 由调用方叠在上层（Stack）。
+class AmbientGlowBackground extends StatelessWidget {
+  const AmbientGlowBackground({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = context.isDark;
+    return IgnorePointer(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          ColoredBox(color: context.pageBg),
+          Positioned(
+            top: -140,
+            right: -100,
+            child: _glow(
+              340,
+              AppTheme.pink.withValues(alpha: dark ? 0.20 : 0.12),
+            ),
+          ),
+          Positioned(
+            top: 220,
+            left: -160,
+            child: _glow(
+              380,
+              const Color(0xFF6C5CE7)
+                  .withValues(alpha: dark ? 0.16 : 0.10),
+            ),
+          ),
+          Positioned(
+            bottom: -160,
+            right: -80,
+            child: _glow(
+              360,
+              AppTheme.orange.withValues(alpha: dark ? 0.13 : 0.08),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _glow(double size, Color color) {
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        gradient: RadialGradient(
+          colors: [color, color.withValues(alpha: 0)],
+        ),
+      ),
     );
   }
 }

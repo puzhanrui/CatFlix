@@ -21,6 +21,7 @@ import '../../engine/python_service_source.dart';
 import '../music/music_keepalive.dart';
 import '../music/music_resources.dart';
 import '../../engine/runtime.dart';
+import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 import 'subscription_page.dart';
 
@@ -1352,9 +1353,13 @@ class _SourcesPageState extends State<SourcesPage> {
       // 盖满 Stack、居中转圈、吞掉全部手势——用户「有圈在的
       // 时候不能进行任何操作」的根因）。进度只留在目标卡内
       // （转圈 + 阶段文案），页面滚动/点按/切 tab 全程可用。
-      body: subs == null
-          ? const Center(child: CircularProgressIndicator())
-          : Column(
+      // R132：氛围光晕底，资源卡 GlassCard 毛玻璃透出淡色。
+      body: Stack(
+        children: [
+          const Positioned.fill(child: AmbientGlowBackground()),
+          subs == null
+              ? const Center(child: CircularProgressIndicator())
+              : Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 _buildHeader(),
@@ -1372,6 +1377,8 @@ class _SourcesPageState extends State<SourcesPage> {
                 ),
               ],
             ),
+        ],
+      ),
     );
   }
 
@@ -2024,23 +2031,22 @@ class _SourcesPageState extends State<SourcesPage> {
         searchableCount = MatchCollector().buildSearchPool(sites).length;
       }
     }
-    return Material(
-      color: context.surface,
-      borderRadius: BorderRadius.circular(14),
-      child: InkWell(
+    // R132：资源卡实心灰底改 GlassCard 毛玻璃（半透明 +
+    // 模糊 + 细亮边），当前使用态仍蓝边 1.5 标识。
+    return GlassCard(
+      radius: 14,
+      borderColor: active ? Colors.blue : null,
+      borderWidth: active ? 1.5 : 0.8,
+      child: Material(
+        color: Colors.transparent,
         borderRadius: BorderRadius.circular(14),
-        // R81：换源中点卡走队列语义（排队/覆盖/取消/忽略），不再禁用。
-        onTap: !interactive ? null : () => _startSwap(entry),
-        onLongPress: interactive ? onLongPress : null,
-        child: Container(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color: active ? Colors.blue : Colors.transparent,
-              width: 1.5,
-            ),
-          ),
-          padding: const EdgeInsets.fromLTRB(10, 8, 2, 8),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(14),
+          // R81：换源中点卡走队列语义（排队/覆盖/取消/忽略），不再禁用。
+          onTap: !interactive ? null : () => _startSwap(entry),
+          onLongPress: interactive ? onLongPress : null,
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(10, 8, 2, 8),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -2154,6 +2160,7 @@ class _SourcesPageState extends State<SourcesPage> {
                 ],
               ),
             ],
+          ),
           ),
         ),
       ),

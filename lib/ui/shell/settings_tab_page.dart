@@ -5,6 +5,7 @@ import '../../data/store.dart';
 import '../../player/media_badge.dart';
 import '../../player/play_settings.dart';
 import '../../services/trakt/trakt_service.dart';
+import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 import '../config/config_page.dart';
 import '../home/home_page.dart' show kDiagVersion;
@@ -380,14 +381,18 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
         aboutRows.any((r) => r != null);
 
     return Scaffold(
-      body: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+      // R132：氛围光晕底，分组卡 GlassCard 毛玻璃透出淡色。
+      body: Stack(
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 2),
-            child: Row(
-              children: [
-                const Text('设置',
+          const Positioned.fill(child: AmbientGlowBackground()),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 2),
+                child: Row(
+                  children: [
+                    const Text('设置',
                     style:
                         TextStyle(fontSize: 26, fontWeight: FontWeight.bold)),
                 const Spacer(),
@@ -457,6 +462,8 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
                     child: Text('没有匹配的设置',
                         style: TextStyle(fontSize: 15, color: context.text2)),
                   ),
+              ),
+            ],
           ),
         ],
       ),
@@ -486,11 +493,10 @@ class _SettingsTabPageState extends State<SettingsTabPage> {
       }
       children.add(visible[i]);
     }
-    return Container(
-      decoration: BoxDecoration(
-        color: context.surface,
-        borderRadius: BorderRadius.circular(20),
-      ),
+    // R132：分组卡实心灰底改 GlassCard 毛玻璃（半透明 +
+    // 模糊 + 细亮边），压在页面氛围光晕上。
+    return GlassCard(
+      radius: 20,
       child: Column(children: children),
     );
   }

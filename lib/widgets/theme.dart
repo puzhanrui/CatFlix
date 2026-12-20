@@ -150,12 +150,20 @@ extension AppColors on BuildContext {
   Color get pageBg =>
       isDark ? AppTheme.darkBackground : AppTheme.lightBackground;
 
-  /// 卡片/分组面。
-  Color get surface =>
-      isDark ? AppTheme.darkSurface : AppTheme.lightSurface;
+  /// 卡片/分组面。R132：dong 反馈各页卡片实心灰底不好看、
+  /// 要毛玻璃透明——面色改半透明（深色 0.55 / 浅色
+  /// 0.62），压在页面氛围光晕上透出底色；资源卡与设置
+  /// 分组卡另走 GlassCard 带真模糊。弹窗/sheet 用此色时
+  /// 压在遮罩上仍可读（深色弹窗多已显式黑罩 0.85）。
+  Color get surface => isDark
+      ? AppTheme.darkSurface.withValues(alpha: 0.55)
+      : AppTheme.lightSurface.withValues(alpha: 0.62);
 
-  /// chip/输入框/次级面。
-  Color get chip => isDark ? AppTheme.darkChip : AppTheme.lightChip;
+  /// chip/输入框/次级面。R132 同步半透明，与卡片同为
+  /// 毛玻璃观感（深色 0.60 / 浅色 0.75 保输入可读）。
+  Color get chip => isDark
+      ? AppTheme.darkChip.withValues(alpha: 0.60)
+      : AppTheme.lightChip.withValues(alpha: 0.75);
 
   /// 主文字/主图标。
   Color get text1 => isDark ? Colors.white : AppTheme.lightText1;
