@@ -69,7 +69,10 @@ import 'source_switch_sheet.dart';
 /// 豆瓣分只在豆瓣态/豆瓣 feed 给出（remarks 数字）时画，无数据
 /// 不编造。切换平台底弹加列表/九宫格切换（见 _PlatformSheet，
 /// 排布偏好持久化）。
-const String kDiagVersion = 'v64-R132';
+/// R133：大海报预告片（RexClone 设计搬入）——TMDB 模式当前
+/// 轮播页停留约 1.5 秒后静音预告淡入覆盖海报，右下角小胶囊
+/// 点按开/关声音；其他首页布局不动，豆瓣模式只显示海报。
+const String kDiagVersion = 'v64-R133';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -134,6 +137,14 @@ class _HomePageState extends State<HomePage> {
 
   /// 当前 hero 页（驱动评分行与 dots）。
   int _heroIndex = 0;
+
+  /// R133：hero 是否还在屏幕内（ListView 滚动位置判定），
+  /// 滚出后轮播预告停播释放，见 _content 的 NotificationListener。
+  bool _heroVisible = true;
+
+  /// R133：点封面 push 搜索页期间首页被盖住，预告停播
+  /// （尤其已开声音时不能在搜索页继续响）；返回后恢复。
+  bool _heroCoveredByRoute = false;
 
   @override
   void initState() {
@@ -238,10 +249,11 @@ class _HomePageState extends State<HomePage> {
   /// 豆瓣/TMDB，只有片名/海报、没有猫源 siteKey+id，不能直达详情，
   /// 故按片名全源搜索是真目标。无片名（数据缺失）诚实不跳：
   /// 不崩、不拿空词假搜。
-  void _onCoverTap(VideoItem item) {
+  Future<void> _onCoverTap(VideoItem item) async {
     final title = item.title.trim();
     if (title.isEmpty) return;
-    Navigator.of(context).push(MaterialPageRoute<void>(
+    if (mounted) setState(() => _heroCoveredByRoute = true);
+    await Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (searchCtx) => SearchPage(
         store: widget.store,
         initialKeyword: title,
@@ -253,6 +265,7 @@ class _HomePageState extends State<HomePage> {
         },
       ),
     ));
+    if (mounted) setState(() => _heroCoveredByRoute = false);
   }
 
   @override
@@ -331,9 +344,32 @@ class _HomePageState extends State<HomePage> {
     //（siteKey 不可靠：缓存只存 id/title/pic/remarks，恢复后 siteKey 为空）。
     final isTmdb = _model.source == 'tmdb';
     final appSettings = AppSettings.instance;
-    return ListView(
-      padding: const EdgeInsets.only(bottom: 24),
-      children: [
+    // R57 hero 高（见下方 HeroCarousel 注释）：提前算出，
+    // R133 滚动可见性判定与轮播共用同一数值。
+    final heroHeight = (MediaQuery.of(context).size.width * 1.10)
+        .clamp(430.0, 470.0)
+        .toDouble();
+    return NotificationListener<ScrollNotification>(
+      // R133：hero 滚出大半屏后停播预告；只认本 ListView 的
+      // 纵向滚动（depth 0），轮播横向 PageView 通知不算。
+      onNotification: (notification) {
+        if (notification.depth == 0 &&
+            notification.metrics.axis == Axis.vertical) {
+          final visible =
+              notification.metrics.pixels < heroHeight * 0.6;
+          if (visible != _heroVisible) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && _heroVisible != visible) {
+                setState(() => _heroVisible = visible);
+              }
+            });
+          }
+        }
+        return false;
+      },
+      child: ListView(
+        padding: const EdgeInsets.only(bottom: 24),
+        children: [
         // R46：设置 → 首页与导航 → 首页轮播海报关时不渲染海报区
         // （hero 底部 overlay 随之不渲染），但源/平台双 pill 行
         // 保留为单独一行，顶部留状态栏高度（本页已被
@@ -356,11 +392,13 @@ class _HomePageState extends State<HomePage> {
                 // 约 1.08×屏宽（414pt 屏约 447pt），旧默认 400pt 偏矮、
                 // 竖版海报被横向裁得更狠；按屏宽比例给高并钳制，
                 // 窄屏不至于过高、宽屏不无限拉长。
-                height: (MediaQuery.of(context).size.width * 1.10)
-                    .clamp(430.0, 470.0)
-                    .toDouble(),
+                height: heroHeight,
                 resetKey: '${_model.source}.all',
                 autoScroll: appSettings.carouselAutoScroll,
+                // R133：预告片仅 TMDB 模式（豆瓣无 TMDB id，只海报）；
+                // hero 滚出屏幕时停播。
+                trailerEnabled: isTmdb,
+                heroVisible: _heroVisible && !_heroCoveredByRoute,
                 // R53：hero 封面点击 → 带片名进搜索页自动搜。此前
                 // HeroCarousel 有 onTap 参数、卡片也接了 GestureDetector，
                 // 但这里从未传 onTap，回调恒 null，点封面毫无反应。
@@ -486,8 +524,9 @@ class _HomePageState extends State<HomePage> {
               ],
             ),
           ),
-        for (final section in _sections) _section(section),
-      ],
+          for (final section in _sections) _section(section),
+        ],
+      ),
     );
   }
 

@@ -6,6 +6,8 @@ import '../../core/logging/app_logger.dart';
 import '../../core/models/video_item.dart';
 import '../../widgets/cached_cover_image.dart';
 import '../../widgets/theme.dart';
+import '../music/music_keepalive.dart';
+import 'hero_trailer.dart';
 
 /// R27：豆瓣图床防盗链需 Referer，否则轮播大图 403 只剩灰占位（录屏实证）。
 /// 与 home_page.dart 的 picHeadersFor 同规则（两文件互相 import 会成环，
@@ -38,6 +40,8 @@ class HeroCarousel extends StatefulWidget {
     this.onTap,
     this.onPageChanged,
     this.autoScroll = true,
+    this.trailerEnabled = false,
+    this.heroVisible = true,
   });
 
   final List<VideoItem> items;
@@ -51,6 +55,15 @@ class HeroCarousel extends StatefulWidget {
   /// R46：轮播自动滚动开关（设置 → 首页与导航）；关时只手动滑动，
   /// 已武装的 Timer 在 didUpdateWidget 里取消。默认开（原行为）。
   final bool autoScroll;
+
+  /// R133：大海报预告片开关（仅 TMDB 模式由 home_page 传 true；
+  /// 豆瓣模式只显示海报）。当前页停留约 1.5 秒后静音预告淡入，
+  /// 见 hero_trailer.dart。
+  final bool trailerEnabled;
+
+  /// R133：hero 是否还在屏幕内（home_page 按 ListView 滚动位置
+  /// 传入）；滚出后停播释放，滚回重新走停留→淡入。
+  final bool heroVisible;
 
   @override
   State<HeroCarousel> createState() => _HeroCarouselState();
@@ -79,14 +92,57 @@ class _HeroCarouselState extends State<HeroCarousel> {
   bool get _userInteracting => _activePointers > 0;
   bool get _autoEligible => widget.autoScroll && widget.items.length >= 2;
 
+  /// R133：预告状态（按页下标）与当前页停留起点，驱动自动轮播
+  /// 间隔：预告播放中当前张总停留约 14 秒；预告查询/加载中先给
+  /// 8 秒窗口（海报 1.5 秒 + 解析/缓冲），失败则回到原 4.5 秒
+  /// 节奏（按已停留时长折算，不无限停住）。
+  final Map<int, HeroTrailerState> _trailerStates =
+      <int, HeroTrailerState>{};
+  DateTime? _dwellStart;
+  String _itemsSignature = '';
+
+  /// R133：音乐播放中不播预告（不抢音频会话）；监听单例变化。
+  bool _musicPlaying = false;
+
+  bool _trailerEligible(VideoItem item) =>
+      widget.trailerEnabled &&
+      (item.remarks.trim() == 'movie' || item.remarks.trim() == 'tv') &&
+      int.tryParse(item.id) != null;
+
+  Duration _interval() {
+    final start = _dwellStart;
+    final elapsed =
+        start == null ? Duration.zero : DateTime.now().difference(start);
+    Duration remain(Duration total, Duration floor) {
+      final left = total - elapsed;
+      return left < floor ? floor : left;
+    }
+
+    final state = _trailerStates[_currentPage];
+    if (state == HeroTrailerState.playing) {
+      return remain(const Duration(seconds: 14), const Duration(seconds: 5));
+    }
+    if (_currentPage < widget.items.length &&
+        _trailerEligible(widget.items[_currentPage]) &&
+        state != HeroTrailerState.failed) {
+      return remain(const Duration(seconds: 8), const Duration(seconds: 2));
+    }
+    return remain(_autoInterval, const Duration(milliseconds: 800));
+  }
+
+  /// 按当前停留状态武装 Timer（不重置停留起点；预告状态变化时用）。
+  void _armTimer() {
+    _autoTimer?.cancel();
+    _autoTimer = null;
+    if (!mounted || !_autoEligible || _userInteracting) return;
+    _autoTimer = Timer(_interval(), _advance);
+  }
+
   /// 取消现有 Timer 后重新武装一个完整间隔（reset、松手、滚动停稳时用）。
   /// 不满足条件（items<2 / 用户触摸中）时只取消、不武装。
   void _restartAuto() {
-    _autoTimer?.cancel();
-    _autoTimer = null;
-    // dispose 后迟到的 pointerUp/ScrollEnd 不得再武装 Timer。
-    if (!mounted || !_autoEligible || _userInteracting) return;
-    _autoTimer = Timer(_autoInterval, _advance);
+    _dwellStart = DateTime.now();
+    _armTimer();
   }
 
   /// 仅在未武装且不在动画/触摸中时武装（父级普通 rebuild、动画完成时
@@ -94,7 +150,24 @@ class _HeroCarouselState extends State<HeroCarousel> {
   /// 本身就会触发）都会把间隔推后。
   void _ensureAuto() {
     if (_autoTimer != null || _animating) return;
-    _restartAuto();
+    _armTimer();
+  }
+
+  void _onTrailerState(int index, HeroTrailerState state) {
+    if (_trailerStates[index] == state) return;
+    _trailerStates[index] = state;
+    if (index != _currentPage) return;
+    if (state == HeroTrailerState.playing ||
+        state == HeroTrailerState.failed) {
+      // 播放中：延长到总停留约 14 秒；失败：折回原节奏。
+      _armTimer();
+    }
+  }
+
+  void _onMusicChanged() {
+    final playing = MusicKeepAlive.instance.isPlaying;
+    if (!mounted || playing == _musicPlaying) return;
+    setState(() => _musicPlaying = playing);
   }
 
   void _cancelAuto() {
@@ -143,10 +216,17 @@ class _HeroCarouselState extends State<HeroCarousel> {
   void initState() {
     super.initState();
     _lastResetKey = widget.resetKey;
+    _dwellStart = DateTime.now();
+    _itemsSignature = _signature(widget.items);
+    _musicPlaying = MusicKeepAlive.instance.isPlaying;
+    MusicKeepAlive.instance.addListener(_onMusicChanged);
     // items 可能已就绪（home_page 只在 hero 非空时构建本组件）；
     // 异步到达的情形由 didUpdateWidget 的长度变化分支武装。
     _ensureAuto();
   }
+
+  String _signature(List<VideoItem> items) =>
+      items.map((i) => '${i.remarks}:${i.id}').join('|');
 
   @override
   void didUpdateWidget(covariant HeroCarousel oldWidget) {
@@ -163,10 +243,19 @@ class _HeroCarouselState extends State<HeroCarousel> {
     if (widget.resetKey != _lastResetKey) {
       _lastResetKey = widget.resetKey;
       _currentPage = 0;
+      _trailerStates.clear();
+      _itemsSignature = _signature(widget.items);
       if (_controller.hasClients) _controller.jumpToPage(0);
       // 归位后从头计时（items<2 时 _restartAuto 只取消不武装）。
       _restartAuto();
       return;
+    }
+    // R133：数据刷新换了一批条目（同长度也会发生）：旧预告状态
+    // 按下标已失效，清掉后由新 overlay 重新上报。
+    final signature = _signature(widget.items);
+    if (signature != _itemsSignature) {
+      _itemsSignature = signature;
+      _trailerStates.clear();
     }
     final count = widget.items.length;
     if (count != oldWidget.items.length) {
@@ -193,6 +282,7 @@ class _HeroCarouselState extends State<HeroCarousel> {
   void dispose() {
     // 切 tab 时 shell 销毁本组件：Timer 与 controller 一并释放，
     // 重建时 initState 重新武装，不泄漏、不叠加。
+    MusicKeepAlive.instance.removeListener(_onMusicChanged);
     _cancelAuto();
     _controller.dispose();
     super.dispose();
@@ -211,6 +301,9 @@ class _HeroCarouselState extends State<HeroCarousel> {
         onPointerDown: (_) {
           _activePointers++;
           _cancelAuto();
+          // R133：手指落下即暂停预告（suspended 传给 overlay），
+          // 需 rebuild 才能下发；点声音胶囊也是先暂停、松手续播。
+          if (mounted) setState(() {});
         },
         onPointerUp: (_) => _pointerReleased(),
         onPointerCancel: (_) => _pointerReleased(),
@@ -233,13 +326,18 @@ class _HeroCarouselState extends State<HeroCarousel> {
             itemCount: items.length,
             onPageChanged: (i) {
               _currentPage = i;
+              _dwellStart = DateTime.now();
               // jumpToPage(0) 也可能触发本回调（reset 时发生在父 build 期间），
               // 直接 setState 会报 build 期 setState，故统一推迟一帧再通知。
+              // R133：本组件也要 rebuild，新当前页的预告 active 才下发、
+              // 旧页才停播（不只靠父级 _heroIndex 变化兜底）。
               WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted) widget.onPageChanged?.call(i);
+                if (!mounted) return;
+                setState(() {});
+                widget.onPageChanged?.call(i);
               });
             },
-            itemBuilder: (context, i) => _card(items[i]),
+            itemBuilder: (context, i) => _card(items[i], i),
           ),
         ),
       ),
@@ -248,10 +346,14 @@ class _HeroCarouselState extends State<HeroCarousel> {
 
   void _pointerReleased() {
     if (_activePointers > 0) _activePointers--;
-    if (!_userInteracting) _restartAuto();
+    if (!_userInteracting) {
+      // R133：松手后预告续播（suspended 解除需 rebuild）。
+      if (mounted) setState(() {});
+      _restartAuto();
+    }
   }
 
-  Widget _card(VideoItem item) {
+  Widget _card(VideoItem item, int index) {
     // R64：hero 优先用 heroPic（TMDB backdrop w780 横幅，标题美术字
     // 在图内）；空时回落 pic（豆瓣/缓存老数据无 heroPic，走竖版海报
     // 旧行为，不留白）。
@@ -321,6 +423,20 @@ class _HeroCarouselState extends State<HeroCarousel> {
               ),
             ),
           ),
+          // R133：预告层（仅 TMDB 模式当前页；视频 IgnorePointer
+          // 不吞海报点按，声音小胶囊自带 GestureDetector 在
+          // 卡片 onTap 之上，点胶囊不进搜索、点别处照旧）。
+          if (_trailerEligible(item))
+            HeroTrailerOverlay(
+              key: ValueKey<String>(
+                  'hero-trailer-${item.remarks.trim()}-${item.id}'),
+              item: item,
+              active: index == _currentPage &&
+                  widget.heroVisible &&
+                  !_musicPlaying,
+              suspended: _userInteracting,
+              onStateChanged: (state) => _onTrailerState(index, state),
+            ),
         ],
       ),
     );
