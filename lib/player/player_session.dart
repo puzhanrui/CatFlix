@@ -1516,7 +1516,15 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
     // 取消恢复截止计时），phase 置 error、可读提示。只认这一
     // 类错误；正常卡顿/超时仍走恢复梯子。直播不改（直播序列
     // 另有总预算与换线逻辑）。
+    // R134：HLS 线路的格式错误不算确定性——移动云盘实证：
+    // 播放列表已拉回、MPV 认不出分片格式，旧逻辑直接放弃，
+    // 从没试过直连与 AVPlayer（原生 HLS 大概率能播）。HLS
+    // 改走恢复梯子（re-resolve→mpv-direct→另一内核），梯子
+    // 耗尽才失败；非 HLS（分享页 HTML 类）保持立即失败。
+    final isHlsLine =
+        (_line?.url ?? '').toLowerCase().contains('.m3u8');
     if (!isLive &&
+        !isHlsLine &&
         reason.toLowerCase().contains('failed to recognize file format')) {
       AppLogger.instance.warn(
           '[stage=mpv-format-error] kernel=${failed.label} '
@@ -2354,7 +2362,13 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
         }
         final candidate = _nextRecoveryCandidate();
         if (candidate == null) {
-          _finalizeFailure(failedKernel, lastReason);
+          _finalizeFailure(
+              failedKernel,
+              lastReason
+                      .toLowerCase()
+                      .contains('failed to recognize file format')
+                  ? '网盘解析出的链接不是可播放文件（已试直连/另一内核），请换个结果或重新解析'
+                  : lastReason);
           return;
         }
         if (candidate.reResolve) _reResolveTriedInWindow = true;

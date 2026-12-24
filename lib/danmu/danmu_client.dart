@@ -199,15 +199,31 @@ required String title,
 required int episode,
 }) async {
 final stopwatch = Stopwatch()..start();
-final animes = await _searchAnime(source, title);
-final anime = _pickAnime(animes, title);
+// R134：片名清洗重试——源站标题常带【电视剧】/年份/季集
+// 后缀，LogVar 类服务器拿脏标题搜直接返回 0 条（实测
+// 「凡人修仙传【电视剧】」0 条、清洗后 7 条）。依次试
+// 原名→清洗名，搜到非空即停；日志只记变体序号与条数。
+var animes = <_AnimeRef>[];
+final variants = titleVariants(title);
+for (var i = 0; i < variants.length; i++) {
+animes = await _searchAnime(source, variants[i]);
+AppLogger.instance.info(
+'[danmu-search] host=${source.host} variant=$i/${variants.length} '
+'results=${animes.length}',
+screen: '播放',
+operation: 'danmu-search',
+);
+if (animes.isNotEmpty) break;
+}
+final anime = _pickAnime(animes, variants.last);
 if (anime == null) {
 throw const DanmuException('未匹配到该片');
 }
 final episodes = await _fetchEpisodes(source, anime.id);
 final picked = _pickEpisode(episodes, episode);
 if (picked == null) {
-throw const DanmuException('未匹配到该集');
+throw DanmuException(
+'未匹配到该集（想要第$episode集，源里共${episodes.length}集）');
 }
 AppLogger.instance.info(
 '[danmu-match] host=${source.host} matched episodes=${episodes.length}',
@@ -514,6 +530,38 @@ return null;
 static String _normalizeTitle(String title) => title
 .toLowerCase()
 .replaceAll(RegExp(r'[\s　·・:：\-—_\[\]()（）]'), '');
+
+/// R134：搜索标题变体（原名优先，清洗名兜底，去重封顶 3）。
+/// 清洗：去【…】/[…] 尾缀、(年份)/（…）尾缀、末尾
+/// 第X季/第X集/SxxExx/EPx、画质与来源词（4K/国语/中字等）。
+static List<String> titleVariants(String title) {
+final out = <String>[];
+void add(String v) {
+final t = v.trim();
+if (t.isNotEmpty && !out.contains(t)) out.add(t);
+}
+
+add(title);
+var cleaned = title.trim();
+cleaned = cleaned.replaceAll(RegExp(r'【[^】]*】'), '');
+cleaned = cleaned.replaceAll(RegExp(r'\[[^\]]*\]'), '');
+cleaned = cleaned.replaceAll(
+RegExp(r'[（(]\s*(19|20)\d{2}\s*[)）]'), '');
+cleaned = cleaned.replaceAll(
+RegExp(r'\s*(第\s*[0-9一二三四五六七八九十]+\s*[季集话回]|'
+r'[Ss]\d{1,2}([Ee]\d{1,3})?|[Ee][Pp]?\d{1,3})\s*$'),
+'');
+cleaned = cleaned.replaceAll(
+RegExp(r'\s*(4K|1080[Pp]|720[Pp]|国语|粤语|中字|字幕|'
+r'蓝光|高清|超清|完结|更新至.*)$'),
+'');
+cleaned = cleaned.replaceAll(RegExp(r'[\s\-—_·・:：]+$'), '');
+add(cleaned);
+// 含冒号/斜杠的长标题再试主标题段。
+final head = cleaned.split(RegExp(r'[:：/]')).first;
+add(head);
+return out.take(3).toList();
+}
 
 // ---- HTTP 与宽容提取 ----
 

@@ -881,6 +881,33 @@ final class CatHLSProxyServer {
         lastPlaylistBase = (base: ctx.finalURL, token: ctx.token)
         stateLock.unlock()
         emitLog("[stage=proxy-segment] playlist rewritten baseHost=\(ctx.finalURL.host ?? "-")")
+        // R134：清单形态诊断（只记标签/计数/分片后缀，不记
+        // 地址）：移动云盘 HLS 分片 MPV 认不出格式时，靠这行
+        // 区分加密/主清单/分片形态，不用再猜。
+        if let text = String(data: ctx.playlistBuffer, encoding: .utf8) {
+            var segCount = 0
+            var segExt = "-"
+            for raw in text.split(separator: "\n") {
+                let line = raw.trimmingCharacters(in: .whitespaces)
+                if line.isEmpty || line.hasPrefix("#") { continue }
+                segCount += 1
+                if segExt == "-" {
+                    let path = line.split(separator: "?").first ?? ""
+                    if let dot = path.lastIndex(of: ".") {
+                        segExt = String(path[path.index(after: dot)...])
+                            .prefix(8).description
+                    }
+                }
+            }
+            let upper = text.uppercased()
+            emitLog("[stage=playlist-shape] host=\(ctx.finalURL.host ?? "-") "
+                + "bytes=\(ctx.playlistBuffer.count) segs=\(segCount) "
+                + "segExt=\(segExt) "
+                + "key=\(upper.contains("#EXT-X-KEY") ? 1 : 0) "
+                + "map=\(upper.contains("#EXT-X-MAP") ? 1 : 0) "
+                + "streamInf=\(upper.contains("#EXT-X-STREAM-INF") ? 1 : 0) "
+                + "endlist=\(upper.contains("#EXT-X-ENDLIST") ? 1 : 0)")
+        }
         // R73 续轮去 m3u8 插播广告：改写前先过滤异主机短
         // 片段组（保守规则见 stripInsertedAds）；删了多少
         // 只记组数/片段数/秒数，不记地址。
