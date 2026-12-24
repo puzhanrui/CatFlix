@@ -176,6 +176,14 @@ class SourceSwapper {
     // 行为与旧版一致（冷启动恢复等无 UI 入口）。
     void Function(String)? onProgress,
   }) async {
+    // R135 兜底：独立音乐资源（网页音乐/LX 音源）永不进
+    // 换源链。各入口已分流，这里防未来新入口漏判把 LX
+    // 脚本当猫源部署。
+    if (entry.isStandaloneMusic) {
+      _logSwapUi('ignore-standalone-music',
+          'entryId=${entry.id} kind=${entry.effectiveKind.name}');
+      return false;
+    }
     if (_swapRunning) {
       // 点正在切换的源：忽略（不可取消，见类注释）。
       if (entry.id == _runningEntryId) {

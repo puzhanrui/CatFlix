@@ -241,6 +241,8 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
         return '已识别为 HTML 网页源';
       case SubscriptionKind.music:
         return '已识别为网页音乐';
+      case SubscriptionKind.lx:
+        return '已识别为洛雪音源';
     }
   }
 

@@ -154,9 +154,10 @@ Future<void> _restoreLastActiveSource() async {
     final prefs = await SharedPreferences.getInstance();
     final subscriptions = SubscriptionManager(prefs);
     final SubscriptionEntry? entry = subscriptions.active;
-    // R85：网页音乐永不成为当前源，冷启动不恢复它
-    // （active 已在 SubscriptionManager 归一化，这里兜底）。
-    if (entry == null || entry.id.isEmpty || entry.isMusic) {
+    // R85/R135：网页音乐与 LX 音源永不成为当前源，冷启动
+    // 不恢复它（active 已在 SubscriptionManager 归一化，
+    // 这里兜底）。
+    if (entry == null || entry.id.isEmpty || entry.isStandaloneMusic) {
       AppLogger.instance.info(
         '冷启动恢复跳过：无 active 订阅',
         screen: '启动',

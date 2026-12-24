@@ -456,11 +456,15 @@ class BackupService {
       final currentActive = prefs.getString('subscriptions.activeId') ?? '';
       final backupActive = (map['activeResourceId'] ?? '').toString();
       if (currentActive.isEmpty && existing.isNotEmpty) {
-        // R85：网页音乐永不成为当前源——备份 active 指向
-        // 音乐条目时回退首个非音乐条目；旧备份无 music
-        // 类型时行为与原来一致。
-        bool isMusicItem(Map<String, dynamic> e) =>
-            (e['kind'] ?? '').toString() == 'music';
+        // R85/R135：网页音乐与 LX 音源永不成为当前源——
+        // 备份 active 指向独立音乐条目时回退首个非独立
+        // 音乐条目；旧备份无 music/lx 类型时行为不变。
+        // 本地 LX 条目带 localDir 不进备份（上方已跳过），
+        // 远程 LX 条目 kind=lx 随备份带走。
+        bool isMusicItem(Map<String, dynamic> e) {
+          final k = (e['kind'] ?? '').toString();
+          return k == 'music' || k == 'lx';
+        }
         final hasBackupActive = existing.any((e) =>
             (e['id'] ?? '').toString() == backupActive && !isMusicItem(e));
         var fallbackId = '';

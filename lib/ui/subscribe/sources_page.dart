@@ -1,9 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../core/app_toast.dart';
 import '../../core/config/app_config.dart';
@@ -18,6 +22,8 @@ import '../../data/subscription_manager.dart';
 import 'add_html_source_sheet.dart';
 import 'source_swapper.dart';
 import '../../engine/python_service_source.dart';
+import '../music/lx_page.dart';
+import '../music/lx_runtime.dart';
 import '../music/music_keepalive.dart';
 import '../music/music_resources.dart';
 import '../../engine/runtime.dart';
@@ -238,6 +244,13 @@ class _SourcesPageState extends State<SourcesPage> {
       MusicResources.openEntry(entry);
       return true;
     }
+    // R135：LX 音源点按 = 打开洛雪音源页，不换源。
+    if (entry.isLx) {
+      unawaited(Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => LxPage(entry: entry)),
+      ));
+      return true;
+    }
     // R41：点当前源卡片不做事（与卡片「当前使用」标记同一真相源
     // Store.activeSourceId；旧版会重跑一次完整换源，白白转圈下载）。
     // R57 例外：当前源是 HTML 时点卡 = 回媒体页看网页整页，
@@ -323,6 +336,9 @@ class _SourcesPageState extends State<SourcesPage> {
       case SubscriptionKind.html:
         return d.htmlUrl ?? entry.address;
       case SubscriptionKind.music:
+        return entry.address;
+      case SubscriptionKind.lx:
+        // 脚本链接本身（可能带 ?1 之类查询串，原样测）。
         return entry.address;
     }
   }
@@ -481,6 +497,29 @@ class _SourcesPageState extends State<SourcesPage> {
                       onTap: () {
                         Navigator.pop(ctx);
                         unawaited(_openAddMusic());
+                      },
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 68),
+                      child: Divider(
+                        height: 0.5,
+                        thickness: 0.5,
+                        color: dark
+                            ? Colors.white.withValues(alpha: 0.08)
+                            : Colors.black.withValues(alpha: 0.06),
+                      ),
+                    ),
+                    // R135：洛雪 LX 音源独立资源（填脚本链接
+                    // 或导入 .js 文件，内置 lx 接口层取链，
+                    // 网易云/QQ 搜索播放，换猫源不停播）。
+                    _buildAddRow(
+                      icon: Icons.library_music,
+                      color: AppTheme.orange,
+                      title: '洛雪音源',
+                      subtitle: '填 LX 脚本链接或导入文件：搜歌选音质播放，独立资源',
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        unawaited(_openAddLx());
                       },
                     ),
                   ],
@@ -657,6 +696,262 @@ class _SourcesPageState extends State<SourcesPage> {
     });
     showAppToast(context, '已添加「${added.name}」，点卡片即可打开音乐');
     unawaited(_probeLatency(added));
+  }
+
+  /// R135：手动添加洛雪 LX 音源（名称可空 + 脚本链接，
+  /// 或导入 .js 脚本文件）。链接原样登记显式 kind=lx
+  /// （classify 永不猜，.js 链接不会被当 JS 猫源）；
+  /// 同址已存在时明示不重复加。成功清筛选、测速、提示
+  /// 点卡片打开（不换源）。日志只记 host。
+  Future<void> _openAddLx() async {
+    final manager = _subscriptions;
+    if (manager == null) return;
+    final nameController = TextEditingController();
+    final addressController = TextEditingController();
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: ctx.isDark
+            ? Colors.black.withValues(alpha: 0.85)
+            : ctx.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(
+              color: ctx.isDark
+                  ? Colors.white.withValues(alpha: 0.18)
+                  : Colors.black.withValues(alpha: 0.08),
+              width: 0.8),
+        ),
+        title: const Text('添加洛雪音源'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '填洛雪 LX 音源脚本的链接（或导入 .js 文件）。'
+                '添加后点卡片打开，搜网易云/QQ 歌曲播放，'
+                '与猫源互不影响。',
+                style: TextStyle(fontSize: 13, color: context.text2),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: nameController,
+                decoration: const InputDecoration(
+                  labelText: '名称（可空）',
+                  hintText: '如 星海音源',
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: addressController,
+                keyboardType: TextInputType.url,
+                autocorrect: false,
+                enableSuggestions: false,
+                maxLines: 3,
+                minLines: 1,
+                decoration: const InputDecoration(
+                  labelText: '脚本链接',
+                  hintText: 'https://... LX 脚本地址',
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'import'),
+            child: const Text('导入文件'),
+          ),
+          TextButton(
+            onPressed: () {
+              var url = addressController.text.trim();
+              if (url.isEmpty) {
+                showAppToast(ctx, '请输入 LX 脚本链接，或点「导入文件」',
+                    isError: true);
+                return;
+              }
+              if (!url.contains('://')) url = 'https://$url';
+              final uri = Uri.tryParse(url);
+              if (uri == null ||
+                  (uri.scheme != 'http' && uri.scheme != 'https') ||
+                  uri.host.isEmpty) {
+                showAppToast(ctx, '地址格式不对，应为 http(s):// 开头的完整链接',
+                    isError: true);
+                return;
+              }
+              addressController.text = url;
+              Navigator.pop(ctx, 'add');
+            },
+            child: const Text('添加'),
+          ),
+        ],
+      ),
+    );
+    final name = nameController.text.trim();
+    final url = addressController.text.trim();
+    nameController.dispose();
+    addressController.dispose();
+    if (action == null || !mounted) return;
+    if (action == 'import') {
+      await _importLxFile(manager, name: name);
+      return;
+    }
+    final ok = manager.addEntry(
+      name: name.isEmpty ? null : name,
+      address: url,
+      kind: SubscriptionKind.lx,
+    );
+    if (!ok) {
+      showAppToast(context, '该地址已存在，不用重复添加', isError: true);
+      return;
+    }
+    AppLogger.instance.info(
+      '[stage=lx-import] add-link host=${Uri.tryParse(url)?.host ?? '-'}',
+      screen: '资源',
+      operation: 'lx-import',
+    );
+    final added = manager.entries.where((e) => e.address == url).toList();
+    setState(() {
+      _typeFilter = null;
+      _nameQuery = '';
+      _searchController.clear();
+    });
+    showAppToast(
+      context,
+      '已添加「${added.isEmpty ? '洛雪音源' : added.first.name}」，点卡片即可打开',
+    );
+    if (added.isNotEmpty) unawaited(_probeLatency(added.first));
+  }
+
+  /// R135：导入 LX 脚本文件。单独调文件选择器读 .js，
+  /// 不走 JS 猫源导入分流（那会把脚本登记成猫源）。
+  /// 主副本落 localsources/<id>/ 与其它本地源同存储，
+  /// 条目 localKind=lx + 显式 kind=lx；内容 md5 判重。
+  Future<void> _importLxFile(
+    SubscriptionManager manager, {
+    required String name,
+  }) async {
+    if (_importing) {
+      showAppToast(context, '正在导入，请稍候', isError: true);
+      return;
+    }
+    _importing = true;
+    Directory? staging;
+    try {
+      // 等添加对话框关闭动画走完再 present 系统选择器
+      // （与 _openLocalImport 同口径，防 present 被吞）。
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      if (!mounted) return;
+      final root = await LocalSourceStore.rootDir();
+      staging = Directory('${root.path}/.staging-lx-${const Uuid().v4()}');
+      await staging.create(recursive: true);
+      final raw = await LocalSourceImporter.documentPickerChannel
+          .invokeMethod<dynamic>('pickFiles', {
+        'destDir': staging.path,
+        'allowMultiple': false,
+      });
+      String? fileName;
+      String? filePath;
+      if (raw is List && raw.isNotEmpty && raw.first is Map) {
+        final item = raw.first as Map;
+        fileName = (item['name'] ?? '').toString();
+        filePath = (item['path'] ?? '').toString();
+      }
+      if (fileName == null || fileName.isEmpty || filePath == null ||
+          filePath.isEmpty) {
+        // 用户取消（空列表）不提示；返回形态异常才报错。
+        if (raw is List && raw.isNotEmpty && mounted) {
+          showAppToast(context, '导入失败：文件选择器返回异常，请重试',
+              isError: true);
+        }
+        return;
+      }
+      if (!fileName.toLowerCase().endsWith('.js')) {
+        if (mounted) {
+          showAppToast(context, '请选择 LX 音源的 .js 脚本文件', isError: true);
+        }
+        return;
+      }
+      final bytes = await File(filePath).readAsBytes();
+      final text = utf8.decode(bytes, allowMalformed: true);
+      if (text.trim().isEmpty || !text.contains('lx')) {
+        if (mounted) {
+          showAppToast(context, '这个文件不像 LX 音源脚本，请确认后重试',
+              isError: true);
+        }
+        return;
+      }
+      final digest = md5.convert(bytes).toString();
+      final existing = manager.findLocalByMd5(digest);
+      if (existing != null) {
+        if (mounted) {
+          showAppToast(context, '该脚本已导入过（「${existing.name}」）',
+              isError: true);
+        }
+        return;
+      }
+      final id = const Uuid().v4();
+      final entryDir = Directory('${root.path}/$id');
+      await entryDir.create(recursive: true);
+      // 文件名只取末段并剔除路径分隔，防穿越写出条目目录。
+      final safeName = fileName.split('/').last.split('\\').last;
+      await File('${entryDir.path}/$safeName')
+          .writeAsBytes(bytes, flush: true);
+      var entryName = name;
+      if (entryName.isEmpty) {
+        entryName = safeName.toLowerCase().endsWith('.js')
+            ? safeName.substring(0, safeName.length - 3)
+            : safeName;
+      }
+      final entry = manager.addLocalEntry(
+        id: id,
+        name: entryName,
+        address: 'local://$id/$safeName',
+        localDir: '${LocalSourceStore.rootName}/$id',
+        localKind: 'lx',
+        localMd5: digest,
+      );
+      if (entry == null) {
+        try {
+          await entryDir.delete(recursive: true);
+        } catch (_) {}
+        if (mounted) {
+          showAppToast(context, '导入失败：条目冲突，请重试', isError: true);
+        }
+        return;
+      }
+      AppLogger.instance.info(
+        '[stage=lx-import] add-file bytes=${bytes.length}',
+        screen: '资源',
+        operation: 'lx-import',
+      );
+      if (!mounted) return;
+      setState(() {
+        _typeFilter = null;
+        _nameQuery = '';
+        _searchController.clear();
+      });
+      showAppToast(context, '已导入「${entry.name}」，点卡片即可打开');
+    } catch (e) {
+      AppLogger.instance.warn(
+        'LX 脚本导入失败[stage=lx-import] ${e.runtimeType}',
+        screen: '资源',
+        operation: 'lx-import',
+      );
+      if (mounted) {
+        showAppToast(context, '导入失败，请重试', isError: true);
+      }
+    } finally {
+      _importing = false;
+      try {
+        if (staging != null && await staging.exists()) {
+          await staging.delete(recursive: true);
+        }
+      } catch (_) {}
+    }
   }
 
   /// R47：本地导入（系统文件选择器 → 归并注册，见
@@ -923,7 +1218,11 @@ class _SourcesPageState extends State<SourcesPage> {
       items: [
         PopupMenuItem(
             value: 'use',
-            child: Text(entry.isMusic ? '打开音乐' : '使用 / 换源')),
+            child: Text(entry.isMusic
+                ? '打开音乐'
+                : entry.isLx
+                    ? '打开音源'
+                    : '使用 / 换源')),
         // R47：本地源无测速；复制的是本地文件路径而非合成地址。
         if (!entry.isLocal)
           const PopupMenuItem(value: 'probe', child: Text('测速')),
@@ -1018,6 +1317,15 @@ class _SourcesPageState extends State<SourcesPage> {
               // R85：删掉正在播的音乐资源才停保活（换源不停）。
               if (entry.isMusic && MusicResources.isPlayingEntry(entry)) {
                 MusicKeepAlive.instance.stop(reason: 'resource-deleted');
+              }
+              // R135：删 LX 音源停播（若正在播）+ 卸 Worker
+              // + 删脚本缓存（本地主副本下方统一删）。
+              if (entry.isLx) {
+                if (MusicKeepAlive.instance.externalActive &&
+                    MusicKeepAlive.instance.externalEntryId == entry.id) {
+                  MusicKeepAlive.instance.stop(reason: 'resource-deleted');
+                }
+                unawaited(LxRuntime.instance.forget(entry));
               }
               // R81：排队中的条目被删，先取消其排队请求。
               SourceSwapper.cancelQueuedSwap(entry.id, reason: 'deleted');
@@ -1174,6 +1482,11 @@ class _SourcesPageState extends State<SourcesPage> {
           return '网页音乐地址不应是脚本/直播文件地址';
         }
         break;
+      case SubscriptionKind.lx:
+        // R135：LX 脚本链接形态多样（.js 直链或带查询串
+        // 的分发地址如 …/lx/?1），只要求 http(s) 完整
+        // 链接（上方已校验），不按后缀拦。
+        break;
     }
     return null;
   }
@@ -1309,6 +1622,11 @@ class _SourcesPageState extends State<SourcesPage> {
     if (!addressChanged) {
       if (mounted) showAppToast(context, '已保存');
       return;
+    }
+    // R135：LX 脚本链接变了，卸旧 Worker + 清脚本缓存，
+    // 下次打开按新链接下载初始化（正在播的直链不受影响）。
+    if (entry.isLx) {
+      unawaited(LxRuntime.instance.forget(entry));
     }
     if (!isActive) {
       if (mounted) showAppToast(context, '已保存，正在重新测速');
@@ -1566,6 +1884,8 @@ class _SourcesPageState extends State<SourcesPage> {
         return 'HTML';
       case SubscriptionKind.music:
         return '音乐';
+      case SubscriptionKind.lx:
+        return 'LX音源';
     }
   }
 
@@ -2012,10 +2332,13 @@ class _SourcesPageState extends State<SourcesPage> {
     // 唐三、豆儿卡还挂「当前使用」就是这个滞后。Store 为空时回退
     // 到 subs.activeId。
     final storeActiveId = _store?.activeSourceId ?? '';
-    // R85：音乐资源永不「当前使用」，保活中另行标识。
-    final active = !entry.isMusic &&
+    // R85/R135：独立音乐资源永不「当前使用」，播放中另行标识。
+    final active = !entry.isStandaloneMusic &&
         entry.id == (storeActiveId.isNotEmpty ? storeActiveId : subs.activeId);
     final musicPlaying = entry.isMusic && MusicResources.isPlayingEntry(entry);
+    final lxPlaying = entry.isLx &&
+        MusicKeepAlive.instance.externalActive &&
+        MusicKeepAlive.instance.externalEntryId == entry.id;
     // R57：卡片类型走 effectiveKind（显式 kind 优先）。
     final kind = entry.effectiveKind;
     final swappingThis = _swappingId == entry.id;
@@ -2107,10 +2430,14 @@ class _SourcesPageState extends State<SourcesPage> {
                         ? '排队中 · 点按取消'
                         : musicPlaying
                             ? '保活中 · 点按回到页面'
-                            : (active ? '当前使用' : _subLine(entry, kind)),
+                            : lxPlaying
+                                ? '播放中 · 点按打开音源'
+                                : (active
+                                    ? '当前使用'
+                                    : _subLine(entry, kind)),
                 style: TextStyle(
                   fontSize: 11,
-                  color: (queuedThis || musicPlaying)
+                  color: (queuedThis || musicPlaying || lxPlaying)
                       ? AppTheme.pink
                       : (active ? Colors.blue : context.text2),
                 ),
@@ -2143,6 +2470,20 @@ class _SourcesPageState extends State<SourcesPage> {
                             fontSize: 12,
                             color:
                                 musicPlaying ? AppTheme.pink : context.text2)),
+                  ],
+                )
+              else if (entry.isLx)
+                Row(
+                  children: [
+                    Icon(Icons.library_music,
+                        size: 14,
+                        color: lxPlaying ? AppTheme.pink : context.text2),
+                    const SizedBox(width: 4),
+                    Text(lxPlaying ? '播放中' : '点按打开',
+                        style: TextStyle(
+                            fontSize: 12,
+                            color:
+                                lxPlaying ? AppTheme.pink : context.text2)),
                   ],
                 )
               else
@@ -2195,6 +2536,11 @@ class _SourcesPageState extends State<SourcesPage> {
         // R85：粉色音符，与添加行/平台表同图标同色。
         icon = Icons.music_note;
         break;
+      case SubscriptionKind.lx:
+        // R135：橙色乐库图标，与添加行同图标同色，
+        // 与网页音乐粉色音符区分。
+        icon = Icons.library_music;
+        break;
     }
     return Container(
       // R33：真机截图类型图标约 35pt（x 95→201px，y 567→673px @3x），
@@ -2211,7 +2557,11 @@ class _SourcesPageState extends State<SourcesPage> {
               ? const Color(0xFF14B8A6)
               : kind == SubscriptionKind.music
                   ? AppTheme.pink
-                  : context.isDark ? Colors.grey.shade300 : context.text2),
+                  : kind == SubscriptionKind.lx
+                      ? AppTheme.orange
+                      : context.isDark
+                          ? Colors.grey.shade300
+                          : context.text2),
     );
   }
 

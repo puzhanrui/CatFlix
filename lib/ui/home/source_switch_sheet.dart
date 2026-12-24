@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -6,6 +8,8 @@ import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
 import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
+import '../music/lx_page.dart';
+import '../music/music_keepalive.dart';
 import '../music/music_resources.dart';
 import '../subscribe/source_swapper.dart';
 
@@ -159,6 +163,15 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
     if (entry.isMusic) {
       Navigator.pop(context);
       MusicResources.openEntry(entry);
+      return;
+    }
+    // R135：LX 音源点行 = 关弹层打开洛雪音源页，不换猫源。
+    if (entry.isLx) {
+      final navigator = Navigator.of(context);
+      navigator.pop();
+      unawaited(navigator.push(
+        MaterialPageRoute<void>(builder: (_) => LxPage(entry: entry)),
+      ));
       return;
     }
     // R57：当前源已是该 HTML 网页时点行 = 关弹层回媒体页
@@ -401,6 +414,8 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
         return 'HTML';
       case SubscriptionKind.music:
         return '音乐';
+      case SubscriptionKind.lx:
+        return 'LX音源';
     }
   }
 
@@ -423,6 +438,8 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
         return '${prefix}HTML 网页';
       case SubscriptionKind.music:
         return '${prefix}网页音乐 · 独立切换';
+      case SubscriptionKind.lx:
+        return '${prefix}洛雪音源 · 独立切换';
     }
   }
 
@@ -489,12 +506,15 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
   /// 语义）；当前源行仅在有换源进行/排队时可点（取消排队或
   /// 明示不可取消），空闲时仍禁用；当前 HTML 行照常可点回网页。
   Widget _buildRow(SubscriptionEntry entry, SubscriptionManager subs) {
-    // R85：音乐资源无当前/未激活态，保活中另行标识。
-    final active = !entry.isMusic && _isRuntimeActive(entry);
+    // R85/R135：独立音乐资源无当前/未激活态，播放中另行标识。
+    final active = !entry.isStandaloneMusic && _isRuntimeActive(entry);
     final notActivated =
-        !entry.isMusic && _isPersistedNotActive(entry, subs);
+        !entry.isStandaloneMusic && _isPersistedNotActive(entry, subs);
     final musicPlaying =
         entry.isMusic && MusicResources.isPlayingEntry(entry);
+    final lxPlaying = entry.isLx &&
+        MusicKeepAlive.instance.externalActive &&
+        MusicKeepAlive.instance.externalEntryId == entry.id;
     final swappingThis = _swappingId == entry.id;
     final queuedThis = _queuedId == entry.id;
     return Material(
@@ -522,15 +542,19 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
                 child: Icon(
                   entry.isMusic
                       ? Icons.music_note
-                      : entry.isHtml
-                          ? Icons.language
-                          : Icons.movie,
+                      : entry.isLx
+                          ? Icons.library_music
+                          : entry.isHtml
+                              ? Icons.language
+                              : Icons.movie,
                   size: 24,
                   color: entry.isMusic
                       ? AppTheme.pink
-                      : entry.isHtml
-                          ? const Color(0xFF14B8A6)
-                          : context.text1,
+                      : entry.isLx
+                          ? AppTheme.orange
+                          : entry.isHtml
+                              ? const Color(0xFF14B8A6)
+                              : context.text1,
                 ),
               ),
               const SizedBox(width: 12),
@@ -557,7 +581,9 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
                               ? '排队中 · 点按取消'
                               : musicPlaying
                                   ? '保活中 · 点按回到页面'
-                                  : (notActivated
+                                  : lxPlaying
+                                      ? '播放中 · 点按打开音源'
+                                      : (notActivated
                                       ? '未激活 · 点按重新激活'
                                       : _subLine(entry)),
                       style: TextStyle(
@@ -565,7 +591,8 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
                           color: (swappingThis ||
                                   queuedThis ||
                                   notActivated ||
-                                  musicPlaying)
+                                  musicPlaying ||
+                                  lxPlaying)
                               ? AppTheme.pink
                               : context.text2),
                       maxLines: 1,

@@ -809,6 +809,80 @@ class SourceManager {
     );
   }
 
+  /// R135：部署一个「独立」Worker（洛雪 LX 音源包装器，
+  /// 见 lx_runtime.dart），与 [deployExtraWorker] 同为不触碰
+  /// 当前 active 源/站点清单/快照的并行 Worker，区别是带
+  /// configBytes（index.config.js，用户脚本原文经它注入）。
+  /// 返回业务端口，失败返回 0 并记 stage 日志。前置：引擎
+  /// 已 ensureReady（tmpDir 已设、宿主已 listen）。同 id
+  /// 重复 load 宿主直接返回已有端口（cat_host.js 幂等），
+  /// 调用方更新脚本时须先 [unloadStandalone] 再重新部署，
+  /// 否则跑的还是旧脚本。
+  Future<int> loadStandalone(
+    String id,
+    Uint8List bytes, {
+    Uint8List? configBytes,
+  }) async {
+    if (_tmpDir.isEmpty) {
+      AppLogger.instance.error(
+        '独立 Worker 部署失败[stage=lx-import] id=$id 引擎未就绪',
+        screen: '源管理',
+        operation: 'loadStandalone',
+      );
+      return 0;
+    }
+    final dir = await _bridge.deploySource(
+      id,
+      bytes,
+      configBytes: configBytes,
+      tmpDir: _tmpDir,
+    );
+    if (dir == null || dir.isEmpty) {
+      AppLogger.instance.error(
+        '独立 Worker 部署失败[stage=lx-import] id=$id '
+        'deploySource 未返回目录',
+        screen: '源管理',
+        operation: 'loadStandalone',
+      );
+      return 0;
+    }
+    // 同换源走自愈包装（宿主已死则重启后重试一次；重启会
+    // 带走 active Worker 与其它独立 Worker，前者由
+    // healActiveWorker 在下次业务请求时重载，后者由 LX
+    // 运行时在调用失败时重载重试一次）。
+    final loaded = await _loadWithHeal(id, dir, context: 'lx-standalone');
+    if (loaded.isFail) {
+      AppLogger.instance.error(
+        '独立 Worker 启动失败[stage=lx-import] id=$id ${loaded.error}',
+        screen: '源管理',
+        operation: 'loadStandalone',
+      );
+      await _bridge.deleteSourceDir(id, tmpDir: _tmpDir);
+      return 0;
+    }
+    final port = loaded.valueOr(0);
+    AppLogger.instance.info(
+      '独立 Worker 已部署[stage=lx-import] id=$id port=$port',
+      screen: '源管理',
+      operation: 'loadStandalone',
+    );
+    return port;
+  }
+
+  /// R135：卸载独立 Worker 并清理部署目录（LX 音源删除/
+  /// 更新脚本时调用；卸载失败只记日志不阻塞）。
+  Future<void> unloadStandalone(String id) async {
+    final ok = await _host.unload(id);
+    if (_tmpDir.isNotEmpty) {
+      await _bridge.deleteSourceDir(id, tmpDir: _tmpDir);
+    }
+    AppLogger.instance.info(
+      '独立 Worker 已卸载[stage=lx-import] id=$id ok=$ok',
+      screen: '源管理',
+      operation: 'unloadStandalone',
+    );
+  }
+
   /// 显式回滚入口：加载旧源字节并 swap 回去（阶段 C 增强；首版靠 swap 失败自动保留旧源）。
   Future<bool> rollback(String oldId, Uint8List oldBytes) async {
     final r = await swap(oldId, oldBytes);

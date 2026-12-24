@@ -85,6 +85,9 @@ flutter:
     - assets/engine/engine-boot.js
     # v64-R7 Worker 兼容垫片（sql.js 内存 stub；--require 落地用）。
     - assets/engine/cat-compat.js
+    # R135 洛雪 LX 音源包装器（独立 Worker 的 index.js，
+    # 用户脚本运行时注入，不进仓库）。
+    - assets/engine/lx-host.js
     # Python 宿主（真抄）：R29 起不再逐个声明为 Flutter assets——
     # 改由 serious_python 打包命令在构建期处理（CI「Package Python app」步骤，
     # 见 assets/engine/python/requirements.txt），产物经 SERIOUS_PYTHON_APP /

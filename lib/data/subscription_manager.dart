@@ -79,6 +79,9 @@ class SubscriptionEntry {
       case 'live':
         // R104：本地导入的 m3u/m3u8/txt 直播列表文件。
         return SubscriptionKind.live;
+      case 'lx':
+        // R135：本地导入的洛雪 LX 音源脚本（.js，但不是猫源）。
+        return SubscriptionKind.lx;
     }
     return SubscriptionDescriptor.classify(address).kind;
   }
@@ -87,6 +90,15 @@ class SubscriptionEntry {
 
   /// R85：网页音乐独立资源（与猫源同列、永不成为当前源）。
   bool get isMusic => effectiveKind == SubscriptionKind.music;
+
+  /// R135：洛雪 LX 音源（与猫源/网页音乐平级的独立资源，
+  /// 永不成为当前源、不参与换源链）。
+  bool get isLx => effectiveKind == SubscriptionKind.lx;
+
+  /// R135：独立音乐类资源（网页音乐 + LX 音源）统一守卫：
+  /// 永不成为当前源。原 isMusic 守卫逐处泛化到这里，
+  /// 只与网页音乐相关的呈现仍用 [isMusic]。
+  bool get isStandaloneMusic => isMusic || isLx;
 
   SubscriptionEntry({
     String? id,
@@ -172,7 +184,10 @@ class SubscriptionEntry {
 /// 无后缀的普通网页 URL 靠条目显式 kind 区分。
 /// R85 新增 music：网页音乐独立资源（显式 kind 登记，classify
 /// 永不返回——普通 https 网页地址与 JSON/HTML 同形不猜）。
-enum SubscriptionKind { md5, js, json, py, live, html, music }
+/// R135 新增 lx：洛雪 LX 音源（同理只靠显式 kind / localKind
+/// 登记，classify 永不猜——LX 脚本链接与 JS 猫源同为 .js，
+/// 猜错会把音源脚本当猫源部署）。
+enum SubscriptionKind { md5, js, json, py, live, html, music, lx }
 
 class SubscriptionDescriptor {
   final SubscriptionKind kind;
@@ -192,6 +207,9 @@ class SubscriptionDescriptor {
   /// R85：网页音乐地址（仅显式 kind 条目，classify 不产生）。
   final String? musicUrl;
 
+  /// R135：LX 音源脚本地址（仅显式 kind 条目，classify 不产生）。
+  final String? lxUrl;
+
   const SubscriptionDescriptor({
     required this.kind,
     this.md5Url,
@@ -201,6 +219,7 @@ class SubscriptionDescriptor {
     this.liveUrl,
     this.htmlUrl,
     this.musicUrl,
+    this.lxUrl,
   });
 
   /// R57：显式 kind 字段（枚举名）→ 枚举；未知/缺失返回
@@ -221,6 +240,8 @@ class SubscriptionDescriptor {
         return SubscriptionKind.html;
       case 'music':
         return SubscriptionKind.music;
+      case 'lx':
+        return SubscriptionKind.lx;
       default:
         return null;
     }
@@ -243,6 +264,8 @@ class SubscriptionDescriptor {
         return 'HTML';
       case SubscriptionKind.music:
         return '音乐';
+      case SubscriptionKind.lx:
+        return 'LX音源';
     }
   }
 
@@ -366,13 +389,14 @@ class SubscriptionManager extends ChangeNotifier {
       }
     }
     _activeId = _prefs.getString(_activeKey) ?? '';
-    // R85：网页音乐永不成为当前源——active 指向音乐条目
-    // （手改备份/旧数据）或为空时，回退到首个非音乐条目。
+    // R85/R135：网页音乐与 LX 音源永不成为当前源——active
+    // 指向独立音乐条目（手改备份/旧数据）或为空时，回退到
+    // 首个非独立音乐条目。
     final activeEntry = active;
-    if (activeEntry == null || activeEntry.isMusic) {
+    if (activeEntry == null || activeEntry.isStandaloneMusic) {
       _activeId = '';
       for (final e in _entries) {
-        if (!e.isMusic) {
+        if (!e.isStandaloneMusic) {
           _activeId = e.id;
           break;
         }
@@ -432,8 +456,11 @@ class SubscriptionManager extends ChangeNotifier {
       localKind: localKind,
       localMd5: localMd5,
       // R57：本地 HTML 同步写显式 kind（与 localKind 一致，
-      // effectiveKind 任一路径都判 html）。
-      kind: (localKind == 'html' || localKind == 'live') ? localKind : null,
+      // effectiveKind 任一路径都判 html）。R135：本地 LX 同理
+      // 写显式 kind=lx，防 .js 后缀被 classify 误判 JS 猫源。
+      kind: (localKind == 'html' || localKind == 'live' || localKind == 'lx')
+          ? localKind
+          : null,
       pyShape: pyShape,
     );
     _entries.add(entry);
@@ -520,10 +547,10 @@ class SubscriptionManager extends ChangeNotifier {
   void deleteEntry(String id) {
     _entries.removeWhere((e) => e.id == id);
     if (_activeId == id) {
-      // R85：回退首个非音乐条目（音乐永不成为当前源）。
+      // R85/R135：回退首个非独立音乐条目（永不成为当前源）。
       _activeId = '';
       for (final e in _entries) {
-        if (!e.isMusic) {
+        if (!e.isStandaloneMusic) {
           _activeId = e.id;
           break;
         }
@@ -597,8 +624,8 @@ class SubscriptionManager extends ChangeNotifier {
 
   /// 切换当前订阅（触发换源由上层 SourceManager 完成）。
   void setActive(String id) {
-    // R85：网页音乐不参与换源，拒绝设为当前源。
-    if (!_entries.any((e) => e.id == id && !e.isMusic)) return;
+    // R85/R135：网页音乐与 LX 音源不参与换源，拒绝设为当前源。
+    if (!_entries.any((e) => e.id == id && !e.isStandaloneMusic)) return;
     _activeId = id;
     _persist();
     notifyListeners();

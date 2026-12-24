@@ -307,6 +307,20 @@ class MusicKeepAlive extends ChangeNotifier
   /// 再变化重新走防抖交接）。
   bool _nativeActive = false;
   bool _nativePlaying = false;
+
+  /// R135：外部曲目模式（洛雪 LX 音源直链）。无网页会话
+  /// （_controller 为空），原生 AVPlayer 直接持有播放，
+  /// 曲目信息/进度复用既有状态字段（_trackTitle 等 +
+  /// _nativeCt/_nativeDur），迷你条/原生页/锁屏同一呈现；
+  /// 探针轮询、后台 bg-check、网页自愈全部不参与（每处
+  /// 入口先判本标记，网页路径行为不变）。播完/失败/锁屏
+  /// 上下首经回调交回 LX 页（队列在 LX 页）。
+  bool _externalActive = false;
+  String _externalEntryId = '';
+  void Function()? _externalOnEnded;
+  void Function()? _externalOnNext;
+  void Function()? _externalOnPrev;
+  void Function(String reason)? _externalOnFailed;
   String _nativeSrcHash = '';
   String _nativeSrcUrl = '';
   double _nativeCt = 0;
@@ -395,6 +409,10 @@ class MusicKeepAlive extends ChangeNotifier
   bool get nativePageAutoLoadFailed =>
       _nativePageAutoLoadFailed;
   bool get nativeActive => _nativeActive;
+
+  /// R135：外部曲目（LX 直链）播放中/暂停中。
+  bool get externalActive => _externalActive;
+  String get externalEntryId => _externalEntryId;
   String get nativePageEntryTitle => _nativePageEntryTitle;
 
   /// 原生页入口是否正是当前保活会话（同 URL，或同
@@ -417,7 +435,8 @@ class MusicKeepAlive extends ChangeNotifier
   /// 当前会话且探针读到真实曲目，或原生已接管（切歌
   /// 瞬间元数据短暂为空时控制钮不闪没）。
   bool get nativePageHasTrack =>
-      nativePageMatchesSession && (hasMetadata || _nativeActive);
+      (_externalActive && hasMetadata) ||
+      (nativePageMatchesSession && (hasMetadata || _nativeActive));
 
   /// 有会话但不是原生页入口的会话（正在播其他音乐页）。
   bool get nativePageHasOtherSession =>
@@ -426,7 +445,8 @@ class MusicKeepAlive extends ChangeNotifier
   /// 原生页「打开网页」是否可用：有入口地址，或已有
   /// 匹配会话可直接呈现。
   bool get nativePageCanOpenWeb =>
-      _nativePageEntryUrl.isNotEmpty || nativePageMatchesSession;
+      !_externalActive &&
+      (_nativePageEntryUrl.isNotEmpty || nativePageMatchesSession);
 
   /// 当前进度秒：原生接管以原生事件为准，网页播放
   /// 以探针 ct 为准。
@@ -442,6 +462,24 @@ class MusicKeepAlive extends ChangeNotifier
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // R135：外部曲目无网页会话，原生播放自带后台续播与
+    // 锁屏信息；这里只记前后台标记并在切后台时补发一次
+    // NowPlaying，绝不走静音保活/foregroundRelease/
+    // bg-check（那是给网页音频的，会误清锁屏信息）。
+    if (_externalActive) {
+      if (state == AppLifecycleState.inactive ||
+          state == AppLifecycleState.paused ||
+          state == AppLifecycleState.hidden) {
+        _publishNativeNowPlaying('external-background');
+      }
+      if (state == AppLifecycleState.paused ||
+          state == AppLifecycleState.hidden) {
+        _appInBackground = true;
+      } else if (state == AppLifecycleState.resumed) {
+        _appInBackground = false;
+      }
+      return;
+    }
     if (_controller == null) return;
     // R91：inactive 是切后台前兆（上滑回桌面/切 App 先
     // 经过它），在此预启动静音保活，把会话激活/静音
@@ -613,6 +651,9 @@ class MusicKeepAlive extends ChangeNotifier
   /// 停保留，后台生效，锁屏信息保留可恢复）；无会话
   /// 全停并清锁屏信息（前台关闭也要清，故不设门）。
   void _syncNative() {
+    // R135：外部曲目不走网页静音保活同步（has=false 分支
+    // 会下发 stop 误清原生锁屏信息）。
+    if (_externalActive) return;
     final has = _controller != null;
     if (has && !_appInBackground) return;
     final key = '$has|$_isPlaying|$_trackTitle|$_trackArtist|'
@@ -1430,6 +1471,8 @@ class MusicKeepAlive extends ChangeNotifier
     /// 既有全屏呈现语义。
     bool showWebPage = true,
   }) {
+    // R135：打开网页音乐即停外部曲目（单例只出一个声）。
+    if (_externalActive) _stopExternal('replace-web');
     if (showWebPage) _cancelNativePageAutoLoad('open-web');
     final samePage = _controller != null &&
         (_url == url ||
@@ -1600,6 +1643,8 @@ class MusicKeepAlive extends ChangeNotifier
     required String siteKey,
     required String sourceId,
   }) {
+    // R135：进网页音乐原生页即停外部曲目（同 open 口径）。
+    if (_externalActive) _stopExternal('replace-native-page');
     _nativePageEntryTitle = title;
     _nativePageEntryUrl = url;
     _nativePageEntrySiteKey = siteKey;
@@ -1832,6 +1877,17 @@ class MusicKeepAlive extends ChangeNotifier
   /// R113：迷你条点按/上滑进原生页（入口即当前会话，
   /// 替代原来直接进网页；网页入口保留在原生页内）。
   void openNativePageForCurrent() {
+    // R135：外部曲目迷你条点按进原生播放页（无网页，
+    // 曲目/进度/控制走既有状态与外部回调）。
+    if (_externalActive) {
+      _nativePageEntryTitle = _title;
+      _nativePageEntryUrl = '';
+      _nativePageEntrySiteKey = '';
+      _nativePageEntrySourceId = '';
+      _nativePageVisible = true;
+      notifyListeners();
+      return;
+    }
     if (_controller == null) return;
     openNativePage(
       title: _title,
@@ -1882,6 +1938,23 @@ class MusicKeepAlive extends ChangeNotifier
   /// 把旧页面进度当用户 seek 拉回）；网页播放直接
   /// 写页面 audio currentTime。暂停闩锁不变。
   void seekTo(double seconds) {
+    // R135：外部曲目直接 nativeSeek，不碰页面。
+    if (_externalActive) {
+      var target = seconds < 0 ? 0.0 : seconds;
+      final dur = durationSeconds;
+      if (dur > 0 && target > dur) target = dur;
+      _nativeCt = target;
+      _lastCtF = target;
+      _lastCt = target.round();
+      notifyListeners();
+      unawaited(() async {
+        try {
+          await _nativeChannel
+              .invokeMethod('nativeSeek', {'position': target});
+        } catch (_) {}
+      }());
+      return;
+    }
     final controller = _controller;
     if (controller == null) return;
     var target = seconds < 0 ? 0.0 : seconds;
@@ -1941,6 +2014,11 @@ class MusicKeepAlive extends ChangeNotifier
   /// （删掉正在播的音乐资源）/ replace 已在 open 内单独记
   /// 日志不走这里。
   void stop({String reason = 'user'}) {
+    // R135：只有外部曲目（无网页会话）时走外部停止。
+    if (_externalActive && _controller == null) {
+      _stopExternal(reason);
+      return;
+    }
     final controller = _controller;
     if (controller == null) return;
     _log('[stage=music-keepalive] stop reason=$reason '
@@ -3323,8 +3401,9 @@ function cfPickAudio(){
         _lastCt = ct.round();
         if (dur > 0) _lastDuration = dur.round();
         // R113：原生页呈现时进度每秒刷新（迷你条不
-        // 显示进度，不必每秒重建）。
-        if (_nativePageVisible) notifyListeners();
+        // 显示进度，不必每秒重建）。R135：外部曲目
+        // LX 页进度条同样靠它刷新。
+        if (_nativePageVisible || _externalActive) notifyListeners();
         break;
       case 'ready':
         _log('[stage=music-keepalive] native-ready '
@@ -3353,13 +3432,32 @@ function cfPickAudio(){
         _nativePlaying = false;
         _log('[stage=music-keepalive] native-ended '
             'ct=${ct.round()} dur=${dur.round()} '
-            'userPaused=$_userPaused');
+            'userPaused=$_userPaused external=$_externalActive');
+        if (_externalActive) {
+          // R135：播完交回 LX 页队列（自动下一首），
+          // 不触发页面下一首逻辑。
+          _isPlaying = false;
+          notifyListeners();
+          if (!_userPaused) _externalOnEnded?.call();
+          break;
+        }
         if (!_userPaused) {
           _nativeEndedAwaitingNext = true;
           unawaited(_nativeNextTrack(_generation, retry: false));
         }
         break;
       case 'failed':
+        // R135：外部曲目失败交回 LX 页（降档/下一首策略
+        // 在 LX 页），不走网页重探/拉黑。
+        if (_externalActive) {
+          _nativePlaying = false;
+          _isPlaying = false;
+          _log('[stage=music-keepalive] external-failed '
+              'reason=$reason');
+          notifyListeners();
+          _externalOnFailed?.call(reason);
+          break;
+        }
         // R110：失败走重探/重试/临时拉黑，不直接
         // 永久拉黑回退（-1100 多为中间态 URL）。
         if (_nativeSrcHash.isEmpty ||
@@ -3466,9 +3564,160 @@ function cfPickAudio(){
     }());
   }
 
+  /// R135：播放外部曲目（洛雪 LX 音源取到的直链）。
+  /// 复用原生 AVPlayer 通道（nativePlay）与既有曲目状态
+  /// 字段，迷你条/原生页/锁屏呈现与网页音乐一致；不建
+  /// WebView、不启探针轮询。已有网页会话先停（单例只出
+  /// 一个声）；已有外部曲目直接换曲。返回原生是否受理；
+  /// 受理后播放/暂停/播完/失败经 nativeEvent 回执与回调
+  /// 通知（onEnded/onFailed），锁屏上下首经
+  /// remoteCommand → playNext/playPrev → onNext/onPrev。
+  Future<bool> playExternalTrack({
+    required String url,
+    required String title,
+    required String artist,
+    String artworkUrl = '',
+    String entryId = '',
+    String sourceLabel = '洛雪音源',
+    void Function()? onEnded,
+    void Function()? onNext,
+    void Function()? onPrev,
+    void Function(String reason)? onFailed,
+  }) async {
+    if (_controller != null) {
+      // 网页会话在播：先完整停掉再接外部曲目，避免双声
+      // 与探针继续写状态。stop 内含 nativeStop/清状态。
+      stop(reason: 'external-replace');
+    }
+    final generation = ++_generation;
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _externalActive = true;
+    _externalEntryId = entryId;
+    _externalOnEnded = onEnded;
+    _externalOnNext = onNext;
+    _externalOnPrev = onPrev;
+    _externalOnFailed = onFailed;
+    _title = sourceLabel;
+    _siteKey = entryId.isEmpty ? 'lx' : 'lx:$entryId';
+    _sourceId = '';
+    _url = '';
+    _visible = false;
+    _trackTitle = title;
+    _trackArtist = artist;
+    _artworkUrl = artworkUrl;
+    _hasNext = onNext != null;
+    _hasPrev = onPrev != null;
+    _isPlaying = true;
+    _userPaused = false;
+    _nativeActive = true;
+    _nativePlaying = true;
+    _nativeSrcUrl = url;
+    _nativeSrcHash = '';
+    _nativeCt = 0;
+    _nativeDur = 0;
+    _lastCtF = 0;
+    _lastCt = 0;
+    _lastDuration = 0;
+    _lastEnded = false;
+    _error = null;
+    _log('[stage=music-keepalive] external-play '
+        'host=${Uri.tryParse(url)?.host ?? '-'} '
+        'hasNext=$_hasNext hasPrev=$_hasPrev');
+    notifyListeners();
+    try {
+      final ok = await _nativeChannel.invokeMethod('nativePlay', {
+        'url': url,
+        'title': title,
+        'artist': artist,
+        'artworkUrl': artworkUrl,
+        'pageTitle': sourceLabel,
+        'position': 0,
+        'referer': '',
+        'origin': '',
+        'cookie': '',
+      });
+      if (generation != _generation) return false;
+      if (ok == true) {
+        _publishNativeNowPlaying('external-play');
+        return true;
+      }
+      _log('[stage=music-keepalive] external-play-rejected');
+      _clearExternalState();
+      notifyListeners();
+      onFailed?.call('native-rejected');
+      return false;
+    } catch (e) {
+      if (generation != _generation) return false;
+      _log('[stage=music-keepalive] external-play-failed $e');
+      _clearExternalState();
+      notifyListeners();
+      onFailed?.call('channel-error');
+      return false;
+    }
+  }
+
+  void _clearExternalState() {
+    _externalActive = false;
+    _externalEntryId = '';
+    _externalOnEnded = null;
+    _externalOnNext = null;
+    _externalOnPrev = null;
+    _externalOnFailed = null;
+    _nativeActive = false;
+    _nativePlaying = false;
+    _nativeSrcUrl = '';
+    _isPlaying = false;
+    _hasNext = false;
+    _hasPrev = false;
+  }
+
+  /// R135：停止外部曲目（迷你条关闭/删条目/被网页音乐
+  /// 替换）。停原生 + 清锁屏信息 + 清曲目状态，迷你条随
+  /// externalActive 变 false 消失。
+  void _stopExternal(String reason) {
+    if (!_externalActive) return;
+    _log('[stage=music-keepalive] external-stop reason=$reason');
+    _generation++;
+    _clearExternalState();
+    _clearMetadata();
+    _title = '';
+    _siteKey = '';
+    _nativePageVisible = false;
+    _nativePageEntryTitle = '';
+    _nativePageEntryUrl = '';
+    _nativePageEntrySiteKey = '';
+    _nativePageEntrySourceId = '';
+    _userPaused = false;
+    // 只发一次 stop：原生 stopMusicKeepAlive 内含
+    // nativeStop + 清锁屏。分两次发时第二发可能排在
+    // 下一首 nativePlay 之后，把新曲误停。
+    unawaited(() async {
+      try {
+        await _nativeChannel.invokeMethod('stop');
+      } catch (_) {}
+    }());
+    notifyListeners();
+  }
+
   /// 迷你条暂停/播放：直接控制页面 audio 元素；没有
   /// audio 元素时尝试点页面自身的播放/暂停按钮。
   void togglePlay() {
+    // R135：外部曲目直接控制原生（与原生接管同一通道），
+    // 播放态以 nativeEvent playing/paused 回执为准。
+    if (_externalActive) {
+      _lastToggleAt = DateTime.now();
+      _userPaused = _isPlaying;
+      _log('[stage=music-keepalive] external-toggle '
+          'playing=$_isPlaying');
+      unawaited(() async {
+        try {
+          await _nativeChannel.invokeMethod(
+              _isPlaying ? 'nativePause' : 'nativeResume');
+        } catch (_) {}
+      }());
+      return;
+    }
     final controller = _controller;
     if (controller == null) return;
     // R88：记用户意图时刻；在播时 toggle = 主动暂停，
@@ -3513,6 +3762,12 @@ function cfPickAudio(){
   /// 迷你条下一首：点页面自身的下一首按钮（探针确认
   /// 存在才画钮）；点完稍等再探针刷新曲目。
   void playNext() {
+    // R135：外部曲目下一首交回 LX 页队列。
+    if (_externalActive) {
+      _log('[stage=music-keepalive] external-next');
+      _externalOnNext?.call();
+      return;
+    }
     final controller = _controller;
     if (controller == null) return;
     _log('[stage=music-keepalive] play-next');
@@ -3535,6 +3790,12 @@ function cfPickAudio(){
   /// previoustrack handler，否则点页面自身的上一首按钮
   /// （探针确认存在才画钮）；点完稍等再探针刷新曲目。
   void playPrev() {
+    // R135：外部曲目上一首交回 LX 页队列。
+    if (_externalActive) {
+      _log('[stage=music-keepalive] external-prev');
+      _externalOnPrev?.call();
+      return;
+    }
     final controller = _controller;
     if (controller == null) return;
     _log('[stage=music-keepalive] play-prev '
@@ -3745,6 +4006,11 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
             return const _NativeMusicPage(
               key: ValueKey<String>('native-music-page'),
             );
+          }
+          // R135：外部曲目（LX 直链）无 WebView，只画
+          // 迷你条（点按进原生页，见 openNativePageForCurrent）。
+          if (keepAlive.externalActive) {
+            return Stack(children: [_buildMiniBar(keepAlive)]);
           }
           return const IgnorePointer(child: SizedBox.expand());
         }
@@ -3996,7 +4262,9 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
         ? '加载失败 · 点按查看'
         : hasMeta
             ? (keepAlive.trackArtist.isEmpty
-                ? '网页保活中'
+                ? (keepAlive.externalActive
+                    ? keepAlive.title
+                    : '网页保活中')
                 : keepAlive.trackArtist)
             : '网页保活中 · 点按打开播放页';
     return Positioned(
@@ -4322,7 +4590,8 @@ class _NativeMusicPageState extends State<_NativeMusicPage> {
                         const SizedBox(height: 16),
                         _buildCurrentCard(context, keepAlive),
                       ],
-                      if (keepAlive.hasSession) ...[
+                      if (keepAlive.hasSession ||
+                          keepAlive.externalActive) ...[
                         const SizedBox(height: 6),
                         Center(
                           child: TextButton(
@@ -4426,7 +4695,7 @@ class _NativeMusicPageState extends State<_NativeMusicPage> {
         const SizedBox(height: 4),
         Text(
           keepAlive.trackArtist.isEmpty
-              ? '网页保活中'
+              ? (keepAlive.externalActive ? keepAlive.title : '网页保活中')
               : keepAlive.trackArtist,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
@@ -4731,7 +5000,7 @@ class _NativeMusicPageState extends State<_NativeMusicPage> {
         ),
         const SizedBox(height: 8),
         Text(
-          '播放列表在网页中管理',
+          keepAlive.externalActive ? '播放队列在洛雪音源页' : '播放列表在网页中管理',
           style: TextStyle(color: context.text3, fontSize: 12),
         ),
       ],
