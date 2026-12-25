@@ -607,32 +607,27 @@ class _HomePageState extends State<HomePage> {
         const gap = 8.0;
         // 胶囊固有宽 = 边框 2 + 左右 padding 24 + 图标 + 间距 8
         // + 文字宽（见 _homeSourcePill）；+1 防亚像素提前省略。
-        final leftNatural = 2 + 24 + 24 + 8 +
-            _measurePillText(leftLabel, 16, scaler) + 1;
         final midWidth = 2 + 24 + (isTmdb ? 18 : 24) + 8 +
             _measurePillText(midLabel, 16, scaler) + 1;
         // 直播 pill：边框 1.6 + padding 24 + 图标 18 + 间距 6
         // + 文字宽（见 _livePill/_pill/GlassSurface）。
-        final liveWidth = showLive
-            ? 1.6 + 24 + 18 + 6 + _measurePillText('直播', 15, scaler) + 1
-            : 0.0;
-        // R137：行右端唱片入口（36 圆钮，与胶囊同高）+
-        // 间距先留位，直播胶囊贴在它左侧，左胶囊仍最先
-        // 缩（R84 规则不破，三胶囊+入口完整留在屏内）。
+        final liveWidth =
+            1.6 + 24 + 18 + 6 + _measurePillText('直播', 15, scaler) + 1;
         const discWidth = 36.0;
-        // 左胶囊上限：固定上限 180 与「给 TMDB（+直播+唱片）
-        // 留足位置后的剩余」取小；超长省略号，TMDB 紧随其后。
-        final leftRoom = rowWidth -
-            gap -
-            midWidth -
-            (showLive ? gap + liveWidth : 0.0) -
-            gap -
-            discWidth;
-        final leftMax = leftRoom < 180 ? leftRoom : 180.0;
-        final leftWidth =
-            (leftNatural < leftMax ? leftNatural : leftMax)
-                .clamp(0.0, rowWidth)
-                .toDouble();
+        // R139 方案 A（dong 选定）：左源胶囊固定宽度——整行
+        // 减 TMDB、直播、唱片入口与间距后剩余全给左胶囊，
+        // 与长名字（ysp-…）时对称宽度一致；名字短靠左留白、
+        // 长省略号。无直播胶囊时仍按有直播留位（该处留空），
+        // TMDB/直播/唱片位置永远不动，换源顶部不跳动。
+        final leftWidth = (rowWidth -
+                gap -
+                midWidth -
+                gap -
+                liveWidth -
+                gap -
+                discWidth)
+            .clamp(0.0, rowWidth)
+            .toDouble();
         final midLeft = leftWidth + gap;
         return SizedBox(
           height: 36,
@@ -803,7 +798,9 @@ class _HomePageState extends State<HomePage> {
           borderColor: dark ? Colors.white : Colors.black,
           padding: const EdgeInsets.symmetric(horizontal: 12),
           child: Align(
-            alignment: Alignment.center,
+            // R139：左源胶囊固定宽，短名字靠左留白。
+            alignment:
+                shrinkable ? Alignment.centerLeft : Alignment.center,
             widthFactor: 1.0,
             heightFactor: 1.0,
             child: Row(
