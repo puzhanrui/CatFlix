@@ -356,7 +356,6 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
               style: TextStyle(fontSize: 13, color: context.text2),
             ),
       value: value,
-      activeColor: AppTheme.pink,
       onChanged: onChanged,
     );
   }

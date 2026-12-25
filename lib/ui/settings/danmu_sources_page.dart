@@ -413,7 +413,6 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
               ),
               Switch(
                 value: source.enabled,
-                activeColor: AppTheme.pink,
                 onChanged: (v) => DanmuStore.instance.setEnabled(source, v),
               ),
               ReorderableDragStartListener(

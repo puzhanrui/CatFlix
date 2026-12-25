@@ -231,7 +231,7 @@ class _SourceSettingsTab extends StatelessWidget {
               Text(
                 '站点 ${store.sites.length} 个 · '
                 '${port > 0 ? '服务 127.0.0.1:$port' : '源引擎未就绪'}',
-                style: const TextStyle(fontSize: 13, color: Colors.grey),
+                style: TextStyle(fontSize: 13, color: context.text2),
               ),
             ],
           ),
@@ -270,9 +270,9 @@ class _SourceSettingsTab extends StatelessWidget {
           ),
         ]),
         const SizedBox(height: 12),
-        const Text(
+        Text(
           '站源的增删改在资源页完成；源自带配置页（含网盘登录）在源引擎的本地网页内完成。',
-          style: TextStyle(fontSize: 13, color: Colors.grey),
+          style: TextStyle(fontSize: 13, color: context.text2),
         ),
       ],
     );
@@ -350,9 +350,9 @@ class _GeneralSettingsTab extends StatelessWidget {
           ),
         ]),
         const SizedBox(height: 12),
-        const Text(
+        Text(
           '只列 CatFlix 真实有的设置项；组件、AI、TV 友好等无后端的功能不在此列。',
-          style: TextStyle(fontSize: 13, color: Colors.grey),
+          style: TextStyle(fontSize: 13, color: context.text2),
         ),
       ],
     );
@@ -426,9 +426,9 @@ class _BackupTabState extends State<_BackupTab> {
           ),
         ]),
         const SizedBox(height: 12),
-        const Text(
+        Text(
           '备份只含 CatFlix 本地数据；Trakt/TMDB 密钥、网盘凭据和下载直链不会进入备份。',
-          style: TextStyle(fontSize: 13, color: Colors.grey),
+          style: TextStyle(fontSize: 13, color: context.text2),
         ),
       ],
     );
@@ -490,11 +490,11 @@ Widget _navRow(
                   const SizedBox(height: 2),
                   Text(subtitle,
                       style:
-                          const TextStyle(fontSize: 13, color: Colors.grey)),
+                          TextStyle(fontSize: 13, color: context.text2)),
                 ],
               ),
             ),
-            const Icon(Icons.chevron_right, color: Colors.grey),
+            Icon(Icons.chevron_right, color: context.text3),
           ],
         ),
       ),

@@ -144,10 +144,14 @@ Widget settingsSwitch({
     activeThumbColor: Colors.white,
     activeTrackColor: const Color(0xFFFF3B5C),
     inactiveThumbColor: onChanged == null ? Colors.grey : Colors.white,
-    // R87：关轨道深色 3A3A3C 不变，浅色用浅灰。
-    inactiveTrackColor:
-        context.isDark ? const Color(0xFF3A3A3C) : const Color(0xFFD8D8DE),
-    trackOutlineColor: const WidgetStatePropertyAll(Colors.transparent),
+    // R138：关轨道改半透明毛玻璃（原实心灰 3A3A3C 显灰
+    // 像禁用，dong 反馈），与主题 switchTheme 同口径。
+    inactiveTrackColor: context.isDark
+        ? Colors.white.withValues(alpha: 0.18)
+        : Colors.black.withValues(alpha: 0.16),
+    trackOutlineColor: WidgetStatePropertyAll(context.isDark
+        ? Colors.white.withValues(alpha: 0.35)
+        : Colors.black.withValues(alpha: 0.20)),
     ),
   );
 }

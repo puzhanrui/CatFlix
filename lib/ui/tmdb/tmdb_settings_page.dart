@@ -296,7 +296,6 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
                 style: TextStyle(fontSize: 13, color: context.text2),
               ),
               value: _homeEnabled,
-              activeColor: AppTheme.pink,
               onChanged: (v) => setState(() => _homeEnabled = v),
             ),
           ),

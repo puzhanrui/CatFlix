@@ -89,7 +89,7 @@ Widget _panelSwitch({
     activeThumbColor: Colors.white,
     activeTrackColor: _kPink,
     inactiveThumbColor: onChanged == null ? Colors.grey : Colors.white,
-    inactiveTrackColor: const Color(0xFF3A3A3C),
+    inactiveTrackColor: Colors.white.withValues(alpha: 0.18), // R138 半透明防显灰
     trackOutlineColor: const WidgetStatePropertyAll(Colors.transparent),
   );
 }

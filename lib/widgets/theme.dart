@@ -85,6 +85,47 @@ class AppTheme {
         bottomNavigationBarTheme: const BottomNavigationBarThemeData(
           backgroundColor: Colors.transparent,
         ),
+        // R138：dong 反馈设置开关显灰像禁用——主题此前没定义
+        // 开关样式，关闭态走 Material 默认灰轨，压在毛玻璃卡上
+        // 与真禁用分不清。统一：开=粉轨白钮，关=半透明毛玻璃
+        // 轨+亮钮+细描边，真禁用再降透明度，三态可辨。
+        switchTheme: SwitchThemeData(
+          thumbColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.disabled)) {
+              return Colors.white.withValues(alpha: 0.35);
+            }
+            return Colors.white;
+          }),
+          trackColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.disabled)) {
+              return Colors.white.withValues(alpha: 0.08);
+            }
+            if (states.contains(WidgetState.selected)) return pink;
+            return Colors.white.withValues(alpha: 0.18);
+          }),
+          trackOutlineColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) {
+              return Colors.transparent;
+            }
+            return Colors.white.withValues(alpha: 0.35);
+          }),
+        ),
+        sliderTheme: SliderThemeData(
+          activeTrackColor: pink,
+          inactiveTrackColor: Colors.white.withValues(alpha: 0.18),
+          thumbColor: Colors.white,
+          overlayColor: pink.withValues(alpha: 0.15),
+          valueIndicatorColor: pink,
+        ),
+        chipTheme: ChipThemeData(
+          backgroundColor: Colors.white.withValues(alpha: 0.10),
+          selectedColor: pink.withValues(alpha: 0.85),
+          disabledColor: Colors.white.withValues(alpha: 0.06),
+          labelStyle: const TextStyle(color: Colors.white),
+          secondaryLabelStyle: const TextStyle(color: Colors.white),
+          side: BorderSide(color: Colors.white.withValues(alpha: 0.25)),
+          showCheckmark: false,
+        ),
       );
 
   static ThemeData light() => ThemeData(
@@ -134,6 +175,45 @@ class AppTheme {
           foregroundColor: Colors.black87,
           elevation: 0,
           systemOverlayStyle: SystemUiOverlayStyle.dark,
+        ),
+        // R138：同深色口径（见 dark 注释），浅色关态用半透明
+        // 深色轨+白钮+描边，不再是实心灰。
+        switchTheme: SwitchThemeData(
+          thumbColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.disabled)) {
+              return Colors.white.withValues(alpha: 0.6);
+            }
+            return Colors.white;
+          }),
+          trackColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.disabled)) {
+              return Colors.black.withValues(alpha: 0.06);
+            }
+            if (states.contains(WidgetState.selected)) return pink;
+            return Colors.black.withValues(alpha: 0.16);
+          }),
+          trackOutlineColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) {
+              return Colors.transparent;
+            }
+            return Colors.black.withValues(alpha: 0.20);
+          }),
+        ),
+        sliderTheme: SliderThemeData(
+          activeTrackColor: pink,
+          inactiveTrackColor: Colors.black.withValues(alpha: 0.12),
+          thumbColor: pink,
+          overlayColor: pink.withValues(alpha: 0.12),
+          valueIndicatorColor: pink,
+        ),
+        chipTheme: ChipThemeData(
+          backgroundColor: Colors.black.withValues(alpha: 0.05),
+          selectedColor: pink.withValues(alpha: 0.85),
+          disabledColor: Colors.black.withValues(alpha: 0.04),
+          labelStyle: const TextStyle(color: lightText1),
+          secondaryLabelStyle: const TextStyle(color: Colors.white),
+          side: BorderSide(color: Colors.black.withValues(alpha: 0.15)),
+          showCheckmark: false,
         ),
       );
 }

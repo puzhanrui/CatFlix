@@ -102,7 +102,7 @@ Widget _switchRow(BuildContext context, {
       style: TextStyle(fontSize: 13, color: context.text2),
     ),
     value: value,
-    activeColor: AppTheme.pink,
+    // R138：开关样式走主题 switchTheme（关态不再显灰）。
     onChanged: enabled ? onChanged : null,
   );
 }

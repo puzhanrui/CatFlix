@@ -310,7 +310,6 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
                 const SizedBox(width: 8),
                 Switch(
                   value: picked.isNotEmpty,
-                  activeColor: AppTheme.pink,
                   onChanged: category.items.isEmpty
                       ? null
                       : (value) {
