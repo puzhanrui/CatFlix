@@ -641,6 +641,10 @@ class _HomePageState extends State<HomePage> {
                   label: leftLabel,
                   icon: _doubanPillIcon(),
                   shrinkable: true,
+                  // R139：短名字图标+文字整组居中，长名字靠左省略。
+                  centerContent: 24 + 8 +
+                          _measurePillText(leftLabel, 16, scaler) <=
+                      leftWidth - 26,
                   onTap: () => _showSourceSheet(context),
                 ),
               ),
@@ -773,6 +777,7 @@ class _HomePageState extends State<HomePage> {
     required Widget icon,
     required VoidCallback onTap,
     bool shrinkable = false,
+    bool centerContent = false,
   }) {
     // R88：浅色改白色毛玻璃+深字+细黑边；R114 浅色
     // 白罩 0.72→0.50 并传 minLightTintOpacity 同值
@@ -798,9 +803,11 @@ class _HomePageState extends State<HomePage> {
           borderColor: dark ? Colors.white : Colors.black,
           padding: const EdgeInsets.symmetric(horizontal: 12),
           child: Align(
-            // R139：左源胶囊固定宽，短名字靠左留白。
-            alignment:
-                shrinkable ? Alignment.centerLeft : Alignment.center,
+            // R139：左源胶囊固定宽，短名字整组居中、
+            // 长名字靠左省略号。
+            alignment: shrinkable && !centerContent
+                ? Alignment.centerLeft
+                : Alignment.center,
             widthFactor: 1.0,
             heightFactor: 1.0,
             child: Row(
