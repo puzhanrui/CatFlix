@@ -196,6 +196,9 @@ class AmbientPage extends StatelessWidget {
   }
 }
 
+/// R140：dong 反馈按钮底部泛红，光晕整体压淡一档
+/// （粉 0.20→0.10、蓝紫 0.16→0.09、底部橙 0.13→0.06），
+/// 毛玻璃只透一点淡色不再在底部堆红晕。
 /// R132：页面氛围光晕底。纯黑底上毛玻璃透出来还是黑，
 /// 看不出玻璃感，故在资源/设置页底下垫两团很淡的品牌
 /// 色光晕（粉橙 + 蓝紫），GlassCard 模糊后透出淡淡
@@ -217,7 +220,7 @@ class AmbientGlowBackground extends StatelessWidget {
             right: -100,
             child: _glow(
               340,
-              AppTheme.pink.withValues(alpha: dark ? 0.20 : 0.12),
+              AppTheme.pink.withValues(alpha: dark ? 0.10 : 0.06),
             ),
           ),
           Positioned(
@@ -226,7 +229,7 @@ class AmbientGlowBackground extends StatelessWidget {
             child: _glow(
               380,
               const Color(0xFF6C5CE7)
-                  .withValues(alpha: dark ? 0.16 : 0.10),
+                  .withValues(alpha: dark ? 0.09 : 0.05),
             ),
           ),
           Positioned(
@@ -234,7 +237,7 @@ class AmbientGlowBackground extends StatelessWidget {
             right: -80,
             child: _glow(
               360,
-              AppTheme.orange.withValues(alpha: dark ? 0.13 : 0.08),
+              AppTheme.orange.withValues(alpha: dark ? 0.06 : 0.04),
             ),
           ),
         ],

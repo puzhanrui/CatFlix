@@ -523,9 +523,14 @@ class _AddSourceSheetState extends State<_AddSourceSheet> {
         borderRadius: BorderRadius.circular(14),
         borderSide: BorderSide.none,
       ),
+      // R140：聚焦边柔和毛玻璃边，不再粉红一圈。
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
-        borderSide: const BorderSide(color: AppTheme.pink, width: 1.2),
+        borderSide: BorderSide(
+            color: context.isDark
+                ? Colors.white.withValues(alpha: 0.55)
+                : Colors.black.withValues(alpha: 0.35),
+            width: 1),
       ),
       contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
     );

@@ -333,10 +333,14 @@ class _SearchPageState extends State<SearchPage> {
                   borderRadius: BorderRadius.circular(24),
                   borderSide: BorderSide.none,
                 ),
+                // R140：聚焦边柔和毛玻璃边，不再粉红一圈。
                 focusedBorder: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(24),
                   borderSide: BorderSide(
-                      color: Theme.of(context).colorScheme.primary, width: 1.2),
+                      color: Theme.of(context).brightness == Brightness.dark
+                          ? Colors.white.withValues(alpha: 0.55)
+                          : Colors.black.withValues(alpha: 0.35),
+                      width: 1),
                 ),
                 contentPadding: const EdgeInsets.symmetric(vertical: 10),
               ),

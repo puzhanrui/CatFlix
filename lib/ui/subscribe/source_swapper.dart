@@ -70,6 +70,28 @@ void showSourceSwitchedToast(BuildContext context, String name) {
 /// 页面只读 [runningEntryId]/[queuedEntryId]/[runningStageLabel] 画
 /// 卡内转圈与阶段文案，监听 [swapStateRevision] 刷新；切 tab / 关弹层
 /// 不影响换源提交（见 [_finishSwap] 的 R81 修正）。
+/// R140：换源失败提示说人话——原始引擎错误串（如正则解析
+/// 英文报错）对用户没意义，翻译成原因类别；日志仍记原文。
+String _friendlySwapError(String raw) {
+  if (raw.contains('Invalid regular expression')) {
+    return '源脚本与引擎不兼容（正则语法），已尝试兼容处理仍失败';
+  }
+  if (raw.contains('HandshakeException') ||
+      raw.contains('CERTIFICATE') ||
+      raw.contains('TlsException')) {
+    return '源站证书/加密连接失败，检查网络或稍后再试';
+  }
+  if (raw.contains('TimeoutException') || raw.contains('超时')) {
+    return '连接源站超时，源站太慢或网络不通';
+  }
+  if (raw.contains('SocketException') ||
+      raw.contains('Connection refused') ||
+      raw.contains('Failed host lookup')) {
+    return '连不上源站，检查网络后重试';
+  }
+  return raw;
+}
+
 class SourceSwapper {
   SourceSwapper({required this.store}) : _cache = SubscriptionScriptCache();
 
@@ -428,7 +450,8 @@ class SourceSwapper {
       AppLogger.instance.error('换源失败[stage=$stage]: $e',
           screen: '订阅', operation: 'swap');
       if (context.mounted) {
-        showAppToast(context, '换源失败[$stage]，已保持当前源：$e',
+        showAppToast(
+            context, '换源失败[$stage]，已保持当前源：${_friendlySwapError('$e')}',
             isError: true);
       }
       return false;
@@ -468,10 +491,29 @@ class SourceSwapper {
   }) async {
     setStage('config');
     final configUrl = descriptor.jsonUrl ?? entry.address;
-    final resp = await http
-        .get(Uri.parse(configUrl))
-        .timeout(AppConfig.sourceDownloadTimeout);
-    if (resp.statusCode != 200) throw '配置 JSON 下载失败 HTTP ${resp.statusCode}';
+    // R140：配置 JSON 下载/解析失败时退回本地缓存构成
+    // （此前这条链无兜底，远程挂了有缓存也换不过去）。
+    // 缓存按订阅地址索引 spider 字节，站点以引擎 /config
+    // 为准；直播构成提取随配置缺失而清空，不残留旧源。
+    bool? configFallbackResult;
+    final resp = await () async {
+      try {
+        final r = await http
+            .get(Uri.parse(configUrl))
+            .timeout(AppConfig.sourceDownloadTimeout);
+        if (r.statusCode != 200) {
+          throw '配置 JSON 下载失败 HTTP ${r.statusCode}';
+        }
+        return r;
+      } catch (e) {
+        configFallbackResult = await _tryCacheFallbackSwap(
+            context, entry, subscriptions, setStage,
+            reason: 'config-download', shouldAbort: shouldAbort);
+        if (configFallbackResult != null) return null;
+        rethrow;
+      }
+    }();
+    if (resp == null) return configFallbackResult ?? false;
     Object? decoded;
     try {
       decoded = jsonDecode(resp.body);
@@ -483,6 +525,10 @@ class SourceSwapper {
         return await _swapToLive(context, entry, subscriptions,
             prefetchedText: resp.body, shouldAbort: shouldAbort);
       }
+      final fallback = await _tryCacheFallbackSwap(
+          context, entry, subscriptions, setStage,
+          reason: 'config-parse', shouldAbort: shouldAbort);
+      if (fallback != null) return fallback;
       throw '配置内容不是合法 JSON';
     }
     if (decoded is! Map<String, dynamic>) {
@@ -1031,7 +1077,7 @@ class SourceSwapper {
       const verifyPrefix = 'verify: ';
       final snackText = result.error.startsWith(verifyPrefix)
           ? '换源失败[verify]：${result.error.substring(verifyPrefix.length)}'
-          : '换源失败，已保持当前源：${result.error}';
+          : '换源失败，已保持当前源：${_friendlySwapError(result.error)}';
       if (context != null && context.mounted) {
         showAppToast(context, snackText, isError: true);
       }
@@ -1110,7 +1156,26 @@ class SourceSwapper {
     final speculativeConfigFuture = (local != null && localConfig == null)
         ? _tryFetchSourceConfig(descriptor.jsUrl ?? entry.address)
         : null;
-    final remote = await remoteFuture;
+    // R140 提速：有本地自证缓存时探针只短等 0.7s。短等内
+    // 回来走原判定（服务端换新版仍下新版）；超时先用缓存
+    // 切，探针后台继续、发现新版下载落缓存供下次。无缓存
+    // 等满 3s 走完整链，语义不变。
+    var probeFastTimeout = false;
+    _Md5Fetch? remote;
+    if (local != null && local.bytes.isNotEmpty) {
+      remote = await remoteFuture.timeout(
+        AppConfig.cacheProbeFastWait,
+        onTimeout: () {
+          probeFastTimeout = true;
+          return null;
+        },
+      );
+      if (probeFastTimeout) {
+        _backgroundCacheUpdate(entry, descriptor, remoteFuture, local.md5);
+      }
+    } else {
+      remote = await remoteFuture;
+    }
     final remoteMd5 = (remote != null && remote.ok) ? remote.md5 : null;
     // R124：远程 md5 取不到/内容无效不再按 kind 分流——有本地
     // 自证缓存就直接部署（下方 else 分支），无缓存才走完整链。
@@ -1167,7 +1232,11 @@ class SourceSwapper {
     _logCacheProbe(
         probeSw,
         entry,
-        md5UnreachableFallback ? 'hit-md5-unreachable-fallback' : 'hit',
+        probeFastTimeout
+            ? 'hit-probe-fast-timeout'
+            : md5UnreachableFallback
+                ? 'hit-md5-unreachable-fallback'
+                : 'hit',
         detail: 'remoteMd5Ms=$remoteMs localReadMs=$localMs');
     AppLogger.instance.info(
       '换源缓存命中[stage=cache-hit]：md5=$cachedMd5，跳过 JS 下载'
@@ -1193,6 +1262,68 @@ class SourceSwapper {
       screen: '订阅',
       operation: 'swapTiming',
     );
+  }
+
+  /// R140：探针短等超时先用缓存切后，后台等探针真回来；
+  /// 服务端已换新版则把新版 JS+伴生 config 下载落缓存，
+  /// 下次换源直接命中新版。fire-and-forget，全程 fail-soft，
+  /// 只记 stage 日志（不记地址）。下载字节按远程 md5 自证
+  /// （store expectedMd5），坏字节不落盘。
+  void _backgroundCacheUpdate(
+    SubscriptionEntry entry,
+    SubscriptionDescriptor descriptor,
+    Future<_Md5Fetch?> remoteFuture,
+    String localMd5,
+  ) {
+    () async {
+      try {
+        final remote = await remoteFuture;
+        final remoteMd5 =
+            (remote != null && remote.ok) ? remote.md5 : null;
+        if (remoteMd5 == null || remoteMd5 == localMd5) {
+          AppLogger.instance.info(
+            '换源后台查更新[stage=swap-bg-update] entryId=${entry.id} '
+            'result=${remoteMd5 == null ? 'md5-unreachable' : 'up-to-date'}',
+            screen: '订阅',
+            operation: 'swap',
+          );
+          return;
+        }
+        final jsUrl = descriptor.jsUrl ?? entry.address;
+        final resp = await http
+            .get(Uri.parse(jsUrl))
+            .timeout(AppConfig.sourceDownloadTimeout);
+        if (resp.statusCode != 200 || resp.bodyBytes.isEmpty) {
+          AppLogger.instance.info(
+            '换源后台查更新[stage=swap-bg-update] entryId=${entry.id} '
+            'result=download-http-${resp.statusCode}',
+            screen: '订阅',
+            operation: 'swap',
+          );
+          return;
+        }
+        final configBytes = await _tryFetchSourceConfig(jsUrl);
+        await _cache.store(
+          data: Uint8List.fromList(resp.bodyBytes),
+          address: entry.address,
+          expectedMd5: remoteMd5,
+          configBytes: configBytes,
+        );
+        AppLogger.instance.info(
+          '换源后台查更新[stage=swap-bg-update] entryId=${entry.id} '
+          'result=cached-new-version md5=$remoteMd5',
+          screen: '订阅',
+          operation: 'swap',
+        );
+      } catch (e) {
+        AppLogger.instance.info(
+          '换源后台查更新[stage=swap-bg-update] entryId=${entry.id} '
+          'result=failed',
+          screen: '订阅',
+          operation: 'swap',
+        );
+      }
+    }();
   }
 
   /// R124：完整下载链失败（JS 下载抛错/非 200、.md5 校验文件

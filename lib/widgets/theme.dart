@@ -41,6 +41,10 @@ class AppTheme {
           brightness: Brightness.dark,
           primary: pink,
           secondary: orange,
+          // R140：dong 反馈所有按钮底部泛红——粉色种子生成
+          // 的 surfaceTint 给按钮/卡片阴影染粉。色调层归零，
+          // 阴影回中性黑；粉橙只留品牌点缀本身。
+          surfaceTint: Colors.transparent,
         ),
         scaffoldBackgroundColor: darkBackground,
         cardColor: darkSurface,
@@ -55,9 +59,34 @@ class AppTheme {
           backgroundColor: darkSurface,
           modalBackgroundColor: darkSurface,
         ),
-        inputDecorationTheme: const InputDecorationTheme(
-          hintStyle: TextStyle(color: Colors.white38),
-          labelStyle: TextStyle(color: Colors.white70),
+        // R140：dong 反馈搜索框聚焦一圈红边与黑底不配。
+        // 全 App 输入框聚焦边改柔和毛玻璃白边，光标/选区
+        // 同步中性色，不再走粉色 primary。
+        inputDecorationTheme: InputDecorationTheme(
+          hintStyle: const TextStyle(color: Colors.white38),
+          labelStyle: const TextStyle(color: Colors.white70),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(14),
+            borderSide: BorderSide(
+                color: Colors.white.withValues(alpha: 0.55), width: 1),
+          ),
+        ),
+        textSelectionTheme: TextSelectionThemeData(
+          cursorColor: Colors.white70,
+          selectionColor: Colors.white.withValues(alpha: 0.24),
+          selectionHandleColor: Colors.white70,
+        ),
+        // R140：按钮阴影中性化，底部不再泛红晕。
+        filledButtonTheme: FilledButtonThemeData(
+          style: FilledButton.styleFrom(
+            shadowColor: Colors.black.withValues(alpha: 0.35),
+          ),
+        ),
+        elevatedButtonTheme: ElevatedButtonThemeData(
+          style: ElevatedButton.styleFrom(
+            shadowColor: Colors.black.withValues(alpha: 0.35),
+            surfaceTintColor: Colors.transparent,
+          ),
         ),
         listTileTheme: const ListTileThemeData(
           textColor: Colors.white,
@@ -136,6 +165,8 @@ class AppTheme {
           brightness: Brightness.light,
           primary: pink,
           secondary: orange,
+          // R140：同深色，色调层归零防按钮底部泛红/发脏。
+          surfaceTint: Colors.transparent,
         ),
         scaffoldBackgroundColor: lightBackground,
         cardColor: lightSurface,
@@ -150,9 +181,31 @@ class AppTheme {
           backgroundColor: lightSurface,
           modalBackgroundColor: lightSurface,
         ),
-        inputDecorationTheme: const InputDecorationTheme(
-          hintStyle: TextStyle(color: lightText3),
-          labelStyle: TextStyle(color: lightText2),
+        // R140：同深色口径，浅色聚焦边柔和深色细边。
+        inputDecorationTheme: InputDecorationTheme(
+          hintStyle: const TextStyle(color: lightText3),
+          labelStyle: const TextStyle(color: lightText2),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(14),
+            borderSide: BorderSide(
+                color: Colors.black.withValues(alpha: 0.35), width: 1),
+          ),
+        ),
+        textSelectionTheme: TextSelectionThemeData(
+          cursorColor: lightText2,
+          selectionColor: Colors.black.withValues(alpha: 0.14),
+          selectionHandleColor: lightText2,
+        ),
+        filledButtonTheme: FilledButtonThemeData(
+          style: FilledButton.styleFrom(
+            shadowColor: Colors.black.withValues(alpha: 0.18),
+          ),
+        ),
+        elevatedButtonTheme: ElevatedButtonThemeData(
+          style: ElevatedButton.styleFrom(
+            shadowColor: Colors.black.withValues(alpha: 0.18),
+            surfaceTintColor: Colors.transparent,
+          ),
         ),
         listTileTheme: const ListTileThemeData(
           textColor: lightText1,

@@ -505,10 +505,49 @@ function __cfMergeCookie(existing, setCookie) {
   }
 })();
 
+// R140：源脚本正则兼容。唐三源 bundle 里有 Unicode 属性
+// 转义正则但没带 u 标志，嵌入式 Node 旧 V8 直接解析报错
+// Invalid property name in character class，整个源 /load
+// 失败（2026-12-25 真机 8 次全灭）。作者意图就是 Unicode
+// 属性类，宿主在内存里给这类正则字面量补 u 标志再编译，
+// 不改源文件。只在 require 因该错误失败时才走变换重试，
+// 正常源零影响。注意本段在模板字符串内，禁止写反斜杠
+// 转义，反斜杠用 charCode 拼。
+function __cfRequireCompat(file) {
+  try {
+    return require(file);
+  } catch (e) {
+    const BS = String.fromCharCode(92);
+    const msg = String((e && e.message) || e);
+    if (msg.indexOf('Invalid regular expression') < 0 ||
+        msg.indexOf(BS + 'p{') < 0) throw e;
+    const code = fs.readFileSync(file, 'utf8');
+    const LF = String.fromCharCode(10);
+    const pat = new RegExp(
+      '/((?:' + BS + BS + '.|[^/' + BS + BS + LF + '])*' +
+      BS + BS + 'p{[A-Za-z]+}' +
+      '(?:' + BS + BS + '.|[^/' + BS + BS + LF + '])*)' +
+      '/([a-z]*)', 'g');
+    let patched = 0;
+    const fixed = code.replace(pat, (whole, body, flags) => {
+      if (flags.indexOf('u') >= 0) return whole;
+      patched++;
+      return '/' + body + '/' + flags + 'u';
+    });
+    if (!patched) throw e;
+    const Module = require('module');
+    const m = new Module(file, null);
+    m.filename = file;
+    m.paths = Module._nodeModulePaths(path.dirname(file));
+    m._compile(fixed, file);
+    return m.exports;
+  }
+}
+
 try {
   const configFile = path.join(workerData.dir, 'index.config.js');
-  const loaded = fs.existsSync(configFile) ? require(configFile) : {};
-  const source = require(path.join(workerData.dir, 'index.js'));
+  const loaded = fs.existsSync(configFile) ? __cfRequireCompat(configFile) : {};
+  const source = __cfRequireCompat(path.join(workerData.dir, 'index.js'));
   if (typeof source.start !== 'function') throw new Error('index.js 没有导出 start()，不是猫源');
   Promise.resolve(source.start(loaded.default || loaded)).catch((e) =>
     parentPort.postMessage({ error: String((e && e.message) || e) }));

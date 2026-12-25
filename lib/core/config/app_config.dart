@@ -74,6 +74,14 @@ class AppConfig {
   /// 超时只决定「用缓存还是走完整链」，3s 足够区分。
   static const Duration cacheProbeTimeout = Duration(seconds: 3);
 
+  /// R140：有本地缓存时探针只短等这么久（dong 反馈换源
+  /// 慢，批准提速）。真机日志 cache-probe 常见 0.5–2.2s，
+  /// 全是等远程 .md5；短等内探针回来且服务端换了新版仍
+  /// 走完整链下新版，短等超时先用缓存切过去，探针在后台
+  /// 继续、发现新版下载落缓存供下次（源更新晚一轮）。
+  /// 无缓存仍等满 [cacheProbeTimeout] 走完整链。
+  static const Duration cacheProbeFastWait = Duration(milliseconds: 700);
+
   /// R30：源脚本 / 配置 / PY 文件的下载超时。index.js 常达数 MB、
   /// 源站多为慢速 CDN/家用服务器，详情页的 detailTimeout(8s) 预算
   /// 此前被误用于整个换源下载链，慢源必然超时。统一放宽到 30s。
