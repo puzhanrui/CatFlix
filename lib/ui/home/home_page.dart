@@ -1152,6 +1152,24 @@ class _HomePageState extends State<HomePage> {
             key: ValueKey<String>('hero-${item.id}-${item.title}'),
             mainAxisSize: MainAxisSize.min,
             children: [
+              // R138：dong 问轮播海报没显示电影名字——叠加层
+              // 此前只画年份/评分/圆点、从未渲染片名（R133 前
+              // 亦然，非唱片入口挤掉；backdrop 本身不带片名
+              // 文字）。补大字片名居中，压海报底部渐隐区，
+              // 与顶部胶囊/唱片入口、右下预告小胶囊不重叠。
+              if (item.title.trim().isNotEmpty) ...[
+                Text(item.title.trim(),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 26,
+                        fontWeight: FontWeight.bold,
+                        height: 1.15,
+                        shadows: textShadow)),
+                const SizedBox(height: 6),
+              ],
               if (item.year.isNotEmpty)
                 Text(item.year,
                     maxLines: 1,
