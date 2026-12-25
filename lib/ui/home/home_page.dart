@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -18,6 +19,7 @@ import '../../data/subscription_manager.dart';
 import '../../engine/runtime.dart';
 import '../../widgets/cached_cover_image.dart';
 import '../../widgets/glass_surface.dart';
+import '../../widgets/music_waveform.dart';
 import '../../widgets/theme.dart';
 import '../config/config_page.dart';
 import '../config/config_qr_page.dart';
@@ -74,7 +76,7 @@ import 'source_switch_sheet.dart';
 /// R133：大海报预告片（RexClone 设计搬入）——TMDB 模式当前
 /// 轮播页停留约 1.5 秒后静音预告淡入覆盖海报，右下角小胶囊
 /// 点按开/关声音；其他首页布局不动，豆瓣模式只显示海报。
-const String kDiagVersion = 'v64-R141';
+const String kDiagVersion = 'v64-R142';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -334,6 +336,12 @@ class _HomePageState extends State<HomePage> {
             child: Transform.translate(
               offset: Offset(0, -shift),
               child: RefreshIndicator(
+                // R142：全屏海报——下拉指示器压在海报上显示
+                // （白玻璃圆底+粉色转圈），不再悬在顶部白边上；
+                // displacement 让它落在状态栏下方、胶囊行附近。
+                displacement: viewPad + 24,
+                color: AppTheme.pink,
+                backgroundColor: Colors.white.withValues(alpha: 0.92),
                 onRefresh: () async => _loadAll(),
                 child: _model.hasLoaded ? _content(viewPad) : _skeleton(),
               ),
@@ -374,8 +382,12 @@ class _HomePageState extends State<HomePage> {
     final appSettings = AppSettings.instance;
     // R57 hero 高（见下方 HeroCarousel 注释）：提前算出，
     // R133 滚动可见性判定与轮播共用同一数值。
-    final heroHeight = (MediaQuery.of(context).size.width * 1.10)
-        .clamp(430.0, 470.0)
+    // R142：全屏海报（dong 选效果图）——海报从屏幕最
+    // 顶端铺满贴边（build 已上移 SafeArea 位移），高度
+    // 占大半屏量级（414pt 屏约 517pt），下方趋势标题
+    // 仍能露头；浅色不再有顶部/两侧白边。
+    final heroHeight = (MediaQuery.of(context).size.width * 1.25)
+        .clamp(500.0, 560.0)
         .toDouble();
     return NotificationListener<ScrollNotification>(
       // R133：hero 滚出大半屏后停播预告；只认本 ListView 的
@@ -686,8 +698,8 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// R137：音乐区唱片入口（设计图1，比图小一号与胶囊
-  /// 同高 36）：粉橙渐变圆钮+光晕；洛雪播放中显波形；
+  /// R142 B 白玻璃版音乐入口（与胶囊同高 36）：白毛玻璃
+  /// 圈+粉橙小唱片+中心音波，播放跳动暂停静止；
   /// 预告片播放时整钮变淡到约四成不挡画面（dong 问
   /// 「看电影时挡不挡」已答应）；点开音乐区，期间 hero
   /// 预告停播（与点封面进搜索页同口径）。
@@ -703,34 +715,60 @@ class _HomePageState extends State<HomePage> {
             LxPlaybackController.instance,
           ]),
           builder: (context, _) {
-            final playing = LxPlaybackController.instance.isActive &&
-                MusicKeepAlive.instance.isPlaying;
-            return Container(
-              width: 36,
-              height: 36,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                gradient: const LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [AppTheme.pink, AppTheme.orange],
-                ),
-                border: Border.all(
-                  color: Colors.white.withValues(alpha: 0.55),
-                  width: 0.8,
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: AppTheme.pink.withValues(alpha: 0.45),
-                    blurRadius: 12,
-                    offset: const Offset(0, 4),
+            final playing = MusicKeepAlive.instance.isPlaying;
+            // R142 B 白玻璃版（dong 选定）：白色毛玻璃圈 +
+            // 里面粉橙渐变小唱片，中心音波条播放时跳动、
+            // 暂停静止；旧版整钮深粉橙渐变在浅色下太深。
+            // 深色下白圈压低不透明度不过曝。
+            final dark = context.isDark;
+            return ClipOval(
+              child: BackdropFilter(
+                filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                child: Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: Colors.white
+                        .withValues(alpha: dark ? 0.26 : 0.55),
+                    border: Border.all(
+                      color: Colors.white
+                          .withValues(alpha: dark ? 0.45 : 0.75),
+                      width: 0.8,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.18),
+                        blurRadius: 10,
+                        offset: const Offset(0, 3),
+                      ),
+                    ],
                   ),
-                ],
-              ),
-              child: Icon(
-                playing ? Icons.graphic_eq : Icons.album,
-                color: Colors.white,
-                size: 20,
+                  child: Center(
+                    child: Container(
+                      width: 26,
+                      height: 26,
+                      decoration: const BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [Color(0xFFFF7BAC), Color(0xFFFFA26B)],
+                        ),
+                      ),
+                      child: Center(
+                        child: MusicWaveform(
+                          playing: playing,
+                          color: Colors.white,
+                          barCount: 4,
+                          height: 13,
+                          barWidth: 2.4,
+                          gap: 2.0,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               ),
             );
           },

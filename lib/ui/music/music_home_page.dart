@@ -7,6 +7,7 @@ import '../../core/app_toast.dart';
 import '../../core/logging/app_logger.dart';
 import '../../data/subscription_manager.dart';
 import '../../widgets/glass_surface.dart';
+import '../../widgets/music_waveform.dart';
 import '../../widgets/theme.dart';
 import 'lx_playback_controller.dart';
 import 'lx_search_service.dart';
@@ -1551,6 +1552,11 @@ class _MusicHomePageState extends State<MusicHomePage> {
         )),
         child: GlassCard(
           radius: 20,
+          // R142：与底部播放条 B 版一致——浅色白毛玻璃+
+          // 淡粉描边，深色保持原细亮边。
+          borderColor: context.isDark
+              ? null
+              : AppTheme.pink.withValues(alpha: 0.35),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(10, 8, 6, 8),
             child: Row(
@@ -1583,13 +1589,29 @@ class _MusicHomePageState extends State<MusicHomePage> {
                     ],
                   ),
                 ),
+                // R142：中间音波，播放跳动暂停静止。
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: MusicWaveform(
+                    playing: keepAlive.isPlaying,
+                    color: context.isDark
+                        ? AppTheme.pink
+                        : const Color(0xFFFF7BAC),
+                    barCount: 9,
+                    height: 20,
+                    barWidth: 2.6,
+                    gap: 2.4,
+                  ),
+                ),
                 IconButton(
                   icon: Icon(
                     keepAlive.isPlaying
                         ? Icons.pause_circle_filled
                         : Icons.play_circle_filled,
                     size: 40,
-                    color: AppTheme.pink,
+                    color: context.isDark
+                        ? AppTheme.pink
+                        : const Color(0xFFFF7BAC),
                   ),
                   tooltip: keepAlive.isPlaying ? '暂停' : '播放',
                   visualDensity: VisualDensity.compact,

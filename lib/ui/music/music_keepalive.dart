@@ -8,6 +8,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 
 import '../../core/logging/app_logger.dart';
+import '../../widgets/music_waveform.dart';
 import '../../widgets/theme.dart';
 
 /// R81：源内网页站（type=7，如 Apple Music / Audio Book）保活。
@@ -4262,12 +4263,13 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
   /// 页面」、封面粉色音符占位，不编造。整条点按或上滑
   /// 回全屏；按钮单独命中。位置在底栏胶囊上方。
   Widget _buildMiniBar(MusicKeepAlive keepAlive) {
-    // R87：深色模式深色液态玻璃（半透明深底+模糊+细描边+
-    // 粉色点缀），浅色保留粉色渐变。跟随 App 外观设置。
+    // R142 B 白玻璃版：浅色改白色毛玻璃+淡粉描边（旧
+    // 深粉渐变 dong 说太深），中间加音波；深色保持深色
+    // 液态玻璃不粉。跟随 App 外观设置。
     final dark = context.isDark;
     final titleColor = dark ? Colors.white : const Color(0xFF1A1A1E);
     final subtitleColor =
-        dark ? Colors.white60 : const Color(0xFF6B5560);
+        dark ? Colors.white60 : const Color(0xFF8A8A93);
     final hasMeta = keepAlive.hasMetadata;
     final title = hasMeta
         ? keepAlive.trackTitle
@@ -4311,26 +4313,19 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
               height: 58,
               padding: const EdgeInsets.fromLTRB(8, 0, 4, 0),
               decoration: BoxDecoration(
-                gradient: dark
-                    ? null
-                    : const LinearGradient(
-                        colors: [Color(0xFFFFD9E8), Color(0xFFFF9EBB)],
-                        begin: Alignment.centerLeft,
-                        end: Alignment.centerRight,
-                      ),
                 color: dark
                     ? const Color(0xFF1C1C22).withValues(alpha: 0.42)
-                    : null,
+                    : Colors.white.withValues(alpha: 0.78),
                 borderRadius: BorderRadius.circular(29),
                 border: Border.all(
                   color: dark
                       ? Colors.white.withValues(alpha: 0.14)
-                      : Colors.white.withValues(alpha: 0.35),
+                      : AppTheme.pink.withValues(alpha: 0.35),
                   width: 0.8,
                 ),
                 boxShadow: [
                   BoxShadow(
-                    color: Colors.black.withOpacity(0.35),
+                    color: Colors.black.withValues(alpha: dark ? 0.35 : 0.12),
                     blurRadius: 16,
                     offset: const Offset(0, 6),
                   ),
@@ -4364,6 +4359,21 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
                               color: subtitleColor, fontSize: 12),
                         ),
                       ],
+                    ),
+                  ),
+                  // R142：中间音波（播放跳动、暂停静止），
+                  // 粉橙色与 B 版入口呼应。
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: MusicWaveform(
+                      playing: keepAlive.isPlaying,
+                      color: dark
+                          ? AppTheme.pink
+                          : const Color(0xFFFF7BAC),
+                      barCount: 9,
+                      height: 20,
+                      barWidth: 2.6,
+                      gap: 2.4,
                     ),
                   ),
                   if (keepAlive.hasPrev)
@@ -4640,7 +4650,7 @@ class _NativeMusicPageState extends State<_NativeMusicPage> {
     const placeholder = DecoratedBox(
       decoration: BoxDecoration(
         gradient: LinearGradient(
-          colors: [Color(0xFFFF9EBB), AppTheme.pink],
+          colors: [Color(0xFFFFB3CD), Color(0xFFFFA26B)],
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
         ),
