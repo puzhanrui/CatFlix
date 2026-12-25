@@ -6,6 +6,7 @@ import '../../core/channels/cat_bridge.dart';
 import '../../core/logging/app_logger.dart';
 import '../../core/logging/log_reporter.dart';
 import '../../widgets/theme.dart';
+import '../../widgets/glass_surface.dart';
 
 /// 日志中心（L01/L02）：运行日志 + 引擎 stdout 诊断 + 崩溃快照，
 /// 一键复制 / 系统分享导出；敏感值 Dart 侧已脱敏（AppLogger.redact）。
@@ -80,8 +81,11 @@ class _LogCenterPageState extends State<LogCenterPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      extendBodyBehindAppBar: true,
       backgroundColor: context.pageBg,
       appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
         title: const Text('日志'),
         actions: [
           FutureBuilder<String>(
@@ -106,7 +110,7 @@ class _LogCenterPageState extends State<LogCenterPage> {
           ),
         ],
       ),
-      body: Column(
+      body: AmbientPage(topInset: true, child: Column(
         children: <Widget>[
           SwitchListTile(
             title: const Text('远程日志上传'),
@@ -163,7 +167,7 @@ class _LogCenterPageState extends State<LogCenterPage> {
             ),
           ),
         ],
-      ),
+      )),
     );
   }
 }

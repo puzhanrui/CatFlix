@@ -590,6 +590,154 @@ class LxSearchService {
     );
   }
 
+  // ---------------- R137 音乐区共用解析 ----------------
+
+  /// 网易云歌曲 map → LxSong（歌单/排行/歌手详情与
+  /// 搜索同形态；privilege 需调用方合并进 map）。
+  static LxSong? parseWySongMap(Map<String, dynamic> m) =>
+      _parseWySong(m);
+
+  /// QQ 歌曲 map（musics.fcg 搜索形态）→ LxSong。
+  static LxSong? parseTxSongMap(Map<String, dynamic> m) =>
+      _parseTxSong(m);
+
+  /// QQ 旧版接口歌曲 map（排行/歌单详情的
+  /// songname/songmid/strMediaMid/size128… 形态）→
+  /// LxSong。音质档按 size 字段 >0 推导，不猜。
+  static LxSong? parseTxLegacySong(Map<String, dynamic> m) {
+    final songmid = (m['songmid'] ?? '').toString();
+    final name = (m['songname'] ?? m['name'] ?? '').toString();
+    final mediaMid =
+        (m['strMediaMid'] ?? m['media_mid'] ?? '').toString();
+    if (songmid.isEmpty || name.isEmpty || mediaMid.isEmpty) {
+      return null;
+    }
+    final singers = <String>[];
+    final singerList = m['singer'];
+    if (singerList is List) {
+      for (final s in singerList) {
+        if (s is Map) {
+          final n = (s['name'] ?? '').toString();
+          if (n.isNotEmpty) singers.add(n);
+        }
+      }
+    }
+    final albumMid = (m['albummid'] ?? '').toString();
+    final albumName = (m['albumname'] ?? '').toString();
+    final interval = (m['interval'] as num?)?.toInt() ?? 0;
+    int sizeOf(String key) => (m[key] as num?)?.toInt() ?? 0;
+    final types = <String>[];
+    if (sizeOf('size128') > 0) types.add('128k');
+    if (sizeOf('size320') > 0) types.add('320k');
+    if (sizeOf('sizeflac') > 0) types.add('flac');
+    if (sizeOf('sizeape') > 0 && !types.contains('flac')) {
+      types.add('flac');
+    }
+    if (types.isEmpty) types.add('128k');
+    final img = albumMid.isEmpty
+        ? ''
+        : 'https://y.gtimg.cn/music/photo_new/T002R300x300M000$albumMid.jpg';
+    final singer = singers.join(' / ');
+    return LxSong(
+      source: 'tx',
+      name: name,
+      singer: singer,
+      albumName: albumName,
+      albumId: albumMid,
+      durationSec: interval,
+      songmid: songmid,
+      imgUrl: img,
+      types: types,
+      musicInfo: <String, dynamic>{
+        'songmid': songmid,
+        'name': name,
+        'singer': singer,
+        'albumName': albumName,
+        'albumId': albumMid,
+        'interval': interval,
+        'img': img,
+        'types': types,
+        'meta': <String, dynamic>{
+          'songId': (m['songid'] as num?)?.toInt() ?? 0,
+          'albumMid': albumMid,
+          'strMediaMid': mediaMid,
+        },
+      },
+    );
+  }
+
+  /// QQ musics.fcg 搜索（search_type：0 歌曲 / 1 歌手 /
+  /// 3 歌单，R137 实测三类均返回）。成功返回 body map，
+  /// 失败返回 null（调用方报诚实错误+重试）。
+  static Future<Map<String, dynamic>?> txMusicsSearchBody(
+    int searchType,
+    String keyword, {
+    int numPerPage = 20,
+  }) async {
+    final searchId =
+        '${_txHex(32)}${_txRandom.nextInt(100000).toString().padLeft(5, '0')}';
+    final payload = <String, dynamic>{
+      'comm': <String, dynamic>{
+        '_channelid': '0',
+        '_os_version': '6.2.9200-2',
+        'ct': '19',
+        'cv': '2151',
+        'guid': _txHex(32),
+        'patch': '118',
+        'psrf_access_token_expiresAt': 0,
+        'psrf_qqaccess_token': '',
+        'psrf_qqopenid': '',
+        'psrf_qqunionid': '',
+        'tmeAppID': 'qqmusic',
+        'tmeLoginType': 0,
+        'uin': '0',
+        'wid': '7223299733393904640',
+      },
+      'music.search.SearchCgiService': <String, dynamic>{
+        'module': 'music.search.SearchCgiService',
+        'method': 'DoSearchForQQMusicDesktop',
+        'param': <String, dynamic>{
+          'grp': 1,
+          'num_per_page': numPerPage,
+          'page_num': 1,
+          'query': keyword,
+          'remoteplace': 'txt.newclient.top',
+          'search_type': searchType,
+          'searchid': searchId,
+        },
+      },
+    };
+    final body = jsonEncode(payload);
+    try {
+      final resp = await http
+          .post(
+            Uri.parse(
+              'https://u.y.qq.com/cgi-bin/musics.fcg?sign=${_txSign(body)}',
+            ),
+            headers: const {
+              'User-Agent': 'QQMusic 14090508(android 12)',
+              'Content-Type': 'application/json',
+            },
+            body: body,
+          )
+          .timeout(const Duration(seconds: 10));
+      if (resp.statusCode != 200) return null;
+      final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
+      final root = (decoded as Map?)?.cast<String, dynamic>();
+      final req =
+          ((root?['music.search.SearchCgiService'] ?? root?['req'])
+                  as Map?)
+              ?.cast<String, dynamic>();
+      if (((req?['code'] as num?)?.toInt() ?? -1) != 0) {
+        return null;
+      }
+      final data = (req?['data'] as Map?)?.cast<String, dynamic>();
+      return (data?['body'] as Map?)?.cast<String, dynamic>();
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 日志只记平台/状态码/条数/耗时，不记关键词与歌曲信息。
   static void _logSearch(
     String source,

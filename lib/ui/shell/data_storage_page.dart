@@ -375,7 +375,7 @@ class _DataStoragePageState extends State<DataStoragePage> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: context.pageBg,
-      body: SafeArea(
+      body: AmbientPage(topInset: false, child: SafeArea(
         child: Column(
           children: [
             Padding(
@@ -637,7 +637,7 @@ trailing: _trailingValue(_countOnly(_libHistoryCount, '条')),
             ),
           ],
         ),
-      ),
+      )),
     );
   }
 
@@ -665,11 +665,9 @@ trailing: _trailingValue(_countOnly(_libHistoryCount, '条')),
   }
 
   Widget _buildCard(List<Widget> rows) {
-    return Container(
-      decoration: BoxDecoration(
-        color: context.surface,
-        borderRadius: BorderRadius.circular(24),
-      ),
+    // R137：分组卡换真毛玻璃，与设置主页统一。
+    return GlassCard(
+      radius: 24,
       child: Column(
         children: [
           for (var i = 0; i < rows.length; i++) ...[

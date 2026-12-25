@@ -6,6 +6,7 @@ import '../../player/play_settings.dart';
 import '../../player/short_preload.dart';
 import '../settings/danmu_sources_page.dart';
 import 'play_settings_subpages.dart';
+import '../../widgets/glass_surface.dart';
 
 /// R73 续轮：播放设置页（设置 → 播放），照 biecuile 截图
 /// IMG_3824/3825/3826 + 视频帧逐项重做：两组共 24 行，顺序、
@@ -283,13 +284,9 @@ class _PlaySettingsPageState extends State<PlaySettingsPage> {
       }
       children.add(rows[i]);
     }
-    return Container(
-      decoration: BoxDecoration(
-        color: Theme.of(context).brightness == Brightness.dark
-            ? const Color(0xFF1C1C22)
-            : Colors.white,
-        borderRadius: BorderRadius.circular(24),
-      ),
+    // R137：实心灰卡换真毛玻璃，与设置主页统一。
+    return GlassCard(
+      radius: 24,
       child: Column(children: children),
     );
   }
@@ -299,8 +296,12 @@ class _PlaySettingsPageState extends State<PlaySettingsPage> {
     final settings = PlaySettings.instance;
     final danmu = DanmuStore.instance;
     return Scaffold(
-      appBar: AppBar(title: const Text('播放')),
-      body: ListView(
+      extendBodyBehindAppBar: true,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        title: const Text('播放')),
+      body: AmbientPage(topInset: true, child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
           // 第一组（无组名）：截图 IMG_3824 + 视频帧后台播放行。
@@ -545,7 +546,7 @@ class _PlaySettingsPageState extends State<PlaySettingsPage> {
             ),
           ]),
         ],
-      ),
+      )),
     );
   }
 }

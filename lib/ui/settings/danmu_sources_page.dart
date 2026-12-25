@@ -265,7 +265,10 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
   Widget build(BuildContext context) {
     final store = DanmuStore.instance;
     return Scaffold(
+      extendBodyBehindAppBar: true,
       appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
         title: const Text('弹幕源'),
         actions: [
           TextButton(
@@ -289,7 +292,7 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
           ),
         ],
       ),
-      body: store.sources.isEmpty
+      body: AmbientPage(topInset: true, child: store.sources.isEmpty
           ? ListView(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
               children: [
@@ -333,7 +336,7 @@ class _DanmuSourcesPageState extends State<DanmuSourcesPage> {
                   child: _buildCard(source, index),
                 );
               },
-            ),
+            )),
     );
   }
 

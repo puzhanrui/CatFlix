@@ -5,6 +5,7 @@ import '../../services/trakt/trakt_models.dart';
 import '../../services/trakt/trakt_service.dart';
 import '../../widgets/theme.dart';
 import 'trakt_sheet.dart';
+import '../../widgets/glass_surface.dart';
 
 /// R36：Trakt 账号设置页（设置 → 账号与服务 → Trakt 账号）。
 ///
@@ -148,8 +149,12 @@ class _TraktSettingsPageState extends State<TraktSettingsPage> {
     final loggedIn = trakt.isLoggedIn;
     final hasCreds = trakt.hasCredentials;
     return Scaffold(
-      appBar: AppBar(title: const Text('Trakt 账号')),
-      body: ListView(
+      extendBodyBehindAppBar: true,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        title: const Text('Trakt 账号')),
+      body: AmbientPage(topInset: true, child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
           _buildSectionHeader('登录状态'),
@@ -243,7 +248,7 @@ class _TraktSettingsPageState extends State<TraktSettingsPage> {
             ),
           ],
         ],
-      ),
+      )),
     );
   }
 
@@ -267,7 +272,7 @@ class _TraktSettingsPageState extends State<TraktSettingsPage> {
           backgroundColor: AppTheme.pink,
           foregroundColor: Colors.white,
           disabledBackgroundColor:
-              context.isDark ? Colors.grey.shade800 : context.chip,
+              context.chip,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(12),
           ),

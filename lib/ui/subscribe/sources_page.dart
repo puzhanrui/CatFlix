@@ -22,7 +22,7 @@ import '../../data/subscription_manager.dart';
 import 'add_html_source_sheet.dart';
 import 'source_swapper.dart';
 import '../../engine/python_service_source.dart';
-import '../music/lx_page.dart';
+import '../music/music_home_page.dart';
 import '../music/lx_runtime.dart';
 import '../music/music_keepalive.dart';
 import '../music/music_resources.dart';
@@ -247,7 +247,7 @@ class _SourcesPageState extends State<SourcesPage> {
     // R135：LX 音源点按 = 打开洛雪音源页，不换源。
     if (entry.isLx) {
       unawaited(Navigator.of(context).push(
-        MaterialPageRoute<void>(builder: (_) => LxPage(entry: entry)),
+        MaterialPageRoute<void>(builder: (_) => MusicHomePage(initialEntry: entry)),
       ));
       return true;
     }

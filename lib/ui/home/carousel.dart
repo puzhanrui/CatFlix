@@ -42,6 +42,7 @@ class HeroCarousel extends StatefulWidget {
     this.autoScroll = true,
     this.trailerEnabled = false,
     this.heroVisible = true,
+    this.onTrailerPlayingChanged,
   });
 
   final List<VideoItem> items;
@@ -64,6 +65,11 @@ class HeroCarousel extends StatefulWidget {
   /// R133：hero 是否还在屏幕内（home_page 按 ListView 滚动位置
   /// 传入）；滚出后停播释放，滚回重新走停留→淡入。
   final bool heroVisible;
+
+  /// R137：当前页预告是否正在播放（dong 问入口图标挡不挡
+  /// 电影）：home_page 据此把唱片入口变淡到约四成，
+  /// 预告停/切页恢复。只在变化时回调。
+  final void Function(bool playing)? onTrailerPlayingChanged;
 
   @override
   State<HeroCarousel> createState() => _HeroCarouselState();
@@ -153,10 +159,28 @@ class _HeroCarouselState extends State<HeroCarousel> {
     _armTimer();
   }
 
+  /// R137：上次通知父级的预告播放态（去重）。
+  bool _notifiedTrailerPlaying = false;
+
+  void _notifyTrailerPlaying() {
+    final playing =
+        _trailerStates[_currentPage] == HeroTrailerState.playing;
+    if (playing == _notifiedTrailerPlaying) return;
+    _notifiedTrailerPlaying = playing;
+    final callback = widget.onTrailerPlayingChanged;
+    if (callback == null) return;
+    // 状态变化可能发生在 build 期（子组件回调），推迟一帧
+    // 通知，免父级 build 期 setState。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      callback(playing);
+    });
+  }
+
   void _onTrailerState(int index, HeroTrailerState state) {
     if (_trailerStates[index] == state) return;
     _trailerStates[index] = state;
     if (index != _currentPage) return;
+    _notifyTrailerPlaying();
     if (state == HeroTrailerState.playing ||
         state == HeroTrailerState.failed) {
       // 播放中：延长到总停留约 14 秒；失败：折回原节奏。
@@ -285,6 +309,16 @@ class _HeroCarouselState extends State<HeroCarousel> {
     MusicKeepAlive.instance.removeListener(_onMusicChanged);
     _cancelAuto();
     _controller.dispose();
+    // R137：轮播销毁（关轮播/切 tab）后入口恢复不透明。
+    if (_notifiedTrailerPlaying) {
+      _notifiedTrailerPlaying = false;
+      final callback = widget.onTrailerPlayingChanged;
+      if (callback != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          callback(false);
+        });
+      }
+    }
     super.dispose();
   }
 
@@ -335,6 +369,9 @@ class _HeroCarouselState extends State<HeroCarousel> {
                 if (!mounted) return;
                 setState(() {});
                 widget.onPageChanged?.call(i);
+                // R137：切页后当前页预告态可能不同，同步入口
+                // 变淡状态。
+                _notifyTrailerPlaying();
               });
             },
             itemBuilder: (context, i) => _card(items[i], i),

@@ -30,11 +30,10 @@ Widget _card(BuildContext context, List<Widget> rows) {
     }
     children.add(rows[i]);
   }
-  return Container(
-    decoration: BoxDecoration(
-      color: context.surface,
-      borderRadius: BorderRadius.circular(20),
-    ),
+  // R137：分组卡换真毛玻璃（dong：子页面显灰），与
+  // 设置主页 GlassCard 统一。
+  return GlassCard(
+    radius: 20,
     child: Column(children: children),
   );
 }
@@ -205,8 +204,12 @@ class AppearanceSettingsPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('外观')),
-      body: ListenableBuilder(
+      extendBodyBehindAppBar: true,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        title: const Text('外观')),
+      body: AmbientPage(topInset: true, child: ListenableBuilder(
         listenable:
             Listenable.merge([AppSettings.instance, PlaySettings.instance]),
         builder: (context, _) {
@@ -288,7 +291,7 @@ class AppearanceSettingsPage extends StatelessWidget {
             ],
           );
         },
-      ),
+      )),
     );
   }
 }
@@ -300,8 +303,12 @@ class HomeNavSettingsPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('首页与导航')),
-      body: ListenableBuilder(
+      extendBodyBehindAppBar: true,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        title: const Text('首页与导航')),
+      body: AmbientPage(topInset: true, child: ListenableBuilder(
         listenable:
             Listenable.merge([AppSettings.instance, TmdbConfig.instance]),
         builder: (context, _) {
@@ -344,7 +351,7 @@ class HomeNavSettingsPage extends StatelessWidget {
             ],
           );
         },
-      ),
+      )),
     );
   }
 }
@@ -373,8 +380,12 @@ class SearchInputSettingsPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('搜索与输入')),
-      body: ListenableBuilder(
+      extendBodyBehindAppBar: true,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        title: const Text('搜索与输入')),
+      body: AmbientPage(topInset: true, child: ListenableBuilder(
         listenable: AppSettings.instance,
         builder: (context, _) {
           final settings = AppSettings.instance;
@@ -400,7 +411,7 @@ class SearchInputSettingsPage extends StatelessWidget {
             ],
           );
         },
-      ),
+      )),
     );
   }
 }

@@ -75,7 +75,7 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: context.pageBg,
-      body: SafeArea(
+      body: AmbientPage(topInset: false, child: SafeArea(
         child: ListView(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
           children: [
@@ -182,7 +182,7 @@ class _BackupRestorePageState extends State<BackupRestorePage> {
             ),
           ],
         ),
-      ),
+      )),
     );
   }
 

@@ -161,6 +161,41 @@ class GlassCard extends StatelessWidget {
   }
 }
 
+/// R137：设置子页面统一页壳（dong 反馈子页面「还是显
+/// 灰色」）：氛围光晕底 + 内容，半透明卡片透出淡色不再
+/// 是实心灰。配合 Scaffold extendBodyBehindAppBar +
+/// 透明 AppBar 使用时传 [topInset]，内容下移状态栏 +
+/// 工具栏高度，光晕延伸到顶栏后；自带 SafeArea 页眉的
+/// 页面不传。
+class AmbientPage extends StatelessWidget {
+  const AmbientPage({
+    super.key,
+    required this.child,
+    this.topInset = false,
+  });
+
+  final Widget child;
+  final bool topInset;
+
+  @override
+  Widget build(BuildContext context) {
+    final content = topInset
+        ? Padding(
+            padding: EdgeInsets.only(
+              top: MediaQuery.paddingOf(context).top + kToolbarHeight,
+            ),
+            child: child,
+          )
+        : child;
+    return Stack(
+      children: [
+        const Positioned.fill(child: AmbientGlowBackground()),
+        Positioned.fill(child: content),
+      ],
+    );
+  }
+}
+
 /// R132：页面氛围光晕底。纯黑底上毛玻璃透出来还是黑，
 /// 看不出玻璃感，故在资源/设置页底下垫两团很淡的品牌
 /// 色光晕（粉橙 + 蓝紫），GlassCard 模糊后透出淡淡

@@ -6,6 +6,7 @@ import '../../api/tmdb_service.dart';
 import '../../core/app_toast.dart';
 import '../../data/cache_store.dart';
 import '../../widgets/theme.dart';
+import '../../widgets/glass_surface.dart';
 
 /// R41：TMDB 设置页（设置 → 账号管理 → TMDB）。
 ///
@@ -184,8 +185,12 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
     final config = TmdbConfig.instance;
     final hasKey = config.hasApiKey;
     return Scaffold(
-      appBar: AppBar(title: const Text('TMDB 设置')),
-      body: ListView(
+      extendBodyBehindAppBar: true,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        title: const Text('TMDB 设置')),
+      body: AmbientPage(topInset: true, child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
           _buildSectionHeader('接口与密钥'),
@@ -346,7 +351,7 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
             style: TextStyle(fontSize: 13, color: context.text2),
           ),
         ],
-      ),
+      )),
     );
   }
 
@@ -398,7 +403,7 @@ class _TmdbSettingsPageState extends State<TmdbSettingsPage> {
           backgroundColor: AppTheme.pink,
           foregroundColor: Colors.white,
           disabledBackgroundColor:
-              context.isDark ? Colors.grey.shade800 : context.chip,
+              context.chip,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(12),
           ),

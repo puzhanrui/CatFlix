@@ -5,6 +5,7 @@ import '../../services/trakt/trakt_service.dart';
 import '../../widgets/theme.dart';
 import '../tmdb/tmdb_settings_page.dart';
 import '../trakt/trakt_settings_page.dart';
+import '../../widgets/glass_surface.dart';
 
 /// R41：账号管理容器页（设置 → 账号与服务 → 账号管理）。
 ///
@@ -43,8 +44,12 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
     final tmdb = TmdbConfig.instance;
     final trakt = TraktService.instance;
     return Scaffold(
-      appBar: AppBar(title: const Text('账号管理')),
-      body: ListView(
+      extendBodyBehindAppBar: true,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        title: const Text('账号管理')),
+      body: AmbientPage(topInset: true, child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
           Container(
@@ -105,7 +110,7 @@ class _AccountManagementPageState extends State<AccountManagementPage> {
             ),
           ),
         ],
-      ),
+      )),
     );
   }
 

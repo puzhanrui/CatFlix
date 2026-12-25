@@ -129,7 +129,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
     }
     return Scaffold(
       backgroundColor: context.pageBg,
-      body: SafeArea(
+      body: AmbientPage(topInset: false, child: SafeArea(
         child: Column(
           children: [
             _buildHeader(),
@@ -168,7 +168,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
             if (_selecting) _buildSelectionBar(),
           ],
         ),
-      ),
+      )),
     );
   }
 
@@ -363,7 +363,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
         value: value,
         minHeight: 3,
         backgroundColor:
-            context.isDark ? Colors.grey.shade800 : context.chip,
+            context.chip,
         valueColor: const AlwaysStoppedAnimation<Color>(AppTheme.pink),
       ),
     );

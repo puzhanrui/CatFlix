@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../core/app_toast.dart';
 import '../../data/download_manager.dart';
 import '../../widgets/theme.dart';
+import '../../widgets/glass_surface.dart';
 
 /// R43 对照修正：下载设置页（数据与存储 → 下载设置，
 /// 下载管理右上角滑杆图标也可达）。
@@ -71,7 +72,7 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: context.pageBg,
-      body: SafeArea(
+      body: AmbientPage(topInset: false, child: SafeArea(
         child: ListView(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
           children: [
@@ -177,7 +178,7 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage> {
             ),
           ],
         ),
-      ),
+      )),
     );
   }
 
@@ -190,11 +191,9 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage> {
   }
 
   Widget _card(List<Widget> rows) {
-    return Container(
-      decoration: BoxDecoration(
-        color: context.surface,
-        borderRadius: BorderRadius.circular(24),
-      ),
+    // R137：分组卡换真毛玻璃，与设置主页统一。
+    return GlassCard(
+      radius: 24,
       child: Column(children: rows),
     );
   }
@@ -222,7 +221,7 @@ class _DownloadSettingsPageState extends State<DownloadSettingsPage> {
               data: SliderTheme.of(context).copyWith(
                 activeTrackColor: AppTheme.pink,
                 inactiveTrackColor:
-                    context.isDark ? Colors.grey.shade800 : context.chip,
+                    context.chip,
                 thumbColor: context.text1,
                 overlayColor: AppTheme.pink.withValues(alpha: 0.15),
                 trackHeight: 3,

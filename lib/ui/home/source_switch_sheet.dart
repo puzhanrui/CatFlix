@@ -8,7 +8,7 @@ import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
 import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
-import '../music/lx_page.dart';
+import '../music/music_home_page.dart';
 import '../music/music_keepalive.dart';
 import '../music/music_resources.dart';
 import '../subscribe/source_swapper.dart';
@@ -170,7 +170,7 @@ class _SourceSwitchSheetState extends State<_SourceSwitchSheet> {
       final navigator = Navigator.of(context);
       navigator.pop();
       unawaited(navigator.push(
-        MaterialPageRoute<void>(builder: (_) => LxPage(entry: entry)),
+        MaterialPageRoute<void>(builder: (_) => MusicHomePage(initialEntry: entry)),
       ));
       return;
     }

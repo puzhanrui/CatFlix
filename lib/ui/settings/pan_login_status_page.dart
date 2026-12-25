@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/logging/app_logger.dart';
 import '../../widgets/theme.dart';
 import '../config/config_page.dart';
+import '../../widgets/glass_surface.dart';
 
 /// R70：网盘登录状态页（设置 → 账号与服务 → 网盘登录状态）。
 ///
@@ -84,8 +85,12 @@ class _PanLoginStatusPageState extends State<PanLoginStatusPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('网盘登录')),
-      body: ListView(
+      extendBodyBehindAppBar: true,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        title: const Text('网盘登录')),
+      body: AmbientPage(topInset: true, child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
           Text(
@@ -153,7 +158,7 @@ class _PanLoginStatusPageState extends State<PanLoginStatusPage> {
             style: TextStyle(fontSize: 13, color: context.text2),
           ),
         ],
-      ),
+      )),
     );
   }
 

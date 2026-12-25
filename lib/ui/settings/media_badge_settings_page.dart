@@ -232,7 +232,10 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
   Widget build(BuildContext context) {
     final settings = MediaBadgeSettings.instance;
     return Scaffold(
+      extendBodyBehindAppBar: true,
       appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
         title: const Text('媒体徽章'),
         actions: [
           IconButton(
@@ -251,7 +254,7 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
           ),
         ],
       ),
-      body: ListView(
+      body: AmbientPage(topInset: true, child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
           _buildSectionHeader('显示'),
@@ -331,7 +334,7 @@ class _MediaBadgeSettingsPageState extends State<MediaBadgeSettingsPage> {
           _buildSectionHeader('效果预览'),
           _buildPreview(settings),
         ],
-      ),
+      )),
     );
   }
 

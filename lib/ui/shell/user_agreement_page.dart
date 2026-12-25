@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../widgets/theme.dart';
 import '../home/home_page.dart' show kDiagVersion;
+import '../../widgets/glass_surface.dart';
 
 /// R33 修订版：用户协议静态页（biecuile 设置页「关于」组下的
 /// 「用户协议」行）。
@@ -15,8 +16,12 @@ class UserAgreementPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('用户协议')),
-      body: ListView(
+      extendBodyBehindAppBar: true,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        title: const Text('用户协议')),
+      body: AmbientPage(topInset: true, child: ListView(
         padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
         children: [
           Text(
@@ -40,7 +45,7 @@ class UserAgreementPage extends StatelessWidget {
             style: TextStyle(fontSize: 13, color: context.text2),
           ),
         ],
-      ),
+      )),
     );
   }
 

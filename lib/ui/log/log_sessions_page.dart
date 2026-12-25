@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../core/app_toast.dart';
 import '../../core/logging/app_logger.dart';
 import '../../widgets/theme.dart';
+import '../../widgets/glass_surface.dart';
 
 /// R64：运行日志（按启动会话落盘）。
 ///
@@ -106,8 +107,11 @@ class _LogSessionsPageState extends State<LogSessionsPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      extendBodyBehindAppBar: true,
       backgroundColor: context.pageBg,
       appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
         title: const Text('运行日志'),
         actions: [
           TextButton(
@@ -116,7 +120,7 @@ class _LogSessionsPageState extends State<LogSessionsPage> {
           ),
         ],
       ),
-      body: FutureBuilder<List<LogSessionInfo>>(
+      body: AmbientPage(topInset: true, child: FutureBuilder<List<LogSessionInfo>>(
         future: _sessionsFuture,
         builder: (context, snap) {
           if (snap.connectionState == ConnectionState.waiting) {
@@ -201,7 +205,7 @@ class _LogSessionsPageState extends State<LogSessionsPage> {
             ),
           );
         },
-      ),
+      )),
     );
   }
 
@@ -281,8 +285,11 @@ class LogSessionDetailPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      extendBodyBehindAppBar: true,
       backgroundColor: context.pageBg,
       appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
         title: Text(AppLogger.displayTimeForId(sessionId)),
         actions: [
           IconButton(
@@ -297,7 +304,7 @@ class LogSessionDetailPage extends StatelessWidget {
           ),
         ],
       ),
-      body: FutureBuilder<LogSessionContent>(
+      body: AmbientPage(topInset: true, child: FutureBuilder<LogSessionContent>(
         future: AppLogger.instance.readSession(sessionId),
         builder: (context, snap) {
           if (snap.connectionState == ConnectionState.waiting) {
@@ -338,7 +345,7 @@ class LogSessionDetailPage extends StatelessWidget {
             ],
           );
         },
-      ),
+      )),
     );
   }
 }

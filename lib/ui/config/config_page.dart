@@ -8,6 +8,7 @@ import '../../core/models/site.dart';
 import '../../engine/runtime.dart';
 import '../../engine/source_probe.dart';
 import '../../widgets/theme.dart';
+import '../../widgets/glass_surface.dart';
 
 /// 配置页（C01）：配置 UI 完全来自源引擎的 /website 或 /，Flutter 只做
 /// 「路径探测 + WebView 加载 + 刷新」，零配置项、零脚本注入（红线 R2/C02）。
@@ -237,8 +238,11 @@ class _ConfigPageState extends State<ConfigPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      extendBodyBehindAppBar: true,
       backgroundColor: context.pageBg,
       appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
         title: Text(widget.title ?? '配置'),
         actions: [
           IconButton(
@@ -248,7 +252,7 @@ class _ConfigPageState extends State<ConfigPage> {
           ),
         ],
       ),
-      body: Stack(
+      body: AmbientPage(topInset: true, child: Stack(
         children: [
           if (_path != null && _controller != null)
             WebViewWidget(
@@ -309,7 +313,7 @@ class _ConfigPageState extends State<ConfigPage> {
               ),
             ),
         ],
-      ),
+      )),
     );
   }
 }

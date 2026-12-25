@@ -12,10 +12,9 @@ import '../log/log_sessions_page.dart';
 /// 彩色圆图标 + 粗标题 + 灰副文案 + 右侧值/开关，分组深灰
 /// 圆角卡片，分隔线从图标右侧起。
 
-Color _surfaceColor(BuildContext context) =>
-    Theme.of(context).brightness == Brightness.dark
-        ? AppTheme.darkSurface
-        : AppTheme.lightSurface;
+// R137：实心面改半透明（dong：子页面显灰），压氛围
+// 光晕透出毛玻璃感。
+Color _surfaceColor(BuildContext context) => context.surface;
 
 Widget _card(BuildContext context, List<Widget> rows) {
   final children = <Widget>[];
@@ -25,11 +24,9 @@ Widget _card(BuildContext context, List<Widget> rows) {
     }
     children.add(rows[i]);
   }
-  return Container(
-    decoration: BoxDecoration(
-      color: _surfaceColor(context),
-      borderRadius: BorderRadius.circular(24),
-    ),
+  // R137：分组卡换真毛玻璃，与设置主页统一。
+  return GlassCard(
+    radius: 24,
     child: Column(children: children),
   );
 }
@@ -266,8 +263,12 @@ class _KernelSettingsPageState extends State<KernelSettingsPage> {
   Widget build(BuildContext context) {
     final settings = PlaySettings.instance;
     return Scaffold(
-      appBar: AppBar(title: const Text('内核设置')),
-      body: ListView(
+      extendBodyBehindAppBar: true,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        title: const Text('内核设置')),
+      body: AmbientPage(topInset: true, child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
           _sectionHeader('MPV 内核'),
@@ -329,7 +330,7 @@ class _KernelSettingsPageState extends State<KernelSettingsPage> {
             style: TextStyle(fontSize: 13, color: Colors.grey),
           ),
         ],
-      ),
+      )),
     );
   }
 }
@@ -405,8 +406,12 @@ class _ButtonLayoutPageState extends State<ButtonLayoutPage> {
   Widget build(BuildContext context) {
     final layout = PlaySettings.instance.buttonLayout;
     return Scaffold(
-      appBar: AppBar(title: const Text('播放页按钮布局')),
-      body: Column(
+      extendBodyBehindAppBar: true,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        title: const Text('播放页按钮布局')),
+      body: AmbientPage(topInset: true, child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           const Padding(
@@ -462,7 +467,7 @@ class _ButtonLayoutPageState extends State<ButtonLayoutPage> {
             ),
           ),
         ],
-      ),
+      )),
     );
   }
 }
@@ -535,8 +540,12 @@ class _BrowserUaPageState extends State<BrowserUaPage> {
   Widget build(BuildContext context) {
     final current = PlaySettings.instance.browserUa;
     return Scaffold(
-      appBar: AppBar(title: const Text('浏览器 UA')),
-      body: ListView(
+      extendBodyBehindAppBar: true,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        title: const Text('浏览器 UA')),
+      body: AmbientPage(topInset: true, child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
           _card(context, [
@@ -597,7 +606,7 @@ class _BrowserUaPageState extends State<BrowserUaPage> {
             style: TextStyle(fontSize: 13, color: Colors.grey),
           ),
         ],
-      ),
+      )),
     );
   }
 }

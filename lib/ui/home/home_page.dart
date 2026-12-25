@@ -23,6 +23,8 @@ import '../config/config_page.dart';
 import '../config/config_qr_page.dart';
 import '../detail/video_detail_page.dart';
 import '../live/live_page.dart';
+import '../music/lx_playback_controller.dart';
+import '../music/music_home_page.dart';
 import '../music/music_keepalive.dart';
 import '../music/music_resources.dart';
 import '../search/search_page.dart';
@@ -72,7 +74,7 @@ import 'source_switch_sheet.dart';
 /// R133：大海报预告片（RexClone 设计搬入）——TMDB 模式当前
 /// 轮播页停留约 1.5 秒后静音预告淡入覆盖海报，右下角小胶囊
 /// 点按开/关声音；其他首页布局不动，豆瓣模式只显示海报。
-const String kDiagVersion = 'v64-R136';
+const String kDiagVersion = 'v64-R137';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -145,6 +147,10 @@ class _HomePageState extends State<HomePage> {
   /// R133：点封面 push 搜索页期间首页被盖住，预告停播
   /// （尤其已开声音时不能在搜索页继续响）；返回后恢复。
   bool _heroCoveredByRoute = false;
+
+  /// R137：当前页预告播放中（轮播回调）。唱片入口据此
+  /// 变淡到约四成不挡画面，停播/切页恢复。
+  bool _trailerPlaying = false;
 
   @override
   void initState() {
@@ -406,6 +412,13 @@ class _HomePageState extends State<HomePage> {
                 onPageChanged: (i) {
                   if (mounted && i != _heroIndex) setState(() => _heroIndex = i);
                 },
+                // R137：预告播放中唱片入口变淡（dong 问挡不挡
+                // 电影，已答应约四成不透明度）。
+                onTrailerPlayingChanged: (playing) {
+                  if (mounted && playing != _trailerPlaying) {
+                    setState(() => _trailerPlaying = playing);
+                  }
+                },
               ),
               // R57：顶部/底部压暗渐变（纯展示、穿透点按）。轮播自带
               // 底部渐隐（carousel.dart stops 0.55→1.0）对亮色海报
@@ -581,12 +594,18 @@ class _HomePageState extends State<HomePage> {
         final liveWidth = showLive
             ? 1.6 + 24 + 18 + 6 + _measurePillText('直播', 15, scaler) + 1
             : 0.0;
-        // 左胶囊上限：固定上限 180 与「给 TMDB（+直播）留足
-        // 位置后的剩余」取小；超长省略号，TMDB 紧随其后。
+        // R137：行右端唱片入口（36 圆钮，与胶囊同高）+
+        // 间距先留位，直播胶囊贴在它左侧，左胶囊仍最先
+        // 缩（R84 规则不破，三胶囊+入口完整留在屏内）。
+        const discWidth = 36.0;
+        // 左胶囊上限：固定上限 180 与「给 TMDB（+直播+唱片）
+        // 留足位置后的剩余」取小；超长省略号，TMDB 紧随其后。
         final leftRoom = rowWidth -
             gap -
             midWidth -
-            (showLive ? gap + liveWidth : 0.0);
+            (showLive ? gap + liveWidth : 0.0) -
+            gap -
+            discWidth;
         final leftMax = leftRoom < 180 ? leftRoom : 180.0;
         final leftWidth =
             (leftNatural < leftMax ? leftNatural : leftMax)
@@ -625,17 +644,91 @@ class _HomePageState extends State<HomePage> {
               ),
               // R54：当前源含直播时才出现直播入口（无直播不画
               // 假入口）；R55 showLivePill 含构成缓存保底。
-              // 贴右缘定位，左胶囊上限已为它留位，永不挤出。
+              // R137 起贴唱片入口左侧，左胶囊上限已为两者
+              // 留位，永不挤出。
               if (showLive)
                 Positioned(
-                  right: 0,
+                  right: discWidth + gap,
                   child: _livePill(),
                 ),
+              // R137：音乐区唱片入口，行最右端、与胶囊同高；
+              // 只在媒体首页胶囊行，不进电影播放页；预告
+              // 播放时变淡约四成（dong 要求不挡画面）。
+              Positioned(
+                right: 0,
+                child: _musicDiscButton(),
+              ),
             ],
           ),
         );
       },
     );
+  }
+
+  /// R137：音乐区唱片入口（设计图1，比图小一号与胶囊
+  /// 同高 36）：粉橙渐变圆钮+光晕；洛雪播放中显波形；
+  /// 预告片播放时整钮变淡到约四成不挡画面（dong 问
+  /// 「看电影时挡不挡」已答应）；点开音乐区，期间 hero
+  /// 预告停播（与点封面进搜索页同口径）。
+  Widget _musicDiscButton() {
+    return AnimatedOpacity(
+      opacity: _trailerPlaying ? 0.4 : 1.0,
+      duration: const Duration(milliseconds: 300),
+      child: GestureDetector(
+        onTap: () => unawaited(_openMusicZone()),
+        child: AnimatedBuilder(
+          animation: Listenable.merge(<Listenable>[
+            MusicKeepAlive.instance,
+            LxPlaybackController.instance,
+          ]),
+          builder: (context, _) {
+            final playing = LxPlaybackController.instance.isActive &&
+                MusicKeepAlive.instance.isPlaying;
+            return Container(
+              width: 36,
+              height: 36,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: const LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [AppTheme.pink, AppTheme.orange],
+                ),
+                border: Border.all(
+                  color: Colors.white.withValues(alpha: 0.55),
+                  width: 0.8,
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: AppTheme.pink.withValues(alpha: 0.45),
+                    blurRadius: 12,
+                    offset: const Offset(0, 4),
+                  ),
+                ],
+              ),
+              child: Icon(
+                playing ? Icons.graphic_eq : Icons.album,
+                color: Colors.white,
+                size: 20,
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openMusicZone() async {
+    AppLogger.instance.info(
+      '[stage=music-home] open from=home-disc',
+      screen: '首页',
+      operation: 'music-home',
+    );
+    if (mounted) setState(() => _heroCoveredByRoute = true);
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => const MusicHomePage()),
+    );
+    if (mounted) setState(() => _heroCoveredByRoute = false);
   }
 
   /// R82/R84：按胶囊文字实际样式（字号/粗体/全局 textScaler）

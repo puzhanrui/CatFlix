@@ -5,6 +5,7 @@ import '../../core/app_toast.dart';
 import '../../data/live_registry.dart';
 import '../../data/service_registry.dart';
 import '../../widgets/theme.dart';
+import '../../widgets/glass_surface.dart';
 
 /// R126：独立服务页，版式照 dong 参考截图（搜索服务名称、
 /// 全部服务 X/Y 个运行中、列表/网格切换、PY 卡+开关、
@@ -337,7 +338,10 @@ class _ServicesPageState extends State<ServicesPage> {
             .where((s) => s.name.contains(_query.trim()))
             .toList();
     return Scaffold(
+      extendBodyBehindAppBar: true,
       appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
         title: const Text('服务'),
         actions: [
           IconButton(
@@ -347,7 +351,7 @@ class _ServicesPageState extends State<ServicesPage> {
           ),
         ],
       ),
-      body: Column(
+      body: AmbientPage(topInset: true, child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
@@ -444,7 +448,7 @@ class _ServicesPageState extends State<ServicesPage> {
             ),
           ),
         ],
-      ),
+      )),
     );
   }
 

@@ -19,6 +19,7 @@ import 'backup_restore_page.dart';
 import 'general_settings_pages.dart';
 import 'media_badge_settings_page.dart';
 import 'pan_login_status_page.dart';
+import '../../widgets/glass_surface.dart';
 
 /// R71：配置中心（首页「切换平台」底弹「配置中心」行、设置 Tab
 /// 「配置中心」行、盘搜失败「去配置中心登录」都进同一页）。
@@ -90,7 +91,10 @@ class _ConfigCenterPageState extends State<ConfigCenterPage> {
       length: 4,
       initialIndex: widget.initialTab.clamp(0, 3),
       child: Scaffold(
+      extendBodyBehindAppBar: true,
         appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
           title: const Text('配置中心'),
           bottom: const TabBar(
             isScrollable: true,
@@ -103,7 +107,7 @@ class _ConfigCenterPageState extends State<ConfigCenterPage> {
             ],
           ),
         ),
-        body: Column(
+        body: AmbientPage(topInset: true, child: Column(
           children: [
             const _ConfigStatusCard(),
             Expanded(
@@ -117,7 +121,7 @@ class _ConfigCenterPageState extends State<ConfigCenterPage> {
               ),
             ),
           ],
-        ),
+        )),
       ),
     );
   }
@@ -168,7 +172,7 @@ class _ConfigStatusCardState extends State<_ConfigStatusCard> {
       margin: const EdgeInsets.fromLTRB(16, 12, 16, 4),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       decoration: BoxDecoration(
-        color: AppTheme.darkSurface,
+        color: context.surface,
         borderRadius: BorderRadius.circular(16),
       ),
       child: Row(
@@ -187,7 +191,7 @@ class _ConfigStatusCardState extends State<_ConfigStatusCard> {
           Expanded(
             child: Text(
               segments.join(' · '),
-              style: const TextStyle(fontSize: 13, color: Colors.white70),
+              style: TextStyle(fontSize: 13, color: context.text2),
               maxLines: 2,
             ),
           ),
@@ -214,7 +218,7 @@ class _SourceSettingsTab extends StatelessWidget {
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
           decoration: BoxDecoration(
-            color: AppTheme.darkSurface,
+            color: context.surface,
             borderRadius: BorderRadius.circular(16),
           ),
           child: Column(
@@ -397,7 +401,7 @@ class _BackupTabState extends State<_BackupTab> {
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
           decoration: BoxDecoration(
-            color: AppTheme.darkSurface,
+            color: context.surface,
             borderRadius: BorderRadius.circular(16),
           ),
           child: Text(
@@ -433,11 +437,9 @@ class _BackupTabState extends State<_BackupTab> {
 
 /// 分组卡片：圆角表面 + 行间细分隔线（同设置页 _buildCard 写法）。
 Widget _navCard(BuildContext context, List<Widget> rows) {
-  return Container(
-    decoration: BoxDecoration(
-      color: AppTheme.darkSurface,
-      borderRadius: BorderRadius.circular(20),
-    ),
+  // R137：实心深灰卡（浅色也黑）换真毛玻璃。
+  return GlassCard(
+    radius: 20,
     child: Column(
       children: [
         for (var i = 0; i < rows.length; i++) ...[
