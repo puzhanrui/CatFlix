@@ -110,8 +110,16 @@ class TmdbService {
   }
 
   VideoItem _toItem(Map<String, dynamic> m, String section) {
-    final isMovie = m['title'] != null;
-    final title = (m['title'] ?? m['name'] ?? '').toString();
+    final isMovie = m['media_type'] == 'movie' ||
+        m['title'] != null ||
+        m['original_title'] != null;
+    // R139：片名兜底链——本地化 title/name 为空时回落
+    // original_title/original_name，避免轮播只剩年份评分。
+    var title = (m['title'] ?? m['name'] ?? '').toString().trim();
+    if (title.isEmpty) {
+      title =
+          (m['original_title'] ?? m['original_name'] ?? '').toString().trim();
+    }
     final poster = (m['poster_path'] ?? '').toString();
     // R64：hero 用 backdrop_path（w780 横幅，标题美术字在图内，
     // 对标 biecuile 首帧）；无 backdrop 才回落 poster。pic 仍为

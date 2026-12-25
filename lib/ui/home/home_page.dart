@@ -74,7 +74,7 @@ import 'source_switch_sheet.dart';
 /// R133：大海报预告片（RexClone 设计搬入）——TMDB 模式当前
 /// 轮播页停留约 1.5 秒后静音预告淡入覆盖海报，右下角小胶囊
 /// 点按开/关声音；其他首页布局不动，豆瓣模式只显示海报。
-const String kDiagVersion = 'v64-R138';
+const String kDiagVersion = 'v64-R139';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -151,6 +151,10 @@ class _HomePageState extends State<HomePage> {
   /// R137：当前页预告播放中（轮播回调）。唱片入口据此
   /// 变淡到约四成不挡画面，停播/切页恢复。
   bool _trailerPlaying = false;
+
+  /// R139：轮播片名诊断日志去重签名（源|条数|空题数|当前空题），
+  /// 只记条数与布尔，不记片名内容。
+  String _heroLogSig = '';
 
   @override
   void initState() {
@@ -346,6 +350,24 @@ class _HomePageState extends State<HomePage> {
     final heroIndex =
         heroItems.isEmpty ? 0 : _heroIndex.clamp(0, heroItems.length - 1);
     final current = heroItems.isEmpty ? null : heroItems[heroIndex];
+    // R139：片名链路诊断——数据变了才记一条，远程可判断
+    // title 是字段为空还是渲染问题（stage=home- 已在上报白名单）。
+    if (heroItems.isNotEmpty) {
+      final emptyTitles =
+          heroItems.where((i) => i.title.trim().isEmpty).length;
+      final sig = '${_model.source}|${heroItems.length}|$emptyTitles|'
+          '${current!.title.trim().isEmpty}';
+      if (sig != _heroLogSig) {
+        _heroLogSig = sig;
+        AppLogger.instance.info(
+          '[stage=home-hero] source=${_model.source} '
+          'count=${heroItems.length} emptyTitles=$emptyTitles '
+          'currentTitleEmpty=${current.title.trim().isEmpty}',
+          screen: '首页',
+          operation: 'home-hero',
+        );
+      }
+    }
     // TMDB pill 规则：hero 数据来自 TmdbService 当且仅当 _model.source == 'tmdb'
     //（siteKey 不可靠：缓存只存 id/title/pic/remarks，恢复后 siteKey 为空）。
     final isTmdb = _model.source == 'tmdb';
