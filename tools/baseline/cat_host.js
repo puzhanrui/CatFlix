@@ -502,6 +502,11 @@ function __cfMergeCookie(existing, setCookie) {
         throw e;
       }
     };
+    // R142：猫源惯例全局 origFetch（彩豆 5 个站点直接
+    // 调用，宿主未暴露报 origFetch is not a function）。
+    // 指向现有 fetch 封装：参数/返回值一致，跳转跟随、
+    // Cookie 合并与诊断记录照常，不改源文件。
+    globalThis.origFetch = globalThis.fetch;
   }
 })();
 
