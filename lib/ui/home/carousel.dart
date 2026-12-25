@@ -445,16 +445,24 @@ class _HeroCarouselState extends State<HeroCarousel> {
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
                 // R88：浅色尾端淡出到 pageBg（与 home_page
-                // 叠加渐变同口径），中段仍压暗保白字；
-                // 深色与 R87 逐值一致。
+                // 叠加渐变同口径），中段仍压暗保白字。
+                // R143 3A 长渐隐：起 fade 提前到 0.40、
+                // 多段缓加深，与 home_page 叠加层一起
+                // 把海报底部慢慢融进页面，不再硬切到
+                // 每周趋势；深色尾端仍纯黑齐平 pageBg。
                 stops: context.isDark
-                    ? const [0.45, 1.0]
-                    : const [0.45, 0.85, 1.0],
+                    ? const [0.4, 0.75, 1.0]
+                    : const [0.4, 0.8, 0.93, 1.0],
                 colors: context.isDark
-                    ? const [Colors.transparent, Colors.black]
+                    ? const [
+                        Colors.transparent,
+                        Color(0x66000000),
+                        Colors.black,
+                      ]
                     : [
                         Colors.transparent,
-                        const Color(0x8C000000),
+                        const Color(0x40000000),
+                        const Color(0x59000000),
                         context.pageBg,
                       ],
               ),

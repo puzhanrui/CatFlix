@@ -76,7 +76,7 @@ import 'source_switch_sheet.dart';
 /// R133：大海报预告片（RexClone 设计搬入）——TMDB 模式当前
 /// 轮播页停留约 1.5 秒后静音预告淡入覆盖海报，右下角小胶囊
 /// 点按开/关声音；其他首页布局不动，豆瓣模式只显示海报。
-const String kDiagVersion = 'v64-R142';
+const String kDiagVersion = 'v64-R143';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -468,25 +468,31 @@ class _HomePageState extends State<HomePage> {
                         begin: Alignment.topCenter,
                         end: Alignment.bottomCenter,
                         // R88：浅色尾端淡出到 pageBg，不再拖
-                        // 纯黑尾巴进白色区（真机截图）；0.82
-                        // 处仍压暗保年份/评分白字可读，只改
-                        // 最底部过渡段。深色与 R87 逐值一致。
+                        // 纯黑尾巴进白色区（真机截图）。
+                        // R143 3A 渐隐（dong 定版）：海报底部
+                        // 长渐隐融进页面——压暗从 0.45 起缓
+                        // 慢加深（旧版 0.58→0.82 跳到六成黑，
+                        // 与下方每周趋势衔接突兀），标题区
+                        // 仍够暗保白字，尾端与 pageBg 齐平
+                        // 无硬边。浅色同理拉长过渡段。
                         stops: context.isDark
-                            ? const [0.0, 0.22, 0.58, 0.82, 1.0]
-                            : const [0.0, 0.22, 0.58, 0.82, 0.94, 1.0],
+                            ? const [0.0, 0.2, 0.45, 0.7, 0.88, 1.0]
+                            : const [0.0, 0.2, 0.45, 0.68, 0.84, 0.94, 1.0],
                         colors: context.isDark
                             ? const [
+                                Color(0x4D000000),
+                                Colors.transparent,
+                                Colors.transparent,
                                 Color(0x59000000),
-                                Colors.transparent,
-                                Colors.transparent,
-                                Color(0x99000000),
+                                Color(0xB3000000),
                                 Colors.black,
                               ]
                             : [
                                 const Color(0x2E000000),
                                 Colors.transparent,
                                 Colors.transparent,
-                                const Color(0x99000000),
+                                const Color(0x4D000000),
+                                const Color(0x8C000000),
                                 const Color(0x66000000),
                                 context.pageBg,
                               ],
@@ -729,11 +735,13 @@ class _HomePageState extends State<HomePage> {
                   height: 36,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
+                    // R143 3A：外圈改透明白玻璃（深 0.26→
+                    // 0.16、浅 0.55→0.34），粉橙小唱片保留。
                     color: Colors.white
-                        .withValues(alpha: dark ? 0.26 : 0.55),
+                        .withValues(alpha: dark ? 0.16 : 0.34),
                     border: Border.all(
                       color: Colors.white
-                          .withValues(alpha: dark ? 0.45 : 0.75),
+                          .withValues(alpha: dark ? 0.60 : 0.85),
                       width: 0.8,
                     ),
                     boxShadow: [
@@ -818,26 +826,26 @@ class _HomePageState extends State<HomePage> {
     bool centerContent = false,
   }) {
     // R88：浅色改白色毛玻璃+深字+细黑边；R114 浅色
-    // 白罩 0.72→0.50 并传 minLightTintOpacity 同值
-    // （否则 GlassSurface 浅色下限顶回 0.72），模糊
-    // 透出来不发实，边框加深保轮廓、深字粗体保
-    // 对比。深色半透黑 0.38+白字不变。宽度口径
-    // 不变（边框 ~1.6+padding 24，_pillRow 算术按
-    // 2 估，余量内）。
+    // 白罩 0.72→0.50。R143 3A 超透毛玻璃（dong
+    // 定版「胶囊再透明一点」）：深色黑罩 0.38→0.16、
+    // 浅色白罩 0.50→0.30（minLight 同步，否则
+    // GlassSurface 浅色下限顶回），描边同步加强保
+    // 轮廓，字加阴影保亮海报上可读。宽度口径不变
+    // （边框 ~1.6+padding 24，_pillRow 算术按 2 估）。
     final dark = context.isDark;
     final labelColor =
-        dark ? Colors.white.withOpacity(0.85) : context.text1;
+        dark ? Colors.white.withOpacity(0.92) : context.text1;
     return GestureDetector(
       onTap: onTap,
       child: SizedBox(
         height: 36,
         child: GlassSurface(
           borderRadius: const BorderRadius.all(Radius.circular(18)),
-          tintOpacity: dark ? 0.38 : 0.50,
+          tintOpacity: dark ? 0.16 : 0.30,
           tintColor: dark ? Colors.black : Colors.white,
           sigma: 18,
-          minLightTintOpacity: 0.50,
-          borderOpacity: dark ? 0.25 : 0.16,
+          minLightTintOpacity: 0.30,
+          borderOpacity: dark ? 0.55 : 0.32,
           borderColor: dark ? Colors.white : Colors.black,
           padding: const EdgeInsets.symmetric(horizontal: 12),
           child: Align(
@@ -864,14 +872,28 @@ class _HomePageState extends State<HomePage> {
                         style: TextStyle(
                             color: labelColor,
                             fontSize: 16,
-                            fontWeight: FontWeight.bold)),
+                            fontWeight: FontWeight.bold,
+                            shadows: dark
+                                ? const [
+                                    Shadow(
+                                        color: Color(0x80000000),
+                                        blurRadius: 6)
+                                  ]
+                                : null)),
                   )
                 else
                   Text(label,
                       style: TextStyle(
                           color: labelColor,
                           fontSize: 16,
-                          fontWeight: FontWeight.bold)),
+                          fontWeight: FontWeight.bold,
+                          shadows: dark
+                              ? const [
+                                  Shadow(
+                                      color: Color(0x80000000),
+                                      blurRadius: 6)
+                                ]
+                              : null)),
               ],
             ),
           ),
@@ -1143,15 +1165,15 @@ class _HomePageState extends State<HomePage> {
       Color? borderColor}) {
     final content = GlassSurface(
       borderRadius: const BorderRadius.all(Radius.circular(20)),
-      // R88：浅色白毛玻璃+深字（与顶部双胶囊同口径）；
-      // R114 浅色白罩 0.72→0.50 让毛玻璃透出（直播
-      // 胶囊同改），深色黑玻璃 0.32 白字不变。
-      tintOpacity: context.isDark ? 0.32 : 0.50,
+      // R88：浅色白毛玻璃+深字（与顶部双胶囊同口径）。
+      // R143 3A 超透：与双胶囊同改（深 0.16/浅 0.30、
+      // 描边加强），三枚胶囊一排观感一致。
+      tintOpacity: context.isDark ? 0.16 : 0.30,
       sigma: 18,
-      minLightTintOpacity: 0.50,
+      minLightTintOpacity: 0.30,
       tintColor: context.isDark ? Colors.black : Colors.white,
       borderOpacity: borderColor?.opacity ??
-          (context.isDark ? 0.35 : 0.16),
+          (context.isDark ? 0.55 : 0.32),
       borderColor: context.isDark ? Colors.white : Colors.black,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       child: child,

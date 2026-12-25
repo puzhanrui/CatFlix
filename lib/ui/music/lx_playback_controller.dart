@@ -29,6 +29,17 @@ class LxPlaybackController extends ChangeNotifier {
   bool _resolving = false;
   int _consecutiveFailures = 0;
 
+  /// R143：循环模式（播放页「循环」钮，dong 选 A 黑胶页）：
+  /// 0 顺序播放（播完队列停）/ 1 列表循环 / 2 单曲循环。
+  int _loopMode = 0;
+  int get loopMode => _loopMode;
+  String get loopLabel =>
+      const <String>['顺序', '循环', '单曲'][_loopMode];
+  void cycleLoopMode() {
+    _loopMode = (_loopMode + 1) % 3;
+    notifyListeners();
+  }
+
   /// 界面提示回调（toast）：页面在场时注册，控制器不持
   /// BuildContext。无页面在场时提示丢弃（日志仍记）。
   void Function(String message, bool isError)? onToast;
@@ -229,8 +240,15 @@ class LxPlaybackController extends ChangeNotifier {
   }
 
   Future<void> playNext({bool fromEnded = false}) async {
+    // R143：单曲循环只管自然播完；手动点下一首照常切。
+    if (fromEnded && _loopMode == 2 && _currentIndex >= 0) {
+      await _playAt(_currentIndex, auto: true);
+      return;
+    }
     if (_currentIndex + 1 < _queue.length) {
       await _playAt(_currentIndex + 1, auto: true);
+    } else if (_loopMode == 1 && _queue.isNotEmpty) {
+      await _playAt(0, auto: true);
     } else if (fromEnded) {
       onToast?.call('队列已播完', false);
     }

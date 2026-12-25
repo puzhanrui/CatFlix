@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../core/app_toast.dart';
 import '../../widgets/glass_surface.dart';
@@ -12,12 +14,15 @@ import 'music_catalog_service.dart';
 import 'music_keepalive.dart';
 import 'music_library_store.dart';
 
-/// R137/R141：统一音乐播放页（设计图 A 大封面沉浸式，点「歌词」
-/// 切 B 歌词主导式）。状态全部读 LxPlaybackController +
-/// MusicKeepAlive，不另起播放状态；洛雪曲目与豆儿等
-/// 外部/网页音乐都进这一页（外部无歌词/音质/队列时
-/// 诚实空状态）；下拉/返回收回迷你条
-/// 不断播。收藏/队列/定时/音质切换均接真实功能。
+/// R143：统一音乐播放页按 dong 定版 1A+C 重做——
+/// A 黑胶唱机页（方形唱机卡、封面在唱片中心、唱臂、
+/// 歌名大字+音质胶囊+当前歌词一行）与 C 粉色逐字
+/// 全屏歌词页左右滑切换，顶部圆点指示。深蓝沉浸底
+/// （封面虚化压暗），去掉旧大红暂停键与粉红封面块。
+/// 状态仍全部读 LxPlaybackController + MusicKeepAlive；
+/// 外部/网页音乐同页（无歌词/音质/队列诚实提示）；
+/// 收藏/队列/定时/音质/循环均接真实功能，分享复制
+/// 歌名歌手到剪贴板（无系统分享通道，不造假）。
 class MusicPlayerPage extends StatefulWidget {
   const MusicPlayerPage({super.key});
 
@@ -25,22 +30,24 @@ class MusicPlayerPage extends StatefulWidget {
   State<MusicPlayerPage> createState() => _MusicPlayerPageState();
 }
 
-class _MusicPlayerPageState extends State<MusicPlayerPage> {
-  bool _showLyrics = false;
+class _MusicPlayerPageState extends State<MusicPlayerPage>
+    with SingleTickerProviderStateMixin {
+  int _page = 0; // 0 黑胶唱机 / 1 全屏歌词
   double? _seekDragValue;
   List<LyricLine> _lyrics = const <LyricLine>[];
   bool _lyricsLoading = false;
   String _lyricsSongKey = '';
   final ScrollController _lyricScroll = ScrollController();
+  final PageController _pageController = PageController();
   int _lastLyricIndex = -1;
+  late final AnimationController _spin;
+
+  static const double _lyricRowHeight = 56;
 
   LxPlaybackController get _controller =>
       LxPlaybackController.instance;
   MusicKeepAlive get _keepAlive => MusicKeepAlive.instance;
 
-  /// R141：当前曲目是否洛雪控制器在播。外部/网页音乐
-  /// （豆儿 Apple Music 等）不走控制器，播放页改读
-  /// MusicKeepAlive 的曲目状态，同一页呈现。
   bool get _isLx =>
       _controller.isActive && _controller.currentSong != null;
 
@@ -53,11 +60,16 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
   @override
   void initState() {
     super.initState();
+    _spin = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 18),
+    );
     _controller.addListener(_onChanged);
     _keepAlive.addListener(_onChanged);
     MusicLibraryStore.instance.addListener(_onChanged);
     unawaited(MusicLibraryStore.instance.ensureLoaded());
     _maybeLoadLyrics();
+    _syncSpin();
   }
 
   @override
@@ -66,14 +78,25 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     _keepAlive.removeListener(_onChanged);
     MusicLibraryStore.instance.removeListener(_onChanged);
     _lyricScroll.dispose();
+    _pageController.dispose();
+    _spin.dispose();
     super.dispose();
+  }
+
+  void _syncSpin() {
+    if (_keepAlive.isPlaying) {
+      if (!_spin.isAnimating) _spin.repeat();
+    } else {
+      _spin.stop();
+    }
   }
 
   void _onChanged() {
     if (!mounted) return;
     setState(() {});
+    _syncSpin();
     _maybeLoadLyrics();
-    if (_showLyrics) _scrollToCurrentLyric();
+    if (_page == 1) _scrollToCurrentLyric();
   }
 
   void _maybeLoadLyrics() {
@@ -108,13 +131,18 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     return index;
   }
 
+  String get _currentLyricText {
+    final i = _currentLyricIndex;
+    if (i < 0 || i >= _lyrics.length) return '';
+    return _lyrics[i].text.trim();
+  }
+
   void _scrollToCurrentLyric() {
     final index = _currentLyricIndex;
     if (index < 0 || index == _lastLyricIndex) return;
     _lastLyricIndex = index;
     if (!_lyricScroll.hasClients) return;
-    // 每行约 52pt，当前行滚到可视区上三分之一处。
-    final target = (index * 52.0 - 160).clamp(
+    final target = (index * _lyricRowHeight - 150).clamp(
       0.0,
       _lyricScroll.position.maxScrollExtent,
     );
@@ -125,32 +153,63 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     ));
   }
 
+  String _songName(LxSong? song) => song?.name ??
+      (_keepAlive.trackTitle.isEmpty
+          ? (_keepAlive.title.isEmpty
+              ? '正在播放'
+              : _keepAlive.title)
+          : _keepAlive.trackTitle);
+
+  String _singer(LxSong? song) =>
+      song?.singer ?? _keepAlive.trackArtist;
+
+  String _qualityLabel(LxSong? song) => song == null
+      ? '音质未知'
+      : (_controller.currentQuality.isEmpty
+          ? LxSearchService.qualityLabel(_controller.qualityPref)
+          : LxSearchService.qualityLabel(
+              _controller.currentQuality));
+
+  String _sourceLabel(LxSong? song) => song == null
+      ? (_keepAlive.title.isEmpty ? '外部音乐' : _keepAlive.title)
+      : (_controller.entry?.name ?? '洛雪音源');
+
   @override
   Widget build(BuildContext context) {
     final song = _isLx ? _controller.currentSong : null;
     final imgUrl = song?.imgUrl ?? _keepAlive.artworkUrl;
-    final dark = context.isDark;
     return Scaffold(
+      backgroundColor: const Color(0xFF07101E),
       body: Stack(
         children: [
-          // 封面模糊背景（浅色叠白罩，不大片黑）。
+          // 深蓝沉浸底：封面虚化 + 深蓝罩（设计图 A/C）。
           Positioned.fill(
             child: imgUrl.isNotEmpty
                 ? Image.network(
                     imgUrl,
                     fit: BoxFit.cover,
                     errorBuilder: (_, __, ___) =>
-                        const AmbientGlowBackground(),
+                        const ColoredBox(
+                            color: Color(0xFF0A1626)),
                   )
-                : const AmbientGlowBackground(),
+                : const ColoredBox(color: Color(0xFF0A1626)),
           ),
           Positioned.fill(
             child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 42, sigmaY: 42),
-              child: ColoredBox(
-                color: dark
-                    ? Colors.black.withValues(alpha: 0.45)
-                    : Colors.white.withValues(alpha: 0.55),
+              filter: ImageFilter.blur(sigmaX: 48, sigmaY: 48),
+              child: const DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Color(0xD90A1B30),
+                      Color(0xE607101E),
+                      Color(0xF2050B16),
+                    ],
+                    stops: [0.0, 0.55, 1.0],
+                  ),
+                ),
               ),
             ),
           ),
@@ -161,15 +220,24 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                     children: [
                       _buildTopBar(song),
                       Expanded(
-                        child: _showLyrics
-                            ? _buildLyrics()
-                            : _buildCover(imgUrl),
+                        child: PageView(
+                          controller: _pageController,
+                          onPageChanged: (i) {
+                            setState(() => _page = i);
+                            if (i == 1) {
+                              _lastLyricIndex = -1;
+                              _scrollToCurrentLyric();
+                            }
+                          },
+                          children: [
+                            _buildVinylPage(song, imgUrl),
+                            _buildLyricsPage(song),
+                          ],
+                        ),
                       ),
-                      _buildSongInfo(song),
                       _buildProgress(),
                       _buildControls(song),
-                      _buildBottomActions(song),
-                      const SizedBox(height: 10),
+                      const SizedBox(height: 14),
                     ],
                   ),
           ),
@@ -183,17 +251,17 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.music_off_outlined,
-              size: 44, color: context.text3),
+          const Icon(Icons.music_off_outlined,
+              size: 44, color: Colors.white38),
           const SizedBox(height: 12),
-          Text('还没有正在播放的歌曲',
-              style: TextStyle(color: context.text2)),
+          const Text('还没有正在播放的歌曲',
+              style: TextStyle(color: Colors.white70)),
           const SizedBox(height: 16),
           FilledButton(
             onPressed: () => Navigator.pop(context),
             style: FilledButton.styleFrom(
-              backgroundColor: AppTheme.pink,
-              foregroundColor: Colors.white,
+              backgroundColor: Colors.white,
+              foregroundColor: Colors.black,
             ),
             child: const Text('返回'),
           ),
@@ -203,269 +271,446 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
   }
 
   Widget _buildTopBar(LxSong? song) {
-    final entry = _controller.entry;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(4, 6, 12, 0),
+      padding: const EdgeInsets.fromLTRB(8, 4, 20, 0),
       child: Row(
         children: [
           IconButton(
-            icon: const Icon(Icons.keyboard_arrow_down, size: 28),
+            icon: const Icon(Icons.keyboard_arrow_down,
+                size: 30, color: Colors.white),
             tooltip: '收起',
             onPressed: () => Navigator.pop(context),
           ),
           Expanded(
-            child: Column(
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Text(
-                  song == null
-                      ? (_keepAlive.title.isEmpty
-                          ? '正在播放'
-                          : _keepAlive.title)
-                      : (song.source == 'wy' ? '网易云音乐' : 'QQ 音乐'),
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: context.text1,
+                for (var i = 0; i < 2; i++)
+                  GestureDetector(
+                    onTap: () => unawaited(
+                        _pageController.animateToPage(
+                      i,
+                      duration:
+                          const Duration(milliseconds: 300),
+                      curve: Curves.easeOut,
+                    )),
+                    child: Container(
+                      margin:
+                          const EdgeInsets.symmetric(horizontal: 3),
+                      width: i == _page ? 18 : 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: i == _page
+                            ? Colors.white
+                            : Colors.white38,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ),
                   ),
-                ),
-                Text(
-                  song == null
-                      ? '外部音乐'
-                      : (entry?.name ?? '洛雪音源'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                      fontSize: 11, color: context.text2),
-                ),
               ],
             ),
           ),
-          const SizedBox(width: 48),
+          GestureDetector(
+            onTap: () async {
+              final singer = _singer(song);
+              await Clipboard.setData(ClipboardData(
+                text: singer.isEmpty
+                    ? _songName(song)
+                    : '${_songName(song)} - $singer',
+              ));
+              if (!mounted) return;
+              showAppToast(context, '已复制歌名，可粘贴分享');
+            },
+            child: const Padding(
+              padding: EdgeInsets.symmetric(vertical: 10),
+              child: Text('分享',
+                  style: TextStyle(
+                      fontSize: 15, color: Colors.white)),
+            ),
+          ),
         ],
       ),
     );
   }
 
-  Widget _buildCover(String imgUrl) {
-    final width = MediaQuery.of(context).size.width;
-    final coverSize = (width - 72).clamp(240.0, 340.0);
-    return Center(
-      child: GestureDetector(
-        onTap: () => setState(() => _showLyrics = true),
-        child: Container(
-          width: coverSize,
-          height: coverSize,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(24),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.35),
-                blurRadius: 32,
-                offset: const Offset(0, 14),
-              ),
-            ],
-          ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(24),
-            child: imgUrl.isEmpty
-                ? const ColoredBox(
-                    color: AppTheme.pink,
-                    child: Icon(Icons.music_note,
-                        color: Colors.white, size: 72),
-                  )
-                : Image.network(
-                    imgUrl,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => const ColoredBox(
-                      color: AppTheme.pink,
-                      child: Icon(Icons.music_note,
-                          color: Colors.white, size: 72),
-                    ),
-                  ),
-          ),
-        ),
-      ),
-    );
-  }
+  // ---------------- A 黑胶唱机页 ----------------
 
-  Widget _buildLyrics() {
-    if (_lyricsLoading) {
-      return const Center(
-        child: CircularProgressIndicator(color: AppTheme.pink),
-      );
-    }
-    if (_lyrics.isEmpty) {
-      return Center(
-        child: Text(
-          '暂无歌词',
-          style: TextStyle(fontSize: 15, color: context.text2),
-        ),
-      );
-    }
-    final current = _currentLyricIndex;
-    return GestureDetector(
-      onTap: () => setState(() => _showLyrics = false),
-      child: ListView.builder(
-        controller: _lyricScroll,
-        padding: const EdgeInsets.fromLTRB(28, 120, 28, 160),
-        itemCount: _lyrics.length,
-        itemBuilder: (context, i) {
-          final isCurrent = i == current;
-          return SizedBox(
-            height: 52,
-            child: Center(
-              child: Text(
-                _lyrics[i].text,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: isCurrent ? 21 : 16,
-                  fontWeight:
-                      isCurrent ? FontWeight.bold : FontWeight.normal,
-                  color: isCurrent
-                      ? context.text1
-                      : context.text3,
-                ),
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  Widget _buildSongInfo(LxSong? song) {
-    final available = song == null
-        ? const <String>[]
-        : _controller.availableQualities(song);
-    final name = song?.name ??
-        (_keepAlive.trackTitle.isEmpty
-            ? (_keepAlive.title.isEmpty
-                ? '正在播放'
-                : _keepAlive.title)
-            : _keepAlive.trackTitle);
-    final singer = song?.singer ?? _keepAlive.trackArtist;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 10, 24, 0),
+  Widget _buildVinylPage(LxSong? song, String imgUrl) {
+    final isFav =
+        song != null && MusicLibraryStore.instance.isFavorite(song);
+    final lyric = _currentLyricText;
+    return SingleChildScrollView(
+      physics: const NeverScrollableScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            name,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 24,
-              fontWeight: FontWeight.bold,
-              color: context.text1,
-            ),
+          _buildTurntable(imgUrl),
+          const SizedBox(height: 22),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(
+                  _songName(song),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 27,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+              GestureDetector(
+                onTap: () => unawaited(_toggleFavorite(song)),
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 12, top: 2),
+                  child: Icon(
+                    isFav
+                        ? Icons.favorite
+                        : Icons.favorite_border,
+                    size: 27,
+                    color: isFav
+                        ? const Color(0xFFFF6B9D)
+                        : Colors.white,
+                  ),
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: 3),
-          Text(
-            singer.isEmpty ? '未知歌手' : singer,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 15, color: context.text2),
-          ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
           Row(
             children: [
-              _infoChip(
-                Icons.graphic_eq,
-                song == null
-                    ? '音质未知'
-                    : (_controller.currentQuality.isEmpty
-                        ? LxSearchService.qualityLabel(
-                            _controller.qualityPref)
-                        : LxSearchService.qualityLabel(
-                            _controller.currentQuality)),
-                onTap: (song == null || available.isEmpty)
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 110),
+                child: Text(
+                  _singer(song).isEmpty
+                      ? '未知歌手'
+                      : _singer(song),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      fontSize: 15, color: Colors.white70),
+                ),
+              ),
+              const SizedBox(width: 10),
+              _darkChip(
+                _qualityLabel(song),
+                onTap: (song == null ||
+                        _controller
+                            .availableQualities(song)
+                            .isEmpty)
                     ? null
-                    : () => unawaited(_showQualitySheet(song!)),
+                    : () => unawaited(_showQualitySheet(song)),
               ),
               const SizedBox(width: 8),
-              _infoChip(
-                Icons.auto_awesome,
-                song == null
-                    ? (_keepAlive.title.isEmpty
-                        ? '外部音乐'
-                        : _keepAlive.title)
-                    : (_controller.entry?.name ?? '洛雪音源'),
-                onTap: null,
+              Flexible(child: _darkChip(_sourceLabel(song))),
+              const SizedBox(width: 8),
+              _darkChip(
+                _controller.sleepMinutes > 0
+                    ? '定时 ${_controller.sleepMinutes}分'
+                    : '定时',
+                onTap: () => unawaited(_showSleepSheet()),
               ),
-              if (_controller.resolving) ...[
-                const SizedBox(width: 10),
-                const SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(
-                      strokeWidth: 2, color: AppTheme.pink),
-                ),
-                const SizedBox(width: 6),
-                Text('取流中…',
-                    style: TextStyle(
-                        fontSize: 12, color: context.text2)),
-              ],
             ],
+          ),
+          const SizedBox(height: 20),
+          SizedBox(
+            height: 24,
+            child: Text(
+              _controller.resolving
+                  ? '取流中…'
+                  : (lyric.isEmpty
+                      ? (song == null ? '外部音乐，暂无歌词' : '')
+                      : '「$lyric」'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                  fontSize: 15.5, color: Colors.white),
+            ),
           ),
         ],
       ),
     );
   }
 
-  Widget _infoChip(IconData icon, String label,
-      {required VoidCallback? onTap}) {
+  Widget _darkChip(String label, {VoidCallback? onTap}) {
     return GestureDetector(
       onTap: onTap,
-      child: GlassSurface(
-        borderRadius: BorderRadius.circular(16),
-        tintOpacity: context.isDark ? 0.30 : 0.45,
+      child: Container(
         padding:
-            const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
+            const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+              color: Colors.white.withValues(alpha: 0.28)),
+        ),
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style:
+              const TextStyle(fontSize: 12.5, color: Colors.white),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTurntable(String imgUrl) {
+    final width = MediaQuery.of(context).size.width;
+    final card = (width - 48).clamp(280.0, 366.0);
+    final disc = card * 0.82;
+    return Center(
+      child: Container(
+        width: card,
+        height: card,
+        decoration: BoxDecoration(
+          color: const Color(0xFF17181C),
+          borderRadius: BorderRadius.circular(26),
+          border: Border.all(
+              color: Colors.white.withValues(alpha: 0.22)),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.5),
+              blurRadius: 30,
+              offset: const Offset(0, 14),
+            ),
+          ],
+        ),
+        child: Stack(
           children: [
-            Icon(icon, size: 15, color: AppTheme.pink),
-            const SizedBox(width: 5),
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 130),
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                    fontSize: 12.5, color: context.text1),
+            // 唱片（播放时转动，暂停停住）。
+            Positioned(
+              left: card * 0.045,
+              top: (card - disc) / 2,
+              child: RotationTransition(
+                turns: _spin,
+                child: Container(
+                  width: disc,
+                  height: disc,
+                  decoration: const BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: Color(0xFF0B0B0D),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black54,
+                        blurRadius: 18,
+                        offset: Offset(0, 6),
+                      ),
+                    ],
+                  ),
+                  child: CustomPaint(
+                    painter: _VinylPainter(),
+                    child: Center(
+                      child: Container(
+                        width: disc * 0.52,
+                        height: disc * 0.52,
+                        decoration: const BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: Color(0xFF23242A),
+                        ),
+                        child: ClipOval(
+                          child: imgUrl.isEmpty
+                              ? const ColoredBox(
+                                  color: Color(0xFF23242A),
+                                  child: Icon(Icons.music_note,
+                                      color: Colors.white54,
+                                      size: 44),
+                                )
+                              : Image.network(
+                                  imgUrl,
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (_, __, ___) =>
+                                      const ColoredBox(
+                                    color: Color(0xFF23242A),
+                                    child: Icon(Icons.music_note,
+                                        color: Colors.white54,
+                                        size: 44),
+                                  ),
+                                ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               ),
             ),
-            if (onTap != null)
-              Icon(Icons.keyboard_arrow_down,
-                  size: 15, color: context.text2),
+            // 唱臂：右上枢轴 + 斜杆 + 唱头。
+            Positioned(
+              right: card * 0.055,
+              top: card * 0.045,
+              child: SizedBox(
+                width: card * 0.16,
+                height: card * 0.72,
+                child: CustomPaint(painter: _TonearmPainter()),
+              ),
+            ),
           ],
         ),
       ),
     );
   }
 
+  // ---------------- C 粉色逐字全屏歌词页 ----------------
+
+  Widget _buildLyricsPage(LxSong? song) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(28, 14, 28, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            _songName(song),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              fontSize: 28,
+              fontWeight: FontWeight.bold,
+              color: Colors.white,
+            ),
+          ),
+          const SizedBox(height: 5),
+          Text(
+            [
+              if (_singer(song).isNotEmpty) _singer(song),
+              _qualityLabel(song),
+              _sourceLabel(song),
+            ].join(' · '),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+                fontSize: 13.5, color: Colors.white60),
+          ),
+          const SizedBox(height: 18),
+          Expanded(child: _buildLyricsList(song)),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLyricsList(LxSong? song) {
+    if (song == null) {
+      return const Center(
+        child: Text('外部音乐暂无歌词',
+            style: TextStyle(fontSize: 15, color: Colors.white54)),
+      );
+    }
+    if (_lyricsLoading) {
+      return const Center(
+        child: CircularProgressIndicator(color: Colors.white),
+      );
+    }
+    if (_lyrics.isEmpty) {
+      return const Center(
+        child: Text('暂无歌词',
+            style: TextStyle(fontSize: 15, color: Colors.white54)),
+      );
+    }
+    final current = _currentLyricIndex;
+    final pos = _keepAlive.positionSeconds;
+    return ListView.builder(
+      controller: _lyricScroll,
+      padding: const EdgeInsets.only(top: 90, bottom: 170),
+      itemCount: _lyrics.length,
+      itemBuilder: (context, i) {
+        final line = _lyrics[i];
+        final isCurrent = i == current;
+        final distance = current < 0 ? 9 : (i - current).abs();
+        return GestureDetector(
+          onTap: () => _keepAlive.seekTo(line.timeSec),
+          behavior: HitTestBehavior.opaque,
+          child: SizedBox(
+            height: _lyricRowHeight,
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: isCurrent
+                  ? _karaokeText(line, i, pos)
+                  : Text(
+                      line.text,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 18,
+                        height: 1.25,
+                        color: Colors.white.withValues(
+                          alpha: distance == 1
+                              ? 0.62
+                              : distance == 2
+                                  ? 0.45
+                                  : 0.32,
+                        ),
+                      ),
+                    ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// 当前句逐字粉色：按本句时间进度点亮已唱字符
+  /// （接口只有行级时间戳，逐字为行内均分进度，
+  /// 与设计图 C 的粉橙逐字观感一致，不冒充字级时间戳）。
+  Widget _karaokeText(LyricLine line, int index, double pos) {
+    final start = line.timeSec;
+    final end = index + 1 < _lyrics.length
+        ? _lyrics[index + 1].timeSec
+        : start + 4;
+    final span = math.max(0.5, end - start);
+    final fraction = ((pos - start) / span).clamp(0.0, 1.0);
+    final text = line.text;
+    final sung =
+        (fraction * text.length).round().clamp(0, text.length);
+    const base = TextStyle(
+      fontSize: 22,
+      height: 1.25,
+      fontWeight: FontWeight.bold,
+    );
+    return RichText(
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+      text: TextSpan(
+        style: base,
+        children: [
+          TextSpan(
+            text: text.substring(0, sung),
+            style: const TextStyle(color: Color(0xFFFF6B9D)),
+          ),
+          TextSpan(
+            text: text.substring(sung),
+            style: const TextStyle(color: Colors.white),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ---------------- 进度与控制 ----------------
+
   Widget _buildProgress() {
     final dur = _keepAlive.durationSeconds;
     final pos = _keepAlive.positionSeconds;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 12, 24, 0),
+      padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
       child: Column(
         children: [
           SliderTheme(
             data: SliderTheme.of(context).copyWith(
-              trackHeight: 4,
-              activeTrackColor: AppTheme.pink,
+              trackHeight: 3,
+              activeTrackColor: _page == 1
+                  ? const Color(0xFFFF6B9D)
+                  : Colors.white,
               inactiveTrackColor:
-                  context.text1.withValues(alpha: 0.18),
+                  Colors.white.withValues(alpha: 0.28),
               thumbColor: Colors.white,
-              overlayColor: AppTheme.pink.withValues(alpha: 0.16),
+              overlayColor:
+                  Colors.white.withValues(alpha: 0.14),
               thumbShape: const RoundSliderThumbShape(
-                  enabledThumbRadius: 8),
+                  enabledThumbRadius: 7),
               overlayShape: const RoundSliderOverlayShape(
-                  overlayRadius: 16),
+                  overlayRadius: 15),
             ),
             child: Slider(
               value: dur > 0
@@ -488,15 +733,14 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(
-                _formatDuration(
-                    (_seekDragValue ?? pos).round()),
-                style:
-                    TextStyle(fontSize: 12, color: context.text2),
+                _formatDuration((_seekDragValue ?? pos).round()),
+                style: const TextStyle(
+                    fontSize: 12, color: Colors.white60),
               ),
               Text(
                 dur > 0 ? _formatDuration(dur.round()) : '--:--',
-                style:
-                    TextStyle(fontSize: 12, color: context.text2),
+                style: const TextStyle(
+                    fontSize: 12, color: Colors.white60),
               ),
             ],
           ),
@@ -506,147 +750,120 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
   }
 
   Widget _buildControls(LxSong? song) {
+    final isFav =
+        song != null && MusicLibraryStore.instance.isFavorite(song);
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
+      padding: const EdgeInsets.fromLTRB(28, 10, 28, 0),
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
+          // A 页左下「循环」，C 页左下「收藏」（设计图）。
+          SizedBox(
+            width: 52,
+            child: GestureDetector(
+              onTap: _page == 0
+                  ? () {
+                      _controller.cycleLoopMode();
+                      showAppToast(
+                        context,
+                        _controller.loopMode == 0
+                            ? '顺序播放'
+                            : _controller.loopMode == 1
+                                ? '列表循环'
+                                : '单曲循环',
+                      );
+                    }
+                  : () => unawaited(_toggleFavorite(song)),
+              behavior: HitTestBehavior.opaque,
+              child: Text(
+                _page == 0 ? _controller.loopLabel : '收藏',
+                style: TextStyle(
+                  fontSize: 14,
+                  color: (_page == 0 &&
+                              _controller.loopMode != 0) ||
+                          (_page == 1 && isFav)
+                      ? const Color(0xFFFF6B9D)
+                      : Colors.white,
+                ),
+              ),
+            ),
+          ),
           IconButton(
-            icon: const Icon(Icons.skip_previous, size: 38),
+            icon: const Icon(Icons.skip_previous,
+                size: 36, color: Colors.white),
             tooltip: '上一首',
             onPressed: song != null
                 ? () => unawaited(_controller.playPrev())
                 : _keepAlive.playPrev,
           ),
-          const SizedBox(width: 26),
           GestureDetector(
             onTap: _keepAlive.togglePlay,
             child: Container(
-              width: 72,
-              height: 72,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                gradient: const LinearGradient(
-                  colors: [AppTheme.pink, AppTheme.orange],
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: AppTheme.pink.withValues(alpha: 0.45),
-                    blurRadius: 22,
-                    offset: const Offset(0, 8),
-                  ),
-                ],
-              ),
+              width: 68,
+              height: 68,
+              decoration: _page == 0
+                  ? BoxDecoration(
+                      shape: BoxShape.circle,
+                      border:
+                          Border.all(color: Colors.white, width: 2),
+                    )
+                  : const BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: Colors.white,
+                    ),
               child: Icon(
                 _keepAlive.isPlaying
                     ? Icons.pause
                     : Icons.play_arrow,
-                color: Colors.white,
-                size: 38,
+                color: _page == 0 ? Colors.white : Colors.black,
+                size: 34,
               ),
             ),
           ),
-          const SizedBox(width: 26),
           IconButton(
-            icon: const Icon(Icons.skip_next, size: 38),
+            icon: const Icon(Icons.skip_next,
+                size: 36, color: Colors.white),
             tooltip: '下一首',
             onPressed: song != null
                 ? () => unawaited(_controller.playNext())
                 : _keepAlive.playNext,
+          ),
+          SizedBox(
+            width: 52,
+            child: GestureDetector(
+              onTap: song != null
+                  ? () => unawaited(_showQueueSheet())
+                  : () => showAppToast(context, '暂无播放队列'),
+              behavior: HitTestBehavior.opaque,
+              child: const Text(
+                '队列',
+                textAlign: TextAlign.right,
+                style:
+                    TextStyle(fontSize: 14, color: Colors.white),
+              ),
+            ),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildBottomActions(LxSong? song) {
-    final isFav =
-        song != null && MusicLibraryStore.instance.isFavorite(song);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 4, 20, 0),
-      child: GlassCard(
-        radius: 20,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
-            children: [
-              _actionItem(
-                isFav ? Icons.favorite : Icons.favorite_border,
-                '收藏',
-                color: isFav ? AppTheme.pink : null,
-                onTap: () async {
-                  final lxSong = song;
-                  if (lxSong == null) {
-                    showAppToast(context, '该来源暂不支持收藏');
-                    return;
-                  }
-                  await MusicLibraryStore.instance
-                      .toggleFavorite(lxSong);
-                  if (!mounted) return;
-                  showAppToast(
-                    context,
-                    MusicLibraryStore.instance.isFavorite(lxSong)
-                        ? '已加入我喜欢'
-                        : '已取消收藏',
-                  );
-                },
-              ),
-              _actionItem(
-                Icons.lyrics_outlined,
-                '歌词',
-                color: _showLyrics ? AppTheme.pink : null,
-                onTap: () =>
-                    setState(() => _showLyrics = !_showLyrics),
-              ),
-              _actionItem(
-                Icons.queue_music,
-                '队列',
-                onTap: song != null
-                    ? () => unawaited(_showQueueSheet())
-                    : () => showAppToast(context, '暂无播放队列'),
-              ),
-              _actionItem(
-                Icons.timer_outlined,
-                _controller.sleepMinutes > 0
-                    ? '定时 ${_controller.sleepMinutes}分'
-                    : '定时',
-                color: _controller.sleepMinutes > 0 ? AppTheme.pink : null,
-                onTap: () => unawaited(_showSleepSheet()),
-              ),
-            ],
-          ),
-        ),
-      ),
+  Future<void> _toggleFavorite(LxSong? song) async {
+    if (song == null) {
+      showAppToast(context, '该来源暂不支持收藏');
+      return;
+    }
+    await MusicLibraryStore.instance.toggleFavorite(song);
+    if (!mounted) return;
+    showAppToast(
+      context,
+      MusicLibraryStore.instance.isFavorite(song)
+          ? '已加入我喜欢'
+          : '已取消收藏',
     );
   }
 
-  Widget _actionItem(
-    IconData icon,
-    String label, {
-    required VoidCallback onTap,
-    Color? color,
-  }) {
-    return GestureDetector(
-      onTap: onTap,
-      behavior: HitTestBehavior.opaque,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 23, color: color ?? context.text1),
-            const SizedBox(height: 3),
-            Text(
-              label,
-              style: TextStyle(
-                  fontSize: 11.5, color: color ?? context.text2),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  // ---------------- 底弹（音质/队列/定时） ----------------
 
   Future<void> _showQualitySheet(LxSong song) async {
     final available = _controller.availableQualities(song);
@@ -836,7 +1053,8 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                           padding: const EdgeInsets.symmetric(
                               horizontal: 14, vertical: 8),
                           decoration: BoxDecoration(
-                            color: minutes == _controller.sleepMinutes
+                            color: minutes ==
+                                    _controller.sleepMinutes
                                 ? AppTheme.pink
                                 : ctx.chip,
                             borderRadius: BorderRadius.circular(16),
@@ -845,7 +1063,8 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                             minutes == 0 ? '关闭' : '$minutes 分钟',
                             style: TextStyle(
                               fontSize: 13,
-                              color: minutes == _controller.sleepMinutes
+                              color: minutes ==
+                                      _controller.sleepMinutes
                                   ? Colors.white
                                   : ctx.text1,
                             ),
@@ -873,4 +1092,109 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     final sec = seconds % 60;
     return '$m:${sec.toString().padLeft(2, '0')}';
   }
+}
+
+/// 黑胶纹路：同心圆纹 + 左上灰色反光弧（设计图 A）。
+class _VinylPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final radius = size.width / 2;
+    final ring = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.1
+      ..color = Colors.white.withValues(alpha: 0.10);
+    for (var f = 0.94; f > 0.56; f -= 0.055) {
+      canvas.drawCircle(center, radius * f, ring);
+    }
+    final sheen = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = radius * 0.055
+      ..strokeCap = StrokeCap.round
+      ..color = Colors.white.withValues(alpha: 0.55);
+    canvas.drawArc(
+      Rect.fromCircle(center: center, radius: radius * 0.90),
+      math.pi * 0.95,
+      math.pi * 0.55,
+      false,
+      sheen,
+    );
+    // 中心孔
+    canvas.drawCircle(
+      center,
+      5,
+      Paint()..color = const Color(0xFF0B0B0D),
+    );
+    canvas.drawCircle(
+      center,
+      5,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1
+        ..color = Colors.white.withValues(alpha: 0.5),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+/// 唱臂：枢轴圆 + 斜杆 + 唱头小方块（设计图 A）。
+class _TonearmPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final pivot = Offset(size.width * 0.62, size.height * 0.10);
+    final head = Offset(size.width * 0.18, size.height * 0.94);
+    // 枢轴底座
+    canvas.drawCircle(
+      pivot,
+      size.width * 0.34,
+      Paint()..color = const Color(0xFF23242A),
+    );
+    canvas.drawCircle(
+      pivot,
+      size.width * 0.34,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2
+        ..color = Colors.white.withValues(alpha: 0.35),
+    );
+    // 配重杆（枢轴上方短节）
+    canvas.drawLine(
+      pivot,
+      Offset(pivot.dx, pivot.dy - size.height * 0.085),
+      Paint()
+        ..strokeWidth = 9
+        ..strokeCap = StrokeCap.round
+        ..color = const Color(0xFF3A3B42),
+    );
+    // 唱臂杆
+    canvas.drawLine(
+      pivot,
+      head,
+      Paint()
+        ..strokeWidth = 3.2
+        ..strokeCap = StrokeCap.round
+        ..color = Colors.white.withValues(alpha: 0.85),
+    );
+    canvas.drawCircle(
+        pivot, 5, Paint()..color = const Color(0xFF3A3B42));
+    // 唱头
+    final rect = RRect.fromRectAndRadius(
+      Rect.fromCenter(
+          center: head, width: size.width * 0.52, height: 15),
+      const Radius.circular(4),
+    );
+    canvas.drawRRect(rect, Paint()..color = const Color(0xFF17181C));
+    canvas.drawRRect(
+      rect,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2
+        ..color = Colors.white.withValues(alpha: 0.6),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
