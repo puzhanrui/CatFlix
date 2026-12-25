@@ -505,43 +505,213 @@ function __cfMergeCookie(existing, setCookie) {
   }
 })();
 
-// R140：源脚本正则兼容。唐三源 bundle 里有 Unicode 属性
-// 转义正则但没带 u 标志，嵌入式 Node 旧 V8 直接解析报错
-// Invalid property name in character class，整个源 /load
-// 失败（2026-12-25 真机 8 次全灭）。作者意图就是 Unicode
-// 属性类，宿主在内存里给这类正则字面量补 u 标志再编译，
-// 不改源文件。只在 require 因该错误失败时才走变换重试，
-// 正常源零影响。注意本段在模板字符串内，禁止写反斜杠
-// 转义，反斜杠用 charCode 拼。
-function __cfRequireCompat(file) {
-  try {
-    return require(file);
-  } catch (e) {
-    const BS = String.fromCharCode(92);
-    const msg = String((e && e.message) || e);
-    if (msg.indexOf('Invalid regular expression') < 0 ||
-        msg.indexOf(BS + 'p{') < 0) throw e;
-    const code = fs.readFileSync(file, 'utf8');
-    const LF = String.fromCharCode(10);
-    const pat = new RegExp(
-      '/((?:' + BS + BS + '.|[^/' + BS + BS + LF + '])*' +
-      BS + BS + 'p{[A-Za-z]+}' +
-      '(?:' + BS + BS + '.|[^/' + BS + BS + LF + '])*)' +
-      '/([a-z]*)', 'g');
-    let patched = 0;
-    const fixed = code.replace(pat, (whole, body, flags) => {
-      if (flags.indexOf('u') >= 0) return whole;
-      patched++;
-      return '/' + body + '/' + flags + 'u';
-    });
-    if (!patched) throw e;
-    const Module = require('module');
-    const m = new Module(file, null);
-    m.filename = file;
-    m.paths = Module._nodeModulePaths(path.dirname(file));
-    m._compile(fixed, file);
-    return m.exports;
+// R140/R141：源脚本正则兼容。唐三源 bundle 里有 Unicode
+// 属性转义正则但没带 u 标志，嵌入式 Node 旧 V8 直接解析
+// 报错 Invalid property name in character class，整个源
+// /load 失败。R140 只变换顶层 index.js 且用一条正则去
+// 匹配字面量，压缩包单行时匹配错位、子模块 require 与
+// 字符串构造 RegExp 都漏掉，真机仍同错（2026-12-25
+// 19:39-19:40 三次）。R141 整类处理，宿主内存兼容、
+// 不改源文件：
+// 1) 分词扫描每个被编译的 JS 文件（Module._compile 钩
+//    子，含子模块），跳过字符串/注释/模板，区分除法与
+//    正则字面量，给缺 u 的属性类字面量补 u；
+// 2) 编译仍报同错时激进兜底：按属性类出现位置就近找
+//    字面量边界补 u 再编译一次；
+// 3) 全局 RegExp 构造器：字符串形式含属性类且缺 u 时
+//    主动补 u（作者意图就是 Unicode 属性类）。
+// 注意本段在模板字符串内，禁止写反斜杠转义与模板插值
+// 写法，反斜杠/引号用 charCode 拼。
+function __cfPatchUnicodeRegex(code) {
+  const BS = String.fromCharCode(92);
+  const BT = String.fromCharCode(96);
+  const SQ = String.fromCharCode(39);
+  const DQ = String.fromCharCode(34);
+  const NL = String.fromCharCode(10);
+  if (code.indexOf(BS + 'p{') < 0) return { code: code, patched: 0 };
+  const kw = { 'return': 1, 'typeof': 1, 'case': 1, 'delete': 1,
+    'void': 1, 'in': 1, 'instanceof': 1, 'new': 1, 'do': 1,
+    'else': 1, 'yield': 1, 'await': 1, 'throw': 1 };
+  let out = '';
+  let i = 0;
+  let patched = 0;
+  let prev = 'op';
+  const n = code.length;
+  const isId = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+    (c >= '0' && c <= '9') || c === '_' || c === '$';
+  while (i < n) {
+    const c = code[i];
+    const c2 = i + 1 < n ? code[i + 1] : '';
+    if (c === '/' && c2 === '/') {
+      let j = i;
+      while (j < n && code[j] !== NL) j++;
+      out += code.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (c === '/' && c2 === '*') {
+      let j = code.indexOf('*/', i + 2);
+      j = j < 0 ? n : j + 2;
+      out += code.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (c === SQ || c === DQ || c === BT) {
+      let j = i + 1;
+      while (j < n) {
+        if (code[j] === BS) { j += 2; continue; }
+        if (code[j] === c) { j++; break; }
+        if (c !== BT && code[j] === NL) break;
+        j++;
+      }
+      out += code.slice(i, j);
+      i = j;
+      prev = 'value';
+      continue;
+    }
+    if (c === '/' && prev !== 'value') {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < n) {
+        const ch = code[j];
+        if (ch === BS) { j += 2; continue; }
+        if (ch === NL) break;
+        if (ch === '[') inClass = true;
+        else if (ch === ']') inClass = false;
+        else if (ch === '/' && !inClass) { closed = true; break; }
+        j++;
+      }
+      if (closed) {
+        let k = j + 1;
+        while (k < n && code[k] >= 'a' && code[k] <= 'z') k++;
+        const body = code.slice(i + 1, j);
+        const flags = code.slice(j + 1, k);
+        if (body.indexOf(BS + 'p{') >= 0 && flags.indexOf('u') < 0) {
+          out += '/' + body + '/' + flags + 'u';
+          patched++;
+        } else {
+          out += code.slice(i, k);
+        }
+        i = k;
+        prev = 'value';
+        continue;
+      }
+    }
+    if (isId(c)) {
+      let j = i;
+      while (j < n && isId(code[j])) j++;
+      const word = code.slice(i, j);
+      out += word;
+      i = j;
+      prev = kw[word] ? 'op' : 'value';
+      continue;
+    }
+    out += c;
+    i++;
+    if (c === ')' || c === ']' || c === '}') prev = 'value';
+    else if (c === ' ' || c === NL || c === String.fromCharCode(9) ||
+        c === String.fromCharCode(13)) { /* 空白不改 prev */ }
+    else prev = 'op';
   }
+  return { code: out, patched: patched };
+}
+
+function __cfPatchUnicodeRegexAggressive(code) {
+  const BS = String.fromCharCode(92);
+  const NL = String.fromCharCode(10);
+  const needle = BS + 'p{';
+  const positions = [];
+  let from = 0;
+  for (;;) {
+    const p = code.indexOf(needle, from);
+    if (p < 0) break;
+    positions.push(p);
+    from = p + needle.length;
+  }
+  let out = code;
+  let patched = 0;
+  for (let idx = positions.length - 1; idx >= 0; idx--) {
+    const p = positions[idx];
+    let inClass = out.lastIndexOf('[', p) > out.lastIndexOf(']', p);
+    let j = p;
+    let closed = false;
+    while (j < out.length) {
+      const ch = out[j];
+      if (ch === BS) { j += 2; continue; }
+      if (ch === NL) break;
+      if (ch === '[') inClass = true;
+      else if (ch === ']') inClass = false;
+      else if (ch === '/' && !inClass) { closed = true; break; }
+      j++;
+    }
+    if (!closed) continue;
+    let k = j + 1;
+    while (k < out.length && out[k] >= 'a' && out[k] <= 'z') k++;
+    const flags = out.slice(j + 1, k);
+    if (flags.indexOf('u') >= 0) continue;
+    out = out.slice(0, k) + 'u' + out.slice(k);
+    patched++;
+  }
+  return { code: out, patched: patched };
+}
+
+function __cfInstallRegexCompat() {
+  if (globalThis.__cfRegexCompat) return;
+  globalThis.__cfRegexCompat = true;
+  const BS = String.fromCharCode(92);
+  const Module = require('module');
+  const origCompile = Module.prototype._compile;
+  Module.prototype._compile = function (content, filename) {
+    let code = content;
+    try {
+      const r = __cfPatchUnicodeRegex(code);
+      if (r.patched) code = r.code;
+    } catch (_) {}
+    try {
+      return origCompile.call(this, code, filename);
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      if (msg.indexOf('Invalid regular expression') >= 0 &&
+          msg.indexOf(BS + 'p{') >= 0) {
+        const r2 = __cfPatchUnicodeRegexAggressive(code);
+        if (r2.patched) return origCompile.call(this, r2.code, filename);
+      }
+      throw e;
+    }
+  };
+  const OrigRegExp = RegExp;
+  function CfRegExp(pattern, flags) {
+    let f = flags;
+    try {
+      const src = typeof pattern === 'string' ? pattern
+        : (pattern && pattern.source);
+      const fl = typeof flags === 'string' ? flags
+        : (pattern && pattern.flags);
+      if (src && src.indexOf(BS + 'p{') >= 0 &&
+          (!fl || fl.indexOf('u') < 0)) {
+        f = (fl || '') + 'u';
+      }
+    } catch (_) {}
+    return new OrigRegExp(pattern, f);
+  }
+  CfRegExp.prototype = OrigRegExp.prototype;
+  const statics = ['input', 'lastMatch', 'lastParen', 'leftContext',
+    'rightContext', '$1', '$2', '$3', '$4', '$5', '$6', '$7', '$8', '$9'];
+  for (const name of statics) {
+    try {
+      Object.defineProperty(CfRegExp, name, {
+        get: () => OrigRegExp[name],
+        configurable: true,
+      });
+    } catch (_) {}
+  }
+  globalThis.RegExp = CfRegExp;
+}
+__cfInstallRegexCompat();
+
+function __cfRequireCompat(file) {
+  return require(file);
 }
 
 try {

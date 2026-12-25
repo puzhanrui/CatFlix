@@ -11,6 +11,7 @@ import '../../widgets/theme.dart';
 import '../detail/video_detail_page.dart';
 import '../home/home_page.dart';
 import '../music/music_keepalive.dart';
+import '../music/music_player_page.dart';
 import '../music/music_resources.dart';
 import '../my/my_page.dart';
 import '../search/search_page.dart';
@@ -113,10 +114,23 @@ class _MainShellState extends State<MainShell> {
     unawaited(MusicResources.registerFromSites(sites));
   }
 
+  bool _unifiedPlayerOpen = false;
+
   @override
   void initState() {
     super.initState();
     widget.store.addListener(_onStoreChangedForKeepAlive);
+    // R141：迷你条/网页顶栏音符钮统一打开 R137 大封面
+    // 播放页，与音乐区入口同一页；防连点重复叠页。
+    MusicKeepAlive.instance.onOpenUnifiedPlayer = () {
+      if (!mounted || _unifiedPlayerOpen) return;
+      _unifiedPlayerOpen = true;
+      Navigator.of(context)
+          .push(MaterialPageRoute<void>(
+            builder: (_) => const MusicPlayerPage(),
+          ))
+          .whenComplete(() => _unifiedPlayerOpen = false);
+    };
   }
 
   @override
@@ -131,6 +145,7 @@ class _MainShellState extends State<MainShell> {
 
   @override
   void dispose() {
+    MusicKeepAlive.instance.onOpenUnifiedPlayer = null;
     widget.store.removeListener(_onStoreChangedForKeepAlive);
     super.dispose();
   }

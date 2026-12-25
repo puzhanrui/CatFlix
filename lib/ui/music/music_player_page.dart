@@ -12,9 +12,11 @@ import 'music_catalog_service.dart';
 import 'music_keepalive.dart';
 import 'music_library_store.dart';
 
-/// R137：音乐播放页（设计图 A 大封面沉浸式，点「歌词」
+/// R137/R141：统一音乐播放页（设计图 A 大封面沉浸式，点「歌词」
 /// 切 B 歌词主导式）。状态全部读 LxPlaybackController +
-/// MusicKeepAlive，不另起播放状态；下拉/返回收回迷你条
+/// MusicKeepAlive，不另起播放状态；洛雪曲目与豆儿等
+/// 外部/网页音乐都进这一页（外部无歌词/音质/队列时
+/// 诚实空状态）；下拉/返回收回迷你条
 /// 不断播。收藏/队列/定时/音质切换均接真实功能。
 class MusicPlayerPage extends StatefulWidget {
   const MusicPlayerPage({super.key});
@@ -35,6 +37,18 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
   LxPlaybackController get _controller =>
       LxPlaybackController.instance;
   MusicKeepAlive get _keepAlive => MusicKeepAlive.instance;
+
+  /// R141：当前曲目是否洛雪控制器在播。外部/网页音乐
+  /// （豆儿 Apple Music 等）不走控制器，播放页改读
+  /// MusicKeepAlive 的曲目状态，同一页呈现。
+  bool get _isLx =>
+      _controller.isActive && _controller.currentSong != null;
+
+  bool get _hasExternal =>
+      !_isLx &&
+      (_keepAlive.hasMetadata ||
+          _keepAlive.hasSession ||
+          _keepAlive.externalActive);
 
   @override
   void initState() {
@@ -63,7 +77,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
   }
 
   void _maybeLoadLyrics() {
-    final song = _controller.currentSong;
+    final song = _isLx ? _controller.currentSong : null;
     if (song == null) return;
     final key = MusicLibraryStore.songKey(song);
     if (key == _lyricsSongKey) return;
@@ -113,16 +127,17 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
 
   @override
   Widget build(BuildContext context) {
-    final song = _controller.currentSong;
+    final song = _isLx ? _controller.currentSong : null;
+    final imgUrl = song?.imgUrl ?? _keepAlive.artworkUrl;
     final dark = context.isDark;
     return Scaffold(
       body: Stack(
         children: [
           // 封面模糊背景（浅色叠白罩，不大片黑）。
           Positioned.fill(
-            child: song != null && song.imgUrl.isNotEmpty
+            child: imgUrl.isNotEmpty
                 ? Image.network(
-                    song.imgUrl,
+                    imgUrl,
                     fit: BoxFit.cover,
                     errorBuilder: (_, __, ___) =>
                         const AmbientGlowBackground(),
@@ -140,15 +155,15 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
             ),
           ),
           SafeArea(
-            child: song == null
+            child: song == null && !_hasExternal
                 ? _buildEmpty()
                 : Column(
                     children: [
                       _buildTopBar(song),
                       Expanded(
                         child: _showLyrics
-                            ? _buildLyrics(song)
-                            : _buildCover(song),
+                            ? _buildLyrics()
+                            : _buildCover(imgUrl),
                       ),
                       _buildSongInfo(song),
                       _buildProgress(),
@@ -187,7 +202,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     );
   }
 
-  Widget _buildTopBar(LxSong song) {
+  Widget _buildTopBar(LxSong? song) {
     final entry = _controller.entry;
     return Padding(
       padding: const EdgeInsets.fromLTRB(4, 6, 12, 0),
@@ -202,7 +217,11 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
             child: Column(
               children: [
                 Text(
-                  song.source == 'wy' ? '网易云音乐' : 'QQ 音乐',
+                  song == null
+                      ? (_keepAlive.title.isEmpty
+                          ? '正在播放'
+                          : _keepAlive.title)
+                      : (song.source == 'wy' ? '网易云音乐' : 'QQ 音乐'),
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
@@ -210,7 +229,9 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                   ),
                 ),
                 Text(
-                  entry?.name ?? '洛雪音源',
+                  song == null
+                      ? '外部音乐'
+                      : (entry?.name ?? '洛雪音源'),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
@@ -225,7 +246,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     );
   }
 
-  Widget _buildCover(LxSong song) {
+  Widget _buildCover(String imgUrl) {
     final width = MediaQuery.of(context).size.width;
     final coverSize = (width - 72).clamp(240.0, 340.0);
     return Center(
@@ -246,14 +267,14 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
           ),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(24),
-            child: song.imgUrl.isEmpty
+            child: imgUrl.isEmpty
                 ? const ColoredBox(
                     color: AppTheme.pink,
                     child: Icon(Icons.music_note,
                         color: Colors.white, size: 72),
                   )
                 : Image.network(
-                    song.imgUrl,
+                    imgUrl,
                     fit: BoxFit.cover,
                     errorBuilder: (_, __, ___) => const ColoredBox(
                       color: AppTheme.pink,
@@ -267,7 +288,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     );
   }
 
-  Widget _buildLyrics(LxSong song) {
+  Widget _buildLyrics() {
     if (_lyricsLoading) {
       return const Center(
         child: CircularProgressIndicator(color: AppTheme.pink),
@@ -314,15 +335,24 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     );
   }
 
-  Widget _buildSongInfo(LxSong song) {
-    final available = _controller.availableQualities(song);
+  Widget _buildSongInfo(LxSong? song) {
+    final available = song == null
+        ? const <String>[]
+        : _controller.availableQualities(song);
+    final name = song?.name ??
+        (_keepAlive.trackTitle.isEmpty
+            ? (_keepAlive.title.isEmpty
+                ? '正在播放'
+                : _keepAlive.title)
+            : _keepAlive.trackTitle);
+    final singer = song?.singer ?? _keepAlive.trackArtist;
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 10, 24, 0),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            song.name,
+            name,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
@@ -333,7 +363,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
           ),
           const SizedBox(height: 3),
           Text(
-            song.singer.isEmpty ? '未知歌手' : song.singer,
+            singer.isEmpty ? '未知歌手' : singer,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(fontSize: 15, color: context.text2),
@@ -343,19 +373,25 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
             children: [
               _infoChip(
                 Icons.graphic_eq,
-                _controller.currentQuality.isEmpty
-                    ? LxSearchService.qualityLabel(
-                        _controller.qualityPref)
-                    : LxSearchService.qualityLabel(
-                        _controller.currentQuality),
-                onTap: available.isEmpty
+                song == null
+                    ? '音质未知'
+                    : (_controller.currentQuality.isEmpty
+                        ? LxSearchService.qualityLabel(
+                            _controller.qualityPref)
+                        : LxSearchService.qualityLabel(
+                            _controller.currentQuality)),
+                onTap: (song == null || available.isEmpty)
                     ? null
-                    : () => unawaited(_showQualitySheet(song)),
+                    : () => unawaited(_showQualitySheet(song!)),
               ),
               const SizedBox(width: 8),
               _infoChip(
                 Icons.auto_awesome,
-                _controller.entry?.name ?? '洛雪音源',
+                song == null
+                    ? (_keepAlive.title.isEmpty
+                        ? '外部音乐'
+                        : _keepAlive.title)
+                    : (_controller.entry?.name ?? '洛雪音源'),
                 onTap: null,
               ),
               if (_controller.resolving) ...[
@@ -469,7 +505,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     );
   }
 
-  Widget _buildControls(LxSong song) {
+  Widget _buildControls(LxSong? song) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
       child: Row(
@@ -478,7 +514,9 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
           IconButton(
             icon: const Icon(Icons.skip_previous, size: 38),
             tooltip: '上一首',
-            onPressed: () => unawaited(_controller.playPrev()),
+            onPressed: song != null
+                ? () => unawaited(_controller.playPrev())
+                : _keepAlive.playPrev,
           ),
           const SizedBox(width: 26),
           GestureDetector(
@@ -512,15 +550,18 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
           IconButton(
             icon: const Icon(Icons.skip_next, size: 38),
             tooltip: '下一首',
-            onPressed: () => unawaited(_controller.playNext()),
+            onPressed: song != null
+                ? () => unawaited(_controller.playNext())
+                : _keepAlive.playNext,
           ),
         ],
       ),
     );
   }
 
-  Widget _buildBottomActions(LxSong song) {
-    final isFav = MusicLibraryStore.instance.isFavorite(song);
+  Widget _buildBottomActions(LxSong? song) {
+    final isFav =
+        song != null && MusicLibraryStore.instance.isFavorite(song);
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 4, 20, 0),
       child: GlassCard(
@@ -535,12 +576,17 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                 '收藏',
                 color: isFav ? AppTheme.pink : null,
                 onTap: () async {
+                  final lxSong = song;
+                  if (lxSong == null) {
+                    showAppToast(context, '该来源暂不支持收藏');
+                    return;
+                  }
                   await MusicLibraryStore.instance
-                      .toggleFavorite(song);
+                      .toggleFavorite(lxSong);
                   if (!mounted) return;
                   showAppToast(
                     context,
-                    MusicLibraryStore.instance.isFavorite(song)
+                    MusicLibraryStore.instance.isFavorite(lxSong)
                         ? '已加入我喜欢'
                         : '已取消收藏',
                   );
@@ -556,7 +602,9 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
               _actionItem(
                 Icons.queue_music,
                 '队列',
-                onTap: () => unawaited(_showQueueSheet()),
+                onTap: song != null
+                    ? () => unawaited(_showQueueSheet())
+                    : () => showAppToast(context, '暂无播放队列'),
               ),
               _actionItem(
                 Icons.timer_outlined,

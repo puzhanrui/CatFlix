@@ -380,6 +380,20 @@ class MusicKeepAlive extends ChangeNotifier
   /// 不让已销毁页面的 loaded/error 污染新会话状态。
   int _generation = 0;
 
+  /// R141：统一播放页打开回调（MainShell 注册，push
+  /// R137 大封面播放页）。迷你条/网页顶栏音符钮都走
+  /// 这里，与音乐区入口同一页；未注册时回退旧原生页。
+  void Function()? onOpenUnifiedPlayer;
+
+  void openUnifiedPlayer() {
+    final cb = onOpenUnifiedPlayer;
+    if (cb != null) {
+      cb();
+    } else {
+      openNativePageForCurrent();
+    }
+  }
+
   bool get hasSession => _controller != null;
   bool get visible => _visible;
   bool get loading => _loading;
@@ -4154,7 +4168,7 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
                   _glassCircleButton(
                     icon: Icons.music_note,
                     tooltip: '打开播放页',
-                    onPressed: keepAlive.openNativePageForCurrent,
+                    onPressed: keepAlive.openUnifiedPlayer,
                   ),
                   const SizedBox(width: 10),
                 ],
@@ -4278,8 +4292,8 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
         onVerticalDragEnd: (details) {
           final velocity = details.primaryVelocity ?? 0;
           if (_miniDragDy < -36 || velocity < -350) {
-            // R113：上滑进原生页（替代原来进网页）。
-            keepAlive.openNativePageForCurrent();
+            // R141：上滑进统一播放页（与音乐区同一页）。
+            keepAlive.openUnifiedPlayer();
           }
           _miniDragDy = 0;
         },
@@ -4287,8 +4301,8 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
           color: Colors.transparent,
           child: InkWell(
             borderRadius: BorderRadius.circular(29),
-            // R113：点按进原生页，网页入口在原生页内。
-            onTap: keepAlive.openNativePageForCurrent,
+            // R141：点按进统一播放页（与音乐区同一页）。
+            onTap: keepAlive.openUnifiedPlayer,
             child: ClipRRect(
               borderRadius: BorderRadius.circular(29),
               child: BackdropFilter(
