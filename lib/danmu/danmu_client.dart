@@ -205,6 +205,7 @@ final stopwatch = Stopwatch()..start();
 // 原名→清洗名，搜到非空即停；日志只记变体序号与条数。
 var animes = <_AnimeRef>[];
 final variants = titleVariants(title);
+var matchedVariant = title;
 for (var i = 0; i < variants.length; i++) {
 animes = await _searchAnime(source, variants[i]);
 AppLogger.instance.info(
@@ -213,9 +214,12 @@ AppLogger.instance.info(
 screen: '播放',
 operation: 'danmu-search',
 );
-if (animes.isNotEmpty) break;
+if (animes.isNotEmpty) {
+matchedVariant = variants[i];
+break;
 }
-final anime = _pickAnime(animes, variants.last);
+}
+final anime = _pickAnime(animes, matchedVariant);
 if (anime == null) {
 throw const DanmuException('未匹配到该片');
 }
