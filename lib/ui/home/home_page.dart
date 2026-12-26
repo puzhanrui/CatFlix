@@ -76,7 +76,7 @@ import 'source_switch_sheet.dart';
 /// R133：大海报预告片（RexClone 设计搬入）——TMDB 模式当前
 /// 轮播页停留约 1.5 秒后静音预告淡入覆盖海报，右下角小胶囊
 /// 点按开/关声音；其他首页布局不动，豆瓣模式只显示海报。
-const String kDiagVersion = 'v64-R150';
+const String kDiagVersion = 'v64-R151';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -386,11 +386,13 @@ class _HomePageState extends State<HomePage> {
     // 顶端铺满贴边（build 已上移 SafeArea 位移），高度
     // 占大半屏量级（414pt 屏约 517pt），下方趋势标题
     // 仍能露头；浅色不再有顶部/两侧白边。
-    // R150：dong 要求大海报拉到底部 Tab 栏顶部——悬浮
-    // 底栏高约 62 + 底边距 8 = 70pt，海报高 = 屏高 - 70，
-    // 趋势栏目在海报下方，上滑才看；白带随之消失。
-    final heroHeight = (MediaQuery.of(context).size.height - 70)
-        .clamp(560.0, 920.0)
+    // R151：按设计图 A 渐隐——海报占上部、底部长渐隐，
+    // 标题在渐隐区，紧接着每周趋势标题+横滑卡首屏可见，
+    // 中间不留空白。趋势区约 292pt + 悬浮底栏约 90pt，
+    // 海报高 = 屏高 - 382（896pt 屏约 514pt），卡片底
+    // 刚好在底栏上方不被压。
+    final heroHeight = (MediaQuery.of(context).size.height - 382)
+        .clamp(420.0, 540.0)
         .toDouble();
     return NotificationListener<ScrollNotification>(
       // R133：hero 滚出大半屏后停播预告；只认本 ListView 的
@@ -526,7 +528,7 @@ class _HomePageState extends State<HomePage> {
                 Positioned(
                   left: 16,
                   right: 16,
-                  bottom: 168, // R150 A渐隐：海报/标题上移，趋势首屏下
+                  bottom: 16, // R151：标题贴海报底部渐隐区，紧接趋势区无空白
                   // R53：底部标题/评分/dots 纯展示、无交互，包
                   // IgnorePointer 让点按穿透到 hero 封面（否则标题
                   // 文字与 chips/dots 的色块会吞掉底部中央的点击）。
@@ -1394,7 +1396,7 @@ class _HomePageState extends State<HomePage> {
         Padding(
           // R57：对标 biecuile 参考图栏目标题（约 24-28pt 粗体，
           // 旧版 20pt 偏小）；「查看更多」无目标页仍不渲染。
-          padding: const EdgeInsets.fromLTRB(16, 22, 16, 12),
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 10), // R151 趋势区收紧，首屏完整露出
           child: Text(
             _sectionTitle(name),
             style: TextStyle(
