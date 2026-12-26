@@ -76,7 +76,7 @@ import 'source_switch_sheet.dart';
 /// R133：大海报预告片（RexClone 设计搬入）——TMDB 模式当前
 /// 轮播页停留约 1.5 秒后静音预告淡入覆盖海报，右下角小胶囊
 /// 点按开/关声音；其他首页布局不动，豆瓣模式只显示海报。
-const String kDiagVersion = 'v64-R145';
+const String kDiagVersion = 'v64-R146';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -408,7 +408,7 @@ class _HomePageState extends State<HomePage> {
         return false;
       },
       child: ListView(
-        padding: const EdgeInsets.only(bottom: 24),
+        padding: const EdgeInsets.only(bottom: 132), // R146：悬浮底栏约90pt，底部留白给足，趋势卡能完整滚出不被压住
         children: [
         // R46：设置 → 首页与导航 → 首页轮播海报关时不渲染海报区
         // （hero 底部 overlay 随之不渲染），但源/平台双 pill 行
@@ -1395,7 +1395,7 @@ class _HomePageState extends State<HomePage> {
           // R57：旧高 212 装不下海报 186+间距 6+标题+年份行
           // （约 225），年份行被裁掉（R54 截图卡片下无年份）；
           // 给足 232，年份真实显示。
-          height: 232,
+          height: 240,
           child: ListView.builder(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 16),

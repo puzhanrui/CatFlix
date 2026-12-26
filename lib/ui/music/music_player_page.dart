@@ -573,7 +573,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     final pos = _keepAlive.positionSeconds;
     return ListView.builder(
       controller: _lyricScroll,
-      padding: const EdgeInsets.only(top: 90, bottom: 170),
+      padding: const EdgeInsets.fromLTRB(24, 90, 24, 170),
       itemCount: _lyrics.length,
       itemBuilder: (context, i) {
         final line = _lyrics[i];
@@ -585,12 +585,13 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
           child: SizedBox(
             height: _lyricRowHeight,
             child: Align(
-              alignment: Alignment.centerLeft,
+              alignment: Alignment.center,
               child: isCurrent
-                  ? _karaokeText(line, i, pos)
+                  ? _karaokeText(line, i, pos, textAlign: TextAlign.center)
                   : Text(
                       line.text,
                       maxLines: 2,
+                      textAlign: TextAlign.center,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 18,
