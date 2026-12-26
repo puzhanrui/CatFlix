@@ -240,7 +240,6 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                       _buildProgress(),
                       _buildControls(song),
                       _buildBottomBar(song),
-                      const SizedBox(height: 12),
                     ],
                   ),
           ),
@@ -767,12 +766,26 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
           IconButton(
-            icon: Icon(
-              loop == 2 ? Icons.repeat_one : Icons.repeat,
-              size: 27,
-              color: loop == 0
-                  ? Colors.white
-                  : const Color(0xFFFF6B9D),
+            icon: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  loop == 2 ? Icons.repeat_one : Icons.repeat,
+                  size: 27,
+                  color: Colors.white,
+                ),
+                const SizedBox(height: 2),
+                Container(
+                  width: 5,
+                  height: 5,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: loop == 0
+                        ? Colors.white54
+                        : const Color(0xFFFF6B9D),
+                  ),
+                ),
+              ],
             ),
             tooltip: '播放顺序',
             onPressed: () {
@@ -838,16 +851,18 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     final isFav =
         song != null && MusicLibraryStore.instance.isFavorite(song);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(22),
+        borderRadius:
+            const BorderRadius.vertical(top: Radius.circular(28)),
         child: BackdropFilter(
           filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
           child: Container(
-            padding: const EdgeInsets.symmetric(vertical: 10),
+            padding: const EdgeInsets.fromLTRB(0, 12, 0, 18),
             decoration: BoxDecoration(
               color: Colors.white.withValues(alpha: 0.13),
-              borderRadius: BorderRadius.circular(22),
+              borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(28)),
               border: Border.all(
                   color: Colors.white.withValues(alpha: 0.28)),
             ),
