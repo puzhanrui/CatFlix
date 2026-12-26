@@ -172,7 +172,7 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' || vars.CATFLIX_RELEASE_TAG != '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ inputs.release_tag || vars.CATFLIX_RELEASE_TAG }}
+          RELEASE_TAG: ${{ inputs.release_tag || vars.CATFLIX_RELEASE_TAG || 'v64' }}
           IPA_NAME: ${{ inputs.asset_name || 'CatFlix-v64.ipa' }}
         run: |
           set -e
@@ -186,7 +186,14 @@ jobs:
             if [ -n "$RELEASE_ID" ]; then echo "release_id=$RELEASE_ID"; break; fi
             sleep 8
           done
-          if [ -z "$RELEASE_ID" ]; then echo "ERROR: cannot resolve release id"; exit 1; fi
+          if [ -z "$RELEASE_ID" ]; then
+            echo "Release $RELEASE_TAG does not exist; creating it now."
+            gh release create "$RELEASE_TAG" --title "CatFlix $RELEASE_TAG" --notes "CatFlix TrollStore IPA build from commit $GITHUB_SHA." --target "$GITHUB_SHA"
+            REL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/releases/tags/$RELEASE_TAG")
+            RELEASE_ID=$(echo "$REL" | python3 -c "import json,sys; d=json.loads(sys.stdin.read(),strict=False); print(d.get('id',''))" 2>/dev/null || true)
+          fi
+          if [ -z "$RELEASE_ID" ]; then echo "ERROR: cannot resolve release id after create"; exit 1; fi
           UPLOAD_URL="https://uploads.github.com/repos/${{ github.repository }}/releases/$RELEASE_ID/assets?name=$IPA_NAME"
           for i in 1 2 3 4 5 6; do
             code=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Authorization: Bearer $GH_TOKEN" \
