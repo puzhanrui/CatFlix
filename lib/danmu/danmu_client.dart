@@ -126,17 +126,31 @@ static const int speedTestEpisode = 1;
 static const Duration _searchTimeout = Duration(seconds: 20);
 static const Duration _commentTimeout = Duration(seconds: 30);
 
-/// 内存缓存：同一集重复进播放不重复请求。key 含片名+集数+
-/// 已启用源根地址指纹（源增删/改地址/开关变化即失效）；
-/// 只存内存、不落盘、不进日志。容量封顶，超了丢最旧。
+/// 内存缓存：同一集重复进播放不重复请求。key 使用完整源签名，
+/// 避免 hashCode 碰撞或不同源配置被误认为同一份弹幕；只在内存保存。
+/// Map 保持 LRU 顺序，命中会刷新位置，容量封顶后淘汰最久未使用项。
 static final Map<String, DanmuFetchResult> _cache =
 <String, DanmuFetchResult>{};
 static const int _cacheCap = 8;
 
 static String _cacheKey(
 String title, int episode, List<DanmuSource> sources) {
-final fingerprint = sources.map((s) => s.root).join('|').hashCode;
-return '$title#$episode#$fingerprint';
+  final sourceSignature = sources
+      .map((s) => <String>[s.id, s.type.name, s.root])
+      .toList(growable: false);
+  return jsonEncode(<Object?>[
+    _normalizeTitle(title),
+    episode,
+    sourceSignature,
+  ]);
+}
+
+static void _rememberCache(String key, DanmuFetchResult result) {
+  _cache.remove(key);
+  _cache[key] = result;
+  while (_cache.length > _cacheCap) {
+    _cache.remove(_cache.keys.first);
+  }
 }
 
 /// 按源顺序依次匹配、匹配到即停止（biecuile 语义）。
@@ -152,6 +166,8 @@ if (sources.isEmpty || title.trim().isEmpty) return null;
 final key = _cacheKey(title, episode, sources);
 final cached = _cache[key];
 if (cached!= null) {
+_cache.remove(key);
+_cache[key] = cached;
 AppLogger.instance.info(
 '[danmu-load] cache hit count=${cached.comments.length}',
 screen: '播放',
@@ -167,10 +183,7 @@ title: title,
 episode: episode,
 );
 if (result.comments.isNotEmpty) {
-_cache[key] = result;
-while (_cache.length > _cacheCap) {
-_cache.remove(_cache.keys.first);
-}
+_rememberCache(key, result);
 return result;
 }
 // 匹配到但整集 0 条：不算命中，继续试下一个源。
@@ -327,10 +340,7 @@ required DanmuFetchResult result,
 }) {
 final sources = DanmuStore.instance.enabledSources;
 if (sources.isEmpty || result.comments.isEmpty) return;
-_cache[_cacheKey(title, episode, sources)] = result;
-while (_cache.length > _cacheCap) {
-_cache.remove(_cache.keys.first);
-}
+_rememberCache(_cacheKey(title, episode, sources), result);
 }
 
 /// 保存前试探（编辑弹幕源页）：调一次搜索接口确认可用。
