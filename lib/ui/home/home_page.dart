@@ -76,7 +76,7 @@ import 'source_switch_sheet.dart';
 /// R133：大海报预告片（RexClone 设计搬入）——TMDB 模式当前
 /// 轮播页停留约 1.5 秒后静音预告淡入覆盖海报，右下角小胶囊
 /// 点按开/关声音；其他首页布局不动，豆瓣模式只显示海报。
-const String kDiagVersion = 'v64-R151';
+const String kDiagVersion = 'v64-R152';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -484,16 +484,19 @@ class _HomePageState extends State<HomePage> {
                         // 最后 7% 从深黑跳 pageBg 白，形成生硬
                         // 白带；现压暗峰值后逐段混向 pageBg，
                         // 深色同理逐段混向黑，无白边黑边。
+                        // R152：参考 RexClone——标题组压在
+                        // 海报深色画面上，压暗只在下部，
+                        // 渐隐到 pageBg 只占最底部一小段，
+                        // 不再长距离洗白一大块（dong 画圈区）。
                         stops: const [
-                          0.0, 0.18, 0.34, 0.52, 0.64, 0.74, 0.86, 1.0
+                          0.0, 0.18, 0.55, 0.72, 0.86, 0.94, 1.0
                         ],
                         colors: context.isDark
                             ? const [
                                 Color(0x4D000000),
                                 Colors.transparent,
                                 Colors.transparent,
-                                Color(0x40000000),
-                                Color(0x80000000),
+                                Color(0x66000000),
                                 Color(0xB3000000),
                                 Color(0xE6000000),
                                 Colors.black,
@@ -502,12 +505,10 @@ class _HomePageState extends State<HomePage> {
                                 const Color(0x2E000000),
                                 Colors.transparent,
                                 Colors.transparent,
-                                const Color(0x33000000),
-                                const Color(0x59000000),
+                                const Color(0x66000000),
+                                const Color(0x99000000),
                                 Color.lerp(context.pageBg,
-                                    Colors.black, 0.45)!,
-                                Color.lerp(context.pageBg,
-                                    Colors.black, 0.18)!,
+                                    Colors.black, 0.55)!,
                                 context.pageBg,
                               ],
                       ),
@@ -528,7 +529,7 @@ class _HomePageState extends State<HomePage> {
                 Positioned(
                   left: 16,
                   right: 16,
-                  bottom: 16, // R151：标题贴海报底部渐隐区，紧接趋势区无空白
+                  bottom: 30, // R152：标题组上移进海报深色画面区
                   // R53：底部标题/评分/dots 纯展示、无交互，包
                   // IgnorePointer 让点按穿透到 hero 封面（否则标题
                   // 文字与 chips/dots 的色块会吞掉底部中央的点击）。
