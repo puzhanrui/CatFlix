@@ -53,6 +53,7 @@ class _SearchPageState extends State<SearchPage> {
   SearchProgress _progress = const SearchProgress(searched: 0, total: 0, found: 0, finished: true);
   String _selectedKey = 'all';
   bool _searched = false;
+  DateTime? _lastProgressUiUpdate;
 
   /// R27：搜索历史（对齐 MiraPlay 搜索页的「搜索历史」词云区，旧版完全没有）。
   /// 只存关键词字符串列表，SharedPreferences 持久化，最多 20 条、最近在前。
@@ -213,7 +214,15 @@ class _SearchPageState extends State<SearchPage> {
     )) {
       if (serial != _searchSerial) continue; // 旧词结果丢弃（S08），旧词也不记日志。
       if (!mounted) return;
-      setState(() => _progress = progress);
+      // 猫源逐个返回时可能连续发进度；页面刷新限制到约 10fps，最终快照立即更新。
+      final now = DateTime.now();
+      final lastUiUpdate = _lastProgressUiUpdate;
+      if (progress.finished ||
+          lastUiUpdate == null ||
+          now.difference(lastUiUpdate).inMilliseconds >= 100) {
+        _lastProgressUiUpdate = now;
+        setState(() => _progress = progress);
+      }
       // finished 快照且源池非空却零命中 → 告警（触发远程上报），每轮只记一次。
       if (progress.finished && progress.found == 0 && progress.total > 0 && !emptyLogged) {
         AppLogger.instance.warn(

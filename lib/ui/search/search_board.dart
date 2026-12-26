@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/models/search_entry.dart';
 import '../../core/models/video_item.dart';
+import '../../widgets/cached_cover_image.dart';
 import '../../widgets/empty_state.dart';
 import '../../widgets/theme.dart';
 
@@ -123,35 +124,60 @@ class SearchBoard extends StatelessWidget {
     );
   }
 
+  static Map<String, String>? _headersFor(String url) {
+    if (url.contains('doubanio.com')) {
+      return const {'Referer': 'https://movie.douban.com/'};
+    }
+    return null;
+  }
+
   Widget _card(BuildContext context, VideoItem item) {
-    return GestureDetector(
-      onTap: () => onTapItem?.call(item),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(
-            // R27：对齐 MiraPlay——海报上不压任何角标/源名浮层（旧版左上橙色
-            // 分类角标 + 右下源名浮层让画面很碎，录屏对比实证）；分类前缀
-            // 改到标题行以【】形式呈现（见下方标题），源归属看左侧栏即可。
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(10),
-              child: item.pic.isNotEmpty
-                  ? Image.network(item.pic, fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => _coverPlaceholder(context))
-                  : _coverPlaceholder(context),
+    final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 3.0);
+    return RepaintBoundary(
+      child: GestureDetector(
+        onTap: () => onTapItem?.call(item),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              // 海报独立缓存并按网格实际尺寸解码，减少滚动时重复拉取与大图解码。
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: item.pic.isNotEmpty
+                    ? LayoutBuilder(
+                        builder: (context, constraints) => CachedCoverImage(
+                          url: item.pic,
+                          headers: _headersFor(item.pic),
+                          fit: BoxFit.cover,
+                          cacheWidth: (constraints.maxWidth * dpr)
+                              .round().clamp(1, 4096).toInt(),
+                          cacheHeight: (constraints.maxHeight * dpr)
+                              .round().clamp(1, 4096).toInt(),
+                          placeholder: _coverPlaceholder(context),
+                          errorBuilder: (_, __) => _coverPlaceholder(context),
+                        ),
+                      )
+                    : _coverPlaceholder(context),
+              ),
             ),
-          ),
-          const SizedBox(height: 4),
-          Text(
+            const SizedBox(height: 4),
+            Text(
               item.categoryPrefix.isNotEmpty
                   ? '【${item.categoryPrefix}】${item.title}'
                   : item.title,
-              maxLines: 1, overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 12)),
-          if (item.remarks.isNotEmpty)
-            Text(item.remarks, maxLines: 1, overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 10, color: context.text2)),
-        ],
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12),
+            ),
+            if (item.remarks.isNotEmpty)
+              Text(
+                item.remarks,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 10, color: context.text2),
+              ),
+          ],
+        ),
       ),
     );
   }

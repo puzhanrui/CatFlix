@@ -21,6 +21,7 @@ import '../../player/play_url_guard.dart';
 import '../../player/player_session.dart';
 import '../../services/trakt/trakt_models.dart';
 import '../../services/trakt/trakt_service.dart';
+import '../../widgets/cached_cover_image.dart';
 import '../../widgets/empty_state.dart';
 import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
@@ -775,6 +776,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     final hidden = _sessionMine && session.dockState == DockState.hidden;
     final topInset = MediaQuery.paddingOf(context).top;
     final dockHeight = MediaQuery.sizeOf(context).width * 9 / 16;
+    final posterDpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 3.0);
 
     return Scaffold(
       backgroundColor: context.pageBg,
@@ -782,7 +784,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
         children: [
           // R34：整页通底模糊海报（biecuile 详情页背景就是模糊海报），
           // 海报失败时退回纯黑，不破图。
-          Positioned.fill(child: _blurredBackground(displayPic)),
+          Positioned.fill(
+            child: RepaintBoundary(child: _blurredBackground(displayPic)),
+          ),
           Listener(
             onPointerDown: (_) => _pullArmed = true,
             onPointerUp: (_) => _onPullPointerUp(),
@@ -879,15 +883,17 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                     fit: StackFit.expand,
                     children: [
                       displayPic.isNotEmpty
-                          ? Image.network(displayPic,
+                          ? CachedCoverImage(
+                              url: displayPic,
                               fit: BoxFit.cover,
-                              // R40 P3：此前裸加载（Dart 默认 UA + 无 Referer，
-                              // doubanio 图必 418）；与 1598 行小海报同走
-                              // picHeadersFor（只留 Referer；默认 UA 已由
-                              // main() 的 HttpOverrides 换成 iPhone UA）。
                               headers: picHeadersFor(displayPic),
-                              errorBuilder: (_, __, ___) =>
-                                  _coverPlaceholder())
+                              cacheWidth:
+                                  (MediaQuery.sizeOf(context).width * posterDpr)
+                                      .round(),
+                              cacheHeight: (440 * posterDpr).round(),
+                              placeholder: _coverPlaceholder(),
+                              errorBuilder: (_, __) => _coverPlaceholder(),
+                            )
                           : _coverPlaceholder(),
                       // 海报底部向黑渐隐，接住标题与下方内容。
                       // R130：下方通底罩变透后，渐变尾巴同步收浅
@@ -933,7 +939,7 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                         ),
                       const SizedBox(height: 10),
                       // 简介 2 行，点击展开/收起（录像里是 2 行）。
-                      _buildDescription(desc, infoPending),
+                      RepaintBoundary(child: _buildDescription(desc, infoPending)),
                       const SizedBox(height: 14),
                       // 加载中（骨架期）显示转圈，对齐录像 m001 标题下的 spinner。
                       if (infoPending) ...[
@@ -941,21 +947,21 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
                         const SizedBox(height: 14),
                       ],
                       // R46 毛玻璃播放按钮：跟随最近播的集（见 _targetForLine）。
-                      _buildPlayButton(lines),
+                      RepaintBoundary(child: _buildPlayButton(lines)),
                       const SizedBox(height: 16),
                       // R46：搜索 / 下载 / 收藏 / 日历 / … 五圆钮等分毛玻璃。
-                      _buildActionRow(),
+                      RepaintBoundary(child: _buildActionRow()),
                       if (lines.isNotEmpty) ...[
                         const SizedBox(height: 20),
-                        _buildEpisodeSection(lines),
+                        RepaintBoundary(child: _buildEpisodeSection(lines)),
                       ],
                       if (info != null && _castNames(info).isNotEmpty) ...[
                         const SizedBox(height: 22),
-                        _buildCast(info),
+                        RepaintBoundary(child: _buildCast(info)),
                       ],
                       if (info != null && info.genres.isNotEmpty) ...[
                         const SizedBox(height: 22),
-                        _buildGenres(info),
+                        RepaintBoundary(child: _buildGenres(info)),
                       ],
                     ],
                   ),
