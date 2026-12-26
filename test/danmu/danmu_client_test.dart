@@ -4,19 +4,23 @@ import 'dart:io';
 import 'package:catflix/danmu/danmu_client.dart';
 import 'package:catflix/danmu/danmu_store.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 
 void main() {
   late HttpServer server;
   late String root;
   late DanmuClient client;
+  late http.Client httpClient;
 
   setUp(() async {
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     root = 'http://${server.address.address}:${server.port}';
-    client = DanmuClient();
+    httpClient = http.Client();
+    client = DanmuClient(client: httpClient);
   });
 
   tearDown(() async {
+    httpClient.close();
     await server.close(force: true);
   });
 
