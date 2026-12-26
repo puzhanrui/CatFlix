@@ -461,7 +461,7 @@ class _HeroTrailerOverlayState extends State<HeroTrailerOverlay>
         if (_visible)
           Positioned(
             right: 16,
-            bottom: 56,
+            bottom: 198, // R150 随标题区上移
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: _toggleMute,
