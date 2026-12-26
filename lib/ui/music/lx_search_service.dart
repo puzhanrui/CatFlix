@@ -101,14 +101,21 @@ class LxSearchService {
     }
   }
 
-  static Future<LxSearchResult> search(String source, String keyword) {
+  static Future<LxSearchResult> search(
+    String source,
+    String keyword, {
+    int page = 1,
+    int pageSize = 20,
+  }) {
     final kw = keyword.trim();
     if (kw.isEmpty) {
       return Future<LxSearchResult>.value(
         const LxSearchResult(songs: <LxSong>[]),
       );
     }
-    return source == 'tx' ? _searchTx(kw) : _searchWy(kw);
+    return source == 'tx'
+        ? _searchTx(kw, page: page, pageSize: pageSize)
+        : _searchWy(kw, page: page, pageSize: pageSize);
   }
 
   // ---------------- QQ 音乐 ----------------
@@ -156,14 +163,18 @@ class LxSearchService {
         .toLowerCase();
   }
 
-  static Future<LxSearchResult> _searchTx(String keyword) async {
+  static Future<LxSearchResult> _searchTx(String keyword,
+      {int page = 1, int pageSize = 20}) async {
     LxSearchResult? lastError;
     for (var attempt = 0; attempt < 3; attempt++) {
-      final result = await _searchTxMusics(keyword);
+      final result =
+          await _searchTxMusics(keyword, page: page, pageSize: pageSize);
       if (result.error == null) return result;
       lastError = result;
     }
-    // 主接口三次都失败：smartbox 兜底（能搜到歌优先）。
+    // 主接口三次都失败：smartbox 兜底（仅第一页，联想
+    // 接口无分页）。
+    if (page > 1) return lastError!;
     final fallback = await _searchTxSmartbox(keyword);
     if (fallback.error == null && fallback.songs.isNotEmpty) {
       return fallback;
@@ -171,7 +182,8 @@ class LxSearchService {
     return lastError!;
   }
 
-  static Future<LxSearchResult> _searchTxMusics(String keyword) async {
+  static Future<LxSearchResult> _searchTxMusics(String keyword,
+      {int page = 1, int pageSize = 20}) async {
     final sw = Stopwatch()..start();
     final searchId =
         '${_txHex(32)}${_txRandom.nextInt(100000).toString().padLeft(5, '0')}';
@@ -197,8 +209,8 @@ class LxSearchService {
         'method': 'DoSearchForQQMusicDesktop',
         'param': <String, dynamic>{
           'grp': 1,
-          'num_per_page': 20,
-          'page_num': 1,
+          'num_per_page': pageSize,
+          'page_num': page,
           'query': keyword,
           'remoteplace': 'txt.newclient.top',
           'search_type': 0,
@@ -445,18 +457,20 @@ class LxSearchService {
 
   // ---------------- 网易云 ----------------
 
-  static Future<LxSearchResult> _searchWy(String keyword) async {
+  static Future<LxSearchResult> _searchWy(String keyword,
+      {int page = 1, int pageSize = 20}) async {
     // 境外出口可能被挡（未实测、真机待验）：超时 10s、
     // 失败重试 1 次，仍失败如实报接口异常/超时。
     LxSearchResult? last;
     for (var attempt = 0; attempt < 2; attempt++) {
-      last = await _searchWyOnce(keyword);
+      last = await _searchWyOnce(keyword, page: page, pageSize: pageSize);
       if (last.error == null) return last;
     }
     return last!;
   }
 
-  static Future<LxSearchResult> _searchWyOnce(String keyword) async {
+  static Future<LxSearchResult> _searchWyOnce(String keyword,
+      {int page = 1, int pageSize = 20}) async {
     final sw = Stopwatch()..start();
     try {
       final resp = await http.post(
@@ -471,8 +485,8 @@ class LxSearchService {
         body: <String, String>{
           's': keyword,
           'type': '1',
-          'offset': '0',
-          'limit': '20',
+          'offset': '${(page - 1) * pageSize}',
+          'limit': '$pageSize',
           'total': 'true',
         },
       ).timeout(const Duration(seconds: 10));

@@ -123,22 +123,24 @@ class LxPlaybackController extends ChangeNotifier {
     await _playAt(index, quality: quality);
   }
 
-  Future<void> _playAt(
+  Future<bool> _playAt(
     int index, {
     String? quality,
     bool auto = false,
     double resumeSeconds = 0,
+    int resolveAttempts = 1,
+    bool quiet = false,
   }) async {
     final entry = _entry;
     if (entry == null) {
-      onToast?.call('还没有添加洛雪音源，先去资源页添加', true);
-      return;
+      if (!quiet) onToast?.call('还没有添加洛雪音源，先去资源页添加', true);
+      return false;
     }
-    if (index < 0 || index >= _queue.length) return;
+    if (index < 0 || index >= _queue.length) return false;
     final song = _queue[index];
     final available = availableQualities(song);
     if (available.isEmpty) {
-      onToast?.call(
+      if (!quiet) onToast?.call(
         '脚本未声明${song.source == 'wy' ? '网易云' : 'QQ 音乐'}可用音质，无法取链',
         true,
       );
@@ -147,7 +149,7 @@ class LxPlaybackController extends ChangeNotifier {
         screen: '音乐',
         operation: 'music-play',
       );
-      return;
+      return false;
     }
     final startQuality = quality ?? defaultQuality(available);
     final startRank = available.indexOf(startQuality);
@@ -157,16 +159,22 @@ class LxPlaybackController extends ChangeNotifier {
     notifyListeners();
     String? lastError;
     for (final q in chain) {
-      final resolved = await LxRuntime.instance.resolve(
-        entry,
-        source: song.source,
-        quality: q,
-        musicInfo: song.musicInfo,
-      );
-      if (!resolved.ok) {
+      LxResolveResult? resolved;
+      for (var attempt = 0; attempt < resolveAttempts; attempt++) {
+        if (attempt > 0) {
+          await Future<void>.delayed(
+              const Duration(milliseconds: 600));
+        }
+        resolved = await LxRuntime.instance.resolve(
+          entry,
+          source: song.source,
+          quality: q,
+          musicInfo: song.musicInfo,
+        );
+        if (resolved.ok) break;
         lastError = resolved.error;
-        continue;
       }
+      if (resolved == null || !resolved.ok) continue;
       _currentQuality = q;
       _qualityPref = q;
       var accepted = false;
@@ -215,7 +223,7 @@ class LxPlaybackController extends ChangeNotifier {
             false,
           );
         }
-        return;
+        return true;
       }
       lastError = '播放地址无法播放';
     }
@@ -228,25 +236,79 @@ class LxPlaybackController extends ChangeNotifier {
       screen: '音乐',
       operation: 'music-play',
     );
-    onToast?.call('取链失败：${lastError ?? '未知错误'}', true);
+    if (!quiet) {
+      onToast?.call('取链失败：${lastError ?? '未知错误'}', true);
+    }
     if (auto &&
         _consecutiveFailures < 3 &&
         index + 1 < _queue.length) {
-      await _playAt(index + 1, auto: true);
+      return _playAt(index + 1, auto: true);
     }
+    return false;
   }
 
-  /// R144：换洛雪音源并用新源重解析当前曲续播。
-  /// 返回错误文案，null = 已发起重播。
+  /// R144 换源续播 + R145 失败回滚：新源每档音质重试
+  /// 一次并逐档降档，仍失败就切回原源重解析续播，
+  /// 不停在坏源上（真机日志：新源 QQ 全档取链连败）。
+  /// 返回错误文案，null = 已换源续播。
   Future<String?> switchEntryAndReplay(
     SubscriptionEntry entry, {
     double resumeSeconds = 0,
   }) async {
-    final error = await setEntry(entry);
-    if (error != null) return error;
     if (_currentIndex < 0) return '当前没有正在播放的歌曲';
-    await _playAt(_currentIndex, resumeSeconds: resumeSeconds);
-    return null;
+    final prevEntry = _entry;
+    final prevSources = _sources;
+    final error = await setEntry(entry);
+    if (error != null) {
+      _entry = prevEntry;
+      _sources = prevSources;
+      notifyListeners();
+      _logSwitch('init-fail', error);
+      return '新音源加载失败，已保留原音源：$error';
+    }
+    final ok = await _playAt(
+      _currentIndex,
+      resumeSeconds: resumeSeconds,
+      resolveAttempts: 2,
+      quiet: true,
+    );
+    if (ok) {
+      _logSwitch('ok', '');
+      return null;
+    }
+    _logSwitch('resolve-fail', 'rollback=${prevEntry != null}');
+    if (prevEntry == null || prevEntry.id == entry.id) {
+      return '新音源取链失败，请换一个音源重试';
+    }
+    final rollbackError = await setEntry(prevEntry);
+    if (rollbackError != null) {
+      _entry = prevEntry;
+      _sources = prevSources;
+      notifyListeners();
+      return '新音源取链失败，切回原音源也失败：$rollbackError';
+    }
+    final restored = await _playAt(
+      _currentIndex,
+      resumeSeconds: resumeSeconds,
+      resolveAttempts: 2,
+      quiet: true,
+    );
+    _logSwitch(restored ? 'rollback-ok' : 'rollback-fail', '');
+    return restored
+        ? '新音源取链失败，已切回原音源继续播放'
+        : '新音源取链失败，切回原音源也取不到链，请稍后重试';
+  }
+
+  void _logSwitch(String result, String reason) {
+    final clean = reason
+        .replaceAll(RegExp(r'https?://\S+'), '[url]')
+        .replaceAll(RegExp(r'\s+'), ' ');
+    AppLogger.instance.info(
+      '[stage=music-switch] result=$result '
+      'reason=${clean.length > 80 ? clean.substring(0, 80) : clean}',
+      screen: '音乐',
+      operation: 'music-switch',
+    );
   }
 
   /// 当前曲换音质重播（播放页音质胶囊）。

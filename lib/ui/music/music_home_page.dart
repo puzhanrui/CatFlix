@@ -1255,7 +1255,7 @@ class _MusicHomePageState extends State<MusicHomePage> {
         builder: (_) => _MusicSongListPage(
           title: artist.name,
           coverUrl: artist.picUrl,
-          subtitle: '热门歌曲',
+          subtitle: '全部歌曲',
           loader: () => MusicCatalogService.artistSongs(artist),
           onPlay: _playSongs,
           artistHero: true,

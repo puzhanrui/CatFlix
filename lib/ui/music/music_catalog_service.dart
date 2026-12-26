@@ -440,38 +440,63 @@ class MusicCatalogService {
     );
   }
 
+  /// R145：歌手全部歌曲自动分页拉全（每页 50，最多
+  /// 12 页 600 首），按 songmid 去重，只留歌手名匹配
+  /// 的歌（搜索兜底会混入别人）。网易云先热门再搜索
+  /// 分页补全；QQ 用搜索分页。拉到一半失败返回已拉
+  /// 到的部分，不整页报错。
   static Future<CatalogResult<LxSong>> artistSongs(
     MusicArtist artist,
   ) async {
-    if (artist.platform == 'tx') {
-      // QQ 歌手歌曲旧接口已 404（实测），改用歌曲搜索
-      // 按歌手名搜（真实结果，排序为平台搜索序）。
-      final result =
-          await LxSearchService.search('tx', artist.name);
-      _log('music-artist-songs', 'tx', result.songs.length);
-      return CatalogResult(
-        items: result.songs,
-        error: result.error,
-      );
-    }
-    final root = await _getJson(
-      'https://music.163.com/api/artist/${artist.id}',
-      _wyHeaders,
-    );
-    final list = (root?['hotSongs'] as List?) ?? const [];
     final songs = <LxSong>[];
-    for (final raw in list) {
-      if (raw is! Map) continue;
-      final m = Map<String, dynamic>.of(
-          raw.cast<String, dynamic>());
-      // artist 接口 privilege 在歌曲内，形态一致直接用。
-      final song = LxSearchService.parseWySongMap(m);
-      if (song != null) songs.add(song);
+    final seen = <String>{};
+    void addAll(Iterable<LxSong> list, {bool filter = true}) {
+      for (final song in list) {
+        if (filter && !song.singer.contains(artist.name)) {
+          continue;
+        }
+        if (seen.add(song.songmid)) songs.add(song);
+      }
     }
-    _log('music-artist-songs', 'wy', songs.length);
+
+    String? error;
+    if (artist.platform == 'wy') {
+      final root = await _getJson(
+        'https://music.163.com/api/artist/${artist.id}',
+        _wyHeaders,
+      );
+      final list = (root?['hotSongs'] as List?) ?? const [];
+      for (final raw in list) {
+        if (raw is! Map) continue;
+        final m = Map<String, dynamic>.of(
+            raw.cast<String, dynamic>());
+        final song = LxSearchService.parseWySongMap(m);
+        if (song != null) addAll([song], filter: false);
+      }
+    }
+    const pageSize = 50;
+    for (var page = 1; page <= 12; page++) {
+      final result = await LxSearchService.search(
+        artist.platform,
+        artist.name,
+        page: page,
+        pageSize: pageSize,
+      );
+      if (result.error != null) {
+        error = result.error;
+        break;
+      }
+      final before = songs.length;
+      addAll(result.songs);
+      if (result.songs.length < pageSize) break;
+      if (songs.length == before) break;
+    }
+    _log('music-artist-songs', artist.platform, songs.length);
     return CatalogResult(
       items: songs,
-      error: songs.isEmpty ? _err('wy', '歌手歌曲') : null,
+      error: songs.isEmpty
+          ? (error ?? _err(artist.platform, '歌手歌曲'))
+          : null,
     );
   }
 
