@@ -538,7 +538,7 @@ class LxSearchService {
     final st = (privilege?['st'] as num?)?.toInt() ?? 0;
     if (st < 0) return null;
     final singers = <String>[];
-    final arList = m['ar'];
+    final arList = m['ar'] ?? m['artists'];
     if (arList is List) {
       for (final s in arList) {
         if (s is Map) {
@@ -547,11 +547,11 @@ class LxSearchService {
         }
       }
     }
-    final album = (m['al'] as Map?)?.cast<String, dynamic>();
+    final album = ((m['al'] ?? m['album']) as Map?)?.cast<String, dynamic>(); // R153 歌手热门接口用 album/artists 形态
     final albumName = (album?['name'] ?? '').toString();
     final albumId = (album?['id'] ?? '').toString();
-    final img = (album?['picUrl'] ?? '').toString();
-    final durationSec = (((m['dt'] as num?)?.toInt() ?? 0) / 1000).round();
+    final img = (album?['picUrl'] ?? album?['blurPicUrl'] ?? m['picUrl'] ?? '').toString();
+    final durationSec = ((((m['dt'] ?? m['duration']) as num?)?.toInt() ?? 0) / 1000).round();
     // 音质档：l→128k、h→320k、sq→flac、hr→flac24bit；
     // 都没有时按 privilege 的最高码率等级映射兜底。
     final types = <String>[];

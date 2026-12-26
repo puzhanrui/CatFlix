@@ -76,7 +76,7 @@ import 'source_switch_sheet.dart';
 /// R133：大海报预告片（RexClone 设计搬入）——TMDB 模式当前
 /// 轮播页停留约 1.5 秒后静音预告淡入覆盖海报，右下角小胶囊
 /// 点按开/关声音；其他首页布局不动，豆瓣模式只显示海报。
-const String kDiagVersion = 'v64-R152';
+const String kDiagVersion = 'v64-R153';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -484,7 +484,7 @@ class _HomePageState extends State<HomePage> {
                         // 最后 7% 从深黑跳 pageBg 白，形成生硬
                         // 白带；现压暗峰值后逐段混向 pageBg，
                         // 深色同理逐段混向黑，无白边黑边。
-                        // R152：参考 RexClone——标题组压在
+                        // R153：参考 RexClone——标题组压在
                         // 海报深色画面上，压暗只在下部，
                         // 渐隐到 pageBg 只占最底部一小段，
                         // 不再长距离洗白一大块（dong 画圈区）。
@@ -529,7 +529,7 @@ class _HomePageState extends State<HomePage> {
                 Positioned(
                   left: 16,
                   right: 16,
-                  bottom: 30, // R152：标题组上移进海报深色画面区
+                  bottom: 30, // R153：标题组上移进海报深色画面区
                   // R53：底部标题/评分/dots 纯展示、无交互，包
                   // IgnorePointer 让点按穿透到 hero 封面（否则标题
                   // 文字与 chips/dots 的色块会吞掉底部中央的点击）。

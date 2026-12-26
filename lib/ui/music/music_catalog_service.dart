@@ -455,7 +455,13 @@ class MusicCatalogService {
         if (filter && !song.singer.contains(artist.name)) {
           continue;
         }
-        if (seen.add(song.songmid)) songs.add(song);
+        if (seen.add(song.songmid)) {
+          songs.add(song);
+        } else if (song.imgUrl.isNotEmpty) {
+          // R153 热门先入无封面时，用搜索结果封面补齐
+          final i = songs.indexWhere((e) => e.songmid == song.songmid);
+          if (i >= 0 && songs[i].imgUrl.isEmpty) songs[i] = song;
+        }
       }
     }
 
@@ -490,6 +496,17 @@ class MusicCatalogService {
       addAll(result.songs);
       if (result.songs.length < pageSize) break;
       if (songs.length == before) break;
+    }
+    if (artist.picUrl.isNotEmpty) {
+      for (var i = 0; i < songs.length; i++) {
+        if (songs[i].imgUrl.isEmpty) {
+          final e = songs[i];
+          songs[i] = LxSong(source: e.source, name: e.name, singer: e.singer,
+            albumName: e.albumName, albumId: e.albumId, durationSec: e.durationSec,
+            songmid: e.songmid, imgUrl: artist.picUrl, types: e.types,
+            musicInfo: {...e.musicInfo, 'img': artist.picUrl});
+        }
+      }
     }
     _log('music-artist-songs', artist.platform, songs.length);
     return CatalogResult(

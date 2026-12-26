@@ -1451,16 +1451,28 @@ class _MusicHomePageState extends State<MusicHomePage> {
         width: size,
         height: size,
         child: url.isEmpty
-            ? const ColoredBox(
-                color: AppTheme.pink,
+            ? const DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [Color(0xFFFFB3CD), Color(0xFFFFC4A3)],
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                  ),
+                ),
                 child: Icon(Icons.music_note,
                     color: Colors.white, size: 22),
               )
             : Image.network(
                 url,
                 fit: BoxFit.cover,
-                errorBuilder: (_, __, ___) => const ColoredBox(
-                  color: AppTheme.pink,
+                errorBuilder: (_, __, ___) => const DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: [Color(0xFFFFB3CD), Color(0xFFFFC4A3)],
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                    ),
+                  ),
                   child: Icon(Icons.music_note,
                       color: Colors.white, size: 22),
                 ),

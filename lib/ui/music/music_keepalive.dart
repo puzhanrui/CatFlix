@@ -4419,8 +4419,14 @@ class _MusicKeepAliveOverlayState extends State<MusicKeepAliveOverlay>
   /// 圆形封面：探针读到的真实 artwork；无封面/加载失败
   /// 用粉色音符占位，不编造图片。
   Widget _miniCover(MusicKeepAlive keepAlive) {
-    const placeholder = ColoredBox(
-      color: AppTheme.pink,
+    const placeholder = DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: [Color(0xFFFFB3CD), Color(0xFFFFC4A3)],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+      ),
       child: Icon(Icons.music_note, color: Colors.white, size: 20),
     );
     return ClipOval(
@@ -4937,8 +4943,14 @@ class _NativeMusicPageState extends State<_NativeMusicPage> {
   /// 显示当前曲目，队列在网页中管理，不造假列表。
   Widget _buildCurrentCard(
       BuildContext context, MusicKeepAlive keepAlive) {
-    const placeholder = ColoredBox(
-      color: AppTheme.pink,
+    const placeholder = DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: [Color(0xFFFFB3CD), Color(0xFFFFC4A3)],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+      ),
       child: Icon(Icons.music_note, color: Colors.white, size: 20),
     );
     final title = keepAlive.trackTitle.isNotEmpty
