@@ -850,24 +850,11 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
   Widget _buildBottomBar(LxSong? song) {
     final isFav =
         song != null && MusicLibraryStore.instance.isFavorite(song);
+    // R144 dong 定版：无横条无边框，四项直接排在背景上。
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-      child: ClipRRect(
-        borderRadius:
-            const BorderRadius.vertical(top: Radius.circular(28)),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-          child: Container(
-            padding: const EdgeInsets.fromLTRB(0, 12, 0, 18),
-            decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.13),
-              borderRadius: const BorderRadius.vertical(
-                  top: Radius.circular(28)),
-              border: Border.all(
-                  color: Colors.white.withValues(alpha: 0.28)),
-            ),
-            child: Row(
-              children: [
+      padding: const EdgeInsets.fromLTRB(20, 10, 20, 16),
+      child: Row(
+        children: [
                 _bottomItem(
                   icon: Icon(
                     isFav
@@ -931,10 +918,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                   label: '换源',
                   onTap: () => unawaited(_showSourceSheet(song)),
                 ),
-              ],
-            ),
-          ),
-        ),
+        ],
       ),
     );
   }
