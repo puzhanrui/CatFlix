@@ -87,27 +87,40 @@ class MatchCollector {
     }
 
     final controller = StreamController<SearchEntry>.broadcast();
-    final complete = <Future<void>>[];
+    var nextIndex = 0;
 
-    for (final site in pool) {
-      // 代次保护：每个 Task 启动前校验，旧词不再发起。
-      if (currentSerial != null && serial != currentSerial()) break;
-      complete.add(() async {
+    // 固定数量 worker 拉取任务，而不是为全部猫源同时创建请求。
+    // 旧搜索代次失效后，worker 不再启动新源；已发出的网络请求由单源
+    // timeout 收口，迟到结果不再写入结果流。
+    Future<void> runWorker() async {
+      while (true) {
+        if (currentSerial != null && serial != currentSerial()) return;
+        if (nextIndex >= pool.length) return;
+        final site = pool[nextIndex++];
         try {
           final items = await fetcher(site).timeout(AppConfig.searchTimeout);
-          controller.add(SearchEntry(siteKey: site.key, items: items));
-          // 日志位于 add 之后：即便日志链路异常也不影响本源结果入流。
-          AppLogger.instance.info('源[${site.name}] 命中${items.length}条', screen: '搜索', operation: 'site');
+          if (currentSerial == null || serial == currentSerial()) {
+            controller.add(SearchEntry(siteKey: site.key, items: items));
+            // 日志位于 add 之后：即便日志链路异常也不影响本源结果入流。
+            AppLogger.instance.info('源[${site.name}] 命中${items.length}条', screen: '搜索', operation: 'site');
+          }
         } catch (e) {
-          // 单源失败只弃该源，不刷 15s 错误满屏（G3）。
-          controller.add(SearchEntry(siteKey: site.key, error: 'failed'));
-          AppLogger.instance.warn('源[${site.name}] 失败/超时: $e', screen: '搜索', operation: 'site-fail');
+          // 单源失败只弃该源，不刷错误满屏；旧代次结果直接丢弃。
+          if (currentSerial == null || serial == currentSerial()) {
+            controller.add(SearchEntry(siteKey: site.key, error: 'failed'));
+            AppLogger.instance.warn('源[${site.name}] 失败/超时: $e', screen: '搜索', operation: 'site-fail');
+          }
         }
-      }());
+      }
     }
 
-    // 关闭控制器：所有 Task 完成后。
-    unawaited(Future.wait(complete).whenComplete(() => controller.close()));
+    final workerCount = total < AppConfig.searchConcurrency
+        ? total
+        : AppConfig.searchConcurrency;
+    final workers = List<Future<void>>.generate(workerCount, (_) => runWorker());
+
+    // 所有 worker 完成后关闭流；保留快源先返回、逐源增量展示的行为。
+    unawaited(Future.wait(workers).whenComplete(() => controller.close()));
 
     await for (final entry in controller.stream) {
       // 代次保护：迟到回调直接丢弃。

@@ -205,6 +205,7 @@ final stopwatch = Stopwatch()..start();
 // 原名→清洗名，搜到非空即停；日志只记变体序号与条数。
 var animes = <_AnimeRef>[];
 final variants = titleVariants(title);
+var matchedVariant = title;
 for (var i = 0; i < variants.length; i++) {
 animes = await _searchAnime(source, variants[i]);
 AppLogger.instance.info(
@@ -213,9 +214,12 @@ AppLogger.instance.info(
 screen: '播放',
 operation: 'danmu-search',
 );
-if (animes.isNotEmpty) break;
+if (animes.isNotEmpty) {
+matchedVariant = variants[i];
+break;
 }
-final anime = _pickAnime(animes, variants.last);
+}
+final anime = _pickAnime(animes, matchedVariant);
 if (anime == null) {
 throw const DanmuException('未匹配到该片');
 }
@@ -468,11 +472,12 @@ text: text,
 
 // ---- 匹配挑选 ----
 
-/// 选番：标题规范化后完全相等优先，其次互相包含，最后
-/// 取第一个（服务器已按关键词相关性排序）。空列表 null。
+/// 选番：标题规范化后完全相等优先，其次互相包含。
+/// 不再无条件取首条，避免搜索结果排序变化时把弹幕挂到同名/近名影片。
 _AnimeRef? _pickAnime(List<_AnimeRef> animes, String title) {
 if (animes.isEmpty) return null;
 final wanted = _normalizeTitle(title);
+if (wanted.isEmpty) return null;
 for (final anime in animes) {
 if (_normalizeTitle(anime.title) == wanted) return anime;
 }
@@ -483,13 +488,12 @@ if (candidate.isNotEmpty &&
 return anime;
 }
 }
-return animes.first;
+return null;
 }
 
-/// 选集：集号字段相等 → 集标题里解析出的集号相等 →
-/// 列表下标 episode-1（集列表通常按集序）→ 只有一集时
-/// 用那一集（电影）。都不行返回 null（诚实未匹配，
-/// 不拿错集弹幕糊弄）。
+/// 选集：优先使用接口集号，其次解析集标题；
+/// 只有一集时允许作为电影/单集内容兜底。多集列表不按数组下标猜集，
+/// 避免特别篇、缺集或接口排序变化导致弹幕错位。
 _EpisodeRef? _pickEpisode(List<_EpisodeRef> episodes, int episode) {
 if (episodes.isEmpty) return null;
 for (final ep in episodes) {
@@ -497,9 +501,6 @@ if (ep.number == episode) return ep;
 }
 for (final ep in episodes) {
 if (parseEpisodeNumber(ep.title) == episode) return ep;
-}
-if (episode >= 1 && episode <= episodes.length) {
-return episodes[episode - 1];
 }
 if (episodes.length == 1) return episodes.first;
 return null;
