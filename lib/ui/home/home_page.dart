@@ -76,7 +76,7 @@ import 'source_switch_sheet.dart';
 /// R133：大海报预告片（RexClone 设计搬入）——TMDB 模式当前
 /// 轮播页停留约 1.5 秒后静音预告淡入覆盖海报，右下角小胶囊
 /// 点按开/关声音；其他首页布局不动，豆瓣模式只显示海报。
-const String kDiagVersion = 'v64-R146';
+const String kDiagVersion = 'v64-R147';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -475,25 +475,34 @@ class _HomePageState extends State<HomePage> {
                         // 与下方每周趋势衔接突兀），标题区
                         // 仍够暗保白字，尾端与 pageBg 齐平
                         // 无硬边。浅色同理拉长过渡段。
-                        stops: context.isDark
-                            ? const [0.0, 0.2, 0.45, 0.7, 0.88, 1.0]
-                            : const [0.0, 0.2, 0.45, 0.68, 0.84, 0.94, 1.0],
+                        // R147：尾段拉长多段缓过渡。旧版浅色
+                        // 最后 7% 从深黑跳 pageBg 白，形成生硬
+                        // 白带；现压暗峰值后逐段混向 pageBg，
+                        // 深色同理逐段混向黑，无白边黑边。
+                        stops: const [
+                          0.0, 0.2, 0.42, 0.62, 0.76, 0.86, 0.93, 1.0
+                        ],
                         colors: context.isDark
                             ? const [
                                 Color(0x4D000000),
                                 Colors.transparent,
                                 Colors.transparent,
-                                Color(0x59000000),
+                                Color(0x40000000),
+                                Color(0x80000000),
                                 Color(0xB3000000),
+                                Color(0xE6000000),
                                 Colors.black,
                               ]
                             : [
                                 const Color(0x2E000000),
                                 Colors.transparent,
                                 Colors.transparent,
-                                const Color(0x4D000000),
-                                const Color(0x8C000000),
-                                const Color(0x66000000),
+                                const Color(0x33000000),
+                                const Color(0x59000000),
+                                Color.lerp(context.pageBg,
+                                    Colors.black, 0.45)!,
+                                Color.lerp(context.pageBg,
+                                    Colors.black, 0.18)!,
                                 context.pageBg,
                               ],
                       ),

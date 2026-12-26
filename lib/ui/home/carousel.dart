@@ -450,19 +450,24 @@ class _HeroCarouselState extends State<HeroCarousel> {
                 // 多段缓加深，与 home_page 叠加层一起
                 // 把海报底部慢慢融进页面，不再硬切到
                 // 每周趋势；深色尾端仍纯黑齐平 pageBg。
-                stops: context.isDark
-                    ? const [0.4, 0.75, 1.0]
-                    : const [0.4, 0.8, 0.93, 1.0],
+                // R147：与 home_page 同口径长渐隐，尾段
+                // 逐段混向 pageBg，不再深黑跳白成白带。
+                stops: const [0.38, 0.62, 0.78, 0.88, 0.95, 1.0],
                 colors: context.isDark
                     ? const [
                         Colors.transparent,
-                        Color(0x66000000),
+                        Color(0x40000000),
+                        Color(0x80000000),
+                        Color(0xB3000000),
+                        Color(0xE6000000),
                         Colors.black,
                       ]
                     : [
                         Colors.transparent,
+                        const Color(0x26000000),
                         const Color(0x40000000),
-                        const Color(0x59000000),
+                        Color.lerp(context.pageBg, Colors.black, 0.38)!,
+                        Color.lerp(context.pageBg, Colors.black, 0.14)!,
                         context.pageBg,
                       ],
               ),

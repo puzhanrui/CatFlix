@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/logging/app_logger.dart';
 import '../../data/subscription_manager.dart';
@@ -15,7 +17,9 @@ import 'music_library_store.dart';
 /// 音乐区播放不断，锁屏/迷你条上下首回调回到本队列。
 /// 取链/降档/连续失败停的口径与 R135 一致。
 class LxPlaybackController extends ChangeNotifier {
-  LxPlaybackController._();
+  LxPlaybackController._() {
+    unawaited(_loadLoopMode());
+  }
 
   static final LxPlaybackController instance = LxPlaybackController._();
 
@@ -29,15 +33,43 @@ class LxPlaybackController extends ChangeNotifier {
   bool _resolving = false;
   int _consecutiveFailures = 0;
 
-  /// R143：循环模式（播放页「循环」钮，dong 选 A 黑胶页）：
-  /// 0 顺序播放（播完队列停）/ 1 列表循环 / 2 单曲循环。
+  /// R147：播放模式照参考图三态切换（dong 定案）：
+  /// 0 列表循环（双箭头）/ 1 单曲循环（方框带1）/
+  /// 2 随机播放（交叉箭头）。持久化保留。
   int _loopMode = 0;
   int get loopMode => _loopMode;
   String get loopLabel =>
-      const <String>['顺序', '循环', '单曲'][_loopMode];
+      const <String>['列表循环', '单曲循环', '随机播放'][_loopMode];
+
+  Future<void> _loadLoopMode() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getInt('music.loopMode.v2');
+      if (saved != null && saved >= 0 && saved <= 2) {
+        _loopMode = saved;
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
   void cycleLoopMode() {
     _loopMode = (_loopMode + 1) % 3;
     notifyListeners();
+    unawaited(() async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setInt('music.loopMode.v2', _loopMode);
+      } catch (_) {}
+    }());
+  }
+
+  int _randomIndex() {
+    if (_queue.length <= 1) return _currentIndex;
+    var next = _currentIndex;
+    while (next == _currentIndex) {
+      next = math.Random().nextInt(_queue.length);
+    }
+    return next;
   }
 
   /// 界面提示回调（toast）：页面在场时注册，控制器不持
@@ -323,22 +355,26 @@ class LxPlaybackController extends ChangeNotifier {
   }
 
   Future<void> playNext({bool fromEnded = false}) async {
-    // R143：单曲循环只管自然播完；手动点下一首照常切。
-    if (fromEnded && _loopMode == 2 && _currentIndex >= 0) {
+    // R147：单曲只管自然播完，手动下一首照常切；
+    // 随机手动/自动都抽不重复当前曲；列表循环到尾回首。
+    if (fromEnded && _loopMode == 1 && _currentIndex >= 0) {
       await _playAt(_currentIndex, auto: true);
       return;
     }
-    if (_currentIndex + 1 < _queue.length) {
+    if (_queue.isEmpty) return;
+    if (_loopMode == 2) {
+      await _playAt(_randomIndex(), auto: true);
+    } else if (_currentIndex + 1 < _queue.length) {
       await _playAt(_currentIndex + 1, auto: true);
-    } else if (_loopMode == 1 && _queue.isNotEmpty) {
+    } else {
       await _playAt(0, auto: true);
-    } else if (fromEnded) {
-      onToast?.call('队列已播完', false);
     }
   }
 
   Future<void> playPrev() async {
-    if (_currentIndex > 0) {
+    if (_loopMode == 2 && _queue.length > 1) {
+      await _playAt(_randomIndex(), auto: true);
+    } else if (_currentIndex > 0) {
       await _playAt(_currentIndex - 1, auto: true);
     } else if (_currentIndex == 0) {
       await _playAt(0, auto: true);

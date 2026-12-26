@@ -685,10 +685,10 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                   if (v != null) _keepAlive.seekTo(v);
                 },
                 child: SizedBox(
-                  height: 34,
+                  height: 28,
                   width: double.infinity,
                   child: CustomPaint(
-                    painter: _WaveformPainter(fraction: fraction),
+                    painter: _LineProgressPainter(fraction: fraction),
                   ),
                 ),
               );
@@ -724,38 +724,19 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
           IconButton(
-            icon: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  loop == 2 ? Icons.repeat_one : Icons.repeat,
-                  size: 27,
-                  color: Colors.white,
-                ),
-                const SizedBox(height: 2),
-                Container(
-                  width: 5,
-                  height: 5,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: loop == 0
-                        ? Colors.white54
-                        : const Color(0xFFFF6B9D),
-                  ),
-                ),
-              ],
+            icon: Icon(
+              loop == 1
+                  ? Icons.repeat_one
+                  : loop == 2
+                      ? Icons.shuffle
+                      : Icons.repeat,
+              size: 28,
+              color: Colors.white,
             ),
-            tooltip: '播放顺序',
+            tooltip: '播放模式',
             onPressed: () {
               _controller.cycleLoopMode();
-              showAppToast(
-                context,
-                _controller.loopMode == 0
-                    ? '顺序播放'
-                    : _controller.loopMode == 1
-                        ? '列表循环'
-                        : '单曲循环',
-              );
+              showAppToast(context, _controller.loopLabel);
             },
           ),
           IconButton(
@@ -1262,51 +1243,36 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
   }
 }
 
-/// 波形进度条（图一底部样式）：确定性条高，
-/// 已播白色、未播半透明，进度点白圆。
-class _WaveformPainter extends CustomPainter {
-  const _WaveformPainter({required this.fraction});
+/// R147：细线进度条（dong 定案删波形）：
+/// 已播白色、未播半透明，圆拖点。
+class _LineProgressPainter extends CustomPainter {
+  const _LineProgressPainter({required this.fraction});
 
   final double fraction;
 
   @override
   void paint(Canvas canvas, Size size) {
-    const gap = 3.0;
-    const barWidth = 2.4;
-    final count = (size.width / (barWidth + gap)).floor();
-    if (count <= 0) return;
-    final playedX = size.width * fraction;
-    for (var i = 0; i < count; i++) {
-      final x = i * (barWidth + gap);
-      final h = 6 +
-          22 *
-              (0.35 +
-                  0.65 *
-                      (0.5 +
-                          0.5 *
-                              math.sin(i * 1.7) *
-                              math.cos(i * 0.43)));
-      final paint = Paint()
-        ..color = x <= playedX
-            ? Colors.white
-            : Colors.white.withValues(alpha: 0.35)
-        ..strokeWidth = barWidth
-        ..strokeCap = StrokeCap.round;
-      canvas.drawLine(
-        Offset(x, (size.height - h) / 2),
-        Offset(x, (size.height + h) / 2),
-        paint,
-      );
-    }
+    final y = size.height / 2;
+    final playedX = (size.width * fraction).clamp(0.0, size.width);
+    final track = Paint()
+      ..color = Colors.white.withValues(alpha: 0.35)
+      ..strokeWidth = 2
+      ..strokeCap = StrokeCap.round;
+    canvas.drawLine(Offset(0, y), Offset(size.width, y), track);
+    final played = Paint()
+      ..color = Colors.white
+      ..strokeWidth = 2.5
+      ..strokeCap = StrokeCap.round;
+    canvas.drawLine(Offset(0, y), Offset(playedX, y), played);
     canvas.drawCircle(
-      Offset(playedX.clamp(6.0, size.width - 6), size.height / 2),
+      Offset(playedX.clamp(6.0, size.width - 6), y),
       6,
       Paint()..color = Colors.white,
     );
   }
 
   @override
-  bool shouldRepaint(covariant _WaveformPainter oldDelegate) =>
+  bool shouldRepaint(covariant _LineProgressPainter oldDelegate) =>
       oldDelegate.fraction != fraction;
 }
 
