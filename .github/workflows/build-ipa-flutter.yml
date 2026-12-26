@@ -12,7 +12,6 @@ on:
       asset_name:
         description: 'IPA asset filename in the release'
         required: false
-        default: 'CatFlix-v64.ipa'
         type: string
 
 permissions:
@@ -173,7 +172,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.release_tag || vars.CATFLIX_RELEASE_TAG || 'v64' }}
-          IPA_NAME: ${{ inputs.asset_name || 'CatFlix-v64.ipa' }}
+          IPA_NAME: ${{ inputs.asset_name || format('CatFlix-v64-{0}.ipa', github.run_number) }}
         run: |
           set -e
           if [ -z "$RELEASE_TAG" ]; then echo "No release tag, skip."; exit 0; fi
