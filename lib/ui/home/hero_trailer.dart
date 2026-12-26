@@ -444,14 +444,22 @@ class _HeroTrailerOverlayState extends State<HeroTrailerOverlay>
                 gradient: LinearGradient(
                   begin: Alignment.topCenter,
                   end: Alignment.bottomCenter,
+                  // R154 全屏海报：预告渐暗与 home_page 叠加层
+                  // 同口径，只压暗下半部衬标题/每周趋势白字，
+                  // 不再整段沉到纯黑/页面底色洗掉海报。
                   stops: context.isDark
-                      ? const [0.45, 1.0]
-                      : const [0.45, 0.85, 1.0],
+                      ? const [0.45, 0.75, 1.0]
+                      : const [0.45, 0.8, 0.96, 1.0],
                   colors: context.isDark
-                      ? const [Colors.transparent, Colors.black]
+                      ? const [
+                          Colors.transparent,
+                          Color(0x66000000),
+                          Color(0xCC000000),
+                        ]
                       : [
                           Colors.transparent,
-                          const Color(0x8C000000),
+                          const Color(0x66000000),
+                          Color.lerp(context.pageBg, Colors.black, 0.65)!,
                           context.pageBg,
                         ],
                 ),
@@ -461,7 +469,7 @@ class _HeroTrailerOverlayState extends State<HeroTrailerOverlay>
         if (_visible)
           Positioned(
             right: 16,
-            bottom: 60, // R152 与评分行齐平
+            bottom: 322, // R154 全屏海报：与左下标题组齐平，避开每周趋势叠加区
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: _toggleMute,

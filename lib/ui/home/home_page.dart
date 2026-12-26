@@ -76,7 +76,10 @@ import 'source_switch_sheet.dart';
 /// R133：大海报预告片（RexClone 设计搬入）——TMDB 模式当前
 /// 轮播页停留约 1.5 秒后静音预告淡入覆盖海报，右下角小胶囊
 /// 点按开/关声音；其他首页布局不动，豆瓣模式只显示海报。
-const String kDiagVersion = 'v64-R153';
+/// R154：主页全屏海报（dong 选设计图 A、不要白色播放按钮）——
+/// 海报铺满整个屏幕，片名/年份/评分左下，TMDB 每周趋势
+/// 横版卡叠在海报下半部（渐暗衬字），上滑露出今日趋势等栏目。
+const String kDiagVersion = 'v64-R154';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -391,9 +394,12 @@ class _HomePageState extends State<HomePage> {
     // 中间不留空白。趋势区约 292pt + 悬浮底栏约 90pt，
     // 海报高 = 屏高 - 382（896pt 屏约 514pt），卡片底
     // 刚好在底栏上方不被压。
-    final heroHeight = (MediaQuery.of(context).size.height - 382)
-        .clamp(420.0, 540.0)
-        .toDouble();
+    // R154 A 全屏沉浸：海报铺满整个屏幕（顶到底），每周趋势
+    // 叠在下半部、悬浮底栏上方；上滑才露出今日趋势等栏目。
+    // 可见区底边距屏底 8（main_shell Positioned.fill bottom:8），
+    // 海报高扣掉这 8 正好顶到底，不把每周趋势顶进底栏。
+    final heroHeight = MediaQuery.of(context).size.height - 8;
+    final heroShown = appSettings.homeCarousel && heroItems.isNotEmpty;
     return NotificationListener<ScrollNotification>(
       // R133：hero 滚出大半屏后停播预告；只认本 ListView 的
       // 纵向滚动（depth 0），轮播横向 PageView 通知不算。
@@ -423,7 +429,7 @@ class _HomePageState extends State<HomePage> {
         // R55：轮播开但 hero 数据为空时同样保底渲染 pill 行——
         // 旧版整行消失，源胶囊/直播胶囊无从点按（冷启动恢复
         // 失败时连重试入口都没有）。
-        if (!appSettings.homeCarousel || heroItems.isEmpty)
+        if (!heroShown)
           Padding(
             padding: EdgeInsets.fromLTRB(16, statusBarHeight + 12, 16, 0),
             child: _pillRow(isTmdb),
@@ -488,27 +494,35 @@ class _HomePageState extends State<HomePage> {
                         // 海报深色画面上，压暗只在下部，
                         // 渐隐到 pageBg 只占最底部一小段，
                         // 不再长距离洗白一大块（dong 画圈区）。
+                        // R154：全屏海报渐暗——标题组约在屏高
+                        // 55% 处、每周趋势叠下半部，压暗从
+                        // 0.42 起逐段加深衬白字与卡片标题，
+                        // 最底部才融进 pageBg 接下方栏目；
+                        // 浅色同样先压暗、尾段才淡出，不洗白
+                        // 每周趋势区。
                         stops: const [
-                          0.0, 0.18, 0.55, 0.72, 0.86, 0.94, 1.0
+                          0.0, 0.18, 0.42, 0.58, 0.72, 0.88, 0.96, 1.0
                         ],
                         colors: context.isDark
                             ? const [
                                 Color(0x4D000000),
                                 Colors.transparent,
                                 Colors.transparent,
-                                Color(0x66000000),
-                                Color(0xB3000000),
+                                Color(0x59000000),
+                                Color(0xA6000000),
                                 Color(0xE6000000),
+                                Color(0xF2000000),
                                 Colors.black,
                               ]
                             : [
                                 const Color(0x2E000000),
                                 Colors.transparent,
                                 Colors.transparent,
-                                const Color(0x66000000),
-                                const Color(0x99000000),
+                                const Color(0x59000000),
+                                const Color(0xA6000000),
+                                const Color(0xD9000000),
                                 Color.lerp(context.pageBg,
-                                    Colors.black, 0.55)!,
+                                    Colors.black, 0.65)!,
                                 context.pageBg,
                               ],
                       ),
@@ -528,18 +542,40 @@ class _HomePageState extends State<HomePage> {
               if (current != null)
                 Positioned(
                   left: 16,
-                  right: 16,
-                  bottom: 30, // R153：标题组上移进海报深色画面区
+                  // R154：右侧留给预告声音小胶囊，标题不压它；
+                  // 设计图 A 的白色播放按钮 dong 明确不要，不画。
+                  right: 76,
+                  // 每周趋势叠加区高约 182 + 底栏避让 100，
+                  // 标题组在其上方、dots 在两者之间居中。
+                  bottom: 314,
                   // R53：底部标题/评分/dots 纯展示、无交互，包
                   // IgnorePointer 让点按穿透到 hero 封面（否则标题
                   // 文字与 chips/dots 的色块会吞掉底部中央的点击）。
                   // 左上 pill 行有真按钮，不包，照常可点；pill 之间
                   // 的空白不命中 Row 子项，同样穿透到封面。
                   child: IgnorePointer(
-                    child: _heroBottomOverlay(
-                        current, heroItems.length, heroIndex),
+                    child: _heroBottomOverlay(current),
                   ),
                 ),
+              // R154：轮播 dots 居中，落在评分行与每周趋势标题之间。
+              if (current != null && heroItems.length > 1)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 294,
+                  child: IgnorePointer(
+                    child: _dots(heroItems.length, heroIndex),
+                  ),
+                ),
+              // R154：TMDB 每周趋势直接叠在全屏海报下半部
+              // （横版卡，见 _section overlay），底栏悬浮其下；
+              // 下方栏目从今日趋势起，不再重复每周趋势。
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 100,
+                child: _section(_sections[0], overlay: true),
+              ),
             ],
           ),
         // R57：诚实空态——已加载完但所有栏目皆空（无 TMDB Key、
@@ -592,7 +628,8 @@ class _HomePageState extends State<HomePage> {
               ],
             ),
           ),
-          for (final section in _sections) _section(section),
+          for (final section in _sections.skip(heroShown ? 1 : 0))
+            _section(section),
         ],
       ),
     );
@@ -1237,21 +1274,25 @@ class _HomePageState extends State<HomePage> {
   /// feed 给出（remarks 为数字）时才画——TMDB 态 remarks 为
   /// 'movie'/'tv'（非数字），第二分恒不画，不编造、不画占位；
   /// 两分俱无时评分行整行不渲染、不留间距。
-  Widget _heroBottomOverlay(VideoItem item, int dotCount, int dotIndex) {
+  Widget _heroBottomOverlay(VideoItem item) {
     final doubanRate = double.tryParse(item.remarks.trim());
     final tmdbScore = item.tmdbScore;
     const textShadow = <Shadow>[
       Shadow(color: Color(0x99000000), blurRadius: 10, offset: Offset(0, 1)),
     ];
     final hasScores = tmdbScore != null || doubanRate != null;
+    // R154 A 版：标题组左对齐（片名大字 / 年份 / 评分），
+    // dots 单独居中画在每周趋势上方，不再随标题组。
     return Column(
       mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         AnimatedSwitcher(
           duration: const Duration(milliseconds: 250),
           child: Column(
             key: ValueKey<String>('hero-${item.id}-${item.title}'),
             mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               // R138：dong 问轮播海报没显示电影名字——叠加层
               // 此前只画年份/评分/圆点、从未渲染片名（R133 前
@@ -1262,10 +1303,10 @@ class _HomePageState extends State<HomePage> {
                 Text(item.title.trim(),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.center,
+                    textAlign: TextAlign.left,
                     style: const TextStyle(
                         color: Colors.white,
-                        fontSize: 26,
+                        fontSize: 32,
                         fontWeight: FontWeight.bold,
                         height: 1.15,
                         shadows: textShadow)),
@@ -1275,10 +1316,10 @@ class _HomePageState extends State<HomePage> {
                 Text(item.year,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.center,
+                    textAlign: TextAlign.left,
                     style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 17,
+                        color: Color(0xD9FFFFFF),
+                        fontSize: 15,
                         fontWeight: FontWeight.w600,
                         letterSpacing: 0.5,
                         shadows: textShadow)),
@@ -1289,10 +1330,6 @@ class _HomePageState extends State<HomePage> {
             ],
           ),
         ),
-        if (dotCount > 1) ...[
-          const SizedBox(height: 12),
-          _dots(dotCount, dotIndex),
-        ],
       ],
     );
   }
@@ -1310,7 +1347,8 @@ class _HomePageState extends State<HomePage> {
       Shadow(color: Color(0x99000000), blurRadius: 10, offset: Offset(0, 1)),
     ];
     return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
+      // R154：评分行随标题组左对齐。
+      mainAxisAlignment: MainAxisAlignment.start,
       children: [
         if (tmdbScore != null) ...[
           // R57：对标 biecuile 参考图——TMDB 芯片为青绿渐变
@@ -1388,7 +1426,10 @@ class _HomePageState extends State<HomePage> {
       );
   }
 
-  Widget _section(String name) {
+  /// [overlay] 为 R154 全屏海报上的每周趋势：白字标题 +
+  /// 横版卡（backdrop 图），叠在渐暗区；普通栏目仍竖版海报卡。
+  /// 「查看全部」无目标页，不渲染死按钮（与既有口径一致）。
+  Widget _section(String name, {bool overlay = false}) {
     final items = _model.section(name);
     if (items.isEmpty) return const SizedBox();
     return Column(
@@ -1397,28 +1438,107 @@ class _HomePageState extends State<HomePage> {
         Padding(
           // R57：对标 biecuile 参考图栏目标题（约 24-28pt 粗体，
           // 旧版 20pt 偏小）；「查看更多」无目标页仍不渲染。
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 10), // R151 趋势区收紧，首屏完整露出
+          padding: overlay
+              ? const EdgeInsets.fromLTRB(16, 0, 16, 10)
+              : const EdgeInsets.fromLTRB(16, 12, 16, 10),
           child: Text(
             _sectionTitle(name),
             style: TextStyle(
-                color: context.text1,
-                fontSize: 25,
-                fontWeight: FontWeight.bold),
+                color: overlay ? Colors.white : context.text1,
+                fontSize: overlay ? 22 : 25,
+                fontWeight: FontWeight.bold,
+                shadows: overlay
+                    ? const [
+                        Shadow(
+                            color: Color(0x99000000),
+                            blurRadius: 10,
+                            offset: Offset(0, 1)),
+                      ]
+                    : null),
           ),
         ),
         SizedBox(
           // R57：旧高 212 装不下海报 186+间距 6+标题+年份行
           // （约 225），年份行被裁掉（R54 截图卡片下无年份）；
-          // 给足 232，年份真实显示。
-          height: 240,
+          // 给足 232，年份真实显示。overlay 横版卡 112+标题约 142。
+          height: overlay ? 142 : 240,
           child: ListView.builder(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 16),
             itemCount: items.length > 12 ? 12 : items.length,
-            itemBuilder: (context, i) => _poster(items[i]),
+            itemBuilder: (context, i) =>
+                overlay ? _landscapePoster(items[i]) : _poster(items[i]),
           ),
         ),
       ],
+    );
+  }
+
+  /// R154：全屏海报上每周趋势的横版卡（设计图 A）——
+  /// 用 backdrop 横幅图（heroPic，卡片尺寸降到 w780），
+  /// 无 backdrop 回落竖版海报裁切；白字片名在卡下，
+  /// 点按与栏目卡一致带片名进搜索。
+  Widget _landscapePoster(VideoItem item) {
+    var pic = item.heroPic.isNotEmpty ? item.heroPic : item.pic;
+    pic = pic.replaceFirst('/w1280/', '/w780/');
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => _onCoverTap(item),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: SizedBox(
+          width: 200,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: 200,
+                height: 112,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: Container(
+                    color: const Color(0xFF2A2A33),
+                    child: pic.isNotEmpty
+                        ? CachedCoverImage(
+                            url: pic,
+                            fit: BoxFit.cover,
+                            headers: picHeadersFor(pic),
+                            placeholder: const Center(
+                                child: Icon(Icons.movie_rounded,
+                                    color: Colors.white54, size: 28)),
+                            errorBuilder: (_, Object e) {
+                              AppLogger.instance.error(
+                                '[douban-poster] 每周趋势横版卡加载失败 host=${Uri.tryParse(pic)?.host ?? '?'} error=$e',
+                                screen: '首页',
+                                operation: 'poster',
+                              );
+                              return const Center(
+                                  child: Icon(Icons.movie_rounded,
+                                      color: Colors.white54, size: 28));
+                            })
+                        : const Center(
+                            child: Icon(Icons.movie_rounded,
+                                color: Colors.white54, size: 28)),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(item.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 14,
+                      shadows: [
+                        Shadow(
+                            color: Color(0x99000000),
+                            blurRadius: 8,
+                            offset: Offset(0, 1)),
+                      ])),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
