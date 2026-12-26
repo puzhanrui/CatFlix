@@ -127,6 +127,7 @@ class LxPlaybackController extends ChangeNotifier {
     int index, {
     String? quality,
     bool auto = false,
+    double resumeSeconds = 0,
   }) async {
     final entry = _entry;
     if (entry == null) {
@@ -194,6 +195,13 @@ class LxPlaybackController extends ChangeNotifier {
       notifyListeners();
       if (started && !failedBeforeAccept) {
         _consecutiveFailures = 0;
+        if (resumeSeconds > 3) {
+          // R144 换源续播：新地址起播后跳回原进度。
+          unawaited(Future<void>.delayed(
+            const Duration(milliseconds: 700),
+            () => MusicKeepAlive.instance.seekTo(resumeSeconds),
+          ));
+        }
         unawaited(MusicLibraryStore.instance.recordRecent(song));
         AppLogger.instance.info(
           '[stage=music-play] ok source=${song.source} quality=$q',
@@ -226,6 +234,19 @@ class LxPlaybackController extends ChangeNotifier {
         index + 1 < _queue.length) {
       await _playAt(index + 1, auto: true);
     }
+  }
+
+  /// R144：换洛雪音源并用新源重解析当前曲续播。
+  /// 返回错误文案，null = 已发起重播。
+  Future<String?> switchEntryAndReplay(
+    SubscriptionEntry entry, {
+    double resumeSeconds = 0,
+  }) async {
+    final error = await setEntry(entry);
+    if (error != null) return error;
+    if (_currentIndex < 0) return '当前没有正在播放的歌曲';
+    await _playAt(_currentIndex, resumeSeconds: resumeSeconds);
+    return null;
   }
 
   /// 当前曲换音质重播（播放页音质胶囊）。

@@ -4,8 +4,10 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/app_toast.dart';
+import '../../data/subscription_manager.dart';
 import '../../widgets/glass_surface.dart';
 import '../../widgets/theme.dart';
 import 'lx_playback_controller.dart';
@@ -237,7 +239,8 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                       ),
                       _buildProgress(),
                       _buildControls(song),
-                      const SizedBox(height: 14),
+                      _buildBottomBar(song),
+                      const SizedBox(height: 12),
                     ],
                   ),
           ),
@@ -416,7 +419,14 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
             ],
           ),
           const SizedBox(height: 20),
-          SizedBox(
+          GestureDetector(
+            onTap: () => unawaited(_pageController.animateToPage(
+              1,
+              duration: const Duration(milliseconds: 300),
+              curve: Curves.easeOut,
+            )),
+            behavior: HitTestBehavior.opaque,
+            child: SizedBox(
             height: 24,
             child: Text(
               _controller.resolving
@@ -428,6 +438,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(
                   fontSize: 15.5, color: Colors.white),
+            ),
             ),
           ),
         ],
@@ -573,11 +584,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
           ),
           const SizedBox(height: 5),
           Text(
-            [
-              if (_singer(song).isNotEmpty) _singer(song),
-              _qualityLabel(song),
-              _sourceLabel(song),
-            ].join(' · '),
+            _singer(song).isEmpty ? '未知歌手' : _singer(song),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(
@@ -692,53 +699,56 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
   Widget _buildProgress() {
     final dur = _keepAlive.durationSeconds;
     final pos = _keepAlive.positionSeconds;
+    final shown = (_seekDragValue ?? pos).clamp(0.0, dur > 0 ? dur : 0.0);
+    final fraction = dur > 0 ? (shown / dur).clamp(0.0, 1.0) : 0.0;
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
       child: Column(
         children: [
-          SliderTheme(
-            data: SliderTheme.of(context).copyWith(
-              trackHeight: 3,
-              activeTrackColor: _page == 1
-                  ? const Color(0xFFFF6B9D)
-                  : Colors.white,
-              inactiveTrackColor:
-                  Colors.white.withValues(alpha: 0.28),
-              thumbColor: Colors.white,
-              overlayColor:
-                  Colors.white.withValues(alpha: 0.14),
-              thumbShape: const RoundSliderThumbShape(
-                  enabledThumbRadius: 7),
-              overlayShape: const RoundSliderOverlayShape(
-                  overlayRadius: 15),
-            ),
-            child: Slider(
-              value: dur > 0
-                  ? (_seekDragValue ?? pos).clamp(0.0, dur)
-                  : 0,
-              min: 0,
-              max: dur > 0 ? dur : 1,
-              onChanged: dur > 0
-                  ? (v) => setState(() => _seekDragValue = v)
-                  : null,
-              onChangeEnd: dur > 0
-                  ? (v) {
-                      setState(() => _seekDragValue = null);
-                      _keepAlive.seekTo(v);
-                    }
-                  : null,
-            ),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              void seekAt(double dx) {
+                if (dur <= 0) return;
+                final f = (dx / constraints.maxWidth).clamp(0.0, 1.0);
+                setState(() => _seekDragValue = f * dur);
+              }
+              return GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTapDown: (d) => seekAt(d.localPosition.dx),
+                onTapUp: (d) {
+                  seekAt(d.localPosition.dx);
+                  final v = _seekDragValue;
+                  setState(() => _seekDragValue = null);
+                  if (v != null) _keepAlive.seekTo(v);
+                },
+                onHorizontalDragUpdate: (d) => seekAt(d.localPosition.dx),
+                onHorizontalDragEnd: (_) {
+                  final v = _seekDragValue;
+                  setState(() => _seekDragValue = null);
+                  if (v != null) _keepAlive.seekTo(v);
+                },
+                child: SizedBox(
+                  height: 34,
+                  width: double.infinity,
+                  child: CustomPaint(
+                    painter: _WaveformPainter(fraction: fraction),
+                  ),
+                ),
+              );
+            },
           ),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(
-                _formatDuration((_seekDragValue ?? pos).round()),
+                _formatDuration(shown.round()),
                 style: const TextStyle(
                     fontSize: 12, color: Colors.white60),
               ),
               Text(
-                dur > 0 ? _formatDuration(dur.round()) : '--:--',
+                dur > 0
+                    ? '-${_formatDuration((dur - shown).round())}'
+                    : '--:--',
                 style: const TextStyle(
                     fontSize: 12, color: Colors.white60),
               ),
@@ -750,43 +760,32 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
   }
 
   Widget _buildControls(LxSong? song) {
-    final isFav =
-        song != null && MusicLibraryStore.instance.isFavorite(song);
+    final loop = _controller.loopMode;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(28, 10, 28, 0),
+      padding: const EdgeInsets.fromLTRB(28, 6, 28, 4),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          // A 页左下「循环」，C 页左下「收藏」（设计图）。
-          SizedBox(
-            width: 52,
-            child: GestureDetector(
-              onTap: _page == 0
-                  ? () {
-                      _controller.cycleLoopMode();
-                      showAppToast(
-                        context,
-                        _controller.loopMode == 0
-                            ? '顺序播放'
-                            : _controller.loopMode == 1
-                                ? '列表循环'
-                                : '单曲循环',
-                      );
-                    }
-                  : () => unawaited(_toggleFavorite(song)),
-              behavior: HitTestBehavior.opaque,
-              child: Text(
-                _page == 0 ? _controller.loopLabel : '收藏',
-                style: TextStyle(
-                  fontSize: 14,
-                  color: (_page == 0 &&
-                              _controller.loopMode != 0) ||
-                          (_page == 1 && isFav)
-                      ? const Color(0xFFFF6B9D)
-                      : Colors.white,
-                ),
-              ),
+          IconButton(
+            icon: Icon(
+              loop == 2 ? Icons.repeat_one : Icons.repeat,
+              size: 27,
+              color: loop == 0
+                  ? Colors.white
+                  : const Color(0xFFFF6B9D),
             ),
+            tooltip: '播放顺序',
+            onPressed: () {
+              _controller.cycleLoopMode();
+              showAppToast(
+                context,
+                _controller.loopMode == 0
+                    ? '顺序播放'
+                    : _controller.loopMode == 1
+                        ? '列表循环'
+                        : '单曲循环',
+              );
+            },
           ),
           IconButton(
             icon: const Icon(Icons.skip_previous,
@@ -801,21 +800,15 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
             child: Container(
               width: 68,
               height: 68,
-              decoration: _page == 0
-                  ? BoxDecoration(
-                      shape: BoxShape.circle,
-                      border:
-                          Border.all(color: Colors.white, width: 2),
-                    )
-                  : const BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: Colors.white,
-                    ),
+              decoration: const BoxDecoration(
+                shape: BoxShape.circle,
+                color: Colors.white,
+              ),
               child: Icon(
                 _keepAlive.isPlaying
                     ? Icons.pause
                     : Icons.play_arrow,
-                color: _page == 0 ? Colors.white : Colors.black,
+                color: Colors.black,
                 size: 34,
               ),
             ),
@@ -828,23 +821,216 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                 ? () => unawaited(_controller.playNext())
                 : _keepAlive.playNext,
           ),
-          SizedBox(
-            width: 52,
-            child: GestureDetector(
-              onTap: song != null
-                  ? () => unawaited(_showQueueSheet())
-                  : () => showAppToast(context, '暂无播放队列'),
-              behavior: HitTestBehavior.opaque,
-              child: const Text(
-                '队列',
-                textAlign: TextAlign.right,
-                style:
-                    TextStyle(fontSize: 14, color: Colors.white),
-              ),
-            ),
+          IconButton(
+            icon: const Icon(Icons.queue_music,
+                size: 28, color: Colors.white),
+            tooltip: '播放队列',
+            onPressed: song != null
+                ? () => unawaited(_showQueueSheet())
+                : () => showAppToast(context, '暂无播放队列'),
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildBottomBar(LxSong? song) {
+    final isFav =
+        song != null && MusicLibraryStore.instance.isFavorite(song);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(22),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+          child: Container(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            decoration: BoxDecoration(
+              color: Colors.white.withValues(alpha: 0.13),
+              borderRadius: BorderRadius.circular(22),
+              border: Border.all(
+                  color: Colors.white.withValues(alpha: 0.28)),
+            ),
+            child: Row(
+              children: [
+                _bottomItem(
+                  icon: Icon(
+                    isFav
+                        ? Icons.favorite
+                        : Icons.favorite_border,
+                    size: 24,
+                    color: isFav
+                        ? const Color(0xFFFF6B9D)
+                        : Colors.white,
+                  ),
+                  label: '喜欢',
+                  onTap: () => unawaited(_toggleFavorite(song)),
+                ),
+                _bottomItem(
+                  icon: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 5, vertical: 2),
+                    decoration: BoxDecoration(
+                      border: Border.all(color: Colors.white, width: 1.6),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: const Text(
+                      'HQ',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.white,
+                        height: 1.1,
+                      ),
+                    ),
+                  ),
+                  label: '音质',
+                  onTap: () {
+                    if (song == null) {
+                      showAppToast(context, '该来源暂不支持切换音质');
+                    } else if (_controller
+                        .availableQualities(song)
+                        .isEmpty) {
+                      showAppToast(context, '当前音源未声明可用音质');
+                    } else {
+                      unawaited(_showQualitySheet(song));
+                    }
+                  },
+                ),
+                _bottomItem(
+                  icon: Icon(
+                    Icons.schedule,
+                    size: 24,
+                    color: _controller.sleepMinutes > 0
+                        ? const Color(0xFFFF6B9D)
+                        : Colors.white,
+                  ),
+                  label: _controller.sleepMinutes > 0
+                      ? '定时 ${_controller.sleepMinutes}分'
+                      : '定时',
+                  onTap: () => unawaited(_showSleepSheet()),
+                ),
+                _bottomItem(
+                  icon: const Icon(Icons.swap_horiz,
+                      size: 26, color: Colors.white),
+                  label: '换源',
+                  onTap: () => unawaited(_showSourceSheet(song)),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _bottomItem({
+    required Widget icon,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return Expanded(
+      child: GestureDetector(
+        onTap: onTap,
+        behavior: HitTestBehavior.opaque,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(height: 26, child: Center(child: icon)),
+            const SizedBox(height: 3),
+            Text(
+              label,
+              maxLines: 1,
+              style: const TextStyle(
+                  fontSize: 12, color: Colors.white70),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showSourceSheet(LxSong? song) async {
+    if (song == null) {
+      showAppToast(context, '外部音乐暂不支持换源');
+      return;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    final entries = SubscriptionManager(prefs)
+        .entries
+        .where((e) => e.isLx)
+        .toList();
+    if (!mounted) return;
+    if (entries.isEmpty) {
+      showAppToast(context, '还没有洛雪音源，先去资源页添加');
+      return;
+    }
+    final chosen = await showModalBottomSheet<SubscriptionEntry>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => GlassSurface(
+        borderRadius:
+            const BorderRadius.vertical(top: Radius.circular(20)),
+        tintOpacity: 0.42,
+        child: SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  '换源播放当前歌曲',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: ctx.text1,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                for (final entry in entries)
+                  ListTile(
+                    dense: true,
+                    leading: Icon(
+                      Icons.album,
+                      color: entry.id == _controller.entry?.id
+                          ? AppTheme.pink
+                          : ctx.text3,
+                    ),
+                    title: Text(
+                      entry.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: ctx.text1),
+                    ),
+                    trailing: entry.id == _controller.entry?.id
+                        ? const Icon(Icons.check,
+                            color: AppTheme.pink)
+                        : null,
+                    onTap: () => Navigator.pop(ctx, entry),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    if (chosen.id == _controller.entry?.id) {
+      showAppToast(context, '已是当前音源');
+      return;
+    }
+    showAppToast(context, '正在换源…');
+    final error = await _controller.switchEntryAndReplay(
+      chosen,
+      resumeSeconds: _keepAlive.positionSeconds,
+    );
+    if (!mounted) return;
+    showAppToast(
+      context,
+      error ?? '已换源继续播放',
+      isError: error != null,
     );
   }
 
@@ -1092,6 +1278,54 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     final sec = seconds % 60;
     return '$m:${sec.toString().padLeft(2, '0')}';
   }
+}
+
+/// 波形进度条（图一底部样式）：确定性条高，
+/// 已播白色、未播半透明，进度点白圆。
+class _WaveformPainter extends CustomPainter {
+  const _WaveformPainter({required this.fraction});
+
+  final double fraction;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const gap = 3.0;
+    const barWidth = 2.4;
+    final count = (size.width / (barWidth + gap)).floor();
+    if (count <= 0) return;
+    final playedX = size.width * fraction;
+    for (var i = 0; i < count; i++) {
+      final x = i * (barWidth + gap);
+      final h = 6 +
+          22 *
+              (0.35 +
+                  0.65 *
+                      (0.5 +
+                          0.5 *
+                              math.sin(i * 1.7) *
+                              math.cos(i * 0.43)));
+      final paint = Paint()
+        ..color = x <= playedX
+            ? Colors.white
+            : Colors.white.withValues(alpha: 0.35)
+        ..strokeWidth = barWidth
+        ..strokeCap = StrokeCap.round;
+      canvas.drawLine(
+        Offset(x, (size.height - h) / 2),
+        Offset(x, (size.height + h) / 2),
+        paint,
+      );
+    }
+    canvas.drawCircle(
+      Offset(playedX.clamp(6.0, size.width - 6), size.height / 2),
+      6,
+      Paint()..color = Colors.white,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _WaveformPainter oldDelegate) =>
+      oldDelegate.fraction != fraction;
 }
 
 /// 黑胶纹路：同心圆纹 + 左上灰色反光弧（设计图 A）。
