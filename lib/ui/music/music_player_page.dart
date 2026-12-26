@@ -1,9 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/app_toast.dart';
@@ -16,7 +14,8 @@ import 'music_catalog_service.dart';
 import 'music_keepalive.dart';
 import 'music_library_store.dart';
 
-/// R143：统一音乐播放页按 dong 定版 1A+C 重做——
+/// R145：播放页上半按图二（全屏封面+无卡片唱机+居中歌名歌手+歌词5行），
+/// 进度条以下保持 R144 定版。原 R143 1A+C——
 /// A 黑胶唱机页（方形唱机卡、封面在唱片中心、唱臂、
 /// 歌名大字+音质胶囊+当前歌词一行）与 C 粉色逐字
 /// 全屏歌词页左右滑切换，顶部圆点指示。深蓝沉浸底
@@ -165,52 +164,60 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
   String _singer(LxSong? song) =>
       song?.singer ?? _keepAlive.trackArtist;
 
-  String _qualityLabel(LxSong? song) => song == null
-      ? '音质未知'
-      : (_controller.currentQuality.isEmpty
-          ? LxSearchService.qualityLabel(_controller.qualityPref)
-          : LxSearchService.qualityLabel(
-              _controller.currentQuality));
-
-  String _sourceLabel(LxSong? song) => song == null
-      ? (_keepAlive.title.isEmpty ? '外部音乐' : _keepAlive.title)
-      : (_controller.entry?.name ?? '洛雪音源');
-
   @override
   Widget build(BuildContext context) {
     final song = _isLx ? _controller.currentSong : null;
     final imgUrl = song?.imgUrl ?? _keepAlive.artworkUrl;
     return Scaffold(
-      backgroundColor: const Color(0xFF07101E),
+      backgroundColor: const Color(0xFF0B0C0F),
       body: Stack(
         children: [
-          // 深蓝沉浸底：封面虚化 + 深蓝罩（设计图 A/C）。
+          // R145 图二：全屏封面铺满 + 轻微压暗（无封面深色渐变兜底）。
           Positioned.fill(
             child: imgUrl.isNotEmpty
                 ? Image.network(
                     imgUrl,
                     fit: BoxFit.cover,
                     errorBuilder: (_, __, ___) =>
-                        const ColoredBox(
-                            color: Color(0xFF0A1626)),
+                        const DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            Color(0xFF2A2D33),
+                            Color(0xFF0B0C0F),
+                          ],
+                        ),
+                      ),
+                    ),
                   )
-                : const ColoredBox(color: Color(0xFF0A1626)),
-          ),
-          Positioned.fill(
-            child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 48, sigmaY: 48),
-              child: const DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      Color(0xD90A1B30),
-                      Color(0xE607101E),
-                      Color(0xF2050B16),
-                    ],
-                    stops: [0.0, 0.55, 1.0],
+                : const DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          Color(0xFF2A2D33),
+                          Color(0xFF0B0C0F),
+                        ],
+                      ),
+                    ),
                   ),
+          ),
+          const Positioned.fill(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    Color(0x40000000),
+                    Color(0x26000000),
+                    Color(0xB3000000),
+                    Color(0xE6000000),
+                  ],
+                  stops: [0.0, 0.45, 0.78, 1.0],
                 ),
               ),
             ),
@@ -312,24 +319,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
               ],
             ),
           ),
-          GestureDetector(
-            onTap: () async {
-              final singer = _singer(song);
-              await Clipboard.setData(ClipboardData(
-                text: singer.isEmpty
-                    ? _songName(song)
-                    : '${_songName(song)} - $singer',
-              ));
-              if (!mounted) return;
-              showAppToast(context, '已复制歌名，可粘贴分享');
-            },
-            child: const Padding(
-              padding: EdgeInsets.symmetric(vertical: 10),
-              child: Text('分享',
-                  style: TextStyle(
-                      fontSize: 15, color: Colors.white)),
-            ),
-          ),
+          const SizedBox(width: 48),
         ],
       ),
     );
@@ -338,86 +328,38 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
   // ---------------- A 黑胶唱机页 ----------------
 
   Widget _buildVinylPage(LxSong? song, String imgUrl) {
-    final isFav =
-        song != null && MusicLibraryStore.instance.isFavorite(song);
-    final lyric = _currentLyricText;
     return SingleChildScrollView(
       physics: const NeverScrollableScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
+      padding: const EdgeInsets.fromLTRB(0, 4, 0, 0),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           _buildTurntable(imgUrl),
-          const SizedBox(height: 22),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: Text(
-                  _songName(song),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 27,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.white,
-                  ),
-                ),
+          const SizedBox(height: 18),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            child: Text(
+              _songName(song),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 26,
+                fontWeight: FontWeight.bold,
+                color: Colors.white,
               ),
-              GestureDetector(
-                onTap: () => unawaited(_toggleFavorite(song)),
-                child: Padding(
-                  padding: const EdgeInsets.only(left: 12, top: 2),
-                  child: Icon(
-                    isFav
-                        ? Icons.favorite
-                        : Icons.favorite_border,
-                    size: 27,
-                    color: isFav
-                        ? const Color(0xFFFF6B9D)
-                        : Colors.white,
-                  ),
-                ),
-              ),
-            ],
+            ),
           ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 110),
-                child: Text(
-                  _singer(song).isEmpty
-                      ? '未知歌手'
-                      : _singer(song),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                      fontSize: 15, color: Colors.white70),
-                ),
-              ),
-              const SizedBox(width: 10),
-              _darkChip(
-                _qualityLabel(song),
-                onTap: (song == null ||
-                        _controller
-                            .availableQualities(song)
-                            .isEmpty)
-                    ? null
-                    : () => unawaited(_showQualitySheet(song)),
-              ),
-              const SizedBox(width: 8),
-              Flexible(child: _darkChip(_sourceLabel(song))),
-              const SizedBox(width: 8),
-              _darkChip(
-                _controller.sleepMinutes > 0
-                    ? '定时 ${_controller.sleepMinutes}分'
-                    : '定时',
-                onTap: () => unawaited(_showSleepSheet()),
-              ),
-            ],
+          const SizedBox(height: 6),
+          Text(
+            _singer(song).isEmpty ? '未知歌手' : _singer(song),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style:
+                const TextStyle(fontSize: 15, color: Colors.white70),
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 16),
           GestureDetector(
             onTap: () => unawaited(_pageController.animateToPage(
               1,
@@ -426,18 +368,9 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
             )),
             behavior: HitTestBehavior.opaque,
             child: SizedBox(
-            height: 24,
-            child: Text(
-              _controller.resolving
-                  ? '取流中…'
-                  : (lyric.isEmpty
-                      ? (song == null ? '外部音乐，暂无歌词' : '')
-                      : '「$lyric」'),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                  fontSize: 15.5, color: Colors.white),
-            ),
+              height: 150,
+              width: double.infinity,
+              child: _buildLyricPreview(song),
             ),
           ),
         ],
@@ -445,120 +378,142 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     );
   }
 
-  Widget _darkChip(String label, {VoidCallback? onTap}) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding:
-            const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
-        decoration: BoxDecoration(
-          color: Colors.white.withValues(alpha: 0.14),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(
-              color: Colors.white.withValues(alpha: 0.28)),
-        ),
+  /// 图二歌词 5 行：当前行大字高亮（逐字粉色），上下各两行。
+  Widget _buildLyricPreview(LxSong? song) {
+    if (_controller.resolving) {
+      return const Center(
+        child: Text('取流中…',
+            style: TextStyle(fontSize: 15, color: Colors.white70)),
+      );
+    }
+    if (song == null || _lyrics.isEmpty) {
+      return Center(
         child: Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
+          song == null ? '外部音乐，暂无歌词' : '暂无歌词',
           style:
-              const TextStyle(fontSize: 12.5, color: Colors.white),
+              const TextStyle(fontSize: 15, color: Colors.white54),
+        ),
+      );
+    }
+    final current = _currentLyricIndex;
+    final pos = _keepAlive.positionSeconds;
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        for (var offset = -2; offset <= 2; offset++)
+          SizedBox(
+            height: 30,
+            child: Center(
+              child: _previewLine(current + offset, offset, pos),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _previewLine(int index, int offset, double pos) {
+    if (index < 0 || index >= _lyrics.length) {
+      return const SizedBox.shrink();
+    }
+    final line = _lyrics[index];
+    if (offset == 0) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24),
+        child: _karaokeText(line, index, pos,
+            fontSize: 20, textAlign: TextAlign.center),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 24),
+      child: Text(
+        line.text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        textAlign: TextAlign.center,
+        style: TextStyle(
+          fontSize: 15,
+          color: Colors.white
+              .withValues(alpha: offset.abs() == 1 ? 0.62 : 0.42),
         ),
       ),
     );
   }
 
+  /// 图二唱机：无卡片无边框，深灰烟熏唱片靠右完整，
+  /// 唱臂左上斜搭、唱针落沟纹，播放旋转暂停停。
   Widget _buildTurntable(String imgUrl) {
     final width = MediaQuery.of(context).size.width;
-    final card = (width - 48).clamp(280.0, 366.0);
-    final disc = card * 0.82;
-    return Center(
-      child: Container(
-        width: card,
-        height: card,
-        decoration: BoxDecoration(
-          color: const Color(0xFF17181C),
-          borderRadius: BorderRadius.circular(26),
-          border: Border.all(
-              color: Colors.white.withValues(alpha: 0.22)),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.5),
-              blurRadius: 30,
-              offset: const Offset(0, 14),
-            ),
-          ],
-        ),
-        child: Stack(
-          children: [
-            // 唱片（播放时转动，暂停停住）。
-            Positioned(
-              left: card * 0.045,
-              top: (card - disc) / 2,
-              child: RotationTransition(
-                turns: _spin,
-                child: Container(
-                  width: disc,
-                  height: disc,
-                  decoration: const BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: Color(0xFF0B0B0D),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black54,
-                        blurRadius: 18,
-                        offset: Offset(0, 6),
+    final disc = (width * 0.76).clamp(260.0, 330.0);
+    return SizedBox(
+      width: width,
+      height: disc + 8,
+      child: Stack(
+        children: [
+          Positioned(
+            right: 6,
+            top: 4,
+            child: RotationTransition(
+              turns: _spin,
+              child: Container(
+                width: disc,
+                height: disc,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: const Color(0xE61E1F22),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.55),
+                      blurRadius: 26,
+                      offset: const Offset(0, 12),
+                    ),
+                  ],
+                ),
+                child: CustomPaint(
+                  painter: _VinylPainter(),
+                  child: Center(
+                    child: Container(
+                      width: disc * 0.44,
+                      height: disc * 0.44,
+                      decoration: const BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: Color(0xFF23242A),
                       ),
-                    ],
-                  ),
-                  child: CustomPaint(
-                    painter: _VinylPainter(),
-                    child: Center(
-                      child: Container(
-                        width: disc * 0.52,
-                        height: disc * 0.52,
-                        decoration: const BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: Color(0xFF23242A),
-                        ),
-                        child: ClipOval(
-                          child: imgUrl.isEmpty
-                              ? const ColoredBox(
+                      child: ClipOval(
+                        child: imgUrl.isEmpty
+                            ? const ColoredBox(
+                                color: Color(0xFF23242A),
+                                child: Icon(Icons.music_note,
+                                    color: Colors.white54, size: 44),
+                              )
+                            : Image.network(
+                                imgUrl,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) =>
+                                    const ColoredBox(
                                   color: Color(0xFF23242A),
                                   child: Icon(Icons.music_note,
                                       color: Colors.white54,
                                       size: 44),
-                                )
-                              : Image.network(
-                                  imgUrl,
-                                  fit: BoxFit.cover,
-                                  errorBuilder: (_, __, ___) =>
-                                      const ColoredBox(
-                                    color: Color(0xFF23242A),
-                                    child: Icon(Icons.music_note,
-                                        color: Colors.white54,
-                                        size: 44),
-                                  ),
                                 ),
-                        ),
+                              ),
                       ),
                     ),
                   ),
                 ),
               ),
             ),
-            // 唱臂：右上枢轴 + 斜杆 + 唱头。
-            Positioned(
-              right: card * 0.055,
-              top: card * 0.045,
-              child: SizedBox(
-                width: card * 0.16,
-                height: card * 0.72,
-                child: CustomPaint(painter: _TonearmPainter()),
-              ),
+          ),
+          // 唱臂：左上枢轴斜伸到唱片左上沟纹。
+          Positioned(
+            left: width - disc - 18,
+            top: 0,
+            child: SizedBox(
+              width: disc * 0.60,
+              height: disc * 0.52,
+              child: CustomPaint(painter: _TonearmPainter()),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -659,7 +614,8 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
   /// 当前句逐字粉色：按本句时间进度点亮已唱字符
   /// （接口只有行级时间戳，逐字为行内均分进度，
   /// 与设计图 C 的粉橙逐字观感一致，不冒充字级时间戳）。
-  Widget _karaokeText(LyricLine line, int index, double pos) {
+  Widget _karaokeText(LyricLine line, int index, double pos,
+      {double fontSize = 22, TextAlign textAlign = TextAlign.left}) {
     final start = line.timeSec;
     final end = index + 1 < _lyrics.length
         ? _lyrics[index + 1].timeSec
@@ -669,12 +625,13 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
     final text = line.text;
     final sung =
         (fraction * text.length).round().clamp(0, text.length);
-    const base = TextStyle(
-      fontSize: 22,
+    final base = TextStyle(
+      fontSize: fontSize,
       height: 1.25,
       fontWeight: FontWeight.bold,
     );
     return RichText(
+      textAlign: textAlign,
       maxLines: 2,
       overflow: TextOverflow.ellipsis,
       text: TextSpan(
@@ -1397,60 +1354,70 @@ class _VinylPainter extends CustomPainter {
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-/// 唱臂：枢轴圆 + 斜杆 + 唱头小方块（设计图 A）。
+/// 唱臂：左上枢轴 + 斜杆 + 唱头，唱针落左上沟纹（图二）。
 class _TonearmPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
-    final pivot = Offset(size.width * 0.62, size.height * 0.10);
-    final head = Offset(size.width * 0.18, size.height * 0.94);
+    final pivot = Offset(size.width * 0.16, size.height * 0.16);
+    final head = Offset(size.width * 0.94, size.height * 0.92);
+    // 配重：枢轴左上短节
+    canvas.drawLine(
+      pivot,
+      Offset(size.width * 0.03, size.height * 0.03),
+      Paint()
+        ..strokeWidth = 10
+        ..strokeCap = StrokeCap.round
+        ..color = const Color(0xFF3A3B42),
+    );
     // 枢轴底座
     canvas.drawCircle(
-      pivot,
-      size.width * 0.34,
-      Paint()..color = const Color(0xFF23242A),
-    );
+        pivot, 24, Paint()..color = const Color(0xFF17181C));
     canvas.drawCircle(
       pivot,
-      size.width * 0.34,
+      24,
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.2
         ..color = Colors.white.withValues(alpha: 0.35),
     );
-    // 配重杆（枢轴上方短节）
-    canvas.drawLine(
-      pivot,
-      Offset(pivot.dx, pivot.dy - size.height * 0.085),
-      Paint()
-        ..strokeWidth = 9
-        ..strokeCap = StrokeCap.round
-        ..color = const Color(0xFF3A3B42),
-    );
+    canvas.drawCircle(
+        pivot, 14, Paint()..color = const Color(0xFF3A3B42));
+    canvas.drawCircle(
+        pivot, 5, Paint()..color = const Color(0xFF17181C));
     // 唱臂杆
     canvas.drawLine(
       pivot,
       head,
       Paint()
-        ..strokeWidth = 3.2
+        ..strokeWidth = 4.5
         ..strokeCap = StrokeCap.round
-        ..color = Colors.white.withValues(alpha: 0.85),
+        ..color = const Color(0xFF2A2B30),
     );
-    canvas.drawCircle(
-        pivot, 5, Paint()..color = const Color(0xFF3A3B42));
-    // 唱头
+    canvas.drawLine(
+      pivot,
+      head,
+      Paint()
+        ..strokeWidth = 1.6
+        ..strokeCap = StrokeCap.round
+        ..color = Colors.white.withValues(alpha: 0.55),
+    );
+    // 唱头（沿臂方向小方块）
+    canvas.save();
+    canvas.translate(head.dx, head.dy);
+    canvas.rotate(0.72);
     final rect = RRect.fromRectAndRadius(
-      Rect.fromCenter(
-          center: head, width: size.width * 0.52, height: 15),
-      const Radius.circular(4),
+      Rect.fromCenter(center: Offset.zero, width: 30, height: 13),
+      const Radius.circular(3),
     );
     canvas.drawRRect(rect, Paint()..color = const Color(0xFF17181C));
     canvas.drawRRect(
       rect,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.2
+        ..strokeWidth = 1.1
         ..color = Colors.white.withValues(alpha: 0.6),
     );
+    canvas.restore();
   }
 
   @override
