@@ -869,21 +869,46 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                   onTap: () => unawaited(_toggleFavorite(song)),
                 ),
                 _bottomItem(
-                  icon: Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 5, vertical: 2),
-                    decoration: BoxDecoration(
-                      border: Border.all(color: Colors.white, width: 1.6),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: const Text(
-                      'HQ',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.white,
-                        height: 1.1,
-                      ),
+                  // HQ 边框：与其它三图标同尺寸(24)同色同亮度，右下小缺口。
+                  icon: SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        Container(
+                          width: 24,
+                          height: 20,
+                          margin: const EdgeInsets.only(top: 2),
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            border:
+                                Border.all(color: Colors.white, width: 1.2),
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                          child: const Text(
+                            'HQ',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.white,
+                              height: 1.0,
+                            ),
+                          ),
+                        ),
+                        Positioned(
+                          right: -1,
+                          bottom: 0,
+                          child: Transform.rotate(
+                            angle: -0.785,
+                            child: Container(
+                              width: 6,
+                              height: 1.2,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                   label: '音质',
@@ -914,7 +939,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
                 ),
                 _bottomItem(
                   icon: const Icon(Icons.swap_horiz,
-                      size: 26, color: Colors.white),
+                      size: 24, color: Colors.white),
                   label: '换源',
                   onTap: () => unawaited(_showSourceSheet(song)),
                 ),
