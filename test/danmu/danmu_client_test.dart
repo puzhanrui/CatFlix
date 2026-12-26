@@ -46,6 +46,13 @@ void main() {
         type: DanmuSourceType.logvar,
       );
 
+  test('title variants keep the original first and remove quality suffixes', () {
+    expect(
+      DanmuClient.titleVariants('示例影片【电视剧】 1080P'),
+      containsAllInOrder(['示例影片【电视剧】 1080P', '示例影片']),
+    );
+  });
+
   test('does not match an unrelated anime returned by search', () async {
     server.listen((request) async {
       request.response.headers.contentType = ContentType.json;

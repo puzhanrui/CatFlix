@@ -86,7 +86,10 @@ class MatchCollector {
       return;
     }
 
-    final controller = StreamController<SearchEntry>.broadcast();
+    // This stream has exactly one consumer. A single-subscription controller
+    // buffers fast-source results until the async* consumer attaches; broadcast
+    // would silently drop any event emitted before its first listener.
+    final controller = StreamController<SearchEntry>();
     var nextIndex = 0;
 
     // 固定数量 worker 拉取任务，而不是为全部猫源同时创建请求。
