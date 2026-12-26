@@ -32,6 +32,9 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             bottomBar
         }
+        // Fill the uncovered space between short pages and the floating tab bar with the
+        // same adaptive app gradient, instead of the system's white/black default surface.
+        .background(AppTheme.pageBackground.ignoresSafeArea())
         .tint(AppTheme.accent)
         .fullScreenCover(item: Binding(
             get: { selection.route },
