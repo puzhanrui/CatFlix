@@ -97,6 +97,9 @@ class AppConfig {
   /// 不再被这里的 8s 截断（真机日志：瓜子 detail 成功总耗时 8.5s/9.6s，
   /// 一次恰在 8.0s 被判超时、集数全空）。
   static const Duration searchTimeout = Duration(seconds: 12);
+
+  /// 全局搜索 fan-out 并发上限，避免猫源数量较多时瞬间打满连接池。
+  static const int searchConcurrency = 8;
   static const Duration detailTimeout = Duration(seconds: 8);
 
   /// play 解析超时：网盘/慢蜘蛛现取下载链接常超过 8s，R42 放宽到 15s。
