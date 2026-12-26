@@ -3,10 +3,25 @@ import 'dart:io';
 
 import 'package:catflix/danmu/danmu_client.dart';
 import 'package:catflix/danmu/danmu_store.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 
+const _logChannel = MethodChannel('com.catflix.catflix/log');
+
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUpAll(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(_logChannel, (call) async => true);
+  });
+
+  tearDownAll(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(_logChannel, null);
+  });
+
   late HttpServer server;
   late String root;
   late DanmuClient client;
