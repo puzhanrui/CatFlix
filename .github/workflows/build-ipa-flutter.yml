@@ -171,7 +171,7 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' || vars.CATFLIX_RELEASE_TAG != '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ inputs.release_tag || vars.CATFLIX_RELEASE_TAG || 'v64' }}
+          RELEASE_TAG: ${{ inputs.release_tag || vars.CATFLIX_RELEASE_TAG }}
           IPA_NAME: ${{ inputs.asset_name || format('CatFlix-v64-{0}.ipa', github.run_number) }}
         run: |
           set -e
