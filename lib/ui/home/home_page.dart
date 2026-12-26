@@ -76,7 +76,7 @@ import 'source_switch_sheet.dart';
 /// R133：大海报预告片（RexClone 设计搬入）——TMDB 模式当前
 /// 轮播页停留约 1.5 秒后静音预告淡入覆盖海报，右下角小胶囊
 /// 点按开/关声音；其他首页布局不动，豆瓣模式只显示海报。
-const String kDiagVersion = 'v64-R147';
+const String kDiagVersion = 'v64-R148';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -386,8 +386,11 @@ class _HomePageState extends State<HomePage> {
     // 顶端铺满贴边（build 已上移 SafeArea 位移），高度
     // 占大半屏量级（414pt 屏约 517pt），下方趋势标题
     // 仍能露头；浅色不再有顶部/两侧白边。
-    final heroHeight = (MediaQuery.of(context).size.width * 1.25)
-        .clamp(500.0, 560.0)
+    // R148：dong 要求大海报拉到底部 Tab 栏顶部——悬浮
+    // 底栏高约 62 + 底边距 8 = 70pt，海报高 = 屏高 - 70，
+    // 趋势栏目在海报下方，上滑才看；白带随之消失。
+    final heroHeight = (MediaQuery.of(context).size.height - 70)
+        .clamp(560.0, 920.0)
         .toDouble();
     return NotificationListener<ScrollNotification>(
       // R133：hero 滚出大半屏后停播预告；只认本 ListView 的
@@ -480,7 +483,7 @@ class _HomePageState extends State<HomePage> {
                         // 白带；现压暗峰值后逐段混向 pageBg，
                         // 深色同理逐段混向黑，无白边黑边。
                         stops: const [
-                          0.0, 0.2, 0.42, 0.62, 0.76, 0.86, 0.93, 1.0
+                          0.0, 0.18, 0.45, 0.68, 0.80, 0.88, 0.95, 1.0
                         ],
                         colors: context.isDark
                             ? const [
@@ -523,7 +526,7 @@ class _HomePageState extends State<HomePage> {
                 Positioned(
                   left: 16,
                   right: 16,
-                  bottom: 18,
+                  bottom: 26,
                   // R53：底部标题/评分/dots 纯展示、无交互，包
                   // IgnorePointer 让点按穿透到 hero 封面（否则标题
                   // 文字与 chips/dots 的色块会吞掉底部中央的点击）。

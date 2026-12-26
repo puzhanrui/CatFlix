@@ -723,21 +723,21 @@ class _MusicPlayerPageState extends State<MusicPlayerPage>
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          IconButton(
-            icon: Icon(
-              loop == 1
-                  ? Icons.repeat_one
-                  : loop == 2
-                      ? Icons.shuffle
-                      : Icons.repeat,
-              size: 28,
-              color: Colors.white,
+          // R148：模式切换不弹窗（胶囊盖播放钮，dong 真机反馈）；
+          // 按下即切换、56pt 点击区，图标自绘三态统一线宽。
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapDown: (_) => _controller.cycleLoopMode(),
+            child: SizedBox(
+              width: 56,
+              height: 56,
+              child: Center(
+                child: CustomPaint(
+                  size: const Size(28, 28),
+                  painter: _PlayModePainter(mode: loop),
+                ),
+              ),
             ),
-            tooltip: '播放模式',
-            onPressed: () {
-              _controller.cycleLoopMode();
-              showAppToast(context, _controller.loopLabel);
-            },
           ),
           IconButton(
             icon: const Icon(Icons.skip_previous,
@@ -1389,4 +1389,68 @@ class _TonearmPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+
+/// R148：播放模式三态自绘图标（照 dong 参考图形态重写，
+/// 不用素材）：0 列表循环双箭头、1 单曲方框带 1、
+/// 2 随机交叉箭头。统一 28pt、线宽 2.2、圆头。
+class _PlayModePainter extends CustomPainter {
+  const _PlayModePainter({required this.mode});
+  final int mode;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.2
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    final w = size.width, h = size.height;
+    void arrowHead(Offset tip, double dx, double dy) {
+      canvas.drawLine(tip, tip + Offset(dx, dy), paint);
+      canvas.drawLine(tip, tip + Offset(dx, -dy), paint);
+    }
+    if (mode == 1) {
+      final rect = RRect.fromRectAndRadius(
+          Rect.fromLTWH(3, 5, w - 6, h - 10), const Radius.circular(6));
+      canvas.drawRRect(rect, paint);
+      // 右上小箭头
+      canvas.drawLine(Offset(w - 9, 5), Offset(w - 4, 1.5), paint);
+      arrowHead(Offset(w - 3.5, 1.5), -4.5, 1.2);
+      final tp = TextPainter(
+        text: const TextSpan(
+            text: '1',
+            style: TextStyle(
+                color: Colors.white,
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                height: 1)),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      tp.paint(canvas, Offset((w - tp.width) / 2, (h - tp.height) / 2));
+    } else if (mode == 2) {
+      final path1 = Path()
+        ..moveTo(2, 8)
+        ..cubicTo(w * 0.45, 8, w * 0.55, h - 8, w - 7, h - 8);
+      final path2 = Path()
+        ..moveTo(2, h - 8)
+        ..cubicTo(w * 0.45, h - 8, w * 0.55, 8, w - 7, 8);
+      canvas.drawPath(path1, paint);
+      canvas.drawPath(path2, paint);
+      arrowHead(Offset(w - 2.5, h - 8), -5.5, 4);
+      arrowHead(Offset(w - 2.5, 8), -5.5, 4);
+    } else {
+      // 双箭头循环：上弧向右、下弧向左
+      final rect = Rect.fromLTWH(4, 6, w - 8, h - 12);
+      canvas.drawArc(rect, -2.75, 2.35, false, paint);
+      canvas.drawArc(rect, 0.39, 2.35, false, paint);
+      arrowHead(Offset(w - 3.5, 9), -5, 3.2);
+      arrowHead(Offset(3.5, h - 9), 5, 3.2);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_PlayModePainter old) => old.mode != mode;
 }
