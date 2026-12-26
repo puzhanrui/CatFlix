@@ -959,6 +959,10 @@ class _PlayerPageState extends State<PlayerPage>
   /// sheet 打开期间不自动隐藏控件（关闭后 _poke 恢复计时）。
   bool _sheetOpen = false;
 
+  /// 页面级状态签名排除 position/buffer 高频字段，由底部进度控件单独监听。
+  int _lastSessionUiSignature = 0;
+  String _lastDanmuPlaybackIdentity = '';
+
   // ---- R73 弹幕状态 ----
   /// 本次播放弹幕开关（初始取设置「默认显示弹幕」）。
   /// R74：面板「显示弹幕」改动即写回「默认显示弹幕」
@@ -1034,6 +1038,9 @@ class _PlayerPageState extends State<PlayerPage>
       }
     }
     _session.beginFullscreen();
+    _lastSessionUiSignature = _sessionUiSignature();
+    _lastDanmuPlaybackIdentity =
+        '${_session.title}\u0000${_session.episodeName ?? ''}';
     _session.addListener(_onSessionChanged);
     // R73 续轮播放亮度：各资源记住的 > 设置固定值 > 跟随
     // 系统（不动）。进入前亮度先记下，dispose 恢复。
@@ -1119,17 +1126,54 @@ class _PlayerPageState extends State<PlayerPage>
     super.dispose();
   }
 
+  /// 页面结构相关状态签名。播放进度/缓冲位置不参与签名，避免每个
+  /// position tick 都触发 PlayerPage 整体 build。
+  int _sessionUiSignature() => Object.hashAll(<Object?>[
+        _session.phase,
+        _session.title,
+        _session.episodeName,
+        _session.error,
+        _session.buffering,
+        _session.duration,
+        _session.videoWidth,
+        _session.videoHeight,
+        _session.kernel,
+        _session.isLive,
+        _session.currentEpisodePos,
+        _session.dockState,
+        _session.cacheSpeedBytesPerSec,
+        _session.videoCodec,
+        _session.audioCodec,
+        _session.liveWaitText,
+        _session.rate,
+        _session.hasEpisodes,
+      ]);
+
   void _onSessionChanged() {
     if (!mounted) return;
-    // R73：换集/换片（title/episodeName 变化）重新匹配弹幕。
-    _maybeLoadDanmu();
+    var needsPageRebuild = false;
+
+    // 换集/换片才重新匹配弹幕，不在进度通知时重复执行。
+    final playbackIdentity =
+        '${_session.title}\u0000${_session.episodeName ?? ''}';
+    if (playbackIdentity != _lastDanmuPlaybackIdentity) {
+      _lastDanmuPlaybackIdentity = playbackIdentity;
+      _maybeLoadDanmu();
+    }
+
+    final signature = _sessionUiSignature();
+    if (signature != _lastSessionUiSignature) {
+      _lastSessionUiSignature = signature;
+      needsPageRebuild = true;
+    }
+
     if (!_session.isPlaying) {
       // 暂停/加载/错误：控件常显，不自动隐藏。
       _hideTimer?.cancel();
       _hideTimer = null;
       if (!_controlsVisible && !_locked) {
-        setState(() => _controlsVisible = true);
-        return;
+        _controlsVisible = true;
+        needsPageRebuild = true;
       }
     } else if (_controlsVisible &&
         !_locked &&
@@ -1138,7 +1182,8 @@ class _PlayerPageState extends State<PlayerPage>
       // 恢复播放后重新计时（暂停期间定时器已被取消）。
       _armHideTimer();
     }
-    setState(() {});
+
+    if (needsPageRebuild) setState(() {});
   }
 
   /// R73 当前集号：集名解析优先（第12集/EP12），解析不出
@@ -1986,7 +2031,8 @@ class _PlayerPageState extends State<PlayerPage>
         builder: (context, _) => Stack(
           fit: StackFit.expand,
           children: [
-            PlayerSurface(session: _session),
+            // 视频纹理独立绘制，控件状态变化不让整张画面参与重绘。
+            RepaintBoundary(child: PlayerSurface(session: _session)),
             // R73 弹幕层：画面之上、控件之下，IgnorePointer
             // 不挡手势；横竖屏共用。R74 矩形由面板「覆盖
             // 整个屏幕（含黑边）」决定：开 = 全屏，关 =
@@ -2162,7 +2208,7 @@ class _PlayerPageState extends State<PlayerPage>
                 duration: const Duration(milliseconds: 200),
                 child: IgnorePointer(
                   ignoring: !_controlsVisible,
-                  child: _controlsOverlay(),
+                  child: RepaintBoundary(child: _controlsOverlay()),
                 ),
               ),
           ],
@@ -2584,15 +2630,6 @@ class _PlayerPageState extends State<PlayerPage>
     final titleLine = _session.episodeName == null
         ? _session.title
         : '${_session.title}  ${_session.episodeName}';
-    final durationMs = _session.duration.inMilliseconds.toDouble();
-    final positionMs = _dragValue ??
-        _session.position.inMilliseconds
-            .clamp(0, durationMs > 0 ? durationMs.toInt() : 0)
-            .toDouble();
-    final bufferedMs = _session.buffered.inMilliseconds
-        .clamp(0, durationMs > 0 ? durationMs.toInt() : 0)
-        .toDouble();
-
     // R45 黑框修复：渐变带全屏出血，交互内容留安全区。
     // 旧实现整层 SafeArea：横屏左右各内缩约 47pt，顶/底渐变
     // 只覆盖 SafeArea 矩形，边缘形成笔直硬边——用户看到的
@@ -2610,7 +2647,7 @@ class _PlayerPageState extends State<PlayerPage>
             top: 0,
             left: 0,
             right: 0,
-            child: _gradientBand(
+            child: _PlayerTopControls(child: _gradientBand(
               top: true,
               padding: EdgeInsets.fromLTRB(
                   4 + safe.left, 2 + safe.top, 8 + safe.right, 10),
@@ -2719,14 +2756,14 @@ class _PlayerPageState extends State<PlayerPage>
                   ),
                 ],
               ),
-            ),
+            )),
           ),
           // 左侧锁屏（位置与旧 SafeArea 内一致：safe 内缩 + 12）。
           Positioned(
             left: 12 + safe.left,
             top: safe.top,
             bottom: safe.bottom,
-            child: Center(
+            child: _PlayerCenterControls(child: Center(
               child: _circleButton(
                 icon: Icons.lock_outline,
                 tooltip: '锁屏',
@@ -2739,7 +2776,7 @@ class _PlayerPageState extends State<PlayerPage>
                   _syncGravity();
                 },
               ),
-            ),
+            )),
           ),
           // R49 右侧三钮拆分对齐 biecuile（视频逐帧量测，
           // 1920×886 帧按 XS Max 896×414pt 换算，约 2.14px/pt）：
@@ -2760,7 +2797,7 @@ class _PlayerPageState extends State<PlayerPage>
             right: 7 + safe.right,
             top: safe.top,
             bottom: safe.bottom,
-            child: Center(
+            child: _PlayerCenterControls(child: Center(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -2791,14 +2828,26 @@ class _PlayerPageState extends State<PlayerPage>
                   ),
                 ],
               ),
-            ),
+            )),
           ),
           // 底部：进度 + 传输控制 + 文字行。
           Positioned(
             left: 0,
             right: 0,
             bottom: 0,
-            child: _gradientBand(
+            child: AnimatedBuilder(
+              animation: _session,
+              builder: (context, _) {
+                final durationMs =
+                    _session.duration.inMilliseconds.toDouble();
+                final positionMs = _dragValue ??
+                    _session.position.inMilliseconds
+                        .clamp(0, durationMs > 0 ? durationMs.toInt() : 0)
+                        .toDouble();
+                final bufferedMs = _session.buffered.inMilliseconds
+                    .clamp(0, durationMs > 0 ? durationMs.toInt() : 0)
+                    .toDouble();
+                return _PlayerBottomControls(child: _gradientBand(
               top: false,
               // R49：左右 12 -> 15（biecuile 时间文字距安全区
               // 边缘约 15pt，横竖屏一致）；底 4+safe -> safe，
@@ -3061,6 +3110,8 @@ class _PlayerPageState extends State<PlayerPage>
                   ),
                 ],
               ),
+            ));
+              },
             ),
           ),
       ],
@@ -3408,4 +3459,29 @@ class _DockedPlayerViewState extends State<DockedPlayerView> {
       ),
     );
   }
+}
+
+
+/// 顶部操作区：与底部进度区分离，避免进度刷新触发顶部绘制。
+class _PlayerTopControls extends StatelessWidget {
+  const _PlayerTopControls({required this.child});
+  final Widget child;
+  @override
+  Widget build(BuildContext context) => RepaintBoundary(child: child);
+}
+
+/// 中央侧边操作区独立绘制。
+class _PlayerCenterControls extends StatelessWidget {
+  const _PlayerCenterControls({required this.child});
+  final Widget child;
+  @override
+  Widget build(BuildContext context) => RepaintBoundary(child: child);
+}
+
+/// 底部进度与传输控制区单独监听播放会话。
+class _PlayerBottomControls extends StatelessWidget {
+  const _PlayerBottomControls({required this.child});
+  final Widget child;
+  @override
+  Widget build(BuildContext context) => RepaintBoundary(child: child);
 }

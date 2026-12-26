@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -42,6 +43,8 @@ class CachedCoverImage extends StatefulWidget {
     this.headers,
     this.fit = BoxFit.cover,
     this.filterQuality = FilterQuality.medium,
+    this.cacheWidth,
+    this.cacheHeight,
     required this.placeholder,
     this.errorBuilder,
   });
@@ -55,6 +58,10 @@ class CachedCoverImage extends StatefulWidget {
   /// R129：hero 大图传 high，缩放采样更细（默认 low
   /// 放大时发糊）；栏目卡默认 medium。
   final FilterQuality filterQuality;
+
+  /// Decode at the display resolution instead of retaining full-size poster pixels.
+  final int? cacheWidth;
+  final int? cacheHeight;
 
   /// 无缓存且下载中（或 url 为空）时的占位，调用方原样传入
   /// 旧 loadingBuilder 的兜底 widget。
@@ -129,6 +136,8 @@ class _CachedCoverImageState extends State<CachedCoverImage> {
         bytes,
         fit: widget.fit,
         filterQuality: widget.filterQuality,
+        cacheWidth: widget.cacheWidth,
+        cacheHeight: widget.cacheHeight,
         gaplessPlayback: true,
         // 磁盘缓存字节若已损坏（魔数过但解码失败），回落
         // 占位并删坏文件，下次挂载重新下载。
@@ -171,6 +180,8 @@ class _CoverDiskCache {
   static const int _pruneToBytes = 160 * 1024 * 1024;
   static const Duration _freshFor = Duration(days: 7);
   static const Duration _downloadTimeout = Duration(seconds: 15);
+  static const int _maxConcurrentDownloads = 4;
+  static const int _maxImageBytes = 12 * 1024 * 1024;
 
   Directory? _dir;
   Future<Directory>? _dirFuture;
@@ -181,6 +192,8 @@ class _CoverDiskCache {
       <String, Future<_CoverLoadResult>>{};
 
   bool _pruning = false;
+  int _activeDownloads = 0;
+  final Queue<Completer<void>> _downloadWaiters = Queue<Completer<void>>();
 
   // R80：封面缓存聚合计数（真机核对冷启动命中率用）。
   // 节流：累计 20 次事件或距上次日志 ≥10s 才记一条
@@ -264,7 +277,10 @@ class _CoverDiskCache {
       final dir = await _cacheDir();
       final file = _fileFor(dir, url);
       if (await file.exists()) {
-        final bytes = await file.readAsBytes();
+        final fileLength = await file.length();
+        final bytes = fileLength <= _maxImageBytes
+            ? await file.readAsBytes()
+            : Uint8List(0);
         if (bytes.isNotEmpty && _looksLikeImage(bytes)) {
           final age = DateTime.now().difference(await file.lastModified());
           if (age < _freshFor) {
@@ -296,13 +312,32 @@ class _CoverDiskCache {
     }
   }
 
-  /// 下载并写盘；任何失败返回 null（调用方决定显缓存
-  /// 还是占位）。写盘走临时文件 + rename，防半截文件
-  /// 被当缓存读走。
+  Future<void> _acquireDownloadSlot() async {
+    if (_activeDownloads < _maxConcurrentDownloads) {
+      _activeDownloads++;
+      return;
+    }
+    final waiter = Completer<void>();
+    _downloadWaiters.addLast(waiter);
+    await waiter.future;
+  }
+
+  void _releaseDownloadSlot() {
+    if (_downloadWaiters.isNotEmpty) {
+      _downloadWaiters.removeFirst().complete();
+    } else {
+      _activeDownloads--;
+    }
+  }
+
+  /// 限制并发与单张图片字节数，避免快速滚动时同时创建过多连接，
+  /// 或异常大图抬高瞬时内存。写盘仍使用临时文件 + rename。
   Future<({Uint8List? bytes, Object? error})> _downloadAndStore(
       String url, Map<String, String>? headers, File file) async {
-    final client = HttpClient();
+    await _acquireDownloadSlot();
+    HttpClient? client;
     try {
+      client = HttpClient();
       final request = await client.getUrl(Uri.parse(url));
       headers?.forEach(request.headers.set);
       final response = await request.close().timeout(_downloadTimeout);
@@ -312,8 +347,16 @@ class _CoverDiskCache {
         } catch (_) {}
         return (bytes: null, error: 'HTTP ${response.statusCode}');
       }
+      final declaredLength = response.contentLength;
+      if (declaredLength > _maxImageBytes) {
+        await response.drain<void>();
+        return (bytes: null, error: 'image too large (${declaredLength} B)');
+      }
       final builder = BytesBuilder(copy: false);
       await for (final chunk in response.timeout(_downloadTimeout)) {
+        if (builder.length + chunk.length > _maxImageBytes) {
+          return (bytes: null, error: 'image exceeds $_maxImageBytes B');
+        }
         builder.add(chunk);
       }
       final bytes = builder.takeBytes();
@@ -328,7 +371,8 @@ class _CoverDiskCache {
     } catch (e) {
       return (bytes: null, error: e);
     } finally {
-      client.close(force: true);
+      client?.close(force: true);
+      _releaseDownloadSlot();
     }
   }
 

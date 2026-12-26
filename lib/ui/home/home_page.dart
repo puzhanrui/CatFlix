@@ -18,6 +18,7 @@ import '../../data/store.dart';
 import '../../data/subscription_manager.dart';
 import '../../engine/runtime.dart';
 import '../../widgets/cached_cover_image.dart';
+import 'home_poster_card.dart';
 import '../../widgets/glass_surface.dart';
 import '../../widgets/music_waveform.dart';
 import '../../widgets/theme.dart';
@@ -1430,73 +1431,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _poster(VideoItem item) {
-    // R53：栏目海报卡（每周趋势/今日热门/热门剧集/电影榜等全部
-    // 栏目共用本卡）此前无任何手势层，点封面/标题毫无反应。
-    // 现整卡可点 → 带片名进搜索页自动搜（见 _onCoverTap）；
-    // 横滑列表的拖动手势与点按由手势竞技场区分，不冲突。
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
+    return HomePosterCard(
+      item: item,
       onTap: () => _onCoverTap(item),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4),
-        child: SizedBox(
-          width: 124,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SizedBox(
-                width: 124,
-                height: 186,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(14),
-                  child: Container(
-                    color: context.surface,
-                    child: item.pic.isNotEmpty
-                        // R79：磁盘缓存封面——冷启动先显缓存图
-                        // 不等网络；headers/占位/圆角（外层
-                        // ClipRRect）/失败日志与旧版一致。
-                        ? CachedCoverImage(
-                            url: item.pic,
-                            fit: BoxFit.cover,
-                            headers: picHeadersFor(item.pic),
-                            placeholder: Center(
-                                child: Icon(Icons.movie_rounded,
-                                    color: context.text3, size: 28)),
-                            // R38 F4：失败只记 host + 错误对象（不记完整 URL，
-                            // 避免把带参地址写进日志）；可见兜底不变，仍是灰图标。
-                            errorBuilder: (_, Object e) {
-                              AppLogger.instance.error(
-                                '[douban-poster] 首页栏目卡片加载失败 host=${Uri.tryParse(item.pic)?.host ?? '?'} error=$e',
-                                screen: '首页',
-                                operation: 'poster',
-                              );
-                              return Center(
-                                  child: Icon(Icons.movie_rounded,
-                                      color: context.text3, size: 28));
-                            })
-                        : Center(
-                            child: Icon(Icons.movie_rounded,
-                                color: context.text3, size: 28)),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: context.text1, fontSize: 14)),
-              // R34 §九.2：年份行——TMDB 条目有真实年份（release_date /
-              // first_air_date），显示在标题下方；豆瓣/缓存无年份时不渲染。
-              if (item.year.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 2),
-                  child: Text(item.year,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: context.text3, fontSize: 13)),
-                ),
-            ],
-          ),
-        ),
-      ),
     );
   }
 
