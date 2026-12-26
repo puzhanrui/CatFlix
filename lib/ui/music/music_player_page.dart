@@ -1255,19 +1255,19 @@ class _LineProgressPainter extends CustomPainter {
     final y = size.height / 2;
     final playedX = (size.width * fraction).clamp(0.0, size.width);
     final track = Paint()
-      ..color = Colors.white.withValues(alpha: 0.35)
-      ..strokeWidth = 2
+      ..color = Colors.white.withValues(alpha: 0.22)
+      ..strokeWidth = 1.2
       ..strokeCap = StrokeCap.round;
     canvas.drawLine(Offset(0, y), Offset(size.width, y), track);
     final played = Paint()
-      ..color = Colors.white
-      ..strokeWidth = 2.5
+      ..color = Colors.white.withValues(alpha: 0.75)
+      ..strokeWidth = 1.5
       ..strokeCap = StrokeCap.round;
     canvas.drawLine(Offset(0, y), Offset(playedX, y), played);
     canvas.drawCircle(
-      Offset(playedX.clamp(6.0, size.width - 6), y),
-      6,
-      Paint()..color = Colors.white,
+      Offset(playedX.clamp(4.0, size.width - 4), y),
+      4,
+      Paint()..color = Colors.white.withValues(alpha: 0.85),
     );
   }
 
