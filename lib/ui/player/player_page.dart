@@ -1986,7 +1986,8 @@ class _PlayerPageState extends State<PlayerPage>
         builder: (context, _) => Stack(
           fit: StackFit.expand,
           children: [
-            PlayerSurface(session: _session),
+            // 视频纹理独立绘制，控件状态变化不让整张画面参与重绘。
+            RepaintBoundary(child: PlayerSurface(session: _session)),
             // R73 弹幕层：画面之上、控件之下，IgnorePointer
             // 不挡手势；横竖屏共用。R74 矩形由面板「覆盖
             // 整个屏幕（含黑边）」决定：开 = 全屏，关 =
@@ -2162,7 +2163,7 @@ class _PlayerPageState extends State<PlayerPage>
                 duration: const Duration(milliseconds: 200),
                 child: IgnorePointer(
                   ignoring: !_controlsVisible,
-                  child: _controlsOverlay(),
+                  child: RepaintBoundary(child: _controlsOverlay()),
                 ),
               ),
           ],
