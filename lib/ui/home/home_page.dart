@@ -76,7 +76,7 @@ import 'source_switch_sheet.dart';
 /// R133：大海报预告片（RexClone 设计搬入）——TMDB 模式当前
 /// 轮播页停留约 1.5 秒后静音预告淡入覆盖海报，右下角小胶囊
 /// 点按开/关声音；其他首页布局不动，豆瓣模式只显示海报。
-const String kDiagVersion = 'v64-R148';
+const String kDiagVersion = 'v64-R149';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -386,7 +386,7 @@ class _HomePageState extends State<HomePage> {
     // 顶端铺满贴边（build 已上移 SafeArea 位移），高度
     // 占大半屏量级（414pt 屏约 517pt），下方趋势标题
     // 仍能露头；浅色不再有顶部/两侧白边。
-    // R148：dong 要求大海报拉到底部 Tab 栏顶部——悬浮
+    // R149：dong 要求大海报拉到底部 Tab 栏顶部——悬浮
     // 底栏高约 62 + 底边距 8 = 70pt，海报高 = 屏高 - 70，
     // 趋势栏目在海报下方，上滑才看；白带随之消失。
     final heroHeight = (MediaQuery.of(context).size.height - 70)

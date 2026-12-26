@@ -180,8 +180,16 @@ class _MainShellState extends State<MainShell> {
                   // TickerMode 关停离屏动画。非 HTML 态保持
                   // N04 旧行为（只构建当前页、切 tab 重建），
                   // 媒体页在离屏时以 SizedBox 占位即销毁。
+                  // R149：首页内容区延伸到悬浮底栏下方（bottom 8），
+                  // hero 海报才能真正拉到底栏顶部（屏高-70），
+                  // 不再露出 52pt 实色带（浅色白带/深色黑带）；
+                  // HTML 网页源保持 78 预留，网页底部不被底栏盖。
                   Positioned.fill(
-                    bottom: 78,
+                    bottom: (widget.store.activeHtmlEntry != null &&
+                            widget.store.activeHtmlEntry!.id ==
+                                widget.store.activeSourceId)
+                        ? 78
+                        : 8,
                     child: Offstage(
                       offstage: _currentIndex != 0,
                       child: TickerMode(

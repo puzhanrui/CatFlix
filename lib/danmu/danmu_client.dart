@@ -204,11 +204,12 @@ final stopwatch = Stopwatch()..start();
 // 「凡人修仙传【电视剧】」0 条、清洗后 7 条）。依次试
 // 原名→清洗名，搜到非空即停；日志只记变体序号与条数。
 var animes = <_AnimeRef>[];
-final variants = titleVariants(title);
+final variants = titleVariants(title, episode: episode);
 for (var i = 0; i < variants.length; i++) {
 animes = await _searchAnime(source, variants[i]);
 AppLogger.instance.info(
 '[danmu-search] host=${source.host} variant=$i/${variants.length} '
+'stripped=${variants.length > 1} '
 'results=${animes.length}',
 screen: '播放',
 operation: 'danmu-search',
@@ -534,7 +535,7 @@ static String _normalizeTitle(String title) => title
 /// R134：搜索标题变体（原名优先，清洗名兜底，去重封顶 3）。
 /// 清洗：去【…】/[…] 尾缀、(年份)/（…）尾缀、末尾
 /// 第X季/第X集/SxxExx/EPx、画质与来源词（4K/国语/中字等）。
-static List<String> titleVariants(String title) {
+static List<String> titleVariants(String title, {int episode = 0}) {
 final out = <String>[];
 void add(String v) {
 final t = v.trim();
@@ -555,6 +556,17 @@ cleaned = cleaned.replaceAll(
 RegExp(r'\s*(4K|1080[Pp]|720[Pp]|国语|粤语|中字|字幕|'
 r'蓝光|高清|超清|完结|更新至.*)$'),
 '');
+// R149：剥离裸集数后缀——源站标题常是「凡人修仙传 203」，
+// 带集数搜弹幕库 0 条，纯番名才能搜到，再按集数对集。
+// 先剥与当前集号相同的尾数（无分隔符也剥），再剥分隔符
+// 后的 1-4 位尾数；番名本身带数字且无分隔符时不动。
+if (episode > 0) {
+final epStripped = cleaned.replaceAll(
+RegExp('\\s*[-_·・:：]?\\s*0*$episode\\s*\$'), '');
+if (epStripped.trim().length >= 2) cleaned = epStripped;
+}
+cleaned = cleaned.replaceAll(
+RegExp(r'[\s\-_·・:：]\d{1,4}\s*$'), '');
 cleaned = cleaned.replaceAll(RegExp(r'[\s\-—_·・:：]+$'), '');
 add(cleaned);
 // 含冒号/斜杠的长标题再试主标题段。
