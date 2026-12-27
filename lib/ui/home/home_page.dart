@@ -1532,15 +1532,17 @@ class _HomePageState extends State<HomePage> {
           // R57：旧高 212 装不下海报 186+间距 6+标题+年份行
           // （约 225），年份行被裁掉（R54 截图卡片下无年份）；
           // 给足 232，年份真实显示。overlay 横版卡 112+标题约 142。
-          // R160：卡片改小（RexClone 小卡节奏）。
-          height: overlay ? 124 : 206,
+          // R160 对效果图：每周趋势竖版小卡、今日起横版卡。
+          height: overlay ? 168 : (onPoster ? 124 : 206),
           child: ListView.builder(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 16),
             itemCount: items.length > 12 ? 12 : items.length,
             itemBuilder: (context, i) => overlay
-                ? _landscapePoster(items[i])
-                : _poster(items[i], onPoster: onPoster),
+                ? _poster(items[i], onPoster: true, width: 84)
+                : onPoster
+                    ? _landscapePoster(items[i])
+                    : _poster(items[i]),
           ),
         ),
       ],
@@ -1625,7 +1627,8 @@ class _HomePageState extends State<HomePage> {
     return DoubanService.sectionHot;
   }
 
-  Widget _poster(VideoItem item, {bool onPoster = false}) {
+  Widget _poster(VideoItem item,
+      {bool onPoster = false, double width = 104}) {
     // R53：栏目海报卡（每周趋势/今日热门/热门剧集/电影榜等全部
     // 栏目共用本卡）此前无任何手势层，点封面/标题毫无反应。
     // 现整卡可点 → 带片名进搜索页自动搜（见 _onCoverTap）；
@@ -1636,13 +1639,13 @@ class _HomePageState extends State<HomePage> {
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 4),
         child: SizedBox(
-          width: 104,
+          width: width,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               SizedBox(
-                width: 104,
-                height: 156,
+                width: width,
+                height: width * 1.5,
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(14),
                   child: Container(
