@@ -216,15 +216,30 @@ operation: 'danmu-search',
 );
 if (animes.isNotEmpty) break;
 }
-final anime = _pickAnime(animes, variants.last);
-if (anime == null) {
+// R157：同名多版本（动漫/电视剧）不能只取第一个——
+// 凡人修仙传动漫 203 集曾匹配到电视剧版。候选按
+// 标题贴合+类型+集数可达性评分排序，逐个试集列表，
+// 集数对不上的版本跳过；都不行宁可未匹配不挂错。
+final candidates = _rankAnimes(animes, variants.last, episode);
+if (candidates.isEmpty) {
 throw const DanmuException('未匹配到该片');
 }
-final episodes = await _fetchEpisodes(source, anime.id);
-final picked = _pickEpisode(episodes, episode);
-if (picked == null) {
+_AnimeRef? anime;
+_EpisodeRef? picked;
+var lastEpisodeCount = 0;
+for (final candidate in candidates.take(6)) {
+final episodes = await _fetchEpisodes(source, candidate.id);
+lastEpisodeCount = episodes.length;
+final ep = _pickEpisode(episodes, episode);
+if (ep != null) {
+anime = candidate;
+picked = ep;
+break;
+}
+}
+if (anime == null || picked == null) {
 throw DanmuException(
-'未匹配到该集（想要第$episode集，源里共${episodes.length}集）');
+'未匹配到该集（想要第$episode集，源里共$lastEpisodeCount集）');
 }
 AppLogger.instance.info(
 '[danmu-match] host=${source.host} matched episodes=${episodes.length}',
@@ -487,6 +502,41 @@ return anime;
 return animes.first;
 }
 
+/// R157 候选评分：标题完全相等最高、包含次之；集数大
+/// （>60）时动漫/动画加分、电视剧/真人/综艺扣分，
+/// 集数小反之不扣；年份新不加分（电视剧版常带新年份
+/// 排前面）。同分保持服务器原序。
+List<_AnimeRef> _rankAnimes(
+List<_AnimeRef> animes, String title, int episode) {
+final wanted = _normalizeTitle(title);
+int score(_AnimeRef a) {
+final candidate = _normalizeTitle(a.title);
+var value = 0;
+if (candidate == wanted) {
+value += 100;
+} else if (candidate.contains(wanted) || wanted.contains(candidate)) {
+value += 60;
+}
+if (episode > 60) {
+if (a.title.contains('动漫') || a.title.contains('动画')) value += 40;
+if (a.title.contains('电视剧') ||
+a.title.contains('真人') ||
+a.title.contains('综艺')) {
+value -= 80;
+}
+}
+return value;
+}
+final indexed = <(int, _AnimeRef)>[
+for (var i = 0; i < animes.length; i++) (i, animes[i]),
+];
+indexed.sort((a, b) {
+final byScore = score(b.$2).compareTo(score(a.$2));
+return byScore != 0 ? byScore : a.$1.compareTo(b.$1);
+});
+return indexed.map((e) => e.$2).toList();
+}
+
 /// 选集：集号字段相等 → 集标题里解析出的集号相等 →
 /// 列表下标 episode-1（集列表通常按集序）→ 只有一集时
 /// 用那一集（电影）。都不行返回 null（诚实未匹配，
@@ -517,6 +567,11 @@ RegExp(r'第\s*(\d+)\s*[集话回]'),
 RegExp(r'[Ee][Pp]?\s*(\d+)'),
 RegExp(r'^(\d+)$'),
 RegExp(r'(\d+)\s*$'),
+// R157：集名常是「203 4K [2.21GB]」——集号在开头、
+// 后面跟画质/大小，旧模式全落空退回列表下标+1，
+// 203 集被当第 8 集。取开头独立数字，或画质词前数字。
+RegExp(r'^(\d{1,4})(?:\s|[-_·・:：])'),
+RegExp(r'(\d{1,4})\s*(?:4K|1080[Pp]|720[Pp]|2160[Pp])'),
 ];
 for (final pattern in patterns) {
 final match = pattern.firstMatch(text);

@@ -79,7 +79,7 @@ import 'source_switch_sheet.dart';
 /// R154：主页全屏海报（dong 选设计图 A、不要白色播放按钮）——
 /// 海报铺满整个屏幕，片名/年份/评分左下，TMDB 每周趋势
 /// 横版卡叠在海报下半部（渐暗衬字），上滑露出今日趋势等栏目。
-const String kDiagVersion = 'v64-R156';
+const String kDiagVersion = 'v64-R157';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -148,6 +148,12 @@ class _HomePageState extends State<HomePage> {
   /// R133：hero 是否还在屏幕内（ListView 滚动位置判定），
   /// 滚出后轮播预告停播释放，见 _content 的 NotificationListener。
   bool _heroVisible = true;
+
+  /// R157：RexClone 机制——大海报/预告片是固定全屏垫底层，
+  /// 上滑时不跟着滚，栏目上滑盖过它。hero 在 ListView 里
+  /// 按滚动量反向平移实现固定；用 ValueNotifier 只重建
+  /// Transform，不整页 setState。
+  final ValueNotifier<double> _heroPinOffset = ValueNotifier<double>(0);
 
   /// R133：点封面 push 搜索页期间首页被盖住，预告停播
   /// （尤其已开声音时不能在搜索页继续响）；返回后恢复。
@@ -285,6 +291,7 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    _heroPinOffset.dispose();
     _tmdb.dispose();
     _douban.dispose();
     super.dispose();
@@ -410,6 +417,8 @@ class _HomePageState extends State<HomePage> {
       onNotification: (notification) {
         if (notification.depth == 0 &&
             notification.metrics.axis == Axis.vertical) {
+          _heroPinOffset.value =
+              notification.metrics.pixels.clamp(0.0, heroHeight);
           final visible =
               notification.metrics.pixels < heroHeight * 0.6;
           if (visible != _heroVisible) {
@@ -439,7 +448,13 @@ class _HomePageState extends State<HomePage> {
             child: _pillRow(isTmdb),
           )
         else
-          Stack(
+          ValueListenableBuilder<double>(
+            valueListenable: _heroPinOffset,
+            builder: (context, pinOffset, child) => Transform.translate(
+              offset: Offset(0, pinOffset),
+              child: child,
+            ),
+            child: Stack(
             children: [
               HeroCarousel(
                 items: heroItems,
@@ -572,19 +587,17 @@ class _HomePageState extends State<HomePage> {
                     child: _dots(heroItems.length, heroIndex),
                   ),
                 ),
-              // R154：TMDB 每周趋势直接叠在全屏海报下半部
-              // （横版卡，见 _section overlay）；下方栏目从
-              // 今日趋势起，不再重复每周趋势。
-              // R155：距底 100→56，横版卡图底刚好在悬浮底栏
-              // 上沿附近、片名行压进底栏后方，与 RexClone
-              // 「继续观看」同口径；今日趋势上提紧贴其下。
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 56,
-                child: _section(_sections[0], overlay: true),
-              ),
             ],
+            ),
+          ),
+        // R157：每周趋势移出固定海报层，作为栏目随上滑
+        // 盖过海报（RexClone「继续观看」同机制）。布局在
+        // 整屏 hero 之后，上提 238 回到海报下半部原位
+        // （栏目高约182+距底56）。
+        if (heroShown)
+          Transform.translate(
+            offset: const Offset(0, -238),
+            child: _section(_sections[0], overlay: true),
           ),
         // R57：诚实空态——已加载完但所有栏目皆空（无 TMDB Key、
         // 网络失败或接口无数据）时明说原因并给重试入口，不再只剩
@@ -644,7 +657,10 @@ class _HomePageState extends State<HomePage> {
           for (final section in _sections.skip(heroShown ? 1 : 0))
             if (heroShown && _model.section(_sections[0]).isNotEmpty)
               Transform.translate(
-                offset: const Offset(0, -50),
+                // R157：每周趋势占布局高约182，今日趋势起
+                // 上提 182+50 保持与 R155 相同的视觉位置，
+                // 上滑时栏目一排接一排盖过固定海报。
+                offset: const Offset(0, -232),
                 child: _section(section),
               )
             else
