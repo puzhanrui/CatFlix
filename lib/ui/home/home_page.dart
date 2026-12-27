@@ -79,7 +79,7 @@ import 'source_switch_sheet.dart';
 /// R154：主页全屏海报（dong 选设计图 A、不要白色播放按钮）——
 /// 海报铺满整个屏幕，片名/年份/评分左下，TMDB 每周趋势
 /// 横版卡叠在海报下半部（渐暗衬字），上滑露出今日趋势等栏目。
-const String kDiagVersion = 'v64-R154';
+const String kDiagVersion = 'v64-R155';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -395,9 +395,13 @@ class _HomePageState extends State<HomePage> {
     // 海报高 = 屏高 - 382（896pt 屏约 514pt），卡片底
     // 刚好在底栏上方不被压。
     // R154 A 全屏沉浸：海报铺满整个屏幕（顶到底），每周趋势
-    // 叠在下半部、悬浮底栏上方；上滑才露出今日趋势等栏目。
+    // 叠在下半部。R155 照 RexClone 录屏纠正：每周趋势下移到
+    // 卡片底部压进悬浮底栏后方（像它的「继续观看」），今日
+    // 趋势上提紧贴每周趋势下方，栏目一排接一排，中间不再
+    // 空着底栏避让那一段（R154 每周趋势底距屏底 100、今日
+    // 趋势排在整屏海报后面，中间空约 112pt）。
     // 可见区底边距屏底 8（main_shell Positioned.fill bottom:8），
-    // 海报高扣掉这 8 正好顶到底，不把每周趋势顶进底栏。
+    // 海报高扣掉这 8 正好顶到底。
     final heroHeight = MediaQuery.of(context).size.height - 8;
     final heroShown = appSettings.homeCarousel && heroItems.isNotEmpty;
     return NotificationListener<ScrollNotification>(
@@ -545,9 +549,9 @@ class _HomePageState extends State<HomePage> {
                   // R154：右侧留给预告声音小胶囊，标题不压它；
                   // 设计图 A 的白色播放按钮 dong 明确不要，不画。
                   right: 76,
-                  // 每周趋势叠加区高约 182 + 底栏避让 100，
+                  // R155：每周趋势叠加区下移后高约 182 + 距底 56，
                   // 标题组在其上方、dots 在两者之间居中。
-                  bottom: 314,
+                  bottom: 270,
                   // R53：底部标题/评分/dots 纯展示、无交互，包
                   // IgnorePointer 让点按穿透到 hero 封面（否则标题
                   // 文字与 chips/dots 的色块会吞掉底部中央的点击）。
@@ -558,22 +562,26 @@ class _HomePageState extends State<HomePage> {
                   ),
                 ),
               // R154：轮播 dots 居中，落在评分行与每周趋势标题之间。
+              // R155：随每周趋势下移 44。
               if (current != null && heroItems.length > 1)
                 Positioned(
                   left: 0,
                   right: 0,
-                  bottom: 294,
+                  bottom: 250,
                   child: IgnorePointer(
                     child: _dots(heroItems.length, heroIndex),
                   ),
                 ),
               // R154：TMDB 每周趋势直接叠在全屏海报下半部
-              // （横版卡，见 _section overlay），底栏悬浮其下；
-              // 下方栏目从今日趋势起，不再重复每周趋势。
+              // （横版卡，见 _section overlay）；下方栏目从
+              // 今日趋势起，不再重复每周趋势。
+              // R155：距底 100→56，横版卡图底刚好在悬浮底栏
+              // 上沿附近、片名行压进底栏后方，与 RexClone
+              // 「继续观看」同口径；今日趋势上提紧贴其下。
               Positioned(
                 left: 0,
                 right: 0,
-                bottom: 100,
+                bottom: 56,
                 child: _section(_sections[0], overlay: true),
               ),
             ],
@@ -628,8 +636,19 @@ class _HomePageState extends State<HomePage> {
               ],
             ),
           ),
+          // R155：今日趋势起的栏目整体上提 50 叠进全屏海报
+          // 底部——每周趋势卡底距海报底边 56，今日趋势标题
+          // 紧贴其下约 18pt，不再隔着底栏避让的空白；海报
+          // 渐暗尾端垫在标题后方，上滑栏目连续盖过海报。
+          // 轮播关/无 hero 时不提，普通栏目排版不变。
           for (final section in _sections.skip(heroShown ? 1 : 0))
-            _section(section),
+            if (heroShown && _model.section(_sections[0]).isNotEmpty)
+              Transform.translate(
+                offset: const Offset(0, -50),
+                child: _section(section),
+              )
+            else
+              _section(section),
         ],
       ),
     );

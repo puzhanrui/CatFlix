@@ -469,7 +469,7 @@ class _HeroTrailerOverlayState extends State<HeroTrailerOverlay>
         if (_visible)
           Positioned(
             right: 16,
-            bottom: 322, // R154 全屏海报：与左下标题组齐平，避开每周趋势叠加区
+            bottom: 278, // R155：随标题组/每周趋势下移，与左下标题组齐平，避开每周趋势叠加区
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: _toggleMute,
