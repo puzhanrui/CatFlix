@@ -33,6 +33,10 @@ globalThis.catDartServerPort = () => 0;
 (function __cfReportServerPorts() {
   const report = (server) => {
     try {
+      // 同一 server 只挂一次监听上报，关掉重 listen 仍会
+      // 再次触发 listening 上报新端口。
+      if (server.__cfPortReport) return server;
+      server.__cfPortReport = true;
       server.on('listening', () => {
         try {
           const addr = server.address();
@@ -51,6 +55,21 @@ globalThis.catDartServerPort = () => 0;
     const origHttpsCreate = https.createServer;
     https.createServer = function () {
       return report(origHttpsCreate.apply(this, arguments));
+    };
+  } catch (_) {}
+  // R164：路也 R163 真机仍超时未上报端口。源不一定走
+  // createServer：new http.Server()、express/fastify 内部
+  // 建的 server、https.Server 都绕过上面的包装。改在
+  // net.Server.prototype.listen 这一层兜底：任何 server
+  // 一 listen 就上报端口，宿主按 /config 探测挑业务口
+  // （原始 TCP 口探测不过会继续等后续端口，见宿主 settle
+  // 的 6s 窗口）。createServer 包装保留，重复上报宿主去重。
+  try {
+    const net = require('net');
+    const origListen = net.Server.prototype.listen;
+    net.Server.prototype.listen = function () {
+      report(this);
+      return origListen.apply(this, arguments);
     };
   } catch (_) {}
 })();
@@ -565,7 +584,11 @@ function __cfPatchUnicodeRegex(code) {
   const SQ = String.fromCharCode(39);
   const DQ = String.fromCharCode(34);
   const NL = String.fromCharCode(10);
-  if (code.indexOf(BS + 'p{') < 0) return { code: code, patched: 0 };
+  // R164：含 eval 的代码也要扫（远程 bundle 经 eval 执行，
+  // 属性类正则只出现在 eval 的字符串里、文件本身没有）。
+  if (code.indexOf(BS + 'p{') < 0 && code.indexOf('eval') < 0) {
+    return { code: code, patched: 0 };
+  }
   const kw = { 'return': 1, 'typeof': 1, 'case': 1, 'delete': 1,
     'void': 1, 'in': 1, 'instanceof': 1, 'new': 1, 'do': 1,
     'else': 1, 'yield': 1, 'await': 1, 'throw': 1 };
@@ -582,7 +605,14 @@ function __cfPatchUnicodeRegex(code) {
   // 代码模式并记花括号深度，配平的右花括号回模板模式。
   let inTpl = false;
   const tplDepth = [];
+  // R164：eval 改写需要在参数右括号前补一个右括号，
+  // 记下待插入位置，扫描到该位置时先输出。
+  const pendingClose = {};
   while (i < n) {
+    if (pendingClose[i]) {
+      for (let t = 0; t < pendingClose[i]; t++) out += ')';
+      delete pendingClose[i];
+    }
     const c = code[i];
     const c2 = i + 1 < n ? code[i + 1] : '';
     if (inTpl) {
@@ -668,6 +698,99 @@ function __cfPatchUnicodeRegex(code) {
       let j = i;
       while (j < n && isId(code[j])) j++;
       const word = code.slice(i, j);
+      // R164：唐三 R163 真机仍同错，说明属性类正则不在
+      // require/vm/Function 编译的代码里，而是远程 bundle
+      // 经 eval 执行（或 ESM import，见加载钩子）。把裸
+      // eval(x) 改写成 eval(__cfPatchCode(x))：callee 仍是
+      // eval 本人，直接 eval 作用域完全保留，只在执行前
+      // 把代码字符串里的属性类正则补 u；不含属性类的
+      // 代码 __cfPatchCode 原样返回，豆儿/彩豆不受影响。
+      // globalThis.eval(x) 改写到 __cfEval（间接执行+补 u）；
+      // 其他成员调用 obj.eval() 不改；对象/类方法定义
+      // eval() {} 不改（右括号后紧跟左花括号判定）。
+      if (word === 'eval') {
+        let p = out.length - 1;
+        while (p >= 0 && (out[p] === ' ' || out[p] === NL ||
+            out[p] === String.fromCharCode(9))) p--;
+        let q = j;
+        while (q < n && (code[q] === ' ' || code[q] === NL ||
+            code[q] === String.fromCharCode(9))) q++;
+        const isMember = p >= 0 && out[p] === '.';
+        let memberGlobal = false;
+        if (isMember) {
+          let e = p - 1;
+          while (e >= 0 && (out[e] === ' ' || out[e] === NL)) e--;
+          let b = e;
+          while (b >= 0 && isId(out[b])) b--;
+          const owner = out.slice(b + 1, e + 1);
+          memberGlobal = owner === 'globalThis' || owner === 'window' ||
+            owner === 'global' || owner === 'self';
+        }
+        if ((!isMember || memberGlobal) && code[q] === '(') {
+          let depth = 0;
+          let r = q;
+          let closeAt = -1;
+          while (r < n) {
+            const ch = code[r];
+            const ch2 = r + 1 < n ? code[r + 1] : '';
+            if (ch === '/' && ch2 === '/') {
+              while (r < n && code[r] !== NL) r++;
+              continue;
+            }
+            if (ch === '/' && ch2 === '*') {
+              const e2 = code.indexOf('*/', r + 2);
+              r = e2 < 0 ? n : e2 + 2;
+              continue;
+            }
+            if (ch === SQ || ch === DQ || ch === BT) {
+              let s2 = r + 1;
+              while (s2 < n) {
+                if (code[s2] === BS) { s2 += 2; continue; }
+                if (code[s2] === ch) { s2++; break; }
+                if (ch !== BT && code[s2] === NL) break;
+                s2++;
+              }
+              r = s2;
+              continue;
+            }
+            if (ch === '(') depth++;
+            else if (ch === ')') {
+              depth--;
+              if (depth === 0) { closeAt = r; break; }
+            }
+            r++;
+          }
+          let after = closeAt + 1;
+          while (after < n && (code[after] === ' ' ||
+              code[after] === NL ||
+              code[after] === String.fromCharCode(9))) after++;
+          if (closeAt >= 0 && code[after] !== '{') {
+            if (memberGlobal) {
+              // 去掉已输出的 owner. 部分，换成 __cfEval
+              let e = p - 1;
+              while (e >= 0 && (out[e] === ' ' || out[e] === NL)) e--;
+              let b = e;
+              while (b >= 0 && isId(out[b])) b--;
+              out = out.slice(0, b + 1) + '__cfEval';
+            } else {
+              out += 'eval(__cfPatchCode(';
+              pendingClose[closeAt] = (pendingClose[closeAt] || 0) + 1;
+              // 参数的左括号由扫描继续原样输出，这里跳过它
+              // 后面的内容照常扫；把 i 定位到左括号之后，
+              // 并补上左括号本身已被 __cfPatchCode( 包含，
+              // 故直接从 q+1 继续，中间空白丢弃无妨。
+              patched++;
+              i = q + 1;
+              prev = 'op';
+              continue;
+            }
+            patched++;
+            i = j;
+            prev = 'value';
+            continue;
+          }
+        }
+      }
       out += word;
       i = j;
       prev = kw[word] ? 'op' : 'value';
@@ -732,11 +855,13 @@ function __cfPatchByError(code, msg) {
 }
 
 // R156：统一编译入口。先扫描补 u，编译报同错就按报错定位
-// 补一处重试（上限 30 处防死循环）。代码里没有属性类时
-// 原样直通，不改变任何行为。
+// 补一处重试（上限 30 处防死循环）。R164：含 eval 的代码
+// 也要扫（改写 eval 调用，见扫描器），既无属性类也无
+// eval 时原样直通，不改变任何行为。
 function __cfCompileWithPatch(code, compile) {
   const BS = String.fromCharCode(92);
-  if (typeof code !== 'string' || code.indexOf(BS + 'p{') < 0) {
+  if (typeof code !== 'string' ||
+      (code.indexOf(BS + 'p{') < 0 && code.indexOf('eval') < 0)) {
     return compile(code);
   }
   let cur = code;
@@ -770,11 +895,100 @@ function __cfInstallRegexCompat() {
     return __cfCompileWithPatch(content, (code) =>
       origCompile.call(self, code, filename));
   };
+  // R164：eval 改写的运行时助手。__cfPatchCode 只变换代码
+  // 字符串（补 u + 嵌套 eval 改写），不含属性类/eval 时
+  // 原样返回；__cfEval 供 globalThis.eval 改写使用，间接
+  // 执行并按报错定位重试。两者挂全局，ESM 模块与 vm
+  // 沙箱（注入）都能拿到。
+  globalThis.__cfPatchCode = function (code) {
+    if (typeof code !== 'string') return code;
+    if (code.indexOf(BS + 'p{') < 0 && code.indexOf('eval') < 0) {
+      return code;
+    }
+    try {
+      const r = __cfPatchUnicodeRegex(code);
+      return r.patched ? r.code : code;
+    } catch (_) {
+      return code;
+    }
+  };
+  globalThis.__cfEval = function (code) {
+    if (typeof code !== 'string') return code;
+    let cur = globalThis.__cfPatchCode(code);
+    for (let attempt = 0; attempt < 30; attempt++) {
+      try {
+        return (0, eval)(cur);
+      } catch (e) {
+        const msg = String((e && e.message) || e);
+        if (msg.indexOf('Invalid regular expression') < 0 ||
+            msg.indexOf(BS + 'p{') < 0) throw e;
+        const r2 = __cfPatchByError(cur, msg);
+        if (!r2.patched) throw e;
+        cur = r2.code;
+      }
+    }
+    return (0, eval)(cur);
+  };
+  // R164：ESM import 绕过 Module._compile（远程 bundle 存
+  // 成 .mjs 或 type:module 后 import，R156 全漏）。Node
+  // 18.19+ 的 module.register 注册加载钩子，在加载线程里
+  // 对 module 格式源码做同一套扫描变换；注册失败（旧
+  // Node）静默跳过，其余路径不受影响。钩子代码由扫描器
+  // 函数原文拼成，避免两份实现漂移。
+  try {
+    if (typeof Module.register === 'function') {
+      const loaderCode =
+        'const __cfPatchUnicodeRegex = ' +
+        __cfPatchUnicodeRegex.toString() + ';' +
+        'export async function load(url, context, nextLoad) {' +
+        ' const result = await nextLoad(url, context);' +
+        ' try {' +
+        '  if (result && result.source && result.format === "module") {' +
+        '   const text = typeof result.source === "string"' +
+        '     ? result.source' +
+        '     : Buffer.from(result.source).toString("utf8");' +
+        '   const BS = String.fromCharCode(92);' +
+        '   if (text.indexOf(BS + "p{") >= 0 ||' +
+        '       text.indexOf("eval") >= 0) {' +
+        '     const r = __cfPatchUnicodeRegex(text);' +
+        '     if (r.patched) result.source = r.code;' +
+        '   }' +
+        '  }' +
+        ' } catch (_) {}' +
+        ' return result;' +
+        '}';
+      Module.register(
+        'data:text/javascript,' + encodeURIComponent(loaderCode));
+    }
+  } catch (_) {}
+  // R164：源自己开子 Worker 以 eval 方式跑代码字符串时，
+  // 新线程没有本垫片。包装 Worker 构造器，eval 代码先
+  // 过扫描变换；文件形式的子 Worker 仍覆盖不到，靠错误
+  // 堆栈诊断定位。
+  try {
+    const wt = require('worker_threads');
+    const OrigWorker = wt.Worker;
+    function CfWorker(filename, options) {
+      let code = filename;
+      try {
+        if (options && options.eval && typeof filename === 'string' &&
+            (filename.indexOf(BS + 'p{') >= 0 ||
+             filename.indexOf('eval') >= 0)) {
+          const r = __cfPatchUnicodeRegex(filename);
+          if (r.patched) code = r.code;
+        }
+      } catch (_) {}
+      return new OrigWorker(code, options);
+    }
+    CfWorker.prototype = OrigWorker.prototype;
+    wt.Worker = CfWorker;
+  } catch (_) {}
   // R156：源不只走 require 编译。蜘蛛代码常以字符串形式经
   // vm / Function 构造器动态编译，这两条路旧版完全没覆盖，
   // 属性类正则缺 u 照样整源挂。逐个包装，入参不是字符串或
-  // 不含属性类时原样直通。eval 不包装：换掉全局 eval 会把
-  // 源里的直接 eval 变成全局作用域，破坏面比收益大。
+  // 既无属性类也无 eval 时原样直通。eval 本人不包装（换
+  // 掉全局 eval 会改作用域），改在扫描器里改写调用点为
+  // eval(__cfPatchCode(x))，作用域保留（R164）。
   try {
     const vm = require('vm');
     const OrigScript = vm.Script;
@@ -794,16 +1008,38 @@ function __cfInstallRegexCompat() {
     vm.runInThisContext = function (code, options) {
       return __cfCompileWithPatch(code, (c) => origRunThis(c, options));
     };
+    // R164：沙箱里没有全局助手，改写后的 eval 调用会报
+    // __cfPatchCode 未定义，注入前先补上（源自己定义了
+    // 同名全局则不覆盖）。
+    const injectHelpers = (sandbox) => {
+      try {
+        if (sandbox && typeof sandbox === 'object') {
+          if (!sandbox.__cfPatchCode) {
+            sandbox.__cfPatchCode = globalThis.__cfPatchCode;
+          }
+          if (!sandbox.__cfEval) sandbox.__cfEval = globalThis.__cfEval;
+        }
+      } catch (_) {}
+    };
     const origRunContext = vm.runInContext;
     vm.runInContext = function (code, context, options) {
+      injectHelpers(context);
       return __cfCompileWithPatch(code, (c) =>
         origRunContext(c, context, options));
     };
     const origRunNew = vm.runInNewContext;
     vm.runInNewContext = function (code, sandbox, options) {
+      injectHelpers(sandbox);
       return __cfCompileWithPatch(code, (c) =>
         origRunNew(c, sandbox, options));
     };
+    if (typeof vm.createContext === 'function') {
+      const origCreateContext = vm.createContext;
+      vm.createContext = function (sandbox, options) {
+        injectHelpers(sandbox);
+        return origCreateContext(sandbox, options);
+      };
+    }
   } catch (_) {}
   try {
     const wrapFunctionCtor = (Orig) => {
