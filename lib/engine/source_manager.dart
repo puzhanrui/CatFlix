@@ -630,6 +630,13 @@ class SourceManager {
     final loaded = await _loadWithHeal(id, dir, context: 'swap');
     _logStageMs('swap-load', stageSw, 'id=$id ok=${!loaded.isFail}');
     if (loaded.isFail) {
+      // R156：load 失败（含 Dart 侧超时）必须清掉宿主里这个
+      // id 的残留 Worker。旧版直接返回，宿主 sources 里还挂着
+      // 未完成的 ready，用户马上重试同源会拿到同一条挂死的
+      // promise 继续等「启动」，看起来像超时叠加。unload 后
+      // 重试是全新 Worker。宿主已死时 unload 快速失败不拖延。
+      await _host.unload(id, timeout: const Duration(seconds: 2));
+      if (id == oldId) _activeWorkerAlive = false;
       AppLogger.instance.error('换源失败[load]: ${loaded.error}', screen: '源管理', operation: 'swap');
       return SwapResult(ok: false, oldId: oldId, newId: id, error: 'load: ${loaded.error ?? 'load fail'}');
     }
@@ -783,6 +790,8 @@ class SourceManager {
         screen: '源管理',
         operation: 'deployExtraWorker',
       );
+      // R156：同换源，清残留 Worker 防重试拿到挂死 promise。
+      await _host.unload(id, timeout: const Duration(seconds: 2));
       await _bridge.deleteSourceDir(id, tmpDir: _tmpDir);
       return 0;
     }

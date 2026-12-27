@@ -24,6 +24,36 @@ globalThis.catServerFactory = (handle) => {
   return server;
 };
 globalThis.catDartServerPort = () => 0;
+// R156：不是所有源都用 catServerFactory 建服务。自己
+// http.createServer().listen() 的源，宿主此前永远等不到
+// 端口上报，界面一直停在「启动」直到 60s 超时（路也形态）。
+// 包装 createServer：任何 HTTP 服务一监听就把端口报给宿主，
+// 宿主按 /config 探测挑业务口（多端口逻辑不变，重复上报
+// 同一端口宿主会去重）。
+(function __cfReportServerPorts() {
+  const report = (server) => {
+    try {
+      server.on('listening', () => {
+        try {
+          const addr = server.address();
+          if (addr && addr.port) parentPort.postMessage({ port: addr.port });
+        } catch (_) {}
+      });
+    } catch (_) {}
+    return server;
+  };
+  const origHttpCreate = http.createServer;
+  http.createServer = function () {
+    return report(origHttpCreate.apply(this, arguments));
+  };
+  try {
+    const https = require('https');
+    const origHttpsCreate = https.createServer;
+    https.createServer = function () {
+      return report(origHttpsCreate.apply(this, arguments));
+    };
+  } catch (_) {}
+})();
 // R117：出站请求诊断 + Telegram 域 UA 补齐。TG搜 引擎 200 返回空，
 // 需区分源没发请求/被 t.me 拦/响应形态。只记 host、路径类别、
 // 方法、状态、字节数、UA/cookie 有无，不记完整带参 URL/cookie/关键词。
@@ -521,10 +551,12 @@ function __cfMergeCookie(existing, setCookie) {
 // 1) 分词扫描每个被编译的 JS 文件（Module._compile 钩
 //    子，含子模块），跳过字符串/注释/模板，区分除法与
 //    正则字面量，给缺 u 的属性类字面量补 u；
-// 2) 编译仍报同错时激进兜底：按属性类出现位置就近找
-//    字面量边界补 u 再编译一次；
+// 2) 编译仍报同错时按报错原文定位字面量补 u 再编译
+//    （R156，旧激进兜底会误改字符串里的同形文本）；
 // 3) 全局 RegExp 构造器：字符串形式含属性类且缺 u 时
-//    主动补 u（作者意图就是 Unicode 属性类）。
+//    主动补 u（作者意图就是 Unicode 属性类）；
+// 4) R156：vm / Function 动态编译同样走 1)+2)，扫描器
+//    正确处理模板字符串插值里的正则。
 // 注意本段在模板字符串内，禁止写反斜杠转义与模板插值
 // 写法，反斜杠/引号用 charCode 拼。
 function __cfPatchUnicodeRegex(code) {
@@ -544,9 +576,38 @@ function __cfPatchUnicodeRegex(code) {
   const n = code.length;
   const isId = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
     (c >= '0' && c <= '9') || c === '_' || c === '$';
+  // R156：模板字符串不能整段跳过——插值表达式里可以有正则
+  // 字面量（旧版整段跳过会漏补 u），嵌套模板还会让扫描错位
+  // 跳过后面一大段。改状态机：模板文本原样抄，遇插值开头进
+  // 代码模式并记花括号深度，配平的右花括号回模板模式。
+  let inTpl = false;
+  const tplDepth = [];
   while (i < n) {
     const c = code[i];
     const c2 = i + 1 < n ? code[i + 1] : '';
+    if (inTpl) {
+      if (c === BS) { out += code.slice(i, i + 2); i += 2; continue; }
+      if (c === BT) {
+        out += c; i++; inTpl = false; prev = 'value'; continue;
+      }
+      if (c === '$' && c2 === '{') {
+        out += '$' + '{'; i += 2;
+        tplDepth.push(0); inTpl = false; prev = 'op'; continue;
+      }
+      out += c; i++; continue;
+    }
+    if (c === BT) { out += c; i++; inTpl = true; continue; }
+    if (c === '{') {
+      if (tplDepth.length) tplDepth[tplDepth.length - 1]++;
+      out += c; i++; prev = 'op'; continue;
+    }
+    if (c === '}') {
+      if (tplDepth.length && tplDepth[tplDepth.length - 1] === 0) {
+        tplDepth.pop(); out += c; i++; inTpl = true; continue;
+      }
+      if (tplDepth.length) tplDepth[tplDepth.length - 1]--;
+      out += c; i++; prev = 'value'; continue;
+    }
     if (c === '/' && c2 === '/') {
       let j = i;
       while (j < n && code[j] !== NL) j++;
@@ -622,43 +683,80 @@ function __cfPatchUnicodeRegex(code) {
   return { code: out, patched: patched };
 }
 
-function __cfPatchUnicodeRegexAggressive(code) {
+// R156：编译仍报属性类正则缺 u 时，按报错原文定位。旧激进
+// 兜底给每个属性类出现位置就近补 u，字符串/注释里的同形
+// 文本也会被改、真正的字面量反而可能没补上，唐三真机
+// R141-R155 一直同错。报错信息里带完整字面量原文，在代码
+// 里找到它、确认后面不是已有标志字母，再补 u；一处一处补、
+// 编译重试，扫描器漏掉哪种写法都能收敛。
+function __cfPatchByError(code, msg) {
   const BS = String.fromCharCode(92);
   const NL = String.fromCharCode(10);
-  const needle = BS + 'p{';
-  const positions = [];
+  const prefix = 'Invalid regular expression: ';
+  const at = msg.indexOf(prefix);
+  if (at < 0) return { code: code, patched: 0 };
+  const rest = msg.slice(at + prefix.length);
+  if (rest[0] !== '/') return { code: code, patched: 0 };
+  let j = 1;
+  let inClass = false;
+  let closed = false;
+  while (j < rest.length) {
+    const ch = rest[j];
+    if (ch === BS) { j += 2; continue; }
+    if (ch === NL) break;
+    if (ch === '[') inClass = true;
+    else if (ch === ']') inClass = false;
+    else if (ch === '/' && !inClass) { closed = true; break; }
+    j++;
+  }
+  if (!closed) return { code: code, patched: 0 };
+  let k = j + 1;
+  while (k < rest.length && rest[k] >= 'a' && rest[k] <= 'z') k++;
+  const literal = rest.slice(0, k);
+  const flags = rest.slice(j + 1, k);
+  if (flags.indexOf('u') >= 0) return { code: code, patched: 0 };
   let from = 0;
   for (;;) {
-    const p = code.indexOf(needle, from);
-    if (p < 0) break;
-    positions.push(p);
-    from = p + needle.length;
+    const pos = code.indexOf(literal, from);
+    if (pos < 0) return { code: code, patched: 0 };
+    const after = code[pos + literal.length] || '';
+    // 后面紧跟字母说明这处已有更多标志（含已补的 u），不是
+    // 报错的那处，跳过找下一处。
+    if (after >= 'a' && after <= 'z') { from = pos + 1; continue; }
+    return {
+      code: code.slice(0, pos + literal.length) + 'u' +
+        code.slice(pos + literal.length),
+      patched: 1,
+    };
   }
-  let out = code;
-  let patched = 0;
-  for (let idx = positions.length - 1; idx >= 0; idx--) {
-    const p = positions[idx];
-    let inClass = out.lastIndexOf('[', p) > out.lastIndexOf(']', p);
-    let j = p;
-    let closed = false;
-    while (j < out.length) {
-      const ch = out[j];
-      if (ch === BS) { j += 2; continue; }
-      if (ch === NL) break;
-      if (ch === '[') inClass = true;
-      else if (ch === ']') inClass = false;
-      else if (ch === '/' && !inClass) { closed = true; break; }
-      j++;
+}
+
+// R156：统一编译入口。先扫描补 u，编译报同错就按报错定位
+// 补一处重试（上限 30 处防死循环）。代码里没有属性类时
+// 原样直通，不改变任何行为。
+function __cfCompileWithPatch(code, compile) {
+  const BS = String.fromCharCode(92);
+  if (typeof code !== 'string' || code.indexOf(BS + 'p{') < 0) {
+    return compile(code);
+  }
+  let cur = code;
+  try {
+    const r = __cfPatchUnicodeRegex(cur);
+    if (r.patched) cur = r.code;
+  } catch (_) {}
+  for (let attempt = 0; attempt < 30; attempt++) {
+    try {
+      return compile(cur);
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      if (msg.indexOf('Invalid regular expression') < 0 ||
+          msg.indexOf(BS + 'p{') < 0) throw e;
+      const r2 = __cfPatchByError(cur, msg);
+      if (!r2.patched) throw e;
+      cur = r2.code;
     }
-    if (!closed) continue;
-    let k = j + 1;
-    while (k < out.length && out[k] >= 'a' && out[k] <= 'z') k++;
-    const flags = out.slice(j + 1, k);
-    if (flags.indexOf('u') >= 0) continue;
-    out = out.slice(0, k) + 'u' + out.slice(k);
-    patched++;
   }
-  return { code: out, patched: patched };
+  return compile(cur);
 }
 
 function __cfInstallRegexCompat() {
@@ -668,23 +766,74 @@ function __cfInstallRegexCompat() {
   const Module = require('module');
   const origCompile = Module.prototype._compile;
   Module.prototype._compile = function (content, filename) {
-    let code = content;
+    const self = this;
+    return __cfCompileWithPatch(content, (code) =>
+      origCompile.call(self, code, filename));
+  };
+  // R156：源不只走 require 编译。蜘蛛代码常以字符串形式经
+  // vm / Function 构造器动态编译，这两条路旧版完全没覆盖，
+  // 属性类正则缺 u 照样整源挂。逐个包装，入参不是字符串或
+  // 不含属性类时原样直通。eval 不包装：换掉全局 eval 会把
+  // 源里的直接 eval 变成全局作用域，破坏面比收益大。
+  try {
+    const vm = require('vm');
+    const OrigScript = vm.Script;
+    function CfScript(code, options) {
+      return __cfCompileWithPatch(code, (c) => new OrigScript(c, options));
+    }
+    CfScript.prototype = OrigScript.prototype;
+    vm.Script = CfScript;
+    if (typeof vm.compileFunction === 'function') {
+      const origCompileFunction = vm.compileFunction;
+      vm.compileFunction = function (code, params, options) {
+        return __cfCompileWithPatch(code, (c) =>
+          origCompileFunction(c, params, options));
+      };
+    }
+    const origRunThis = vm.runInThisContext;
+    vm.runInThisContext = function (code, options) {
+      return __cfCompileWithPatch(code, (c) => origRunThis(c, options));
+    };
+    const origRunContext = vm.runInContext;
+    vm.runInContext = function (code, context, options) {
+      return __cfCompileWithPatch(code, (c) =>
+        origRunContext(c, context, options));
+    };
+    const origRunNew = vm.runInNewContext;
+    vm.runInNewContext = function (code, sandbox, options) {
+      return __cfCompileWithPatch(code, (c) =>
+        origRunNew(c, sandbox, options));
+    };
+  } catch (_) {}
+  try {
+    const wrapFunctionCtor = (Orig) => {
+      function CfFunctionCtor() {
+        const args = Array.prototype.slice.call(arguments);
+        if (!args.length || typeof args[args.length - 1] !== 'string') {
+          return Orig.apply(null, args);
+        }
+        const head = args.slice(0, args.length - 1);
+        return __cfCompileWithPatch(args[args.length - 1], (body) =>
+          Orig.apply(null, head.concat([body])));
+      }
+      CfFunctionCtor.prototype = Orig.prototype;
+      try {
+        Object.defineProperty(Orig.prototype, 'constructor', {
+          value: CfFunctionCtor, writable: true, configurable: true,
+        });
+      } catch (_) {}
+      return CfFunctionCtor;
+    };
+    globalThis.Function = wrapFunctionCtor(Function);
+    // async / generator 函数的构造器同理（经原型 constructor
+    // 拿到），源用它们拼代码时一并覆盖。
     try {
-      const r = __cfPatchUnicodeRegex(code);
-      if (r.patched) code = r.code;
+      wrapFunctionCtor(Object.getPrototypeOf(async function () {}).constructor);
     } catch (_) {}
     try {
-      return origCompile.call(this, code, filename);
-    } catch (e) {
-      const msg = String((e && e.message) || e);
-      if (msg.indexOf('Invalid regular expression') >= 0 &&
-          msg.indexOf(BS + 'p{') >= 0) {
-        const r2 = __cfPatchUnicodeRegexAggressive(code);
-        if (r2.patched) return origCompile.call(this, r2.code, filename);
-      }
-      throw e;
-    }
-  };
+      wrapFunctionCtor(Object.getPrototypeOf(function* () {}).constructor);
+    } catch (_) {}
+  } catch (_) {}
   const OrigRegExp = RegExp;
   function CfRegExp(pattern, flags) {
     let f = flags;
@@ -806,12 +955,32 @@ function load(id, dir) {
     // 源把数据库、配置写在 NODE_PATH 下：每个源一个目录
     env: Object.assign({}, process.env, { NODE_PATH: dir + '/data' }),
   });
+  let entryRef = null;
   const ready = new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('源启动超时')), 60000);
     const ports = [];
     let collectTimer = null;
     let settled = false;
     let probing = false;
+    let settling = false;
+    let firstPortAt = 0;
+    // R156：超时报错带诊断——有没有上报端口、启动期间发过
+    // 哪些出站请求（只记 host），下次卡「启动」能直接定性是
+    // 没建服务、等网络还是 /config 没就绪，不用再猜。
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const out = (entryRef && entryRef.outbound) || [];
+      const hosts = [];
+      for (const r of out) {
+        if (r && r.host && !hosts.includes(r.host)) hosts.push(r.host);
+      }
+      const detail = ports.length
+        ? '已上报端口 ' + ports.join(',') + ' 但 /config 未就绪'
+        : '未上报业务端口';
+      reject(new Error('源启动超时（60s，' + detail + '，出站 ' +
+        out.length + ' 次' +
+        (hosts.length ? '：' + hosts.slice(0, 5).join(',') : '') + '）'));
+    }, 60000);
     // R123 换源提速：端口一上报就立即探测 /config，合法业务口
     // 直接 settle，不再干等 300ms 收集窗口（旧版每次 /load
     // 固定多等窗口）。探测不合法（管理口先到）则落回收集
@@ -830,20 +999,39 @@ function load(id, dir) {
       resolve(port);
     };
     const settle = async () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      const uniq = [];
-      for (const p of ports) if (!uniq.includes(p)) uniq.push(p);
-      // 单端口源：与旧版完全一致，直接回传第一个端口（最快路径）。
-      if (uniq.length <= 1) return resolve(uniq[0] || 0);
-      // 多端口源：逐个探测 /config，挑出返回合法 sites 的业务口。
-      for (const p of uniq) {
-        if (await probeSites(p, PORT_PROBE_TIMEOUT_MS)) return resolve(p);
+      if (settled || settling) return;
+      settling = true;
+      try {
+        // R156：逐个探测已上报端口挑业务口；一个都不合法时
+        // 不立刻回退首口——自建服务的源可能先报管理/代理口、
+        // 业务口晚几秒才监听（或 /config 首调慢），给首口后
+        // 6s 窗口继续收端口重试，窗口过后才回退首口（Dart
+        // 验活按原逻辑失败回滚，不比现状差）。
+        for (;;) {
+          if (settled) return;
+          const uniq = [];
+          for (const p of ports) if (!uniq.includes(p)) uniq.push(p);
+          if (!uniq.length) return;
+          for (const p of uniq) {
+            if (await probeSites(p, PORT_PROBE_TIMEOUT_MS)) {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              return resolve(p);
+            }
+            if (settled) return;
+          }
+          if (Date.now() - firstPortAt >= 6000) {
+            settled = true;
+            clearTimeout(timer);
+            console.error('[cat_host] port probe: no port returned valid sites, ports=' + uniq.join(','));
+            return resolve(uniq[0]);
+          }
+          await new Promise((r) => setTimeout(r, 700));
+        }
+      } finally {
+        settling = false;
       }
-      // 全部探测失败：回退首个端口（Dart 侧验活按原逻辑失败并回滚，不比现状差）。
-      console.error('[cat_host] multi-port probe: no port returned valid sites, ports=' + uniq.join(','));
-      resolve(uniq[0]);
     };
     worker.on('message', (m) => {
       if (!m || (!m.port && !m.error)) return;
@@ -857,6 +1045,7 @@ function load(id, dir) {
         return;
       }
       if (settled || ports.includes(m.port)) return;
+      if (!ports.length) firstPortAt = Date.now();
       ports.push(m.port);
       trySettleFast(m.port);
       // 每收到新端口就续一个收集窗口，给同一批端口上报留出时间。
@@ -878,6 +1067,7 @@ function load(id, dir) {
     worker.terminate();
   });
   const entry = { worker, ready, outbound: [] };
+  entryRef = entry;
   worker.on('message', (m) => {
     if (m && m.outbound) {
       entry.outbound.push(m.outbound);

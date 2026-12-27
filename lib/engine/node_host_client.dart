@@ -178,7 +178,10 @@ class NodeHostClient {
       final body = _safeBody(resp.body);
       return Result<int>.fail('/load HTTP ${resp.statusCode}: $body');
     } on TimeoutException {
-      return const Result<int>.fail('/load 超时（>60s）');
+      // R156：文案与实际 65s 预算对齐（旧文案写 >60s，
+      // 排查时误判成宿主 60s 与 Dart 超时叠加）。
+      lastLoadHostDown = false;
+      return const Result<int>.fail('/load 超时（>65s，源未上报业务端口）');
     } catch (e) {
       // R76：结构化标记宿主已死，SourceManager 据此自愈重试，
       // 不再靠上层解析错误字符串。
