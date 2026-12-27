@@ -79,7 +79,7 @@ import 'source_switch_sheet.dart';
 /// R154：主页全屏海报（dong 选设计图 A、不要白色播放按钮）——
 /// 海报铺满整个屏幕，片名/年份/评分左下，TMDB 每周趋势
 /// 横版卡叠在海报下半部（渐暗衬字），上滑露出今日趋势等栏目。
-const String kDiagVersion = 'v64-R160';
+const String kDiagVersion = 'v64-R161';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -418,7 +418,7 @@ class _HomePageState extends State<HomePage> {
         if (notification.depth == 0 &&
             notification.metrics.axis == Axis.vertical) {
           _heroPinOffset.value =
-              notification.metrics.pixels.clamp(0.0, heroHeight);
+              notification.metrics.pixels.clamp(0.0, double.infinity); // R161 海报全程垫底
           final visible =
               notification.metrics.pixels < heroHeight * 0.6;
           if (visible != _heroVisible) {
@@ -541,7 +541,7 @@ class _HomePageState extends State<HomePage> {
                                 Color(0x73000000),
                                 Color(0x8C000000),
                                 Color(0x8C000000),
-                                Color(0x80000000),
+                                Color(0x59000000),
                               ]
                             : const [
                                 Color(0x2E000000),
@@ -551,7 +551,7 @@ class _HomePageState extends State<HomePage> {
                                 Color(0x73000000),
                                 Color(0x8C000000),
                                 Color(0x8C000000),
-                                Color(0x80000000),
+                                Color(0x59000000),
                               ],
                       ),
                     ),
@@ -588,8 +588,8 @@ class _HomePageState extends State<HomePage> {
                     child: ValueListenableBuilder<double>(
                       valueListenable: _heroPinOffset,
                       builder: (context, pinOffset, child) => Opacity(
-                        opacity: (1 - pinOffset / 140).clamp(0.0, 1.0),
-                        child: child,
+                        opacity: (1 - pinOffset / 260).clamp(0.0, 1.0),
+                        child: Transform.translate(offset: Offset(0, -pinOffset * 0.85), child: child),
                       ),
                       child: _heroBottomOverlay(current),
                     ),
@@ -606,8 +606,8 @@ class _HomePageState extends State<HomePage> {
                     child: ValueListenableBuilder<double>(
                       valueListenable: _heroPinOffset,
                       builder: (context, pinOffset, child) => Opacity(
-                        opacity: (1 - pinOffset / 140).clamp(0.0, 1.0),
-                        child: child,
+                        opacity: (1 - pinOffset / 260).clamp(0.0, 1.0),
+                        child: Transform.translate(offset: Offset(0, -pinOffset * 0.85), child: child),
                       ),
                       child: _dots(heroItems.length, heroIndex),
                     ),
@@ -997,7 +997,7 @@ class _HomePageState extends State<HomePage> {
                             shadows: dark
                                 ? const [
                                     Shadow(
-                                        color: Color(0x80000000),
+                                        color: Color(0x59000000),
                                         blurRadius: 6)
                                   ]
                                 : null)),
@@ -1011,7 +1011,7 @@ class _HomePageState extends State<HomePage> {
                           shadows: dark
                               ? const [
                                   Shadow(
-                                      color: Color(0x80000000),
+                                      color: Color(0x59000000),
                                       blurRadius: 6)
                                 ]
                               : null)),
