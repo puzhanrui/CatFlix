@@ -242,7 +242,7 @@ throw DanmuException(
 '未匹配到该集（想要第$episode集，源里共$lastEpisodeCount集）');
 }
 AppLogger.instance.info(
-'[danmu-match] host=${source.host} matched episodes=${episodes.length}',
+'[danmu-match] host=${source.host} matched episodes=$lastEpisodeCount',
 screen: '播放',
 operation: 'danmu-match',
 );
