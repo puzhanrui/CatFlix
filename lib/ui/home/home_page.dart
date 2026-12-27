@@ -80,7 +80,7 @@ import 'source_switch_sheet.dart';
 /// R154：主页全屏海报（dong 选设计图 A、不要白色播放按钮）——
 /// 海报铺满整个屏幕，片名/年份/评分左下，TMDB 每周趋势
 /// 横版卡叠在海报下半部（渐暗衬字），上滑露出今日趋势等栏目。
-const String kDiagVersion = 'v64-R162';
+const String kDiagVersion = 'v64-R163';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -546,6 +546,8 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// R162 继续观看：真实历史，横版卡；无总时长不画假进度条。
+  /// R163 dong 定：卡调小到与今日趋势横卡同尺寸 168×94、
+  /// 同圆角 14、同间距（左右 20、卡间 8），414 宽一屏完整放两个。
   Widget _continueSection() {
     final history = UserLibrary.instance.history.take(6).toList();
     if (history.isEmpty) return const SizedBox.shrink();
@@ -567,12 +569,12 @@ class _HomePageState extends State<HomePage> {
                   ])),
         ),
         SizedBox(
-          height: 170,
+          height: 94,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+            padding: const EdgeInsets.symmetric(horizontal: 20),
             itemCount: history.length,
-            separatorBuilder: (_, __) => const SizedBox(width: 14),
+            separatorBuilder: (_, __) => const SizedBox(width: 8),
             itemBuilder: (_, i) {
               final e = history[i];
               final sub = (e.episodeName != null &&
@@ -585,9 +587,9 @@ class _HomePageState extends State<HomePage> {
                 behavior: HitTestBehavior.opaque,
                 onTap: () => _onCoverTap(e.toVideoItem()),
                 child: SizedBox(
-                  width: 260,
+                  width: 168,
                   child: ClipRRect(
-                    borderRadius: BorderRadius.circular(18),
+                    borderRadius: BorderRadius.circular(14),
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
@@ -624,9 +626,9 @@ class _HomePageState extends State<HomePage> {
                           ),
                         ),
                         Positioned(
-                          left: 14,
-                          right: 14,
-                          bottom: 12,
+                          left: 10,
+                          right: 10,
+                          bottom: 8,
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             mainAxisSize: MainAxisSize.min,
@@ -636,7 +638,7 @@ class _HomePageState extends State<HomePage> {
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
                                       color: Colors.white,
-                                      fontSize: 16,
+                                      fontSize: 14,
                                       fontWeight: FontWeight.bold)),
                               if (sub.isNotEmpty)
                                 Text(sub,
@@ -644,7 +646,7 @@ class _HomePageState extends State<HomePage> {
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
                                         color: Color(0xD9FFFFFF),
-                                        fontSize: 13)),
+                                        fontSize: 12)),
                             ],
                           ),
                         ),
