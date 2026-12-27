@@ -79,7 +79,7 @@ import 'source_switch_sheet.dart';
 /// R154：主页全屏海报（dong 选设计图 A、不要白色播放按钮）——
 /// 海报铺满整个屏幕，片名/年份/评分左下，TMDB 每周趋势
 /// 横版卡叠在海报下半部（渐暗衬字），上滑露出今日趋势等栏目。
-const String kDiagVersion = 'v64-R158';
+const String kDiagVersion = 'v64-R159';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -570,7 +570,7 @@ class _HomePageState extends State<HomePage> {
                   left: 16,
                   // R154：右侧留给预告声音小胶囊，标题不压它；
                   // 设计图 A 的白色播放按钮 dong 明确不要，不画。
-                  right: 76,
+                  right: 16,
                   // R158：每周趋势上提到首屏完整露出（标题约
                   // 距底 268、卡片片名行在悬浮底栏上方），标题组
                   // 随之上移，dots 在两者之间居中。
@@ -698,7 +698,7 @@ class _HomePageState extends State<HomePage> {
                 // 其下（间隙约 6），上滑时栏目一排接一排
                 // 盖过固定海报；带 pageBg 实底衬，盖过时
                 // 不透海报、不与片名叠字。
-                offset: const Offset(0, -262),
+                offset: const Offset(0, -234),
                 child: ColoredBox(
                   color: context.pageBg,
                   child: _section(section),
@@ -1361,14 +1361,14 @@ class _HomePageState extends State<HomePage> {
     // dots 单独居中画在每周趋势上方，不再随标题组。
     return Column(
       mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.center,
       children: [
         AnimatedSwitcher(
           duration: const Duration(milliseconds: 250),
           child: Column(
             key: ValueKey<String>('hero-${item.id}-${item.title}'),
             mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               // R138：dong 问轮播海报没显示电影名字——叠加层
               // 此前只画年份/评分/圆点、从未渲染片名（R133 前
@@ -1379,7 +1379,7 @@ class _HomePageState extends State<HomePage> {
                 Text(item.title.trim(),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.left,
+                    textAlign: TextAlign.center,
                     style: const TextStyle(
                         color: Colors.white,
                         fontSize: 32,
@@ -1392,7 +1392,7 @@ class _HomePageState extends State<HomePage> {
                 Text(item.year,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.left,
+                    textAlign: TextAlign.center,
                     style: const TextStyle(
                         color: Color(0xD9FFFFFF),
                         fontSize: 15,
@@ -1424,7 +1424,7 @@ class _HomePageState extends State<HomePage> {
     ];
     return Row(
       // R154：评分行随标题组左对齐。
-      mainAxisAlignment: MainAxisAlignment.start,
+      mainAxisAlignment: MainAxisAlignment.center,
       children: [
         if (tmdbScore != null) ...[
           // R57：对标 biecuile 参考图——TMDB 芯片为青绿渐变
@@ -1516,7 +1516,7 @@ class _HomePageState extends State<HomePage> {
           // 旧版 20pt 偏小）；「查看更多」无目标页仍不渲染。
           padding: overlay
               ? const EdgeInsets.fromLTRB(16, 0, 16, 10)
-              : const EdgeInsets.fromLTRB(16, 12, 16, 10),
+              : const EdgeInsets.fromLTRB(16, 28, 16, 12),
           child: Text(
             _sectionTitle(name),
             style: TextStyle(
@@ -1565,7 +1565,7 @@ class _HomePageState extends State<HomePage> {
         child: SizedBox(
           width: 200,
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               SizedBox(
                 width: 200,
@@ -1641,7 +1641,7 @@ class _HomePageState extends State<HomePage> {
         child: SizedBox(
           width: 124,
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               SizedBox(
                 width: 124,
@@ -2245,7 +2245,7 @@ class _PlatformSheetState extends State<_PlatformSheet> {
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Text(
                 site.fullName,
