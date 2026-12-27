@@ -574,7 +574,7 @@ class _HomePageState extends State<HomePage> {
                   // R158：每周趋势上提到首屏完整露出（标题约
                   // 距底 268、卡片片名行在悬浮底栏上方），标题组
                   // 随之上移，dots 在两者之间居中。
-                  bottom: 300,
+                  bottom: 336,
                   // R53：底部标题/评分/dots 纯展示、无交互，包
                   // IgnorePointer 让点按穿透到 hero 封面（否则标题
                   // 文字与 chips/dots 的色块会吞掉底部中央的点击）。
@@ -599,7 +599,7 @@ class _HomePageState extends State<HomePage> {
                 Positioned(
                   left: 0,
                   right: 0,
-                  bottom: 282,
+                  bottom: 316,
                   child: IgnorePointer(
                     child: ValueListenableBuilder<double>(
                       valueListenable: _heroPinOffset,
@@ -622,7 +622,7 @@ class _HomePageState extends State<HomePage> {
         // 渐黑盖住海报，卡片间不再透出片名/海报字。
         if (heroShown)
           Transform.translate(
-            offset: const Offset(0, -268),
+            offset: const Offset(0, -304),
             child: ValueListenableBuilder<double>(
               valueListenable: _heroPinOffset,
               builder: (context, pinOffset, child) => DecoratedBox(
@@ -698,7 +698,7 @@ class _HomePageState extends State<HomePage> {
                 // 其下（间隙约 6），上滑时栏目一排接一排
                 // 盖过固定海报；带 pageBg 实底衬，盖过时
                 // 不透海报、不与片名叠字。
-                offset: const Offset(0, -234),
+                offset: const Offset(0, -270),
                 child: ColoredBox(
                   color: context.pageBg,
                   child: _section(section),
