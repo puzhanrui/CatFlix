@@ -79,7 +79,7 @@ import 'source_switch_sheet.dart';
 /// R154：主页全屏海报（dong 选设计图 A、不要白色播放按钮）——
 /// 海报铺满整个屏幕，片名/年份/评分左下，TMDB 每周趋势
 /// 横版卡叠在海报下半部（渐暗衬字），上滑露出今日趋势等栏目。
-const String kDiagVersion = 'v64-R157';
+const String kDiagVersion = 'v64-R158';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -432,6 +432,13 @@ class _HomePageState extends State<HomePage> {
         return false;
       },
       child: ListView(
+        // R158：每周/今日趋势靠 Transform 上提叠进全屏海报，
+        // 布局矩形在首屏下方——默认裁剪会把上提后本应露在
+        // 首屏的每周趋势裁掉（dong 截图：片名下整块黑、每周
+        // 趋势不露头，上滑才出现）。关裁剪 + 放大 cacheExtent
+        // 保证上提的栏目首屏就画出来。
+        clipBehavior: Clip.none,
+        cacheExtent: 1200,
         padding: const EdgeInsets.only(bottom: 132), // R146：悬浮底栏约90pt，底部留白给足，趋势卡能完整滚出不被压住
         children: [
         // R46：设置 → 首页与导航 → 首页轮播海报关时不渲染海报区
@@ -564,40 +571,69 @@ class _HomePageState extends State<HomePage> {
                   // R154：右侧留给预告声音小胶囊，标题不压它；
                   // 设计图 A 的白色播放按钮 dong 明确不要，不画。
                   right: 76,
-                  // R155：每周趋势叠加区下移后高约 182 + 距底 56，
-                  // 标题组在其上方、dots 在两者之间居中。
-                  bottom: 270,
+                  // R158：每周趋势上提到首屏完整露出（标题约
+                  // 距底 268、卡片片名行在悬浮底栏上方），标题组
+                  // 随之上移，dots 在两者之间居中。
+                  bottom: 300,
                   // R53：底部标题/评分/dots 纯展示、无交互，包
                   // IgnorePointer 让点按穿透到 hero 封面（否则标题
                   // 文字与 chips/dots 的色块会吞掉底部中央的点击）。
                   // 左上 pill 行有真按钮，不包，照常可点；pill 之间
                   // 的空白不命中 Row 子项，同样穿透到封面。
+                  // R158：上滑时标题组先淡出，栏目盖过海报时
+                  // 不再与栏目标题/卡片字叠字（dong 录屏实证）。
                   child: IgnorePointer(
-                    child: _heroBottomOverlay(current),
+                    child: ValueListenableBuilder<double>(
+                      valueListenable: _heroPinOffset,
+                      builder: (context, pinOffset, child) => Opacity(
+                        opacity: (1 - pinOffset / 140).clamp(0.0, 1.0),
+                        child: child,
+                      ),
+                      child: _heroBottomOverlay(current),
+                    ),
                   ),
                 ),
               // R154：轮播 dots 居中，落在评分行与每周趋势标题之间。
-              // R155：随每周趋势下移 44。
+              // R158：随标题组/每周趋势上移，上滑同步淡出。
               if (current != null && heroItems.length > 1)
                 Positioned(
                   left: 0,
                   right: 0,
-                  bottom: 250,
+                  bottom: 282,
                   child: IgnorePointer(
-                    child: _dots(heroItems.length, heroIndex),
+                    child: ValueListenableBuilder<double>(
+                      valueListenable: _heroPinOffset,
+                      builder: (context, pinOffset, child) => Opacity(
+                        opacity: (1 - pinOffset / 140).clamp(0.0, 1.0),
+                        child: child,
+                      ),
+                      child: _dots(heroItems.length, heroIndex),
+                    ),
                   ),
                 ),
             ],
             ),
           ),
-        // R157：每周趋势移出固定海报层，作为栏目随上滑
+        // R158：每周趋势移出固定海报层，作为栏目随上滑
         // 盖过海报（RexClone「继续观看」同机制）。布局在
-        // 整屏 hero 之后，上提 238 回到海报下半部原位
-        // （栏目高约182+距底56）。
+        // 整屏 hero 之后，上提 268 到海报下半部：标题约
+        // 距底 268、横版卡与片名行完整露在悬浮底栏上方
+        // （旧距底 56 把片名行压进底栏后方）。上滑后底衬
+        // 渐黑盖住海报，卡片间不再透出片名/海报字。
         if (heroShown)
           Transform.translate(
-            offset: const Offset(0, -238),
-            child: _section(_sections[0], overlay: true),
+            offset: const Offset(0, -268),
+            child: ValueListenableBuilder<double>(
+              valueListenable: _heroPinOffset,
+              builder: (context, pinOffset, child) => DecoratedBox(
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(
+                      alpha: (pinOffset / 180).clamp(0.0, 1.0) * 0.92),
+                ),
+                child: child,
+              ),
+              child: _section(_sections[0], overlay: true),
+            ),
           ),
         // R57：诚实空态——已加载完但所有栏目皆空（无 TMDB Key、
         // 网络失败或接口无数据）时明说原因并给重试入口，不再只剩
@@ -657,11 +693,16 @@ class _HomePageState extends State<HomePage> {
           for (final section in _sections.skip(heroShown ? 1 : 0))
             if (heroShown && _model.section(_sections[0]).isNotEmpty)
               Transform.translate(
-                // R157：每周趋势占布局高约182，今日趋势起
-                // 上提 182+50 保持与 R155 相同的视觉位置，
-                // 上滑时栏目一排接一排盖过固定海报。
-                offset: const Offset(0, -232),
-                child: _section(section),
+                // R158：每周趋势占布局高约188、上提 268 后
+                // 底边约距屏底 80，今日趋势起上提 262 紧贴
+                // 其下（间隙约 6），上滑时栏目一排接一排
+                // 盖过固定海报；带 pageBg 实底衬，盖过时
+                // 不透海报、不与片名叠字。
+                offset: const Offset(0, -262),
+                child: ColoredBox(
+                  color: context.pageBg,
+                  child: _section(section),
+                ),
               )
             else
               _section(section),
