@@ -79,7 +79,7 @@ import 'source_switch_sheet.dart';
 /// R154：主页全屏海报（dong 选设计图 A、不要白色播放按钮）——
 /// 海报铺满整个屏幕，片名/年份/评分左下，TMDB 每周趋势
 /// 横版卡叠在海报下半部（渐暗衬字），上滑露出今日趋势等栏目。
-const String kDiagVersion = 'v64-R159';
+const String kDiagVersion = 'v64-R160';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -529,27 +529,29 @@ class _HomePageState extends State<HomePage> {
                         stops: const [
                           0.0, 0.18, 0.42, 0.58, 0.72, 0.88, 0.96, 1.0
                         ],
+                        // R160：尾端不再纯黑/pageBg 实底——栏目
+                        // 透明叠在最上层，间距处要透出固定海报
+                        // （RexClone），只留半透明压暗衬白字。
                         colors: context.isDark
                             ? const [
                                 Color(0x4D000000),
                                 Colors.transparent,
                                 Colors.transparent,
-                                Color(0x59000000),
-                                Color(0xA6000000),
-                                Color(0xE6000000),
-                                Color(0xF2000000),
-                                Colors.black,
+                                Color(0x40000000),
+                                Color(0x73000000),
+                                Color(0x8C000000),
+                                Color(0x8C000000),
+                                Color(0x80000000),
                               ]
-                            : [
-                                const Color(0x2E000000),
+                            : const [
+                                Color(0x2E000000),
                                 Colors.transparent,
                                 Colors.transparent,
-                                const Color(0x59000000),
-                                const Color(0xA6000000),
-                                const Color(0xD9000000),
-                                Color.lerp(context.pageBg,
-                                    Colors.black, 0.65)!,
-                                context.pageBg,
+                                Color(0x40000000),
+                                Color(0x73000000),
+                                Color(0x8C000000),
+                                Color(0x8C000000),
+                                Color(0x80000000),
                               ],
                       ),
                     ),
@@ -620,20 +622,13 @@ class _HomePageState extends State<HomePage> {
         // 距底 268、横版卡与片名行完整露在悬浮底栏上方
         // （旧距底 56 把片名行压进底栏后方）。上滑后底衬
         // 渐黑盖住海报，卡片间不再透出片名/海报字。
+        // R160：栏目透明、无整块底色，只留标题和卡片本身，
+        // 间距处透出固定海报（dong：RexClone 卡片小、栏目
+        // 透明，我们一整块黑底把卡片包住是错的）。
         if (heroShown)
           Transform.translate(
             offset: const Offset(0, -304),
-            child: ValueListenableBuilder<double>(
-              valueListenable: _heroPinOffset,
-              builder: (context, pinOffset, child) => DecoratedBox(
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(
-                      alpha: (pinOffset / 180).clamp(0.0, 1.0) * 0.92),
-                ),
-                child: child,
-              ),
-              child: _section(_sections[0], overlay: true),
-            ),
+            child: _section(_sections[0], overlay: true),
           ),
         // R57：诚实空态——已加载完但所有栏目皆空（无 TMDB Key、
         // 网络失败或接口无数据）时明说原因并给重试入口，不再只剩
@@ -699,10 +694,8 @@ class _HomePageState extends State<HomePage> {
                 // 盖过固定海报；带 pageBg 实底衬，盖过时
                 // 不透海报、不与片名叠字。
                 offset: const Offset(0, -270),
-                child: ColoredBox(
-                  color: context.pageBg,
-                  child: _section(section),
-                ),
+                // R160：去掉 pageBg 实底，栏目透明透海报。
+                child: _section(section, onPoster: true),
               )
             else
               _section(section),
@@ -1505,7 +1498,9 @@ class _HomePageState extends State<HomePage> {
   /// [overlay] 为 R154 全屏海报上的每周趋势：白字标题 +
   /// 横版卡（backdrop 图），叠在渐暗区；普通栏目仍竖版海报卡。
   /// 「查看全部」无目标页，不渲染死按钮（与既有口径一致）。
-  Widget _section(String name, {bool overlay = false}) {
+  Widget _section(String name,
+      {bool overlay = false, bool onPoster = false}) {
+    final onDark = overlay || onPoster;
     final items = _model.section(name);
     if (items.isEmpty) return const SizedBox();
     return Column(
@@ -1520,10 +1515,10 @@ class _HomePageState extends State<HomePage> {
           child: Text(
             _sectionTitle(name),
             style: TextStyle(
-                color: overlay ? Colors.white : context.text1,
+                color: onDark ? Colors.white : context.text1,
                 fontSize: overlay ? 22 : 25,
                 fontWeight: FontWeight.bold,
-                shadows: overlay
+                shadows: onDark
                     ? const [
                         Shadow(
                             color: Color(0x99000000),
@@ -1537,13 +1532,15 @@ class _HomePageState extends State<HomePage> {
           // R57：旧高 212 装不下海报 186+间距 6+标题+年份行
           // （约 225），年份行被裁掉（R54 截图卡片下无年份）；
           // 给足 232，年份真实显示。overlay 横版卡 112+标题约 142。
-          height: overlay ? 142 : 240,
+          // R160：卡片改小（RexClone 小卡节奏）。
+          height: overlay ? 124 : 206,
           child: ListView.builder(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 16),
             itemCount: items.length > 12 ? 12 : items.length,
-            itemBuilder: (context, i) =>
-                overlay ? _landscapePoster(items[i]) : _poster(items[i]),
+            itemBuilder: (context, i) => overlay
+                ? _landscapePoster(items[i])
+                : _poster(items[i], onPoster: onPoster),
           ),
         ),
       ],
@@ -1563,13 +1560,13 @@ class _HomePageState extends State<HomePage> {
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 4),
         child: SizedBox(
-          width: 200,
+          width: 168,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               SizedBox(
-                width: 200,
-                height: 112,
+                width: 168,
+                height: 94,
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(14),
                   child: Container(
@@ -1628,7 +1625,7 @@ class _HomePageState extends State<HomePage> {
     return DoubanService.sectionHot;
   }
 
-  Widget _poster(VideoItem item) {
+  Widget _poster(VideoItem item, {bool onPoster = false}) {
     // R53：栏目海报卡（每周趋势/今日热门/热门剧集/电影榜等全部
     // 栏目共用本卡）此前无任何手势层，点封面/标题毫无反应。
     // 现整卡可点 → 带片名进搜索页自动搜（见 _onCoverTap）；
@@ -1639,13 +1636,13 @@ class _HomePageState extends State<HomePage> {
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 4),
         child: SizedBox(
-          width: 124,
+          width: 104,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               SizedBox(
-                width: 124,
-                height: 186,
+                width: 104,
+                height: 156,
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(14),
                   child: Container(
@@ -1681,7 +1678,17 @@ class _HomePageState extends State<HomePage> {
               ),
               const SizedBox(height: 6),
               Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: context.text1, fontSize: 14)),
+                  style: TextStyle(
+                      color: onPoster ? Colors.white : context.text1,
+                      fontSize: 14,
+                      shadows: onPoster
+                          ? const [
+                              Shadow(
+                                  color: Color(0x99000000),
+                                  blurRadius: 8,
+                                  offset: Offset(0, 1)),
+                            ]
+                          : null)),
               // R34 §九.2：年份行——TMDB 条目有真实年份（release_date /
               // first_air_date），显示在标题下方；豆瓣/缓存无年份时不渲染。
               if (item.year.isNotEmpty)
@@ -1690,7 +1697,11 @@ class _HomePageState extends State<HomePage> {
                   child: Text(item.year,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: context.text3, fontSize: 13)),
+                      style: TextStyle(
+                        color: onPoster
+                            ? Colors.white70
+                            : context.text3,
+                        fontSize: 13)),
                 ),
             ],
           ),
