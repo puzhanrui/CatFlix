@@ -15,6 +15,7 @@ import '../../core/models/video_item.dart';
 import '../../data/cache_store.dart' show CacheStore;
 import '../../data/live_registry.dart';
 import '../../data/store.dart';
+import '../../data/user_library.dart';
 import '../../data/subscription_manager.dart';
 import '../../engine/runtime.dart';
 import '../../widgets/cached_cover_image.dart';
@@ -79,7 +80,7 @@ import 'source_switch_sheet.dart';
 /// R154：主页全屏海报（dong 选设计图 A、不要白色播放按钮）——
 /// 海报铺满整个屏幕，片名/年份/评分左下，TMDB 每周趋势
 /// 横版卡叠在海报下半部（渐暗衬字），上滑露出今日趋势等栏目。
-const String kDiagVersion = 'v64-R161';
+const String kDiagVersion = 'v64-R162';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -149,11 +150,8 @@ class _HomePageState extends State<HomePage> {
   /// 滚出后轮播预告停播释放，见 _content 的 NotificationListener。
   bool _heroVisible = true;
 
-  /// R157：RexClone 机制——大海报/预告片是固定全屏垫底层，
-  /// 上滑时不跟着滚，栏目上滑盖过它。hero 在 ListView 里
-  /// 按滚动量反向平移实现固定；用 ValueNotifier 只重建
-  /// Transform，不整页 setState。
-  final ValueNotifier<double> _heroPinOffset = ValueNotifier<double>(0);
+  /// R162：底栏避让统一口径（悬浮底栏约90+底距8+余量）。
+  static const double _bottomBarClearance = 120;
 
   /// R133：点封面 push 搜索页期间首页被盖住，预告停播
   /// （尤其已开声音时不能在搜索页继续响）；返回后恢复。
@@ -291,7 +289,6 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
-    _heroPinOffset.dispose();
     _tmdb.dispose();
     _douban.dispose();
     super.dispose();
@@ -417,8 +414,6 @@ class _HomePageState extends State<HomePage> {
       onNotification: (notification) {
         if (notification.depth == 0 &&
             notification.metrics.axis == Axis.vertical) {
-          _heroPinOffset.value =
-              notification.metrics.pixels.clamp(0.0, double.infinity); // R161 海报全程垫底
           final visible =
               notification.metrics.pixels < heroHeight * 0.6;
           if (visible != _heroVisible) {
@@ -431,278 +426,240 @@ class _HomePageState extends State<HomePage> {
         }
         return false;
       },
-      child: ListView(
-        // R158：每周/今日趋势靠 Transform 上提叠进全屏海报，
-        // 布局矩形在首屏下方——默认裁剪会把上提后本应露在
-        // 首屏的每周趋势裁掉（dong 截图：片名下整块黑、每周
-        // 趋势不露头，上滑才出现）。关裁剪 + 放大 cacheExtent
-        // 保证上提的栏目首屏就画出来。
-        clipBehavior: Clip.none,
-        cacheExtent: 1200,
-        padding: const EdgeInsets.only(bottom: 132), // R146：悬浮底栏约90pt，底部留白给足，趋势卡能完整滚出不被压住
+      // R162 RexClone 分层结构：固定层海报+预告片不滚动，
+      // 滚动层透明占位+标题组+栏目自然滚走，无手工偏移联动。
+      child: Stack(
         children: [
-        // R46：设置 → 首页与导航 → 首页轮播海报关时不渲染海报区
-        // （hero 底部 overlay 随之不渲染），但源/平台双 pill 行
-        // 保留为单独一行，顶部留状态栏高度（本页已被
-        // build 的 Transform 上移 shift，故与轮播开时 pill 的
-        // statusBarHeight + 12 同口径）。
-        // R55：轮播开但 hero 数据为空时同样保底渲染 pill 行——
-        // 旧版整行消失，源胶囊/直播胶囊无从点按（冷启动恢复
-        // 失败时连重试入口都没有）。
-        if (!heroShown)
-          Padding(
-            padding: EdgeInsets.fromLTRB(16, statusBarHeight + 12, 16, 0),
-            child: _pillRow(isTmdb),
-          )
-        else
-          ValueListenableBuilder<double>(
-            valueListenable: _heroPinOffset,
-            builder: (context, pinOffset, child) => Transform.translate(
-              offset: Offset(0, pinOffset),
-              child: child,
-            ),
-            child: Stack(
-            children: [
-              HeroCarousel(
+          if (heroShown)
+            Positioned.fill(
+              child: HeroCarousel(
                 items: heroItems,
-                // R57 hero 审计：biecuile 参考图（ce8a147f…）hero 高
-                // 约 1.08×屏宽（414pt 屏约 447pt），旧默认 400pt 偏矮、
-                // 竖版海报被横向裁得更狠；按屏宽比例给高并钳制，
-                // 窄屏不至于过高、宽屏不无限拉长。
                 height: heroHeight,
                 resetKey: '${_model.source}.all',
                 autoScroll: appSettings.carouselAutoScroll,
-                // R133：预告片仅 TMDB 模式（豆瓣无 TMDB id，只海报）；
-                // hero 滚出屏幕时停播。
                 trailerEnabled: isTmdb,
                 heroVisible: _heroVisible && !_heroCoveredByRoute,
-                // R53：hero 封面点击 → 带片名进搜索页自动搜。此前
-                // HeroCarousel 有 onTap 参数、卡片也接了 GestureDetector，
-                // 但这里从未传 onTap，回调恒 null，点封面毫无反应。
                 onTap: _onCoverTap,
                 onPageChanged: (i) {
-                  if (mounted && i != _heroIndex) setState(() => _heroIndex = i);
+                  if (mounted && i != _heroIndex) {
+                    setState(() => _heroIndex = i);
+                  }
                 },
-                // R137：预告播放中唱片入口变淡（dong 问挡不挡
-                // 电影，已答应约四成不透明度）。
                 onTrailerPlayingChanged: (playing) {
                   if (mounted && playing != _trailerPlaying) {
                     setState(() => _trailerPlaying = playing);
                   }
                 },
               ),
-              // R57：顶部/底部压暗渐变（纯展示、穿透点按）。轮播自带
-              // 底部渐隐（carousel.dart stops 0.55→1.0）对亮色海报
-              // 不够：R54 截图《泥面人》白底海报上白字标题/年份与
-              // 顶部 pill 几乎读不出。顶部一层保证状态栏/pill 可读，
-              // 底部多段渐变把信息区压入黑底、与下方栏目自然衔接
-              // （对标 biecuile 参考图下缘全黑的收尾）。
-              Positioned.fill(
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        // R88：浅色尾端淡出到 pageBg，不再拖
-                        // 纯黑尾巴进白色区（真机截图）。
-                        // R143 3A 渐隐（dong 定版）：海报底部
-                        // 长渐隐融进页面——压暗从 0.45 起缓
-                        // 慢加深（旧版 0.58→0.82 跳到六成黑，
-                        // 与下方每周趋势衔接突兀），标题区
-                        // 仍够暗保白字，尾端与 pageBg 齐平
-                        // 无硬边。浅色同理拉长过渡段。
-                        // R147：尾段拉长多段缓过渡。旧版浅色
-                        // 最后 7% 从深黑跳 pageBg 白，形成生硬
-                        // 白带；现压暗峰值后逐段混向 pageBg，
-                        // 深色同理逐段混向黑，无白边黑边。
-                        // R153：参考 RexClone——标题组压在
-                        // 海报深色画面上，压暗只在下部，
-                        // 渐隐到 pageBg 只占最底部一小段，
-                        // 不再长距离洗白一大块（dong 画圈区）。
-                        // R154：全屏海报渐暗——标题组约在屏高
-                        // 55% 处、每周趋势叠下半部，压暗从
-                        // 0.42 起逐段加深衬白字与卡片标题，
-                        // 最底部才融进 pageBg 接下方栏目；
-                        // 浅色同样先压暗、尾段才淡出，不洗白
-                        // 每周趋势区。
-                        stops: const [
-                          0.0, 0.18, 0.42, 0.58, 0.72, 0.88, 0.96, 1.0
+            ),
+          ListView(
+            padding: const EdgeInsets.only(bottom: _bottomBarClearance),
+            children: [
+              if (!heroShown)
+                Padding(
+                  padding:
+                      EdgeInsets.fromLTRB(16, statusBarHeight + 12, 16, 0),
+                  child: _pillRow(isTmdb),
+                )
+              else ...[
+                // 透明占位露出固定海报上半部；标题组在正常流里，
+                // 首屏下方紧跟继续观看/每周趋势露出。
+                SizedBox(height: heroHeight * 0.40),
+                if (current != null)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: IgnorePointer(
+                      child: Column(
+                        children: [
+                          _heroBottomOverlay(current),
+                          if (heroItems.length > 1) ...[
+                            const SizedBox(height: 10),
+                            _dots(heroItems.length, heroIndex),
+                          ],
                         ],
-                        // R160：尾端不再纯黑/pageBg 实底——栏目
-                        // 透明叠在最上层，间距处要透出固定海报
-                        // （RexClone），只留半透明压暗衬白字。
-                        colors: context.isDark
-                            ? const [
-                                Color(0x4D000000),
-                                Colors.transparent,
-                                Colors.transparent,
-                                Color(0x40000000),
-                                Color(0x73000000),
-                                Color(0x8C000000),
-                                Color(0x8C000000),
-                                Color(0x59000000),
-                              ]
-                            : const [
-                                Color(0x2E000000),
-                                Colors.transparent,
-                                Colors.transparent,
-                                Color(0x40000000),
-                                Color(0x73000000),
-                                Color(0x8C000000),
-                                Color(0x8C000000),
-                                Color(0x59000000),
-                              ],
                       ),
                     ),
                   ),
-                ),
-              ),
-              Positioned(
-                top: statusBarHeight + 12,
-                left: 16,
-                right: 16,
-                child: _pillRow(isTmdb),
-              ),
-              // R35：hero 底部叠加层（对标 biecuile：标题/年份 + 评分
-              // chips + dots 居中于海报底部渐隐区）；标题行是海报未加载/
-              // 失败时的兜底，海报加载成功时与海报自带标题并存于底部。
-              if (current != null)
-                Positioned(
-                  left: 16,
-                  // R154：右侧留给预告声音小胶囊，标题不压它；
-                  // 设计图 A 的白色播放按钮 dong 明确不要，不画。
-                  right: 16,
-                  // R158：每周趋势上提到首屏完整露出（标题约
-                  // 距底 268、卡片片名行在悬浮底栏上方），标题组
-                  // 随之上移，dots 在两者之间居中。
-                  bottom: 336,
-                  // R53：底部标题/评分/dots 纯展示、无交互，包
-                  // IgnorePointer 让点按穿透到 hero 封面（否则标题
-                  // 文字与 chips/dots 的色块会吞掉底部中央的点击）。
-                  // 左上 pill 行有真按钮，不包，照常可点；pill 之间
-                  // 的空白不命中 Row 子项，同样穿透到封面。
-                  // R158：上滑时标题组先淡出，栏目盖过海报时
-                  // 不再与栏目标题/卡片字叠字（dong 录屏实证）。
-                  child: IgnorePointer(
-                    child: ValueListenableBuilder<double>(
-                      valueListenable: _heroPinOffset,
-                      builder: (context, pinOffset, child) => Opacity(
-                        opacity: (1 - pinOffset / 260).clamp(0.0, 1.0),
-                        child: Transform.translate(offset: Offset(0, -pinOffset * 0.85), child: child),
-                      ),
-                      child: _heroBottomOverlay(current),
-                    ),
-                  ),
-                ),
-              // R154：轮播 dots 居中，落在评分行与每周趋势标题之间。
-              // R158：随标题组/每周趋势上移，上滑同步淡出。
-              if (current != null && heroItems.length > 1)
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: 316,
-                  child: IgnorePointer(
-                    child: ValueListenableBuilder<double>(
-                      valueListenable: _heroPinOffset,
-                      builder: (context, pinOffset, child) => Opacity(
-                        opacity: (1 - pinOffset / 260).clamp(0.0, 1.0),
-                        child: Transform.translate(offset: Offset(0, -pinOffset * 0.85), child: child),
-                      ),
-                      child: _dots(heroItems.length, heroIndex),
-                    ),
-                  ),
-                ),
-            ],
-            ),
-          ),
-        // R158：每周趋势移出固定海报层，作为栏目随上滑
-        // 盖过海报（RexClone「继续观看」同机制）。布局在
-        // 整屏 hero 之后，上提 268 到海报下半部：标题约
-        // 距底 268、横版卡与片名行完整露在悬浮底栏上方
-        // （旧距底 56 把片名行压进底栏后方）。上滑后底衬
-        // 渐黑盖住海报，卡片间不再透出片名/海报字。
-        // R160：栏目透明、无整块底色，只留标题和卡片本身，
-        // 间距处透出固定海报（dong：RexClone 卡片小、栏目
-        // 透明，我们一整块黑底把卡片包住是错的）。
-        if (heroShown)
-          Transform.translate(
-            offset: const Offset(0, -304),
-            child: _section(_sections[0], overlay: true),
-          ),
-        // R57：诚实空态——已加载完但所有栏目皆空（无 TMDB Key、
-        // 网络失败或接口无数据）时明说原因并给重试入口，不再只剩
-        // pill 行 + 整页黑底让人猜。豆瓣态不提 TMDB Key。
-        // R66：无 Key 的 TMDB 态单独分支——标题/说明只讲缺 Key，
-        // 不与网络失败混在一起，并给「去设置填写 TMDB Key」入口；
-        // 填 key 返回后点重新加载即用新 key（_loadAll 开头重建
-        // _tmdb，见该方法注释）。
-        if (_sections.every((s) => _model.section(s).isEmpty))
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 48, 16, 0),
-            child: Column(
-              children: [
-                Icon(Icons.movie_rounded, color: context.text3, size: 40),
-                const SizedBox(height: 12),
-                Text(
-                  isTmdb && !TmdbConfig.instance.hasApiKey
-                      ? '未填写 TMDB API Key'
-                      : '暂无首页数据',
-                  style: TextStyle(
-                      color: context.text1,
-                      fontSize: 17,
-                      fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  isTmdb && !TmdbConfig.instance.hasApiKey
-                      ? 'TMDB 首页需要 API Key，请在设置中填写后重新加载'
-                      : isTmdb
-                          ? '请检查网络，或确认已在设置中填写 TMDB API Key'
-                          : '请检查网络后重试',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: context.text2, fontSize: 14),
-                ),
-                const SizedBox(height: 14),
-                if (isTmdb && !TmdbConfig.instance.hasApiKey)
-                  TextButton(
-                    onPressed: () => Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => const TmdbSettingsPage(),
-                      ),
-                    ),
-                    child: const Text('去设置填写 TMDB Key'),
-                  ),
-                TextButton(
-                  onPressed: () => _loadAll(),
-                  child: const Text('重新加载'),
-                ),
+                _continueSection(),
               ],
-            ),
+              if (_sections.every((s) => _model.section(s).isEmpty))
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 48, 16, 0),
+                  child: Column(
+                    children: [
+                      Icon(Icons.movie_rounded,
+                          color: context.text3, size: 40),
+                      const SizedBox(height: 12),
+                      Text(
+                        isTmdb && !TmdbConfig.instance.hasApiKey
+                            ? '未填写 TMDB API Key'
+                            : '暂无首页数据',
+                        style: TextStyle(
+                            color: context.text1,
+                            fontSize: 17,
+                            fontWeight: FontWeight.bold),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        isTmdb && !TmdbConfig.instance.hasApiKey
+                            ? 'TMDB 首页需要 API Key，请在设置中填写后重新加载'
+                            : isTmdb
+                                ? '请检查网络，或确认已在设置中填写 TMDB API Key'
+                                : '请检查网络后重试',
+                        textAlign: TextAlign.center,
+                        style:
+                            TextStyle(color: context.text2, fontSize: 14),
+                      ),
+                      const SizedBox(height: 14),
+                      if (isTmdb && !TmdbConfig.instance.hasApiKey)
+                        TextButton(
+                          onPressed: () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => const TmdbSettingsPage(),
+                            ),
+                          ),
+                          child: const Text('去设置填写 TMDB Key'),
+                        ),
+                      TextButton(
+                        onPressed: () => _loadAll(),
+                        child: const Text('重新加载'),
+                      ),
+                    ],
+                  ),
+                ),
+              for (var i = 0; i < _sections.length; i++)
+                _section(_sections[i],
+                    overlay: heroShown && i == 0,
+                    onPoster: heroShown && i > 0),
+            ],
           ),
-          // R155：今日趋势起的栏目整体上提 50 叠进全屏海报
-          // 底部——每周趋势卡底距海报底边 56，今日趋势标题
-          // 紧贴其下约 18pt，不再隔着底栏避让的空白；海报
-          // 渐暗尾端垫在标题后方，上滑栏目连续盖过海报。
-          // 轮播关/无 hero 时不提，普通栏目排版不变。
-          for (final section in _sections.skip(heroShown ? 1 : 0))
-            if (heroShown && _model.section(_sections[0]).isNotEmpty)
-              Transform.translate(
-                // R158：每周趋势占布局高约188、上提 268 后
-                // 底边约距屏底 80，今日趋势起上提 262 紧贴
-                // 其下（间隙约 6），上滑时栏目一排接一排
-                // 盖过固定海报；带 pageBg 实底衬，盖过时
-                // 不透海报、不与片名叠字。
-                offset: const Offset(0, -270),
-                // R160：去掉 pageBg 实底，栏目透明透海报。
-                child: _section(section, onPoster: true),
-              )
-            else
-              _section(section),
+          if (heroShown)
+            Positioned(
+              top: statusBarHeight + 12,
+              left: 16,
+              right: 16,
+              child: _pillRow(isTmdb),
+            ),
         ],
       ),
     );
   }
+
+  /// R162 继续观看：真实历史，横版卡；无总时长不画假进度条。
+  Widget _continueSection() {
+    final history = UserLibrary.instance.history.take(6).toList();
+    if (history.isEmpty) return const SizedBox.shrink();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Padding(
+          padding: EdgeInsets.fromLTRB(16, 20, 16, 10),
+          child: Text('继续观看',
+              style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 22,
+                  fontWeight: FontWeight.bold,
+                  shadows: [
+                    Shadow(
+                        color: Color(0x99000000),
+                        blurRadius: 10,
+                        offset: Offset(0, 1)),
+                  ])),
+        ),
+        SizedBox(
+          height: 170,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            itemCount: history.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 14),
+            itemBuilder: (_, i) {
+              final e = history[i];
+              final sub = (e.episodeName != null &&
+                      e.episodeName!.isNotEmpty)
+                  ? e.episodeName!
+                  : (e.episodeIndex != null
+                      ? '第${e.episodeIndex! + 1}集'
+                      : '');
+              return GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => _onCoverTap(e.toVideoItem()),
+                child: SizedBox(
+                  width: 260,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(18),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        Container(
+                          color: const Color(0xFF2A2A33),
+                          child: e.pic.isNotEmpty
+                              ? CachedCoverImage(
+                                  url: e.pic,
+                                  fit: BoxFit.cover,
+                                  headers: picHeadersFor(e.pic),
+                                  placeholder: const Center(
+                                      child: Icon(Icons.movie_rounded,
+                                          color: Colors.white54, size: 28)),
+                                  errorBuilder: (_, Object err) =>
+                                      const Center(
+                                          child: Icon(Icons.movie_rounded,
+                                              color: Colors.white54,
+                                              size: 28)))
+                              : const Center(
+                                  child: Icon(Icons.movie_rounded,
+                                      color: Colors.white54, size: 28)),
+                        ),
+                        const DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              stops: [0.45, 1.0],
+                              colors: [
+                                Colors.transparent,
+                                Color(0xCC000000)
+                              ],
+                            ),
+                          ),
+                        ),
+                        Positioned(
+                          left: 14,
+                          right: 14,
+                          bottom: 12,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(e.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.bold)),
+                              if (sub.isNotEmpty)
+                                Text(sub,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        color: Color(0xD9FFFFFF),
+                                        fontSize: 13)),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
 
   /// R69：hero 左上双胶囊拆开——左胶囊是当前源、右胶囊是当前
   /// 首页平台，两个功能、两个入口、两个底弹（R68 的错误：两枚
@@ -1350,8 +1307,7 @@ class _HomePageState extends State<HomePage> {
       Shadow(color: Color(0x99000000), blurRadius: 10, offset: Offset(0, 1)),
     ];
     final hasScores = tmdbScore != null || doubanRate != null;
-    // R154 A 版：标题组左对齐（片名大字 / 年份 / 评分），
-    // dots 单独居中画在每周趋势上方，不再随标题组。
+    // R162：标题组居中（RexClone），在滚动流里自然排布。
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.center,
@@ -1375,7 +1331,7 @@ class _HomePageState extends State<HomePage> {
                     textAlign: TextAlign.center,
                     style: const TextStyle(
                         color: Colors.white,
-                        fontSize: 32,
+                        fontSize: 36,
                         fontWeight: FontWeight.bold,
                         height: 1.15,
                         shadows: textShadow)),
@@ -1416,7 +1372,7 @@ class _HomePageState extends State<HomePage> {
       Shadow(color: Color(0x99000000), blurRadius: 10, offset: Offset(0, 1)),
     ];
     return Row(
-      // R154：评分行随标题组左对齐。
+      // R162：评分行随标题组居中。
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
         if (tmdbScore != null) ...[
@@ -1510,7 +1466,7 @@ class _HomePageState extends State<HomePage> {
           // R57：对标 biecuile 参考图栏目标题（约 24-28pt 粗体，
           // 旧版 20pt 偏小）；「查看更多」无目标页仍不渲染。
           padding: overlay
-              ? const EdgeInsets.fromLTRB(16, 0, 16, 10)
+              ? const EdgeInsets.fromLTRB(16, 20, 16, 10)
               : const EdgeInsets.fromLTRB(16, 28, 16, 12),
           child: Text(
             _sectionTitle(name),

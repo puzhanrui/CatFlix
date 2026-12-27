@@ -452,21 +452,21 @@ class _HeroCarouselState extends State<HeroCarousel> {
                 // 每周趋势；深色尾端仍纯黑齐平 pageBg。
                 // R147：与 home_page 同口径长渐隐，尾段
                 // 逐段混向 pageBg，不再深黑跳白成白带。
-                stops: const [0.48, 0.66, 0.82, 0.95, 1.0], // R154 全屏海报下半部压暗衬标题/每周趋势
+                stops: const [0.42, 0.62, 0.80, 0.93, 1.0], // R162 唯一渐变层，尾端半透明透海报不硬切黑
                 colors: context.isDark
                     ? const [
                         Colors.transparent,
                         Color(0x4D000000),
                         Color(0x99000000),
-                        Color(0xE6000000),
-                        Colors.black,
+                        Color(0xB3000000),
+                        Color(0x80000000),
                       ]
                     : [
                         Colors.transparent,
                         const Color(0x4D000000),
                         const Color(0x80000000),
-                        Color.lerp(context.pageBg, Colors.black, 0.55)!,
-                        context.pageBg,
+                        const Color(0x99000000),
+                        const Color(0x66000000),
                       ],
               ),
             ),
