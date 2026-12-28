@@ -80,7 +80,7 @@ import 'source_switch_sheet.dart';
 /// R154：主页全屏海报（dong 选设计图 A、不要白色播放按钮）——
 /// 海报铺满整个屏幕，片名/年份/评分左下，TMDB 每周趋势
 /// 横版卡叠在海报下半部（渐暗衬字），上滑露出今日趋势等栏目。
-const String kDiagVersion = 'v64-R171';
+const String kDiagVersion = 'v64-R172';
 
 /// R113：平台表 Apple Music 入口判定（源自带站名/
 /// 资源名含 Apple Music）。只有该行改开原生音乐页，
@@ -282,6 +282,30 @@ class _HomePageState extends State<HomePage> {
                 VideoDetailPage(store: widget.store, target: result),
           ));
         },
+      ),
+    ));
+    if (mounted) setState(() => _heroCoveredByRoute = false);
+  }
+
+  /// R172：继续观看卡直达续播（dong：点击卡片应该回到刚刚
+  /// 看影片的地方）。历史条目自带 siteKey/id/集数/进度，
+  /// 带条目进详情页并 autoPlayResume 自动播回上次集数与
+  /// 进度，不再按片名进搜索页。条目站点已不在当前源/
+  /// trakt 等不可播条目由详情页诚实呈现，不跳搜索假播。
+  Future<void> _onContinueTap(LibraryEntry entry) async {
+    AppLogger.instance.info(
+      '[stage=continue-watch] tap site=${entry.siteKey} '
+      'episodeIndex=${entry.episodeIndex ?? -1} '
+      'positionSeconds=${entry.positionSeconds.toStringAsFixed(1)}',
+      screen: '首页',
+      operation: 'continue-watch',
+    );
+    if (mounted) setState(() => _heroCoveredByRoute = true);
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => VideoDetailPage(
+        store: widget.store,
+        target: entry.toVideoItem(),
+        autoPlayResume: true,
       ),
     ));
     if (mounted) setState(() => _heroCoveredByRoute = false);
@@ -585,7 +609,7 @@ class _HomePageState extends State<HomePage> {
                       : '');
               return GestureDetector(
                 behavior: HitTestBehavior.opaque,
-                onTap: () => _onCoverTap(e.toVideoItem()),
+                onTap: () => unawaited(_onContinueTap(e)),
                 child: SizedBox(
                   width: 168,
                   child: ClipRRect(

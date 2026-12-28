@@ -54,6 +54,7 @@ class PlaySettings extends ChangeNotifier {
   static const String _kSaturation = 'play.picture.saturation.v1';
   static const String _kSkipMarks = 'play.skip_marks.v1';
   static const String _kGravityRotation = 'play.gravity_rotation.v1';
+  static const String _kRotationMode = 'play.rotation_mode.v1';
   static const String _kDefaultRate = 'play.default_rate.v1';
   // R73 续轮（设置 → 播放照 biecuile 截图重做）新增键。
   static const String _kStripM3u8Ads = 'play.strip_m3u8_ads.v1';
@@ -132,12 +133,19 @@ class PlaySettings extends ChangeNotifier {
       <String, Map<String, double>>{};
 
   /// R44：重力旋转（播放页画面跟随手机重力方向横竖切换）。
-  /// 默认开：进播放页即跟随重力（传感器不可用时降级系统自动
-  /// 旋转）；关则冻结进入/关闭时的方向，播放页旋转按钮长按可
-  /// 手动横竖翻转（翻转同时关重力）。R73 续轮设置 → 播放照
-  /// 截图重排后本项不在设置页，播放页旋转菜单「自动感应方向」
-  /// 仍是同一开关的入口。
+  /// R172 起与 [rotationMode] 保持一致：auto 时 true、固定
+  /// 方向时 false。设置页开关与播放页旋转菜单读写同一偏好，
+  /// 改一处另一处状态随之正确，不再互相打架。
   bool gravityRotation = true;
+
+  /// R172：播放旋转全局偏好，适用于所有影片（dong 要求下面
+  /// 那个菜单选的固定方向打开下一部电影也适用，不再仅本次
+  /// 播放）。'auto' 自动感应 / 'left' 固定横屏（左）/
+  /// 'right' 固定横屏（右）/ 'portrait' 固定竖屏。load 时
+  /// 规范化：未知值回 auto；老版本只有 gravityRotation 时
+  /// 开→auto、关→portrait（旧「关」是冻结方向，迁移为固定
+  /// 竖屏并在菜单里明示，用户可改选左右横屏）。
+  String rotationMode = 'auto';
 
   /// R46：默认倍速（设置 → 播放 → 默认倍速）。新播放会话开始时
   /// session.rate 取此值（见 player_session.dart start），开播后
@@ -298,6 +306,16 @@ class PlaySettings extends ChangeNotifier {
       contrast = prefs.getInt(_kContrast) ?? 0;
       saturation = prefs.getInt(_kSaturation) ?? 0;
       gravityRotation = prefs.getBool(_kGravityRotation) ?? true;
+      final storedRotationMode = prefs.getString(_kRotationMode);
+      rotationMode = _normalizeChoice(
+        storedRotationMode,
+        const ['auto', 'left', 'right', 'portrait'],
+        // 无新键的老用户按旧开关迁移；新键写坏了回 auto。
+        storedRotationMode == null && !gravityRotation
+            ? 'portrait'
+            : 'auto',
+      );
+      gravityRotation = rotationMode == 'auto';
       defaultRate =
           (prefs.getDouble(_kDefaultRate) ?? 1.0).clamp(0.5, 2.0).toDouble();
       stripM3u8Ads = prefs.getBool(_kStripM3u8Ads) ?? true;
@@ -396,11 +414,28 @@ class PlaySettings extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// R172：设置页重力开关入口。开→auto；关→若当前是固定
+  /// 方向（left/right/portrait）保留该方向，若当前 auto 则
+  /// 落到 portrait。与 [setRotationMode] 共用同一组持久化键。
   Future<void> setGravityRotation(bool value) async {
-    if (gravityRotation == value) return;
-    gravityRotation = value;
+    final mode = value
+        ? 'auto'
+        : (rotationMode == 'auto' ? 'portrait' : rotationMode);
+    await setRotationMode(mode);
+  }
+
+  /// R172：播放页旋转菜单入口，全局持久化、适用于所有影片。
+  Future<void> setRotationMode(String value) async {
+    final mode = _normalizeChoice(
+        value, const ['auto', 'left', 'right', 'portrait'], 'auto');
+    if (rotationMode == mode && gravityRotation == (mode == 'auto')) {
+      return;
+    }
+    rotationMode = mode;
+    gravityRotation = mode == 'auto';
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_kGravityRotation, value);
+    await prefs.setString(_kRotationMode, mode);
+    await prefs.setBool(_kGravityRotation, gravityRotation);
     notifyListeners();
   }
 

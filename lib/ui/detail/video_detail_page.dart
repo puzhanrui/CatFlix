@@ -138,10 +138,20 @@ class _SkeletonBarState extends State<_SkeletonBar>
 /// 我的页三表即读它。下载、投屏、评论、剧照：CatFlix 无此功能，
 /// 本页不画死按钮（见 R34 说明「诚实映射」）。
 class VideoDetailPage extends StatefulWidget {
-  const VideoDetailPage({super.key, required this.store, required this.target});
+  const VideoDetailPage({
+    super.key,
+    required this.store,
+    required this.target,
+    this.autoPlayResume = false,
+  });
 
   final Store store;
   final VideoItem target;
+
+  /// R172：主页继续观看卡直达续播。true 时详情可播目标就绪
+  /// 后自动触发一次与大播放按钮完全相同的逻辑（历史集数+
+  /// 进度）；加载失败/无资源则停在详情页诚实呈现。
+  final bool autoPlayResume;
 
   @override
   State<VideoDetailPage> createState() => _VideoDetailPageState();
@@ -184,6 +194,11 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
   // 解决视频实证“点 ▶ 播放后 1 秒内无任何反应”。
 
   bool _isPlayingEpisode = false;
+
+  /// R172：继续观看自动续播只触发一次（缓存详情先触发后，
+  /// 后台刷新回来的新鲜详情不再重复触发）。
+  bool _autoPlayResumeDone = false;
+  bool _autoPlayResumeScheduled = false;
 
   /// R73 续轮：上次打开播放是否小窗（详情页点选集设置）。
   /// 失败自动换线路时沿用同一形态，不突然跳全屏/小窗。
@@ -493,6 +508,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             ? detailInfo.resources.length
             : detailInfo.lines.length;
       });
+      // R172：继续观看直达续播——缓存/新鲜详情任一先就绪
+      // 即触发（只一次，见 _maybeAutoPlayResume）。
+      _maybeAutoPlayResume();
     }
 
     bool retryable(Object e) {
@@ -721,6 +739,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             'site=${site.key} direct=$directLines',
             screen: '详情',
             operation: 'detail-load');
+        // R172：无分集/无卡时自动续播可能等预解析直链，
+        // 就绪后再给一次机会（仍只触发一次）。
+        _maybeAutoPlayResume();
       }
     }
 
@@ -1331,6 +1352,116 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
     return target.episode.name;
   }
 
+  /// R172：大播放按钮与继续观看自动续播共用的播放逻辑。
+  /// 目标集/续播秒数/历史进度回填与原大按钮 onTap 完全
+  /// 一致；无可播目标返回 false（调用方停在详情页）。
+  bool _playPrimary({bool autoResume = false}) {
+    if (_isPlayingEpisode) return false;
+    final lines = _info?.lines ?? const <DetailLine>[];
+    final first = _firstPlayable;
+    final firstCard = _firstCard;
+    final lineIndex =
+        lines.isEmpty ? 0 : lines[_selectedLineClamped(lines)].line;
+    final eps = lines.isEmpty
+        ? const <DetailEpisode>[]
+        : _episodesOfLine(lineIndex);
+    final target = _targetForLine(eps);
+    final entry = _historyEntry;
+    if (target != null) {
+      final resume = _targetResumeSeconds(lineIndex, target, entry);
+      if (autoResume) {
+        AppLogger.instance.info(
+            '[stage=continue-watch] auto-resume '
+            'episode=${target.episode.name} '
+            'index=${target.episode.index} '
+            'exactHistory=${target.exactHistory} '
+            'resumeSeconds=${resume.toStringAsFixed(1)}',
+            screen: '详情',
+            operation: 'continue-watch');
+      }
+      // R46：历史进度回填 Store，会话 start 读 Store
+      // resumePosition 起播；只在目标集就是看过那集且
+      // Store 里还没有更新进度时回填，不覆盖本轮运行中
+      // 更新的内存进度。
+      if (target.exactHistory &&
+          entry != null &&
+          entry.positionSeconds > 0) {
+        final key =
+            '${widget.target.siteKey}::${widget.target.id}::$lineIndex::${target.episode.index}';
+        if (widget.store.resumePosition(key) < entry.positionSeconds) {
+          widget.store.updateProgress(key, entry.positionSeconds);
+        }
+      }
+      unawaited(_playEpisode(
+        _playResultForLine(lineIndex),
+        widget.target.siteKey,
+        target.episode,
+        totalEpisodes: eps.length,
+      ));
+      return true;
+    }
+    if (first != null) {
+      if (autoResume) {
+        AppLogger.instance.info(
+            '[stage=continue-watch] auto-resume first-line '
+            'resumeSeconds=${_primaryResumeSeconds(lines).toStringAsFixed(1)}',
+            screen: '详情',
+            operation: 'continue-watch');
+      }
+      _playFirst(first.siteKey, first.line);
+      return true;
+    }
+    if (firstCard != null) {
+      if (autoResume) {
+        AppLogger.instance.info(
+            '[stage=continue-watch] auto-resume card '
+            'index=${firstCard.index} '
+            'resumeSeconds=${_primaryResumeSeconds(lines).toStringAsFixed(1)}',
+            screen: '详情',
+            operation: 'continue-watch');
+      }
+      unawaited(_playCard(firstCard));
+      return true;
+    }
+    return false;
+  }
+
+  /// R172：继续观看自动续播触发点（详情就绪后调用）。
+  /// 只触发一次；页面已退出/不在栈顶不触发；本片会话已在
+  /// 播（停靠/收起）则直接展开回播放处，不重开一集。
+  void _maybeAutoPlayResume() {
+    if (!widget.autoPlayResume ||
+        _autoPlayResumeDone ||
+        _autoPlayResumeScheduled) {
+      return;
+    }
+    _autoPlayResumeScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _autoPlayResumeScheduled = false;
+      if (!mounted || _autoPlayResumeDone) return;
+      final route = ModalRoute.of(context);
+      if (route != null && !route.isCurrent) return;
+      if (_sessionMine) {
+        _autoPlayResumeDone = true;
+        AppLogger.instance.info(
+            '[stage=continue-watch] auto-resume expand-existing-session',
+            screen: '详情',
+            operation: 'continue-watch');
+        unawaited(_expandSession());
+        return;
+      }
+      if (_playPrimary(autoResume: true)) {
+        _autoPlayResumeDone = true;
+      } else {
+        AppLogger.instance.info(
+            '[stage=continue-watch] auto-resume no-playable-target '
+            'stay-on-detail',
+            screen: '详情',
+            operation: 'continue-watch');
+      }
+    });
+  }
+
   /// R46：毛玻璃胶囊播放按钮。文案 = 播放/继续播放 + 短集名
   ///（+ 断点 mm:ss），目标集见 _targetForLine；点按播目标集，
   /// 会话按 Store 进度续播，点按前把历史持久化进度回填 Store
@@ -1365,38 +1496,9 @@ class _VideoDetailPageState extends State<VideoDetailPage> {
             : (continued ? '继续播放' : '播放') +
                 (epLabel.isEmpty ? '' : ' $epLabel') +
                 (resume > 0 ? ' · ${_formatClock(resume)}' : '');
-    VoidCallback? onTap;
-    if (!busy && canPlay) {
-      if (target != null) {
-        // 非空别名供闭包捕获，避免可空变量类型提升问题。
-        final playTarget = target;
-        onTap = () {
-          // R46：历史进度回填 Store，会话 start 读 Store
-          // resumePosition 起播；只在目标集就是看过那集且
-          // Store 里还没有更新进度时回填，不覆盖本轮运行中
-          // 更新的内存进度。
-          if (playTarget.exactHistory &&
-              entry != null &&
-              entry.positionSeconds > 0) {
-            final key =
-                '${widget.target.siteKey}::${widget.target.id}::$lineIndex::${playTarget.episode.index}';
-            if (widget.store.resumePosition(key) < entry.positionSeconds) {
-              widget.store.updateProgress(key, entry.positionSeconds);
-            }
-          }
-          _playEpisode(
-            _playResultForLine(lineIndex),
-            widget.target.siteKey,
-            playTarget.episode,
-            totalEpisodes: eps.length,
-          );
-        };
-      } else if (first != null) {
-        onTap = () => _playFirst(first.siteKey, first.line);
-      } else {
-        onTap = () => _playCard(firstCard!);
-      }
-    }
+    // R172：点按走与继续观看自动续播共用的 _playPrimary。
+    final VoidCallback? onTap =
+        (!busy && canPlay) ? () => _playPrimary() : null;
     return SizedBox(
       width: double.infinity,
       height: 52,

@@ -45,8 +45,8 @@ import 'danmu_panel.dart';
 /// R46：投屏已真实现（底部「投屏」-> 系统 AirPlay 路由选择器；
 /// MPV 内核先提示一键切 AVPlayer，见 _showAirPlay）；小窗图标
 /// 移到底部文字行（投屏右侧，对齐参考视频）；旋转按钮点按改
-/// 打开「播放旋转」菜单（自动感应/锁定当前/固定横屏左右/
-/// 固定竖屏，长按仍手动翻转）；选集面板补正序/倒序切换。
+/// 打开「播放旋转」菜单（R172 起自动感应/固定横屏左右/
+/// 固定竖屏均为全局偏好，适用于所有影片）；选集面板补正序/倒序切换。
 /// R49：进度条对齐 biecuile 量测（下移、拉长、白轨白钮、
 /// 14pt 时间字），右侧合一旋转钮拆为手动旋转/截图/播放
 /// 旋转菜单三裸图标钮（详见 _bareSideButton 与进度行注释）。
@@ -1000,8 +1000,17 @@ class _PlayerPageState extends State<PlayerPage>
   /// 代次：每次 start/stop/dispose 自增，迟到的异步结果作废。
   int _orientationGen = 0;
 
-  /// 已下发的单一方向（null = 尚未下发/系统自动/手动双横屏）。
+  /// 已下发的单一方向（null = 尚未下发/系统自动）。
   DeviceOrientation? _appliedOrientation;
+
+  /// R172：手动旋转钮的会话级覆盖。点手动钮后停传感器、按
+  /// 三段循环下发单一方向，但不改全局 rotationMode 偏好；
+  /// 选底部菜单任一项时清掉，恢复按全局偏好走。
+  bool _manualOrientationOverride = false;
+
+  /// 上次已应用的全局模式（PlaySettings 任意字段变化都会
+  /// notify，去重避免重复下发/刷日志）。
+  String? _lastRotationModeSeen;
 
   /// 待确认候选与连续样本数（连续 3 帧才下发）。
   DeviceOrientation? _candidate;
@@ -1057,21 +1066,10 @@ class _PlayerPageState extends State<PlayerPage>
     super.didChangeDependencies();
     if (_initialFreezeDone) return;
     _initialFreezeDone = true;
-    if (!PlaySettings.instance.gravityRotation) {
-      // 重力关：冻结进入时的方向。竖屏进就锁 portraitUp；
-      // 横屏进无法从 MediaQuery 分辨左右，给双横屏让系统
-      // 停在当前一侧（右侧手动旋转钮可翻转）。
-      final landscape =
-          MediaQuery.orientationOf(context) == Orientation.landscape;
-      unawaited(SystemChrome.setPreferredOrientations(landscape
-          ? const <DeviceOrientation>[
-              DeviceOrientation.landscapeLeft,
-              DeviceOrientation.landscapeRight,
-            ]
-          : const <DeviceOrientation>[DeviceOrientation.portraitUp]));
-      _appliedOrientation =
-          landscape ? null : DeviceOrientation.portraitUp;
-    }
+    // R172：进页按全局持久化 rotationMode 应用（所有影片
+    // 同一偏好）。auto 已在 initState 由 _syncGravity 起
+    // 传感器；固定方向直接下发单一方向。
+    _applyPersistedRotationMode(entering: true);
   }
 
   @override
@@ -1571,7 +1569,50 @@ class _PlayerPageState extends State<PlayerPage>
   // ---- 重力旋转 ----
 
   void _onPlaySettingsChanged() {
-    if (mounted) _syncGravity();
+    if (!mounted) return;
+    // R172：全局偏好变化（菜单/设置页）即时应用；手动覆盖
+    // 期间不被设置通知冲掉，选菜单时会先清 override。
+    if (!_manualOrientationOverride) {
+      _applyPersistedRotationMode();
+    }
+    _syncGravity();
+  }
+
+  /// R172：rotationMode -> 单一方向（auto 返回 null，走重力）。
+  /// left/right 与菜单「固定横屏（左/右）」同一语义：
+  /// landscapeLeft / landscapeRight。
+  DeviceOrientation? _orientationForMode(String mode) => switch (mode) {
+        'left' => DeviceOrientation.landscapeLeft,
+        'right' => DeviceOrientation.landscapeRight,
+        'portrait' => DeviceOrientation.portraitUp,
+        _ => null,
+      };
+
+  String _orientationLabel(DeviceOrientation orientation) =>
+      switch (orientation) {
+        DeviceOrientation.landscapeLeft => '横屏（左）',
+        DeviceOrientation.landscapeRight => '横屏（右）',
+        _ => '竖屏',
+      };
+
+  /// R172：按全局持久化模式下发方向。auto 不下发（传感器
+  /// 负责）；固定模式下发单一方向并记 _appliedOrientation，
+  /// 手动循环以此为当前状态续转。
+  void _applyPersistedRotationMode({bool entering = false}) {
+    final mode = PlaySettings.instance.rotationMode;
+    if (!entering && mode == _lastRotationModeSeen) return;
+    _lastRotationModeSeen = mode;
+    final target = _orientationForMode(mode);
+    AppLogger.instance.info(
+        '[stage=orientation] ${entering ? 'enter' : 'apply'} '
+        'mode=$mode target=${target?.name ?? 'auto'}',
+        screen: '播放',
+        operation: 'gravity-rotation');
+    if (target == null) return;
+    _appliedOrientation = target;
+    _lastOrientationSentAt = DateTime.now();
+    unawaited(
+        SystemChrome.setPreferredOrientations(<DeviceOrientation>[target]));
   }
 
   void _resetCandidate() {
@@ -1584,6 +1625,7 @@ class _PlayerPageState extends State<PlayerPage>
   /// 重新确认（调用方负责 reset 分类器）。
   void _syncGravity() {
     final shouldRun = PlaySettings.instance.gravityRotation &&
+        !_manualOrientationOverride &&
         !_locked &&
         _appResumed &&
         !_sensorFailed;
@@ -1629,6 +1671,7 @@ class _PlayerPageState extends State<PlayerPage>
     // 停当前侧）。锁屏/切后台只停传感器不收紧——解锁/回
     // 前台会重新确认下发，降级系统自动时也不被锁死。
     if (!PlaySettings.instance.gravityRotation &&
+        !_manualOrientationOverride &&
         _appliedOrientation == null &&
         mounted) {
       final landscape =
@@ -1671,7 +1714,12 @@ class _PlayerPageState extends State<PlayerPage>
   }
 
   void _onGravitySample(GravitySample sample) {
-    if (!_gravityActive || _locked || !_appResumed) return;
+    if (!_gravityActive ||
+        _manualOrientationOverride ||
+        _locked ||
+        !_appResumed) {
+      return;
+    }
     final candidate = _classifier.classify(sample);
     if (candidate == null || candidate == _appliedOrientation) {
       // 死区/倒置/平放无候选，或已是当前方向：不下发。
@@ -1699,15 +1747,14 @@ class _PlayerPageState extends State<PlayerPage>
         SystemChrome.setPreferredOrientations(<DeviceOrientation>[candidate]));
   }
 
-  /// R46 播放旋转菜单钮点按：打开「播放旋转」菜单（对齐参考视频
-  /// 20–24s 的弹层）。只列现有机制真能做到的项：自动感应
-  /// （重力传感器，持久化开关与设置页同源）、锁定当前方向、
-  /// 固定横屏（左/右）、固定竖屏（后三者仅本次播放，不冒充
-  /// 参考视频里「以后沿用」的持久化默认方向——PlaySettings
-  /// 无此字段，本轮不画假承诺）。R49 起手动横竖翻转是右侧独立钮。
+  /// R172 播放旋转菜单钮点按：打开「播放旋转」菜单。四项
+  /// 均为全局持久化偏好（PlaySettings.rotationMode），适用
+  /// 于所有影片，打开下一部也沿用（dong 要求）；旧「锁定
+  /// 当前方向」与全局语义冲突，已去掉。选中态读持久化 mode，
+  /// 不读本次会话的 _appliedOrientation（手动覆盖不冒充偏好）。
   Future<void> _showRotationSheet() async {
     _poke();
-    final gravity = PlaySettings.instance.gravityRotation;
+    final mode = PlaySettings.instance.rotationMode;
     String? choice;
     await _openSheet(() async {
       choice = await _showPlayerSheet<String>(
@@ -1718,35 +1765,26 @@ class _PlayerPageState extends State<PlayerPage>
           children: [
             _sheetOption(
               label: '自动感应方向',
-              subtitle: '四方向感应，系统锁定旋转时也可转屏',
-              selected: gravity,
+              subtitle: '四方向感应，适用于所有影片',
+              selected: mode == 'auto',
               onTap: () => Navigator.of(context).pop('auto'),
             ),
             _sheetOption(
-              label: '锁定当前方向',
-              subtitle: '保持此刻屏幕的方向，直到重新选择',
-              selected: !gravity && _appliedOrientation == null,
-              onTap: () => Navigator.of(context).pop('lock'),
-            ),
-            _sheetOption(
               label: '固定横屏（左）',
-              subtitle: '本次播放固定为此横屏方向',
-              selected: !gravity &&
-                  _appliedOrientation == DeviceOrientation.landscapeLeft,
+              subtitle: '所有影片固定为此横屏方向',
+              selected: mode == 'left',
               onTap: () => Navigator.of(context).pop('left'),
             ),
             _sheetOption(
               label: '固定横屏（右）',
-              subtitle: '本次播放固定为此横屏方向',
-              selected: !gravity &&
-                  _appliedOrientation == DeviceOrientation.landscapeRight,
+              subtitle: '所有影片固定为此横屏方向',
+              selected: mode == 'right',
               onTap: () => Navigator.of(context).pop('right'),
             ),
             _sheetOption(
               label: '固定竖屏',
-              subtitle: '本次播放固定为竖屏',
-              selected: !gravity &&
-                  _appliedOrientation == DeviceOrientation.portraitUp,
+              subtitle: '所有影片固定为竖屏',
+              selected: mode == 'portrait',
               onTap: () => Navigator.of(context).pop('portrait'),
             ),
           ],
@@ -1757,73 +1795,64 @@ class _PlayerPageState extends State<PlayerPage>
     await _applyRotationMode(choice!);
   }
 
+  /// R172：菜单选择落全局偏好并立即应用。先清手动覆盖，
+  /// 再写 PlaySettings（notify 会经 _onPlaySettingsChanged
+  /// 应用固定方向/启停传感器），本函数再补 auto 的传感器
+  /// 复位与 toast 明说适用于所有影片。
   Future<void> _applyRotationMode(String mode) async {
+    _manualOrientationOverride = false;
     if (mode == 'auto') {
       _sensorFailed = false;
       _classifier.reset();
       _resetCandidate();
-      if (PlaySettings.instance.gravityRotation) {
-        // 开关本就开着但可能已降级停传感器：手动再同步一次。
-        _syncGravity();
-      } else {
-        // notify -> _onPlaySettingsChanged -> _syncGravity 启动。
-        await PlaySettings.instance.setGravityRotation(true);
-      }
-      if (mounted) showAppToast(context, '已切换为自动感应方向');
-      return;
     }
-    // 其余模式都先关重力（_stopGravity 冻结当前方向），固定
-    // 方向再在其后下发单一方向，覆盖冻结下发（通道顺序执行）。
-    if (PlaySettings.instance.gravityRotation) {
-      await PlaySettings.instance.setGravityRotation(false);
-    }
+    await PlaySettings.instance.setRotationMode(mode);
     if (!mounted) return;
-    if (mode == 'lock') {
-      showAppToast(context, '已锁定当前方向');
+    if (mode == 'auto') {
+      _syncGravity();
+      showAppToast(context, '已设为自动感应方向，适用于所有影片');
       return;
     }
-    final target = switch (mode) {
-      'left' => DeviceOrientation.landscapeLeft,
-      'right' => DeviceOrientation.landscapeRight,
-      _ => DeviceOrientation.portraitUp,
+    final target = _orientationForMode(mode);
+    if (target != null) {
+      _appliedOrientation = target;
+      _lastOrientationSentAt = DateTime.now();
+      await SystemChrome.setPreferredOrientations(
+          <DeviceOrientation>[target]);
+      if (!mounted) return;
+      showAppToast(
+          context, '已固定为${_orientationLabel(target)}，适用于所有影片');
+    }
+  }
+
+  /// R172 手动旋转钮点按：三段循环 竖屏 → 横屏（右）→
+  /// 横屏（左）→ 竖屏（dong：点一下向右横屏，再点一下
+  /// 接着向右横屏，再点一下回归竖屏）。以已下发的单一
+  /// 方向 _appliedOrientation 为状态（MediaQuery 分不清
+  /// 左右横屏）；无单一方向（自动感应未下发/降级）时
+  /// 第一下进横屏（右）。会话级覆盖：停传感器但不改
+  /// 全局 rotationMode，下次打开影片仍按菜单偏好走。
+  Future<void> _manualRotate() async {
+    _poke();
+    final target = switch (_appliedOrientation) {
+      DeviceOrientation.landscapeRight =>
+        DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeLeft => DeviceOrientation.portraitUp,
+      _ => DeviceOrientation.landscapeRight,
     };
+    _manualOrientationOverride = true;
+    _syncGravity();
     _appliedOrientation = target;
     _lastOrientationSentAt = DateTime.now();
+    AppLogger.instance.info(
+        '[stage=orientation] manual-cycle -> ${target.name} '
+        'override=true mode=${PlaySettings.instance.rotationMode}',
+        screen: '播放',
+        operation: 'gravity-rotation');
     await SystemChrome.setPreferredOrientations(
         <DeviceOrientation>[target]);
     if (!mounted) return;
-    showAppToast(
-      context,
-      switch (mode) {
-        'left' => '已固定为横屏（左）',
-        'right' => '已固定为横屏（右）',
-        _ => '已固定为竖屏',
-      },
-    );
-  }
-
-  /// R49 手动旋转钮点按：手动横竖翻转并关重力。
-  /// 横屏给双方向让系统停在手持一侧，不强扭 180°。
-  Future<void> _manualRotate() async {
-    _poke();
-    final landscape =
-        MediaQuery.orientationOf(context) == Orientation.landscape;
-    if (PlaySettings.instance.gravityRotation) {
-      await PlaySettings.instance.setGravityRotation(false);
-    }
-    _appliedOrientation = landscape ? DeviceOrientation.portraitUp : null;
-    _lastOrientationSentAt = DateTime.now();
-    await SystemChrome.setPreferredOrientations(landscape
-        ? const <DeviceOrientation>[DeviceOrientation.portraitUp]
-        : const <DeviceOrientation>[
-            DeviceOrientation.landscapeLeft,
-            DeviceOrientation.landscapeRight,
-          ]);
-    if (!mounted) return;
-    showAppToast(
-      context,
-      landscape ? '已手动切换为竖屏，重力旋转已关闭' : '已手动切换为横屏，重力旋转已关闭',
-    );
+    showAppToast(context, '已切换为${_orientationLabel(target)}（本次播放）');
   }
 
   Future<void> _screenshot() async {
@@ -2748,10 +2777,10 @@ class _PlayerPageState extends State<PlayerPage>
           // 钮心距右边缘横屏约 73pt（safe.right 44 + 29）、
           // 竖屏约 30pt，故 right = 7 + safe.right、热区 44、
           // 间距 4（44+4=48 钮心距），整列垂直居中。
-          // 旧合一钮（点按菜单 + 长按手动）拆开：手动钮点按
-          // 直接横竖翻转（复用 _manualRotate，关重力并下发
-          // 方向）；菜单钮点按仍开原「播放旋转」菜单（自动
-          // 感应/锁定/固定横竖，功能不丢），重力开时右下小
+          // R172：手动钮点按三段循环（竖→横右→横左→竖，
+          // 会话覆盖不改全局偏好）；菜单钮点按开「播放旋转」
+          // 菜单选全局偏好（自动感应/固定横竖），自动感应时
+          // 右下小
           // 粉点指示（R48 去红保留）。投屏/选集在底部行，
           // 不受影响。横屏验算：整列高 3×44+2×4=140，居中
           // 底缘 y≈277；进度条心 y≈305（见下），thumb 顶
@@ -2766,7 +2795,7 @@ class _PlayerPageState extends State<PlayerPage>
                 children: [
                   _bareSideButton(
                     icon: Icons.screen_rotation,
-                    tooltip: '手动旋转（点按切换横竖屏）',
+                    tooltip: '手动旋转（竖屏→横屏右→横屏左循环）',
                     iconSize: 26,
                     onPressed: () => unawaited(_manualRotate()),
                   ),
@@ -2782,11 +2811,11 @@ class _PlayerPageState extends State<PlayerPage>
                   const SizedBox(height: 4),
                   _bareSideButton(
                     icon: Icons.screen_lock_rotation,
-                    tooltip: settings.gravityRotation
+                    tooltip: settings.rotationMode == 'auto'
                         ? '播放旋转：自动感应（点按打开菜单）'
-                        : '播放旋转：已锁定（点按打开菜单）',
+                        : '播放旋转：已固定方向（点按打开菜单）',
                     iconSize: 24,
-                    showDot: settings.gravityRotation,
+                    showDot: settings.rotationMode == 'auto',
                     onPressed: () => unawaited(_showRotationSheet()),
                   ),
                 ],

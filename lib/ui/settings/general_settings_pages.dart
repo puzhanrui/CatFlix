@@ -283,7 +283,8 @@ class AppearanceSettingsPage extends StatelessWidget {
                 _switchRow(context,
                   title: '跟随设备方向自动旋转',
                   subtitle: '播放页画面跟随手机重力方向横竖切换；'
-                      '与播放设置中的「重力旋转」为同一开关',
+                      '与播放页旋转菜单同一全局偏好，适用于所有影片'
+                      '（关时固定方向，左右横屏在播放页菜单选）',
                   value: playSettings.gravityRotation,
                   onChanged: (v) => playSettings.setGravityRotation(v),
                 ),
