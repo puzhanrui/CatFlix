@@ -37,6 +37,7 @@ class GlassSurface extends StatelessWidget {
     this.borderWidth = 0.8,
     this.padding,
     this.minLightTintOpacity = 0.72,
+    this.blur = true,
   });
 
   final Widget child;
@@ -62,6 +63,12 @@ class GlassSurface extends StatelessWidget {
   /// 0.50），让模糊透出来不发实；面板类不传保持
   /// 0.72。深色不受影响。
   final double minLightTintOpacity;
+
+  /// R166：长列表网格卡传 false——每卡一个 BackdropFilter
+  /// (sigma 18) 滚动时逐帧重模糊，资源页几十张卡全建在
+  /// Stack 里，滑动卡顿且吃内存。关模糊只留半透明罩+细边，
+  /// 压在氛围光晕上观感接近，滚动不再逐卡模糊。
+  final bool blur;
 
   @override
   Widget build(BuildContext context) {
@@ -111,7 +118,7 @@ class GlassSurface extends StatelessWidget {
         );
         return ClipRRect(
           borderRadius: borderRadius,
-          child: liquidGlass
+          child: liquidGlass && blur
               ? BackdropFilter(
                   filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
                   child: surface,
@@ -138,10 +145,12 @@ class GlassCard extends StatelessWidget {
     this.radius = 20,
     this.borderColor,
     this.borderWidth = 0.8,
+    this.blur = true,
   });
 
   final Widget child;
   final double radius;
+  final bool blur;
 
   /// 显式描边色（如资源卡当前使用态蓝边）；null 走
   /// GlassSurface 随主题的细亮边。
@@ -156,6 +165,7 @@ class GlassCard extends StatelessWidget {
       borderOpacity: borderColor == null ? 0.16 : 1.0,
       borderColor: borderColor,
       borderWidth: borderWidth,
+      blur: blur,
       child: child,
     );
   }

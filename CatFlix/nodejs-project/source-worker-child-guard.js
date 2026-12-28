@@ -66,6 +66,17 @@ function initializeModuleSearchPaths(moduleSearchPaths) {
 function installSourceWorkerChildGuard(packageRoot, sourceHome, moduleSearchPaths = []) {
   if (installed) return;
   installed = true;
+  // R166：本文件经 --require 在源自开的每一层子 Worker 入口执行，
+  // 是唯一能在子线程代码编译前生效的落点。R165 把 Unicode 属性
+  // 正则补 u 装进了主源 Worker，但唐三真机仍同错（2026-12-28
+  // 10:45 R165 三次 /load 500 同一条正则），说明属性类正则是在
+  // 子 Worker 里编译的蜘蛛代码，主线程垫片覆盖不到。这里在子
+  // 线程入口补装同一套正则兼容 + origFetch，源文件不改。
+  try {
+    const shims = require('./catflix-compat-shims');
+    shims.installUnicodeRegexCompat();
+    shims.installOrigFetchFallback();
+  } catch (_) {}
   initializeModuleSearchPaths(moduleSearchPaths);
   const packageBoundary = path.resolve(packageRoot);
   const homeBoundary = path.resolve(sourceHome);

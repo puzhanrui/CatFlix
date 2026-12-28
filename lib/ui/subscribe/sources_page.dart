@@ -1685,6 +1685,7 @@ class _SourcesPageState extends State<SourcesPage> {
                 _buildCapsules(subs),
                 Expanded(
                   child: ListView(
+                    cacheExtent: 600,
                     padding: const EdgeInsets.only(bottom: 16),
                     children: [
                       _buildOverviewStrip(subs),
@@ -2117,7 +2118,8 @@ class _SourcesPageState extends State<SourcesPage> {
                       top: (i ~/ 2) * 128.0,
                       width: cardWidth,
                       height: 116,
-                      child: _buildGridCell(display[i], subs, cardWidth),
+                      child: RepaintBoundary(
+                        child: _buildGridCell(display[i], subs, cardWidth)),
                     ),
                 ],
               ),
@@ -2356,8 +2358,11 @@ class _SourcesPageState extends State<SourcesPage> {
     }
     // R132：资源卡实心灰底改 GlassCard 毛玻璃（半透明 +
     // 模糊 + 细亮边），当前使用态仍蓝边 1.5 标识。
+    // R166：网格卡关背景模糊（见 GlassSurface.blur），
+    // 几十张卡逐帧模糊是资源页滑动卡顿主因。
     return GlassCard(
       radius: 14,
+      blur: false,
       borderColor: active ? Colors.blue : null,
       borderWidth: active ? 1.5 : 0.8,
       child: Material(

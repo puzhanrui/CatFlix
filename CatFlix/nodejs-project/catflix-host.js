@@ -82,7 +82,8 @@ const sourceHost = new SourceWorkerHost({
       runWaiters.delete(event.runID);
       waiter.resolve({
         ok: false,
-        error: (event.error || 'source failed').toString().slice(0, 500),
+        // R166：500 字符只剩报错首行、看不出编译路线，放大到 2000 带堆栈。
+        error: (event.error || 'source failed').toString().slice(0, 2000),
         event,
       });
     } else if (event.type === 'sourceStopComplete' && waiter.stopping) {

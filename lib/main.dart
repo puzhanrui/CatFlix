@@ -878,6 +878,12 @@ Future<void> main() async {
   // Flutter binding 必须最先初始化；即便失败也继续尝试 runApp。
   guard.runSync('WidgetsFlutterBinding.ensureInitialized', () {
     WidgetsFlutterBinding.ensureInitialized();
+    // R166：图片内存缓存封顶。默认上限约 100MB/1000 张，
+    // 海报大图 + 搜索结果 + 资源页毛玻璃叠加时内存峰值高，
+    // 2026-12-28 10:46 真机无日志闪退（重启 boot）疑似
+    // 系统内存回收。封顶 48MB/300 张，超限自动淘汰旧图。
+    PaintingBinding.instance.imageCache.maximumSizeBytes = 48 << 20;
+    PaintingBinding.instance.imageCache.maximumSize = 300;
   });
 
   // R64：日志会话落盘——main() 内尽早初始化（binding 之后、其余
