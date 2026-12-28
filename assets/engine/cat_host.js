@@ -902,11 +902,31 @@ function __cfCompileWithPatch(code, compile) {
       return compile(cur);
     } catch (e) {
       const msg = String((e && e.message) || e);
-      if (msg.indexOf('Invalid regular expression') < 0 ||
-          msg.indexOf(BS + 'p{') < 0) throw e;
-      const r2 = __cfPatchByError(cur, msg);
-      if (!r2.patched) throw e;
-      cur = r2.code;
+      if (msg.indexOf('Invalid regular expression') >= 0 &&
+          msg.indexOf(BS + 'p{') >= 0) {
+        const r2 = __cfPatchByError(cur, msg);
+        if (!r2.patched) throw e;
+        cur = r2.code;
+        continue;
+      }
+      // R169：扫描改写本身可能弄坏压缩 bundle（R168 唐三
+      // 报错从正则变成 index.js:565 语法错）。退回原文，
+      // 只按报错定位补 u，不做 eval 改写再编译。
+      if (e && e.name === 'SyntaxError' && cur !== code) {
+        let raw = code;
+        for (let a2 = 0; a2 < 30; a2++) {
+          try { return compile(raw); } catch (e2) {
+            const m2 = String((e2 && e2.message) || e2);
+            if (m2.indexOf('Invalid regular expression') < 0 ||
+                m2.indexOf(BS + 'p{') < 0) throw e2;
+            const r3 = __cfPatchByError(raw, m2);
+            if (!r3.patched) throw e2;
+            raw = r3.code;
+          }
+        }
+        return compile(raw);
+      }
+      throw e;
     }
   }
   return compile(cur);
@@ -1282,9 +1302,19 @@ try {
 function __cfErrorText(e) {
   // R168：此前只回 message 无堆栈，几轮都看不出编译路线。
   // 带堆栈前段 + 垫片诊断（loader 注册成败），日志可定位。
-  const stack = String((e && e.stack) || (e && e.message) || e);
-  return stack.slice(0, 1500) + ' [regexDiag=' +
-    (globalThis.__cfRegexDiag || 'unknown') + ']';
+  // R169：SyntaxError 堆栈第二行是整行压缩源码，截前段
+  // 只剩源码片段、真因和帧全被挤掉。只回 diag+错误名+
+  // message+帧行。
+  const stack = String((e && e.stack) || '');
+  const frames = stack.split(String.fromCharCode(10))
+    .filter((l) => l.trim().indexOf('at ') === 0)
+    .slice(0, 6).join(' | ');
+  const loc = stack.split(String.fromCharCode(10))[0] || '';
+  return '[regexDiag=' + (globalThis.__cfRegexDiag || 'unknown') +
+    '] ' + loc.slice(-160) + ' ' +
+    String((e && e.name) || 'Error') + ': ' +
+    String((e && e.message) || e).slice(0, 400) +
+    (frames ? ' frames: ' + frames.slice(0, 600) : '');
 }
 `;
 

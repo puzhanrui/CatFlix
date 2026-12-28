@@ -91,7 +91,7 @@ class AppConfig {
   /// 2026-12-28 11:16 服务端已更新走完整链，JS 下载等满
   /// 30s 超时才退回缓存，整链 36.8s。短等超时退缓存先切，
   /// 新版由后台查更新落缓存供下次；无缓存仍等满 30s。
-  static const Duration sourceDownloadFastTimeout = Duration(seconds: 8);
+  static const Duration sourceDownloadFastTimeout = Duration(seconds: 2);
 
   /// R31：资源页卡片测速的单次超时。测速只等响应头到达即停表，
   /// 6s 足够区分快慢；超时记为测速失败（卡片红色「超时」），

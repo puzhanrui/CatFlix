@@ -217,7 +217,7 @@ class NodeHostClient {
   int? discoverPort(String id) => _workers[id]?.port;
 
   String _safeBody(String body) {
-    if (body.length > 200) return '${body.substring(0, 200)}…';
+    if (body.length > 1200) return '${body.substring(0, 1200)}…';
     return body;
   }
 
