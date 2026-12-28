@@ -399,11 +399,19 @@ class SourceSwapper {
         // R38 O2：JS、.md5、伴生 config 三路并发取（只比较 md5 时才需要
         // JS 字节，取本身互不依赖）；三路取完再进 _finishSwap。最坏下载
         // 阶段 90s（30+30+30 串行）→ 30s（取最慢一路）。
+        // R167：有本地缓存时下载短等 8s，超时退缓存（下方
+        // catch），不再等满 30s（路也整链 36.8s 实测）。
+        final hasLocalCache =
+            await _cache.readEntry(entry.address) != null;
+        final downloadTimeout = hasLocalCache
+            ? AppConfig.sourceDownloadFastTimeout
+            : AppConfig.sourceDownloadTimeout;
         final jsFuture = http
             .get(Uri.parse(jsUrl))
-            .timeout(AppConfig.sourceDownloadTimeout);
+            .timeout(downloadTimeout);
         final md5Future = descriptor.md5Url != null
-            ? _fetchMd5File(descriptor.md5Url!)
+            ? _fetchMd5File(descriptor.md5Url!,
+                timeout: downloadTimeout)
             : null;
         final configFuture = _tryFetchSourceConfig(jsUrl);
         final resp = await jsFuture;
@@ -436,7 +444,18 @@ class SourceSwapper {
         final fallback = await _tryCacheFallbackSwap(
             context, entry, subscriptions, setStage,
             reason: stage, onProgress: onProgress);
-        if (fallback != null) return fallback;
+        if (fallback != null) {
+          // R167：短等退缓存后后台把新版下载落缓存，下次
+          // 换源直接命中新版，不再每轮短等+退旧版。
+          if (descriptor.md5Url != null) {
+            final local = await _cache.readEntry(entry.address);
+            if (local != null) {
+              _backgroundCacheUpdate(entry, descriptor,
+                  _fetchMd5File(descriptor.md5Url!), local.md5);
+            }
+          }
+          return fallback;
+        }
         rethrow;
       }
       return await _finishSwap(context, entry, bytes, subscriptions,

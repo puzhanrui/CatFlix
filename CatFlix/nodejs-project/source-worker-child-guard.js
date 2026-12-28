@@ -378,6 +378,17 @@ function installNestedWorkerInheritance(packageRoot, sourceHome, moduleSearchPat
 }
 
 const inheritedRoots = decodeGuardArgument();
+if (!inheritedRoots) {
+  // R167：无 token 加载（源 fork/spawn 的子进程经 --require 本文件，
+  // 或 runtime 顶层 require）也要装正则补 u + origFetch。R166 真机
+  // 唐三仍同错，说明编译路线不在主源 Worker/子 Worker 内，子进程
+  // 是未覆盖的一条；这里保证任何经本文件预加载的进程都有垫片。
+  try {
+    const shims = require('./catflix-compat-shims');
+    shims.installUnicodeRegexCompat();
+    shims.installOrigFetchFallback();
+  } catch (_) {}
+}
 if (inheritedRoots) {
   installSourceWorkerChildGuard(
     inheritedRoots.packageRoot,

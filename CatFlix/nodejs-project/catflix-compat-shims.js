@@ -440,6 +440,26 @@ function __cfPatchUnicodeRegex(code) {
           memberGlobal = owner === 'globalThis' || owner === 'window' ||
             owner === 'global' || owner === 'self';
         }
+        // R167：间接 eval 引用（const e = eval; (0, eval)(x);
+        // return eval）不走直接调用改写，拿到的是裸 eval，
+        // 内层代码不补 u。把这类引用换成 __cfEval（间接执行
+        // + 补 u + 报错定位重试）；对象键/简写属性不碰。
+        if (!isMember && code[q] !== '(' && code[q] !== '.' &&
+            code[q] !== ':') {
+          const tail = out.slice(Math.max(0, out.length - 12))
+            .replace(/\s+$/, '');
+          const assignRef = /(^|[^=!<>+\-*/%&|^])=$/.test(tail) &&
+            !tail.endsWith('=>');
+          const commaRef = /\(0,$/.test(tail.replace(/\s+/g, ''));
+          const returnRef = /(^|[^A-Za-z0-9_$])return$/.test(tail);
+          if (assignRef || commaRef || returnRef) {
+            out += '__cfEval';
+            patched++;
+            i = j;
+            prev = 'value';
+            continue;
+          }
+        }
         if ((!isMember || memberGlobal) && code[q] === '(') {
           let depth = 0;
           let r = q;
@@ -783,6 +803,69 @@ function __cfInstallRegexCompat() {
     try {
       wrapFunctionCtor(Object.getPrototypeOf(function* () {}).constructor);
     } catch (_) {}
+  } catch (_) {}
+  // R167：子进程路线。源 fork/spawn 新 Node 进程跑蜘蛛代码时，
+  // 新进程没有本垫片（--require 只传给子 Worker）。包装
+  // child_process：fork 注入 execArgv、spawn/execFile 目标是
+  // node 时注入 --require guard（guard 无 token 时只装垫片）。
+  try {
+    const cp = require('child_process');
+    const guardPath = require('path').join(__dirname,
+      'source-worker-child-guard.js');
+    const origFork = cp.fork;
+    cp.fork = function (modulePath, args, options) {
+      let a = args;
+      let o = options;
+      if (a && !Array.isArray(a)) { o = a; a = []; }
+      o = { ...(o || {}) };
+      const ea = Array.isArray(o.execArgv) ? o.execArgv.slice() : [];
+      if (!ea.includes(guardPath)) {
+        o.execArgv = ['--require', guardPath, ...ea];
+      }
+      return origFork.call(this, modulePath, a || [], o);
+    };
+    const isNodeCmd = (cmd) => {
+      if (typeof cmd !== 'string') return false;
+      const base = cmd.split(/[\\/]/).pop().toLowerCase();
+      return cmd === process.execPath || base === 'node' ||
+        base === 'nodejs' || base === 'node.exe';
+    };
+    for (const name of ['spawn', 'execFile']) {
+      const orig = cp[name];
+      if (typeof orig !== 'function') continue;
+      cp[name] = function (command, args, options) {
+        let a = args;
+        let o = options;
+        if (a && !Array.isArray(a)) { o = a; a = []; }
+        if (isNodeCmd(command) && !(o && o.shell)) {
+          a = ['--require', guardPath, ...(a || [])];
+        }
+        return orig.call(this, command, a || [], o);
+      };
+    }
+    try {
+      require('module').syncBuiltinESMExports();
+    } catch (_) {}
+  } catch (_) {}
+  // R167：vm.SourceTextModule（ESM 动态编译）不走 Module._compile
+  // 也不走加载钩子，单独包装构造器补 u。
+  try {
+    const vm2 = require('vm');
+    if (typeof vm2.SourceTextModule === 'function') {
+      const OrigSTM = vm2.SourceTextModule;
+      vm2.SourceTextModule = class extends OrigSTM {
+        constructor(code, options) {
+          let patchedCode = code;
+          try {
+            if (typeof code === 'string') {
+              const r = __cfPatchUnicodeRegex(code);
+              if (r.patched) patchedCode = r.code;
+            }
+          } catch (_) {}
+          super(patchedCode, options);
+        }
+      };
+    }
   } catch (_) {}
   const OrigRegExp = RegExp;
   function CfRegExp(pattern, flags) {

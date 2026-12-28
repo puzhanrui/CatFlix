@@ -647,6 +647,15 @@ function installHTTPTimeoutFloor() {
   try { wasmStubState = installWebAssemblyStubIfNeeded(); } catch (e) {}
   try { sqlHookState = installSQLModuleFallbackIfNeeded(); } catch (e) {}
   try { tagState = installInstanceTagHeader(); } catch (e) {}
+  // R167：主线程也装 Unicode 正则补 u + origFetch。此前只装在
+  // 源 Worker/子 Worker，唐三 R166 真机仍同错，编译路线可能
+  // 落在主线程或子进程；主线程补齐，子进程由 child_process
+  // 包装注入 --require（见 catflix-compat-shims）。
+  try {
+    const shims = require('./catflix-compat-shims');
+    shims.installUnicodeRegexCompat();
+    shims.installOrigFetchFallback();
+  } catch (e) {}
   try {
     console.error(`${CATFLIX_PROBE_TAG} shims: wasmStub=${wasmStubState} sqlLoadHook=${sqlHookState} `
       + `instanceTag=${tagState} tlsBypass=${tlsBypassState} timeoutFloor=${timeoutFloorState}`);
