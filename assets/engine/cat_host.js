@@ -17,6 +17,8 @@ const http = require('http');
 const path = require('path');
 const fs = require('fs');
 fs.mkdirSync(process.env.NODE_PATH, { recursive: true });
+// R168：cat-compat 绝对路径，供子 Worker/子进程 --require 注入。
+globalThis.__cfCompatPath = workerData.compatPath || '';
 // 源用这两个全局函数向宿主要 HTTP 服务、问应用的消息端口（没有，返回 0）
 globalThis.catServerFactory = (handle) => {
   const server = http.createServer((req, res) => handle(req, res));
@@ -726,6 +728,32 @@ function __cfPatchUnicodeRegex(code) {
           memberGlobal = owner === 'globalThis' || owner === 'window' ||
             owner === 'global' || owner === 'self';
         }
+        // R168：间接 eval 引用（const e = eval; (0, eval)(x);
+        // return eval）拿到裸 eval，内层代码不补 u。换成
+        // __cfEval（间接执行+补 u+报错定位重试）；对象键不碰。
+        if (!isMember && code[q] !== '(' && code[q] !== '.' &&
+            code[q] !== ':') {
+          const tail = out.slice(Math.max(0, out.length - 12))
+            .replace(/\\s+$/, '');
+          const tailNs = tail.replace(/\\s+/g, '');
+          const assignRef = tail.endsWith('=') &&
+            !tail.endsWith('==') && !tail.endsWith('!=') &&
+            !tail.endsWith('<=') && !tail.endsWith('>=') &&
+            !tail.endsWith('=>') && !tail.endsWith('+=') &&
+            !tail.endsWith('-=') && !tail.endsWith('*=') &&
+            !tail.endsWith('/=');
+          const commaRef = tailNs.endsWith('(0,');
+          const returnRef = tail.endsWith('return') &&
+            (tail.length === 6 ||
+             !isId(tail[tail.length - 7]));
+          if (assignRef || commaRef || returnRef) {
+            out += '__cfEval';
+            patched++;
+            i = j;
+            prev = 'value';
+            continue;
+          }
+        }
         if ((!isMember || memberGlobal) && code[q] === '(') {
           let depth = 0;
           let r = q;
@@ -959,8 +987,12 @@ function __cfInstallRegexCompat() {
         '}';
       Module.register(
         'data:text/javascript,' + encodeURIComponent(loaderCode));
+      globalThis.__cfRegexDiag = 'loader-registered';
     }
-  } catch (_) {}
+  } catch (e) {
+    globalThis.__cfRegexDiag = 'loader-failed:' +
+      String((e && e.message) || e).slice(0, 120);
+  }
   // R164：源自己开子 Worker 以 eval 方式跑代码字符串时，
   // 新线程没有本垫片。包装 Worker 构造器，eval 代码先
   // 过扫描变换；文件形式的子 Worker 仍覆盖不到，靠错误
@@ -970,6 +1002,7 @@ function __cfInstallRegexCompat() {
     const OrigWorker = wt.Worker;
     function CfWorker(filename, options) {
       let code = filename;
+      let opts = options;
       try {
         if (options && options.eval && typeof filename === 'string' &&
             (filename.indexOf(BS + 'p{') >= 0 ||
@@ -977,8 +1010,20 @@ function __cfInstallRegexCompat() {
           const r = __cfPatchUnicodeRegex(filename);
           if (r.patched) code = r.code;
         }
+        // R168：文件形式子 Worker 此前完全没垫片（R164 只处理
+        // eval 字符串）。给它注入 --require cat-compat，子线程
+        // 入口即装同一套补 u；eval 形式同样注入 execArgv。
+        const compatPath = globalThis.__cfCompatPath || '';
+        if (compatPath) {
+          opts = Object.assign({}, options || {});
+          const ea = Array.isArray(opts.execArgv)
+            ? opts.execArgv.slice() : [];
+          if (ea.indexOf(compatPath) < 0) {
+            opts.execArgv = ['--require', compatPath].concat(ea);
+          }
+        }
       } catch (_) {}
-      return new OrigWorker(code, options);
+      return new OrigWorker(code, opts);
     }
     CfWorker.prototype = OrigWorker.prototype;
     wt.Worker = CfWorker;
@@ -1018,6 +1063,19 @@ function __cfInstallRegexCompat() {
             sandbox.__cfPatchCode = globalThis.__cfPatchCode;
           }
           if (!sandbox.__cfEval) sandbox.__cfEval = globalThis.__cfEval;
+          // R168：沙箱自带 eval/Function/RegExp 是新 realm 的
+          // 原生实现，源从沙箱里取出来编译蜘蛛代码会绕过全部
+          // 垫片。用宿主已补 u 的版本影子覆盖（源自己定义了
+          // 同名属性则不覆盖）。
+          if (!Object.prototype.hasOwnProperty.call(sandbox, 'eval')) {
+            sandbox.eval = globalThis.__cfEval;
+          }
+          if (!Object.prototype.hasOwnProperty.call(sandbox, 'Function')) {
+            sandbox.Function = globalThis.Function;
+          }
+          if (!Object.prototype.hasOwnProperty.call(sandbox, 'RegExp')) {
+            sandbox.RegExp = globalThis.RegExp;
+          }
         }
       } catch (_) {}
     };
@@ -1070,6 +1128,113 @@ function __cfInstallRegexCompat() {
       wrapFunctionCtor(Object.getPrototypeOf(function* () {}).constructor);
     } catch (_) {}
   } catch (_) {}
+  // R168：子进程/cluster 路线。R167 把这套写进了旧 Swift 工程
+  // 的 nodejs-project（不进 Flutter 包），真机等于没改。这次写
+  // 进实际运行的 cat_host workerCode + cat-compat：源 fork/
+  // spawn/exec 新 Node 进程或 cluster.fork 时注入 --require
+  // cat-compat，新进程入口即装补 u。
+  try {
+    const compatPath = globalThis.__cfCompatPath ||
+      (typeof __filename === 'string' &&
+       __filename.endsWith('cat-compat.js') ? __filename : '');
+    if (compatPath) {
+      const cp = require('child_process');
+      const isNodeCmd = (cmd) => {
+        if (typeof cmd !== 'string') return false;
+        const base = cmd.split('/').pop().split(BS).pop()
+          .toLowerCase();
+        return cmd === process.execPath || base === 'node' ||
+          base === 'nodejs' || base === 'node.exe';
+      };
+      const origFork = cp.fork;
+      cp.fork = function (modulePath, args, options) {
+        let a = args;
+        let o = options;
+        if (a && !Array.isArray(a)) { o = a; a = []; }
+        o = Object.assign({}, o || {});
+        const ea = Array.isArray(o.execArgv) ? o.execArgv.slice() : [];
+        if (ea.indexOf(compatPath) < 0) {
+          o.execArgv = ['--require', compatPath].concat(ea);
+        }
+        return origFork.call(this, modulePath, a || [], o);
+      };
+      for (const name of ['spawn', 'execFile', 'spawnSync',
+          'execFileSync']) {
+        const orig = cp[name];
+        if (typeof orig !== 'function') continue;
+        cp[name] = function (command, args, options) {
+          let a = args;
+          let o = options;
+          if (a && !Array.isArray(a)) { o = a; a = []; }
+          if (isNodeCmd(command) && !(o && o.shell)) {
+            a = ['--require', compatPath].concat(a || []);
+          }
+          return orig.call(this, command, a || [], o);
+        };
+      }
+      for (const name of ['exec', 'execSync']) {
+        const orig = cp[name];
+        if (typeof orig !== 'function') continue;
+        cp[name] = function (command, options, callback) {
+          let cmd = command;
+          try {
+            if (typeof cmd === 'string') {
+              const m = cmd.match(
+                /^\\s*(node|nodejs)(\\s|$)/);
+              if (m && cmd.indexOf(compatPath) < 0) {
+                cmd = cmd.replace(m[0], m[0] +
+                  '--require ' + JSON.stringify(compatPath) + ' ');
+              }
+            }
+          } catch (_) {}
+          return orig.call(this, cmd, options, callback);
+        };
+      }
+      try {
+        const cluster = require('cluster');
+        const ensureCluster = () => {
+          try {
+            const s = cluster.settings || {};
+            const ea = Array.isArray(s.execArgv)
+              ? s.execArgv.slice() : [];
+            if (ea.indexOf(compatPath) < 0) {
+              cluster.setupPrimary({
+                execArgv: ['--require', compatPath].concat(ea),
+              });
+            }
+          } catch (_) {}
+        };
+        const origClusterFork = cluster.fork;
+        cluster.fork = function (env) {
+          ensureCluster();
+          return origClusterFork.call(this, env);
+        };
+      } catch (_) {}
+      try {
+        require('module').syncBuiltinESMExports();
+      } catch (_) {}
+    }
+  } catch (_) {}
+  // R168：vm.SourceTextModule 动态编译 ESM 不走 _compile 也不走
+  // 加载钩子，单独包装构造器补 u。
+  try {
+    const vm2 = require('vm');
+    if (typeof vm2.SourceTextModule === 'function') {
+      const OrigSTM = vm2.SourceTextModule;
+      vm2.SourceTextModule = class extends OrigSTM {
+        constructor(code, options) {
+          let patchedCode = code;
+          try {
+            if (typeof code === 'string') {
+              const r = __cfPatchUnicodeRegex(code);
+              if (r.patched) patchedCode = r.code;
+            }
+          } catch (_) {}
+          super(patchedCode, options);
+        }
+      };
+    }
+  } catch (_) {}
   const OrigRegExp = RegExp;
   function CfRegExp(pattern, flags) {
     let f = flags;
@@ -1110,9 +1275,16 @@ try {
   const source = __cfRequireCompat(path.join(workerData.dir, 'index.js'));
   if (typeof source.start !== 'function') throw new Error('index.js 没有导出 start()，不是猫源');
   Promise.resolve(source.start(loaded.default || loaded)).catch((e) =>
-    parentPort.postMessage({ error: String((e && e.message) || e) }));
+    parentPort.postMessage({ error: __cfErrorText(e) }));
 } catch (e) {
-  parentPort.postMessage({ error: String((e && e.message) || e) });
+  parentPort.postMessage({ error: __cfErrorText(e) });
+}
+function __cfErrorText(e) {
+  // R168：此前只回 message 无堆栈，几轮都看不出编译路线。
+  // 带堆栈前段 + 垫片诊断（loader 注册成败），日志可定位。
+  const stack = String((e && e.stack) || (e && e.message) || e);
+  return stack.slice(0, 1500) + ' [regexDiag=' +
+    (globalThis.__cfRegexDiag || 'unknown') + ']';
 }
 `;
 
@@ -1187,7 +1359,7 @@ function load(id, dir) {
   if (running) return running.ready;
   const worker = new Worker(workerCode, {
     eval: true,
-    workerData: { dir },
+    workerData: { dir, compatPath: require('path').join(tmpDir || '', 'cat-compat.js') },
     // 源把数据库、配置写在 NODE_PATH 下：每个源一个目录
     env: Object.assign({}, process.env, { NODE_PATH: dir + '/data' }),
   });
