@@ -202,6 +202,99 @@ function installCompatibilityGlobals() {
     });
     return server;
   };
+  // R165：路也这类源不用 catServerFactory，自己 http.createServer /
+  // express / new http.Server 建服务监听。此前宿主只认 factory 的
+  // listening 上报就绪，路也服务起来了宿主也看不见，一直等到超时
+  // （真机 2026-12-28 09:51 切路也后 /load 无返回）。R156/R164 的
+  // 端口上报补丁写在 iOS 不执行的 assets/engine/cat_host.js 里。
+  // 这里在 net.Server.listen 层兜底：源自建的 HTTP 服务一监听，
+  // 若端口就是业务口直接认作就绪；其他端口等 1.2 秒后探 /config，
+  // 返回合法站点清单才认（管理口 /config 是 401，不会误认）。
+  // factory 建的服务已在 servers 集合里，跳过不重复处理；
+  // 已就绪后任何新服务都不再改判。
+  try {
+    const net = require('net');
+    const httpMod = require('http');
+    let httpsMod = null;
+    try { httpsMod = require('https'); } catch {}
+    const adoptExternalServer = (server, port) => {
+      if (ready || stopping) return;
+      ready = true;
+      readyServer = server;
+      readyServerPort = port;
+      server.__cfExternalReady = true;
+      servers.add(server);
+      server.once('close', () => { servers.delete(server); });
+      console.warn('[source server] external server adopted as ready port=' + port);
+      emit({ type: 'sourceReady', port });
+      emit({ type: 'sourceServerListening', port });
+    };
+    const probeCandidate = (server, port) => {
+      if (ready || stopping) return;
+      const isHttps = !!(httpsMod && server instanceof httpsMod.Server);
+      const mod = isHttps ? httpsMod : httpMod;
+      let req;
+      try {
+        req = mod.get({
+          host: '127.0.0.1', port, path: '/config',
+          timeout: 2500, rejectUnauthorized: false,
+        }, (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (c) => {
+            body += c;
+            if (body.length > 4 * 1024 * 1024) req.destroy();
+          });
+          res.on('end', () => {
+            if (res.statusCode !== 200) return;
+            try {
+              const json = JSON.parse(body);
+              const sites = (json && json.video && json.video.sites)
+                || (json && json.sites);
+              if (Array.isArray(sites) && sites.length) {
+                adoptExternalServer(server, port);
+              }
+            } catch {}
+          });
+        });
+      } catch { return; }
+      req.on('error', () => {});
+      req.on('timeout', () => { try { req.destroy(); } catch {} });
+    };
+    const origListen = net.Server.prototype.listen;
+    if (!origListen.__cfExternalReadyWatch) {
+      const patchedListen = function (...args) {
+        const server = this;
+        try {
+          if (!server.__cfListenWatched) {
+            server.__cfListenWatched = true;
+            server.once('listening', () => {
+              try {
+                if (ready || stopping || servers.has(server)) return;
+                const isHttp = server instanceof httpMod.Server
+                  || !!(httpsMod && server instanceof httpsMod.Server);
+                if (!isHttp) return;
+                const address = server.address();
+                const port = address && typeof address === 'object'
+                  ? address.port : 0;
+                if (!Number.isSafeInteger(port) || port <= 0) return;
+                console.warn('[source server] external listening port='
+                  + port + ' nativePort=' + nativeServerPort);
+                if (port === nativeServerPort) {
+                  adoptExternalServer(server, port);
+                  return;
+                }
+                setTimeout(() => probeCandidate(server, port), 1200);
+              } catch {}
+            });
+          }
+        } catch {}
+        return origListen.apply(this, args);
+      };
+      patchedListen.__cfExternalReadyWatch = true;
+      net.Server.prototype.listen = patchedListen;
+    }
+  } catch {}
 }
 
 function hideControlChannelFromSourceIntrospection() {
@@ -951,8 +1044,12 @@ function probeBusinessServer(requestId) {
       hostname: '127.0.0.1', port: readyServerPort,
       path: healthProbePath, method: 'HEAD', agent: false,
     }, response => {
-      const healthy = response.statusCode === 204 &&
-        response.headers['x-catflix-source-health'] === healthProbeToken;
+      // R165：源自建服务没有宿主注入的健康探针应答，任意 HTTP
+      // 响应即证明业务口活着；factory 服务仍按令牌严格校验。
+      const healthy = readyServer.__cfExternalReady
+        ? response.statusCode > 0
+        : response.statusCode === 204 &&
+          response.headers['x-catflix-source-health'] === healthProbeToken;
       response.resume();
       finish(healthy, healthy ? '' : 'HTTP_PROBE_INVALID_RESPONSE');
     });
