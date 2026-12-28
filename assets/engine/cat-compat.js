@@ -715,6 +715,39 @@ function __cfPatchByError(code, msg) {
   return { code: out + code.slice(from), patched: patched };
 }
 
+
+// R170：真机 V8 无完整 ICU，源里本来就带 gu 的
+// 属性类正则也报 Invalid property name，补 u 永远
+// 没用（多版没修好的真因）。把已知属性类展开成等价
+// 字符范围再编译，近似覆盖标题归一化用途。
+function __cfExpandUnicodeProps(code) {
+  const BS = String.fromCharCode(92);
+  if (code.indexOf(BS + 'p{') < 0) return code;
+  const P = BS+'u0021-'+BS+'u002F'+BS+'u003A-'+BS+'u0040'+
+    BS+'u005B-'+BS+'u0060'+BS+'u007B-'+BS+'u007E'+
+    BS+'u00A1'+BS+'u00AB'+BS+'u00B7'+BS+'u00BB'+BS+'u00BF'+
+    BS+'u2010-'+BS+'u2027'+BS+'u2030-'+BS+'u205E'+
+    BS+'u3001-'+BS+'u303F'+BS+'uFF01-'+BS+'uFF0F'+
+    BS+'uFF1A-'+BS+'uFF20'+BS+'uFF3B-'+BS+'uFF40'+
+    BS+'uFF5B-'+BS+'uFF65';
+  const S = BS+'u0024'+BS+'u002B'+BS+'u003C-'+BS+'u003E'+
+    BS+'u005E'+BS+'u0060'+BS+'u007C'+BS+'u007E'+
+    BS+'u00A2-'+BS+'u00A9'+BS+'u00AC'+BS+'u00AE'+
+    BS+'u00B0-'+BS+'u00B1'+BS+'u00D7'+BS+'u00F7'+
+    BS+'u2190-'+BS+'u2BFF'+BS+'uFF04'+BS+'uFFE0-'+BS+'uFFEF';
+  const L = 'A-Za-z'+BS+'u00C0-'+BS+'u024F'+BS+'u4E00-'+BS+'u9FFF'+
+    BS+'u3040-'+BS+'u30FF'+BS+'uAC00-'+BS+'uD7AF';
+  const N = '0-9'+BS+'u00B2'+BS+'u00B3'+BS+'u00BC-'+BS+'u00BE'+
+    BS+'uFF10-'+BS+'uFF19';
+  return code
+    .split(BS+'p{P}').join(P)
+    .split(BS+'p{S}').join(S)
+    .split(BS+'p{L}').join(L)
+    .split(BS+'p{N}').join(N)
+    .split(BS+'p{Extended_Pictographic}').join(BS+'u2600-'+BS+'u27BF')
+    .split(BS+'p{Emoji_Component}').join(BS+'u200D'+BS+'uFE0F');
+}
+
 // R170：统一编译入口，原文优先。先原样编译，报属性类
 // 正则缺 u 就按报错定位一次补全部同形出现重试；扫描改写
 // 只作最后兜底（它会弄坏压缩 bundle，R168/R169 唐三
@@ -727,7 +760,7 @@ function __cfCompileWithPatch(code, compile) {
       (code.indexOf(BS + 'p{') < 0 && code.indexOf('eval') < 0)) {
     return compile(code);
   }
-  let cur = code;
+  let cur = __cfExpandUnicodeProps(code);
   for (let attempt = 0; attempt < 30; attempt++) {
     try {
       return compile(cur);
@@ -741,7 +774,7 @@ function __cfCompileWithPatch(code, compile) {
       // 原文路线走不通才扫描改写一次再试。
       if (cur === code) {
         try {
-          const r = __cfPatchUnicodeRegex(code);
+          const r = __cfPatchUnicodeRegex(__cfExpandUnicodeProps(code));
           if (r.patched && r.code !== code) { cur = r.code; continue; }
         } catch (_) {}
       }
