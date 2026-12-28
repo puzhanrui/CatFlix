@@ -866,26 +866,36 @@ function __cfPatchByError(code, msg) {
   const literal = rest.slice(0, k);
   const flags = rest.slice(j + 1, k);
   if (flags.indexOf('u') >= 0) return { code: code, patched: 0 };
+  // R170：一次补全部同形出现。旧版一处一补，压缩 bundle
+  // 里字符串/注释同形文本排在真字面量前面时会耗尽重试
+  // 上限（唐三 R169 真机仍同错）。后面紧跟字母的已有
+  // 更多标志（含已补 u）跳过。
+  let out = '';
   let from = 0;
+  let patched = 0;
   for (;;) {
     const pos = code.indexOf(literal, from);
-    if (pos < 0) return { code: code, patched: 0 };
+    if (pos < 0) break;
     const after = code[pos + literal.length] || '';
-    // 后面紧跟字母说明这处已有更多标志（含已补的 u），不是
-    // 报错的那处，跳过找下一处。
-    if (after >= 'a' && after <= 'z') { from = pos + 1; continue; }
-    return {
-      code: code.slice(0, pos + literal.length) + 'u' +
-        code.slice(pos + literal.length),
-      patched: 1,
-    };
+    if (after >= 'a' && after <= 'z') {
+      out += code.slice(from, pos + literal.length);
+      from = pos + literal.length;
+      continue;
+    }
+    out += code.slice(from, pos + literal.length) + 'u';
+    from = pos + literal.length;
+    patched++;
   }
+  if (!patched) return { code: code, patched: 0 };
+  return { code: out + code.slice(from), patched: patched };
 }
 
-// R156：统一编译入口。先扫描补 u，编译报同错就按报错定位
-// 补一处重试（上限 30 处防死循环）。R164：含 eval 的代码
-// 也要扫（改写 eval 调用，见扫描器），既无属性类也无
-// eval 时原样直通，不改变任何行为。
+// R170：统一编译入口，原文优先。先原样编译，报属性类
+// 正则缺 u 就按报错定位一次补全部同形出现重试；扫描改写
+// 只作最后兜底（它会弄坏压缩 bundle，R168/R169 唐三
+// 真机证据）。cat-compat 与 cat_host 两份必须一致：子
+// Worker 经 --require cat-compat 编译源，R169 只改了
+// cat_host 兜底、cat-compat 没同步，所以仍同错。
 function __cfCompileWithPatch(code, compile) {
   const BS = String.fromCharCode(92);
   if (typeof code !== 'string' ||
@@ -893,10 +903,6 @@ function __cfCompileWithPatch(code, compile) {
     return compile(code);
   }
   let cur = code;
-  try {
-    const r = __cfPatchUnicodeRegex(cur);
-    if (r.patched) cur = r.code;
-  } catch (_) {}
   for (let attempt = 0; attempt < 30; attempt++) {
     try {
       return compile(cur);
@@ -905,26 +911,14 @@ function __cfCompileWithPatch(code, compile) {
       if (msg.indexOf('Invalid regular expression') >= 0 &&
           msg.indexOf(BS + 'p{') >= 0) {
         const r2 = __cfPatchByError(cur, msg);
-        if (!r2.patched) throw e;
-        cur = r2.code;
-        continue;
+        if (r2.patched) { cur = r2.code; continue; }
       }
-      // R169：扫描改写本身可能弄坏压缩 bundle（R168 唐三
-      // 报错从正则变成 index.js:565 语法错）。退回原文，
-      // 只按报错定位补 u，不做 eval 改写再编译。
-      if (e && e.name === 'SyntaxError' && cur !== code) {
-        let raw = code;
-        for (let a2 = 0; a2 < 30; a2++) {
-          try { return compile(raw); } catch (e2) {
-            const m2 = String((e2 && e2.message) || e2);
-            if (m2.indexOf('Invalid regular expression') < 0 ||
-                m2.indexOf(BS + 'p{') < 0) throw e2;
-            const r3 = __cfPatchByError(raw, m2);
-            if (!r3.patched) throw e2;
-            raw = r3.code;
-          }
-        }
-        return compile(raw);
+      // 原文路线走不通才扫描改写一次再试。
+      if (cur === code) {
+        try {
+          const r = __cfPatchUnicodeRegex(code);
+          if (r.patched && r.code !== code) { cur = r.code; continue; }
+        } catch (_) {}
       }
       throw e;
     }
