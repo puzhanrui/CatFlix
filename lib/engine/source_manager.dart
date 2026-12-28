@@ -451,8 +451,34 @@ class SourceManager {
   /// 重启宿主并用留存字节重载当前 active 源，更新 activePort
   /// 后发快照，调用方重试一次原请求。排入换源串行链，与换源
   /// 事务互斥；宿主与 Worker 都活着时快速返回 true 不做事。
+  /// R173：业务自愈单飞 + 死闩节流。2026-12-28 日志实证：
+  /// 引擎闲置死后全局搜索 64 站并发连接被拒，每站各排一个
+  /// 自愈进串行链，逐个打「自愈开始/闩锁中/swapTiming」三条
+  /// 日志（18:21 一分钟 486 条 hostHeal），搜索也要等串行链
+  /// 逐个排空。现并发自愈合并为同一个 Future；死闩已置时
+  /// 10 秒内直接返回 false 不排队不打日志，满 10 秒才放行
+  /// 一次复检（宿主迟到活过来时仍可解闩重载）。
+  Future<bool>? _healFuture;
+  DateTime? _lastLatchedHealAt;
+
   Future<bool> healActiveWorker({required String reason}) {
-    return _enqueueSerial<bool>(() => _healActiveWorkerInternal(reason));
+    final pending = _healFuture;
+    if (pending != null) return pending;
+    if (_hostDeadLatched) {
+      final now = DateTime.now();
+      final last = _lastLatchedHealAt;
+      if (last != null && now.difference(last).inSeconds < 10) {
+        return Future<bool>.value(false);
+      }
+      _lastLatchedHealAt = now;
+    }
+    late final Future<bool> fut;
+    fut = _enqueueSerial<bool>(() => _healActiveWorkerInternal(reason))
+        .whenComplete(() {
+      if (identical(_healFuture, fut)) _healFuture = null;
+    });
+    _healFuture = fut;
+    return fut;
   }
 
   Future<bool> _healActiveWorkerInternal(String reason) async {

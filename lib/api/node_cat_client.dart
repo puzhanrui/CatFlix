@@ -204,16 +204,33 @@ class NodeCatClient {
     required bool healable,
     required String context,
   }) async {
+    // R173：死闩已置时不再逐站真发请求撞连接被拒（全局搜
+    // 64 站各撞一次、各打一条日志）；先走节流自愈复检，
+    // 复活并重载成功才发原请求，否则直接报引擎已停止。
+    if (healable && manager.hostDeadLatched) {
+      final healed = await manager.healActiveWorker(reason: context);
+      if (!healed) {
+        throw HttpFailure(
+          '源引擎已停止且自动恢复失败，请完全关闭 App 后重新打开',
+        );
+      }
+      return send();
+    }
     try {
       return await send();
     } catch (e) {
       if (!healable || !NodeHostClient.isHostDownError(e)) rethrow;
-      AppLogger.instance.warn(
-        '业务请求连接被拒[stage=node-host-business-refused] '
-        'context=$context error=$e',
-        screen: '蜘蛛',
-        operation: 'hostHeal',
-      );
+      // 并发首批多站同时被拒时只记第一条量级即可，但此处
+      // 无法跨请求去重；死闩已置（已被并发自愈确认死亡）
+      // 的后续被拒不再打日志，靠自愈单飞合并其余噪声。
+      if (!manager.hostDeadLatched) {
+        AppLogger.instance.warn(
+          '业务请求连接被拒[stage=node-host-business-refused] '
+          'context=$context error=$e',
+          screen: '蜘蛛',
+          operation: 'hostHeal',
+        );
+      }
       final healed = await manager.healActiveWorker(reason: context);
       if (!healed) {
         throw HttpFailure(
@@ -502,10 +519,13 @@ class NodeCatClient {
           timeout: AppConfig.searchTimeout);
     } catch (e) {
       final msg = e.toString();
-      logSearch('error', 0,
-          msg.contains('Invalid URL')
-              ? 'invalid-url apiCat=$apiCat host=$hostCat'
-              : 'error:${e.runtimeType}');
+      // R173：引擎已停止时全池同因失败，不逐站打 engine-search。
+      if (!msg.contains('引擎已停止')) {
+        logSearch('error', 0,
+            msg.contains('Invalid URL')
+                ? 'invalid-url apiCat=$apiCat host=$hostCat'
+                : 'error:${e.runtimeType}');
+      }
       rethrow;
     }
     // R116：返回形态兼容放宽——顶层直接是 List、list/data/

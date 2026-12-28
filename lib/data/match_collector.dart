@@ -88,6 +88,10 @@ class MatchCollector {
 
     final controller = StreamController<SearchEntry>.broadcast();
     final complete = <Future<void>>[];
+    // R173：引擎已停止时全池同因失败，只记第一条 site-fail，
+    // 其余同因失败不逐站刷日志（2026-12-28 18:21 实证一分钟
+    // 175 条）。单站自身失败仍逐站记录不变。
+    var engineDeadLogged = false;
 
     for (final site in pool) {
       // 代次保护：每个 Task 启动前校验，旧词不再发起。
@@ -101,7 +105,18 @@ class MatchCollector {
         } catch (e) {
           // 单源失败只弃该源，不刷 15s 错误满屏（G3）。
           controller.add(SearchEntry(siteKey: site.key, error: 'failed'));
-          AppLogger.instance.warn('源[${site.name}] 失败/超时: $e', screen: '搜索', operation: 'site-fail');
+          final msg = e.toString();
+          if (msg.contains('引擎已停止')) {
+            if (!engineDeadLogged) {
+              engineDeadLogged = true;
+              AppLogger.instance.warn(
+                  '源[${site.name}] 失败/超时: $e（其余站点同因失败不再逐条记录）',
+                  screen: '搜索',
+                  operation: 'site-fail');
+            }
+          } else {
+            AppLogger.instance.warn('源[${site.name}] 失败/超时: $e', screen: '搜索', operation: 'site-fail');
+          }
         }
       }());
     }
