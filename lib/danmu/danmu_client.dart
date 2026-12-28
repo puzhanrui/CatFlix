@@ -123,7 +123,7 @@ static final DanmuClient instance = DanmuClient();
 static const String speedTestTitle = '凡人修仙传';
 static const int speedTestEpisode = 1;
 
-static const Duration _searchTimeout = Duration(seconds: 20);
+static const Duration _searchTimeout = Duration(seconds: 8);
 static const Duration _commentTimeout = Duration(seconds: 30);
 
 /// 内存缓存：同一集重复进播放不重复请求。key 含片名+集数+
@@ -159,7 +159,13 @@ operation: 'danmu-load',
 );
 return cached;
 }
+// R171：日志实证串行试源时一个超时(20s)+一个 502 就
+// 全军覆没、根本走不到匹配。改为多源并行竞速：先拿到
+// 非空弹幕的源胜出，其余结果忽略；单源失败只记日志。
+final completer = Completer<DanmuFetchResult?>();
+var remaining = sources.length;
 for (final source in sources) {
+() async {
 try {
 final result = await fetchFromSource(
 source,
@@ -167,13 +173,9 @@ title: title,
 episode: episode,
 );
 if (result.comments.isNotEmpty) {
-_cache[key] = result;
-while (_cache.length > _cacheCap) {
-_cache.remove(_cache.keys.first);
+if (!completer.isCompleted) completer.complete(result);
+return;
 }
-return result;
-}
-// 匹配到但整集 0 条：不算命中，继续试下一个源。
 AppLogger.instance.info(
 '[danmu-match] host=${source.host} matched but 0 comments, next',
 screen: '播放',
@@ -185,9 +187,23 @@ AppLogger.instance.warn(
 screen: '播放',
 operation: 'danmu-error',
 );
+} catch (_) {
+// 非预期异常不拖垮竞速，按该源失败处理。
+}
+remaining--;
+if (remaining == 0 && !completer.isCompleted) {
+completer.complete(null);
+}
+}();
+}
+final winner = await completer.future;
+if (winner != null) {
+_cache[key] = winner;
+while (_cache.length > _cacheCap) {
+_cache.remove(_cache.keys.first);
 }
 }
-return null;
+return winner;
 }
 
 /// 单个源跑完整链路（搜索 → 选番 → 选集 → 取弹幕）。
@@ -633,6 +649,20 @@ return out.take(3).toList();
 // ---- HTTP 与宽容提取 ----
 
 Future<Object?> _getJson(Uri uri, Duration timeout) async {
+// R171：5xx/超时多为源站瞬时抖动（日志 502 实证），
+// GET 幂等，短等后重试一次再判失败。
+try {
+return await _getJsonOnce(uri, timeout);
+} on DanmuException catch (e) {
+final retryable = e.message.contains('HTTP 5') ||
+e.message.contains('连接超时');
+if (!retryable) rethrow;
+await Future<void>.delayed(const Duration(milliseconds: 800));
+return _getJsonOnce(uri, timeout);
+}
+}
+
+Future<Object?> _getJsonOnce(Uri uri, Duration timeout) async {
 final http.Response resp;
 try {
 resp = await _client.get(uri, headers: const <String, String>{
