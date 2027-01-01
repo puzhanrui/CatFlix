@@ -387,6 +387,20 @@ final class CatHLSProxyServer {
                     "transport": "direct", "reason": reason]
         }
         if forceDirect { return direct("forceDirect") }
+        // R174：本机引擎流（127.0.0.1/localhost）直连跳代理。
+        // 真机日志实证（YouTube 猫源 v4.1/v4.2）：本地 master
+        // 清单经代理改写后 MPV 报 Failed to recognize file
+        // format、AVPlayer -12884，播放器从不请求 variant，
+        // 代理连接挂 65-80s err=-2；同一清单直连 ffprobe
+        // 正常识别音视频。本地源清单/分片本就在本机，代理
+        // 改写只多一层双重代理与无扩展名代理 URL（ffmpeg
+        // hls 分片扩展名白名单拒绝 /__proxy__ 形态），直连
+        // 让播放器直接面对引擎清单，分片由源自己转发或
+        // 绝对地址直达。远程源行为不变。
+        if let u = Self.lenientURL(url),
+           ["127.0.0.1", "localhost", "::1"].contains((u.host ?? "").lowercased()) {
+            return direct("loopbackDirect")
+        }
         guard let real = Self.lenientURL(url), real.host != nil else {
             return direct("invalidURL")
         }

@@ -1212,7 +1212,10 @@ class PlayerSession extends ChangeNotifier with WidgetsBindingObserver {
         } else {
           result = await CatBridge.instance
               .prepare(line.url, _effectiveHeaders(line),
-                  forceDirect: transport == _Transport.direct,
+                  // R174：本机引擎流直连跳代理（见 Swift prepare
+                  // loopbackDirect 注释），两内核一致。
+                  forceDirect: transport == _Transport.direct ||
+                      _isLoopbackStream(line),
                   // R73 续轮去 m3u8 插播广告：仅点播经代理时
                   // 过滤；直播清单不改（实时片段组不可删）。
                   stripAds: !isLive &&
