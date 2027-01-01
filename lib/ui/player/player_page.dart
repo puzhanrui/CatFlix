@@ -1181,8 +1181,8 @@ class _PlayerPageState extends State<PlayerPage>
     final title = _session.title;
     final episode = _danmuEpisode;
     unawaited(() async {
-      final result = await DanmuClient.instance
-          .fetchForPlayback(title: title, episode: episode);
+      final result = await DanmuClient.instance.fetchForPlayback(
+          title: title, episode: episode, altTitle: _session.episodeName);
       if (!mounted || gen != _danmuGen) return;
       if (result == null || result.comments.isEmpty) {
         setState(() {

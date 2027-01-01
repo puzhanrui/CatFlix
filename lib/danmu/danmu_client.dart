@@ -134,9 +134,10 @@ static final Map<String, DanmuFetchResult> _cache =
 static const int _cacheCap = 8;
 
 static String _cacheKey(
-String title, int episode, List<DanmuSource> sources) {
+String title, int episode, List<DanmuSource> sources,
+{String? altTitle}) {
 final fingerprint = sources.map((s) => s.root).join('|').hashCode;
-return '$title#$episode#$fingerprint';
+return '$title#${altTitle ?? ''}#$episode#$fingerprint';
 }
 
 /// 按源顺序依次匹配、匹配到即停止（biecuile 语义）。
@@ -146,10 +147,11 @@ return '$title#$episode#$fingerprint';
 Future<DanmuFetchResult?> fetchForPlayback({
 required String title,
 required int episode,
+String? altTitle,
 }) async {
 final sources = DanmuStore.instance.enabledSources;
 if (sources.isEmpty || title.trim().isEmpty) return null;
-final key = _cacheKey(title, episode, sources);
+final key = _cacheKey(title, episode, sources, altTitle: altTitle);
 final cached = _cache[key];
 if (cached!= null) {
 AppLogger.instance.info(
@@ -171,6 +173,7 @@ final result = await fetchFromSource(
 source,
 title: title,
 episode: episode,
+altTitle: altTitle,
 );
 if (result.comments.isNotEmpty) {
 if (!completer.isCompleted) completer.complete(result);
@@ -213,6 +216,7 @@ Future<DanmuFetchResult> fetchFromSource(
 DanmuSource source, {
 required String title,
 required int episode,
+String? altTitle,
 }) async {
 final stopwatch = Stopwatch()..start();
 // R134：片名清洗重试——源站标题常带【电视剧】/年份/季集
@@ -220,8 +224,20 @@ final stopwatch = Stopwatch()..start();
 // 「凡人修仙传【电视剧】」0 条、清洗后 7 条）。依次试
 // 原名→清洗名，搜到非空即停；日志只记变体序号与条数。
 var animes = <_AnimeRef>[];
-final variants = titleVariants(title, episode: episode);
+// R175：标题可能是 YouTube 式完整长标题，或播放列表式
+// 通用标题（「播放列表（共208集）」），剧名只在集名里。
+// 主标题与集名两边的清洗变体合并去重逐个试。
+final variants = <String>[];
+for (final v in <String>[
+...titleVariants(title, episode: episode),
+if (altTitle != null && altTitle.trim().isNotEmpty)
+...titleVariants(altTitle, episode: episode),
+]) {
+if (!variants.contains(v)) variants.add(v);
+}
+var matchedVariant = variants.isEmpty ? title : variants.first;
 for (var i = 0; i < variants.length; i++) {
+matchedVariant = variants[i];
 animes = await _searchAnime(source, variants[i]);
 AppLogger.instance.info(
 '[danmu-search] host=${source.host} variant=$i/${variants.length} '
@@ -236,7 +252,7 @@ if (animes.isNotEmpty) break;
 // 凡人修仙传动漫 203 集曾匹配到电视剧版。候选按
 // 标题贴合+类型+集数可达性评分排序，逐个试集列表，
 // 集数对不上的版本跳过；都不行宁可未匹配不挂错。
-final candidates = _rankAnimes(animes, variants.last, episode);
+final candidates = _rankAnimes(animes, matchedVariant, episode);
 if (candidates.isEmpty) {
 throw const DanmuException('未匹配到该片');
 }
@@ -610,8 +626,34 @@ static List<String> titleVariants(String title, {int episode = 0}) {
 final out = <String>[];
 void add(String v) {
 final t = v.trim();
-if (t.isNotEmpty && !out.contains(t)) out.add(t);
+if (t.length < 2) return;
+// 纯集号/纯数字不是片名，搜了只会白费一次请求。
+if (RegExp(r'^(第\s*\d+\s*[集话回]|\d+)$').hasMatch(t)) return;
+if (!out.contains(t)) out.add(t);
 }
+
+final raw = title.trim();
+// R175：YouTube 式长标题「《凡人修仙传》第204话：慕兰之战28
+// 【玄幻 | 热血…】」——剧名在《》里，旧清洗只去【】、
+// 第X话不在末尾剥不掉，整串搜弹幕库 0 条（2027-01-01
+// 日志实证「未匹配到该片」）。《》内剧名优先试。
+final book = RegExp(r'《([^》]{2,30})》').firstMatch(raw);
+if (book != null) add(book.group(1)!);
+// 去【…】/[…] 后，在集号标记处截断：标记前就是剧名
+// （「凡人修仙传 第204话：…」「斗破苍穹 EP12 …」）。
+var core = raw.replaceAll(RegExp(r'【[^】]*】'), '');
+core = core.replaceAll(RegExp(r'\[[^\]]*\]'), '');
+final epMark = RegExp(
+r'(第\s*\d+\s*[集话回]|[Ee][Pp]\s*\d+|[Ss]\d{1,2}[Ee]\d{1,3})')
+.firstMatch(core);
+if (epMark != null && epMark.start > 0) {
+core = core.substring(0, epMark.start);
+}
+core = core
+.replaceAll(RegExp(r'[《》「」『』]'), '')
+.replaceAll(RegExp(r'[\s\-—_·・:：|]+$'), '')
+.trim();
+add(core);
 
 add(title);
 var cleaned = title.trim();
@@ -643,7 +685,7 @@ add(cleaned);
 // 含冒号/斜杠的长标题再试主标题段。
 final head = cleaned.split(RegExp(r'[:：/]')).first;
 add(head);
-return out.take(3).toList();
+return out.take(5).toList();
 }
 
 // ---- HTTP 与宽容提取 ----
